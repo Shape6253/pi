@@ -1114,6 +1114,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** recorded as `OP_DRAW_TEX` with the handle moved to the bound pools, as `bind_handles` does (`hle_nvn.c`), and replayed by `draw_tex` (`nvn_mtl.m`): its own render pass per bound colour target after the pass in progress, the pending clears landed first, with the scissor and channel mask; the replay's analyses (pass fusion, deferral, clear hoisting, the store lookahead) treat it as a texture copy. Region coordinates map to the targets' rows directly in either window origin, since the host keeps the Switch's memory layout. Blending is not applied (`[RED] DrawTexture with blending on`), and integer, depth and compressed targets are not drawn.
 - **Found on:** [Streets of Rage 4](../../dm/games/0100EC9010258000/README.md): its scene target gets the movie frame this way (the intro, the title's flames), from movie textures registered at IDs 256 and 257 of a second texture pool.
 
+<!-- PEANUTS(upstream-candidate) -->
+### Texture rectangles skipped on Vulkan
+
+- **Symptom:** a post-processing pass can show a black scene while the HUD stays visible. The Vulkan replay logs `DrawTexture (op 51) is not on Vulkan yet`, and the pass samples zeroes from its scene textures.
+- **Cause:** the NVN hook recorded the texture-rectangle draws, and the Vulkan replay skipped them, leaving the destination textures unwritten.
+- **Fix:** the Vulkan replay resolves the registered texture view and sampler, clips the destination rectangle to the target and scissor, applies the colour write mask, and stores the result for later passes. The path handles float and normalized colour rectangles on devices with push descriptors. Blending is currently ignored.
+- **Check:** the Android graphics self-test reads back a clipped rectangle with a green-only mask and copies mip 0 into mip 1 through a view spanning both levels with the sampler pinned to mip 0. With GPU queries enabled, it checks that the empty report is zero and that a zero-mask draw counts samples and preserves the target. With resolution scaling enabled, drawing the last column of a 129-texel-wide target under a matching scissor must mark the scaled target as written. A draw in the second column under a first-column scissor must preserve the first column's colour even when both columns map to one physical pixel.
+
 ### Rasterizer discard preserves vertex storage writes
 
 - **Symptom:** the HUD and sky render but the battle's characters and terrain are absent; the replay logs `draw skipped: rasterizer discard` between model draws.

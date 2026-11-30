@@ -214,8 +214,8 @@ static void post(pop o) {
 // encoder in order with the draws; it ends at the pass end (vka_rp_end), before a clear inside the pass, at a report and at a reset. The queries since the last report (or
 // reset) are the next report's segment, handed to the completion thread with that report's fence: post_run adds their results to the running count (from 0 after a reset),
 // writes it into guest memory with the completion time, and gives the queries back to the ring (vkResetQueryPool: hostQueryReset, a Vulkan 1.2 feature vka_dev.c enables).
-// Nothing waits for the GPU: a result not available after its fence counts 1 sample, and so does a draw made while counting that got no query (the ring was full) or that
-// the replay skipped (no pipeline, no shader, DrawTexture, a GPU hang): what is not known reads as visible. A draw skipped by a render condition counts nothing, as on the
+// PEANUTS(upstream-candidate): a result not available after its fence counts 1 sample, and so does a draw made while counting that got no query or that
+// the replay skipped: what is not known reads as visible. A draw skipped by a render condition counts nothing, as on the
 // GPU. The queries are a ring of OQ_N by sequence number: the replay thread takes them in order and the completion thread gives them back in the same order. One count serves
 // every queue, as on Metal. Until 2026-11-08 every samples-passed report wrote a constant 1; DM_VK_OCCLUSION=0 (read once, at the first samples-passed reset or report)
 // still does, as does a report before any samples-passed reset (its count is not defined). After Swap2-Native's design and code (vka_oq_*, compile-checked there only; see the file header).
@@ -256,6 +256,7 @@ static int oq_on(void) {
                   : "no effect (the driver is not Turnip; 2: any driver)"); }
     return g_oq = 1;
 }
+int vka_oq_on(void) { return oq_on(); }   // PEANUTS(upstream-candidate): for the graphics self-test (vka_selftest.c)
 static void oq_rec(uint32_t q, uint32_t end) {   // PEANUTS: in order with the encoder's calls: its query opcodes (#263)
     if (end) vk.vkCmdEndQuery(g_cb, OQ.pool, q);
     else vk.vkCmdBeginQuery(g_cb, OQ.pool, q, OQ.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
@@ -943,7 +944,13 @@ static int scissored(const vka_img *im, uint32_t lv, VkRect2D *rc) {   // 1 = th
     *rc = (VkRect2D){{0, 0}, {w, h}};
     if (!S.has_sc) return 0;
     int64_t x0 = S.sc.x > 0 ? S.sc.x : 0, y0 = S.sc.y > 0 ? S.sc.y : 0, x1 = (int64_t)S.sc.x + S.sc.w, y1 = (int64_t)S.sc.y + S.sc.h;
-    if (im->rsc) { vkrs_span(&x0, &x1, vka_rs_q); vkrs_span(&y0, &y1, vka_rs_q); }   // PEANUTS: the scissor in a scaled target's pixels (DM_RES_SCALE), as the draws' is (vka_draw.c rs_sc)
+    if (im->rsc) {   // PEANUTS(upstream-candidate): use the same integer edge rule as DrawTexture.
+        int32_t x = S.sc.x, y = S.sc.y, width = S.sc.w, height = S.sc.h;
+        if (!vkrs_region(&x, &width, im->d.width, vka_rs_q) || !vkrs_region(&y, &height, im->d.height, vka_rs_q))
+            *rc = (VkRect2D){0};
+        else *rc = (VkRect2D){{x, y}, {width, height}};
+        return !(!rc->offset.x && !rc->offset.y && rc->extent.width == w && rc->extent.height == h);
+    }
     if (x1 > w) x1 = w; if (y1 > h) y1 = h;
     if (x1 <= x0 || y1 <= y0) { rc->extent = (VkExtent2D){0, 0}; return 1; }
     *rc = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
@@ -1294,52 +1301,86 @@ static VkImage sconv_image(VkFormat f, uint32_t w, uint32_t h) { return sconv_im
 // rectangle (the present's rot.vert, its texture coordinates an affine map onto the source rectangle, so a mirror is a negative scale) whose fragment shader samples the source
 // level (nearest, as the blit) and writes gl_FragDepth, the depth test ALWAYS. One pipeline per depth format. Mario Tennis Fever fills its 7168x7168 static shadow map's level 1
 // with a scaled copy of level 0 (into a 3584x3584 texture over level 1); blitted on a driver without BLIT_DST for D32, that level stayed unwritten and shadows beyond about 50 units were lost
-// PEANUTS(upstream-candidate) begin: key dcp_pipeline by (format, ms) and select sampler2DMS shader for multisample depth resolve
+// PEANUTS(upstream-candidate) begin: key dcp_pipeline by (format, ms) and select sampler2DMS shader for multisample depth resolve;
+// share the sampled rectangle pipeline with DrawTexture.
 static struct { VkFormat f; int ms; VkPipeline p; } g_dcp[16]; static int g_ndcp;
-static VkPipelineLayout g_dcp_lay; static VkDescriptorSetLayout g_dcp_dsl; static VkShaderModule g_dcp_vs, g_dcp_fs, g_dcpm_fs; static VkSampler g_dcp_smp;
-static VkPipeline dcp_pipeline(VkFormat f, int ms) {
-    for (int i = 0; i < g_ndcp; i++) if (g_dcp[i].f == f && g_dcp[i].ms == ms) return g_dcp[i].p;
-    if (g_ndcp == 16 || !V.push_desc) return VK_NULL_HANDLE;
-    VkResult r = 0;
-    if (!g_dcp_lay) {
-        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-        VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 1, .pBindings = &b};
-        VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT, 0, 6 * sizeof(float)};
-        VkShaderModuleCreateInfo mv = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_rot_vert, .pCode = vka_rot_vert};
-        VkShaderModuleCreateInfo mf = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_depthcopy_frag, .pCode = vka_depthcopy_frag};
-        VkShaderModuleCreateInfo mm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_depthresolve_frag, .pCode = vka_depthresolve_frag};
-        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                  .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-        if (!(r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &g_dcp_dsl))) {
-            VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_dcp_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
-            r = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_dcp_lay);
-        }
-        if (!r) r = vk.vkCreateShaderModule(V.dev, &mv, NULL, &g_dcp_vs);
-        if (!r) r = vk.vkCreateShaderModule(V.dev, &mf, NULL, &g_dcp_fs);
-        if (!r) r = vk.vkCreateShaderModule(V.dev, &mm, NULL, &g_dcpm_fs);
-        if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &g_dcp_smp);
-        if (r) { VRED("scaled depth copy: layout / shaders / sampler %d", r); g_ndcp = 16; return VK_NULL_HANDLE; }
+static VkShaderModule g_dcp_fs, g_dcpm_fs; static VkSampler g_dcp_smp;
+static VkPipelineLayout g_sample_rect_layout;
+static VkShaderModule g_sample_rect_vs;
+
+static VkResult sample_rect_init(void) {
+    if (g_sample_rect_layout) return VK_SUCCESS;
+    if (!V.push_desc) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 1, .pBindings = &b};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT, 0, 6 * sizeof(float)};
+    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+    VkShaderModuleCreateInfo mv = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_rot_vert, .pCode = vka_rot_vert};
+    VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &dsl);
+    if (!r) r = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_sample_rect_layout);
+    if (!r) r = vk.vkCreateShaderModule(V.dev, &mv, NULL, &g_sample_rect_vs);
+    // The descriptor set layout can be destroyed once the pipeline layout exists.
+    if (dsl) vk.vkDestroyDescriptorSetLayout(V.dev, dsl, NULL);
+    if (r && g_sample_rect_layout) {
+        vk.vkDestroyPipelineLayout(V.dev, g_sample_rect_layout, NULL);
+        g_sample_rect_layout = VK_NULL_HANDLE;
     }
-    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = g_dcp_vs, .pName = "main"},
-                                             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = ms ? g_dcpm_fs : g_dcp_fs, .pName = "main"}};
+    return r;
+}
+
+static VkResult sample_rect_pipeline(VkFormat f, VkSampleCountFlagBits samples, VkShaderModule fs,
+                                     const VkPipelineColorBlendAttachmentState *color, VkPipeline *out) {
+    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = g_sample_rect_vs, .pName = "main"},
+                                             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
-    VkPipelineMultisampleStateCreateInfo ms_st = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = samples};
     VkPipelineDepthStencilStateCreateInfo dss = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_ALWAYS};
-    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = color != NULL, .pAttachments = color};
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
-    VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .depthAttachmentFormat = f};
+    VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .depthAttachmentFormat = color ? VK_FORMAT_UNDEFINED : f,
+        .colorAttachmentCount = color != NULL, .pColorAttachmentFormats = color ? &f : NULL};
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rci, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms_st, .pDepthStencilState = &dss, .pColorBlendState = &cb, .pDynamicState = &ds, .layout = g_dcp_lay};
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = color ? NULL : &dss, .pColorBlendState = &cb, .pDynamicState = &ds, .layout = g_sample_rect_layout};
+    return vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &gi, NULL, out);
+}
+
+static VkPipeline dcp_pipeline(VkFormat f, int ms) {
+    for (int i = 0; i < g_ndcp; i++) if (g_dcp[i].f == f && g_dcp[i].ms == ms) return g_dcp[i].p;
+    if (g_ndcp == 16 || !V.push_desc) return VK_NULL_HANDLE;
+    VkResult r = sample_rect_init();
+    if (!r && !g_dcp_fs) {
+        VkShaderModuleCreateInfo mf = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_depthcopy_frag, .pCode = vka_depthcopy_frag};
+        r = vk.vkCreateShaderModule(V.dev, &mf, NULL, &g_dcp_fs);
+    }
+    if (!r && !g_dcpm_fs) {
+        VkShaderModuleCreateInfo mm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_depthresolve_frag, .pCode = vka_depthresolve_frag};
+        r = vk.vkCreateShaderModule(V.dev, &mm, NULL, &g_dcpm_fs);
+    }
+    if (!r && !g_dcp_smp) {
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                  .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+        r = vk.vkCreateSampler(V.dev, &si, NULL, &g_dcp_smp);
+    }
+    if (r) { VRED_ONCE("scaled depth copy: layout / shaders / sampler %d", r); return VK_NULL_HANDLE; }
     VkPipeline p = VK_NULL_HANDLE;
-    if ((r = vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p))) { VRED_ONCE("scaled depth copy pipeline (format %d): %d", f, r); return VK_NULL_HANDLE; }
+    if ((r = sample_rect_pipeline(f, VK_SAMPLE_COUNT_1_BIT, ms ? g_dcpm_fs : g_dcp_fs, NULL, &p))) { VRED_ONCE("scaled depth copy pipeline (format %d): %d", f, r); return VK_NULL_HANDLE; }
     g_dcp[g_ndcp++] = (typeof(g_dcp[0])){f, ms, p};
     return p;
 }
-// PEANUTS(upstream-candidate) end
+static inline void bind_sample_rect(VkPipeline pipeline, VkSampler sampler, VkImageView view, const float pc[6],
+                                    const VkViewport *viewport, const VkRect2D *rect) {
+    VkDescriptorImageInfo ii = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_sample_rect_layout, 0, 1, &wr);
+    vk.vkCmdPushConstants(g_cb, g_sample_rect_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 6 * sizeof(float), pc);
+    vk.vkCmdSetViewport(g_cb, 0, 1, viewport); vk.vkCmdSetScissor(g_cb, 0, 1, rect);
+}
 // ss, ds: the copy's subresources (image levels); x0..y1: the source rectangle (swapped for a mirror); dr: the destination rectangle. 0 = not done
 static int t2t_depth_draw(vka_img *s, vka_img *d, VkImageSubresourceLayers ss, VkImageSubresourceLayers ds, int x0, int y0, int x1, int y1, VkRect2D dr) {
     if (!(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(d->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || s->depth > 1 || d->depth > 1) {
@@ -1358,13 +1399,8 @@ static int t2t_depth_draw(vka_img *s, vka_img *d, VkImageSubresourceLayers ss, V
         if (!sv || !dv) return 0;
         VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = dr, .layerCount = 1, .pDepthAttachment = &a};
-        VkDescriptorImageInfo ii = {g_dcp_smp, sv, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
         vk.vkCmdBeginRendering(g_cb, &ri);
-        vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dcp_lay, 0, 1, &wr);
-        vk.vkCmdPushConstants(g_cb, g_dcp_lay, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
-        vk.vkCmdSetViewport(g_cb, 0, 1, &v); vk.vkCmdSetScissor(g_cb, 0, 1, &dr);
+        bind_sample_rect(p, g_dcp_smp, sv, pc, &v, &dr);
         vk.vkCmdDraw(g_cb, 3, 1, 0, 0);
         vk.vkCmdEndRendering(g_cb);
     }
@@ -1376,6 +1412,141 @@ static int t2t_depth_draw(vka_img *s, vka_img *d, VkImageSubresourceLayers ss, V
     // PEANUTS(upstream-candidate) end
     return 1;
 }
+
+static VkPipeline draw_texture_pipeline(VkFormat format, VkSampleCountFlagBits samples, uint32_t mask) {
+    static struct { VkFormat format; VkSampleCountFlagBits samples; uint32_t mask; VkPipeline pipe; } *cache;
+    static size_t count, capacity;
+    static VkShaderModule fs;
+    for (size_t i = 0; i < count; i++)
+        if (cache[i].format == format && cache[i].samples == samples && cache[i].mask == mask) return cache[i].pipe;
+    if (count == capacity) {
+        size_t next = capacity ? 2 * capacity : 16;
+        typeof(cache) entries = realloc(cache, next * sizeof *cache);
+        if (!entries) {
+            VRED_ONCE("DrawTexture pipeline cache allocation failed");
+            return VK_NULL_HANDLE;
+        }
+        cache = entries;
+        capacity = next;
+    }
+    VkResult r = sample_rect_init();
+    VkShaderModuleCreateInfo mf = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_rot_frag, .pCode = vka_rot_frag};
+    if (!r && !fs) r = vk.vkCreateShaderModule(V.dev, &mf, NULL, &fs);
+    VkPipeline p = VK_NULL_HANDLE;
+    VkPipelineColorBlendAttachmentState color = {.colorWriteMask = mask};
+    if (!r) r = sample_rect_pipeline(format, samples, fs, &color, &p);
+    if (r) {
+        VRED_ONCE("DrawTexture pipeline for format %d, samples %u, mask %#x: %d", format, samples, mask, r);
+        return VK_NULL_HANDLE;
+    }
+    cache[count++] = (typeof(cache[0])){format, samples, mask, p};
+    return p;
+}
+
+static int draw_texture(const p_draw_tex *c) {
+    if (!S.has_rt) return 1;
+    if (!isfinite(c->d.x0) || !isfinite(c->d.y0) || !isfinite(c->d.x1) || !isfinite(c->d.y1) ||
+        !isfinite(c->s.x0) || !isfinite(c->s.y0) || !isfinite(c->s.x1) || !isfinite(c->s.y1)) return 0;
+    if (c->d.x0 == c->d.x1 || c->d.y0 == c->d.y1) return 1;
+    // Disjoint guest rectangles can round to the same physical pixel below native resolution.
+    if (S.has_sc && (S.sc.w <= 0 || S.sc.h <= 0 ||
+        fmax(c->d.x0, c->d.x1) <= S.sc.x || fmin(c->d.x0, c->d.x1) >= (double)S.sc.x + S.sc.w ||
+        fmax(c->d.y0, c->d.y1) <= S.sc.y || fmin(c->d.y0, c->d.y1) >= (double)S.sc.y + S.sc.h)) return 1;
+    // Scaling can replace an image shared with the source. Resolve its view afterwards.
+    if (vka_rs_on() && vka_rp_rs(&S.rt, S.has_rt) < 0) { vka_rs_st.skip++; return 0; }
+    uint32_t handle = (uint32_t)c->h;
+    int tid = (int)(handle & 0xfffff), sid = (int)(handle >> 20);
+    const vka_bstate *pools = &S.d.b;
+    tid = tid && tid >= pools->tex_first ? tid + pools->tex_base : 0;
+    sid = sid && sid >= pools->samp_first ? sid + pools->samp_base : 0;
+    vka_draw_source source;
+    VkImageView sv = vka_tex_draw_source(tid, sid, g_cb, &source);
+    if (!sv) {
+        VRED_ONCE("DrawTexture has no sampled 2D colour view or sampler for handle %#llx", (unsigned long long)c->h);
+        return 0;
+    }
+    int complete = 1, drawn = 0;
+    for (int i = 0; i < S.rt.n && i < 8; i++) {
+        const tex_t *t = S.rt.color[i];
+        uint32_t mask = S.d.chmask.mask >> (4 * i) & 0xf;
+        if (!t || (!mask && (!g_oq_count || drawn))) continue;
+        if (mask && (S.d.color.blend_en & (1u << i)))
+            VRED_ONCE("DrawTexture with blending enabled: drawing without blending");
+        const view_t *view = &S.rt.cview[i];
+        int has_view = S.rt.has_cview[i];
+        vka_img *dst = vka_tex_get(t, g_cb);
+        vka_fmt f;
+        if (!dst || !(dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+            !vka_fmt_of(has_view && view->set_format ? view->format : t->d.format, &f) || f.kind || f.bw != 1 || f.bh != 1) {
+            VRED_ONCE("DrawTexture colour target %d (format %#x) cannot be drawn into", i, t->d.format);
+            complete = 0;
+            continue;
+        }
+        uint32_t lv, layer, layers;
+        rt_range(dst, view, has_view, &lv, &layer, &layers);
+        if (!layers) continue;
+        const VkImageSubresourceRange *range = &source.range;
+        if (dst->img == source.image && lv >= range->baseMipLevel && lv - range->baseMipLevel < range->levelCount &&
+            layer == range->baseArrayLayer) {
+            VRED_ONCE("DrawTexture colour target %d overlaps the sampled view", i);
+            complete = 0;
+            continue;
+        }
+        VkRect2D sc;
+        scissored(dst, lv, &sc);
+        uint32_t w, h;
+        level_size(dst, lv, &w, &h);
+        double x0 = c->d.x0, x1 = c->d.x1, y0 = c->d.y0, y1 = c->d.y1;
+        if (dst->rsc) {
+            vkrs_draw_span(&x0, &x1, t->d.width, w, vka_rs_q);
+            vkrs_draw_span(&y0, &y1, t->d.height, h, vka_rs_q);
+        }
+        // Clip to the scissor and keep pixels whose centres lie inside the destination rectangle.
+        float left = fmax(sc.offset.x, ceil(fmin(x0, x1) - 0.5));
+        float top = fmax(sc.offset.y, ceil(fmin(y0, y1) - 0.5));
+        float right = fmin(sc.offset.x + sc.extent.width, ceil(fmax(x0, x1) - 0.5));
+        float bottom = fmin(sc.offset.y + sc.extent.height, ceil(fmax(y0, y1) - 0.5));
+        if (right <= left || bottom <= top) continue;
+        VkRect2D rect = {{(int32_t)left, (int32_t)top}, {(uint32_t)(right - left), (uint32_t)(bottom - top)}};
+        VkViewport vp = {left, top, right - left, bottom - top, 0, 1};
+        // Map the clipped viewport back to normalized source coordinates.
+        double u = ((double)c->s.x1 - c->s.x0) / (x1 - x0), v = ((double)c->s.y1 - c->s.y0) / (y1 - y0);
+        float pc[6] = {u * vp.width / source.extent.width, 0, 0, v * vp.height / source.extent.height,
+            (c->s.x0 + u * (left - x0)) / source.extent.width, (c->s.y0 + v * (top - y0)) / source.extent.height};
+        if (mask) vka_tex_own(dst, g_cb);
+        VkImageView dv = vka_tex_draw_target(dst, f.view, lv, layer);
+        if (!dv) { complete = 0; continue; }
+        VkPipeline p = draw_texture_pipeline(f.view, dst->samples, mask);
+        if (!p) { complete = 0; continue; }
+        int whole = mask == 0xf && !rect.offset.x && !rect.offset.y && rect.extent.width == w && rect.extent.height == h;
+        VkRenderingAttachmentInfo color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = whole ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = mask ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = rect, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color};
+        vka_barrier(g_cb);
+        vk.vkCmdBeginRendering(g_cb, &ri);
+        bind_sample_rect(p, source.sampler, sv, pc, &vp, &rect);
+        vka_rcg_begin();   // DM_VK_RC_GPU: under the render condition the GPU decides; ended in this pass
+        // The separate colour passes represent one NVN draw for the sample counter.
+        if (!drawn) vka_oq_draw();
+        vk.vkCmdDraw(g_cb, 3, 1, 0, 0);
+        vka_oq_pass_end();
+        drawn = 1;
+        vka_rcg_close();
+        vk.vkCmdEndRendering(g_cb);
+        vka_dyn_invalidate();
+        if (mask) {
+            if (atomic_load_explicit(&vka_rb_track, memory_order_relaxed) && !dst->is_video) vka_rb_color = (uint8_t)(1 + (f.srgb != 0));
+            vka_img_color_written(dst, lv);
+        }
+        g_stat_ops++;
+        vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    }
+    return complete || drawn;
+}
+// PEANUTS(upstream-candidate) end
+
 static void copy_t2t(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return;
     vka_img *s = vka_tex_get_src(c->src, g_cb), *d = vka_tex_get(c->dst, g_cb);   // PEANUTS: the source is read (vka_tex_get_src)
@@ -1658,10 +1829,7 @@ static void dlss_eval(const p_dlss *o) {
              iw, ih, sx, sy, ct->d.format, s->w, s->h, ow, oh, dx, dy, ot->d.format, d->w, d->h, o->reset, o->jitter[0], o->jitter[1], (unsigned long long)n);
 }
 
-static void not_yet(uint32_t op) {
-    g_stat_skipped++;
-    VRED_ONCE("DrawTexture (op %u) is not on Vulkan yet: skipped from now on", op);
-}
+// PEANUTS(upstream-candidate): OP_DRAW_TEX now has a replay handler in exec().
 static int rc_known(uint64_t a, uint64_t *v) {   // a counter at a: 1 = known (*v), 0 = unknown (the condition draws; Render conditions, above)
     const rc_ent *e = rcm_find(a);
     if (e && (e->kind == RCK_TS || VKA_ENV("DM_VK_RC_QUERY_MEM", 0) == 0)) {   // DM_VK_RC_QUERY_MEM=1: other counters' records read from memory, as before a9f7d1ac (A/B only)
@@ -2047,7 +2215,16 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                           rcg_draw_begin(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); rcg_draw_end(); oq_lost(sk); } else if (!draw_skip() && g_oq_count) g_oq_lost++; break;
         case OP_DISPATCH: mdx_write(); rcg_settle(); if (!draw_skip() && g_cb) { rcg_draw_begin(); vka_dispatch(&S.d, a); rcg_draw_end(); } break;
         case OP_TF_STATE: vka_tf_state(a, g_cb); break;   // PEANUTS: transform feedback's byte counts, and what was captured copied out at End / Pause (vka_tf.c); the state itself: vka_state_op above
-        case OP_DRAW_TEX: not_yet(h.op); if (!draw_skip() && g_oq_count) { g_oq_lost++; g_oqs_skip++; } break;
+        case OP_DRAW_TEX:   // PEANUTS(upstream-candidate)
+            if (!draw_skip()) {
+                int done = 0;
+                if (g_cb && vka_draws_on()) { rcg_draw_begin(); done = draw_texture(a); rcg_draw_end(); }
+                if (!done) {
+                    g_stat_skipped++;
+                    if (g_oq_count) { g_oq_lost++; g_oqs_skip++; }
+                }
+            }
+            break;
         default: break;   // state: taken by vka_state_op above
         }
         if (g_rcl) rcl_op(h.op, a);

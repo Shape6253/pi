@@ -99,6 +99,129 @@ static int streamed_mip_test(uint8_t *cmd, uint8_t *rb) {
     return !ok;
 }
 
+// PEANUTS(upstream-candidate) begin: DrawTexture subresources and samples passed.
+static uint8_t *rec_chmask(uint8_t *p, uint32_t bits) {
+    p_bind_state channels = {.kind = 2};
+    chmask_st mask = {.mask = bits};
+    memcpy(channels.bytes, &mask, sizeof mask);
+    return rec(p, OP_BIND_STATE, &channels, 4 + sizeof mask);
+}
+static int draw_texture_regressions(uint8_t *cmd, uint8_t *mem, uint8_t *rb) {
+    if (!V.push_desc) return 0;
+    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .mem = mem, .serial = nvn_new_serial(),
+               .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE,
+                     .width = 32, .height = 32, .depth = 1, .levels = 2}};
+    nvn_tex_layout(&t.d, &t.L);
+    mtl_tex_init(&t);
+    view_t mip0 = {.set_levels = 1, .nlevels = 1}, mip1 = mip0;
+    mip1.base_level = 1;
+    mtl_reg_tex(301, &t, NULL);   // both mips are visible; only the sampler excludes the destination
+    samp_par pinned = {.minf = NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
+                       .lod_min = 0, .lod_max = 0, .aniso = 1};
+    mtl_reg_samp(6, &pinned);
+
+    p_set_rt rt = {.n = 1, .color = {&t}, .has_cview = {1}, .cview = {mip0}};
+    p_scissor all = {0, 0, 32, 32}, crop = {0, 0, 8, 8};
+    p_clear_color green = {0, 0xf, {0, 1, 0, 1}}, blue = {0, 0xf, {0, 0, 1, 1}}, red = {0, 0xf, {1, 0, 0, 1}};
+    p_draw_tex draw = {.h = 301 | 6ull << 20, .d = {0, 0, 16, 16}, .s = {0, 0, 32, 32}};
+    p_copy_b2t read = {.tex = &t, .src = (uintptr_t)rb, .r = {0, 0, 0, 1, 1, 1}, .has_view = 1, .view = mip1};
+    uint64_t counter = NVN_COUNTER_TYPE_SAMPLES_PASSED;
+    uint64_t empty_report[2] = {counter, (uintptr_t)rb + 32}, masked_report[2] = {counter, (uintptr_t)rb + 48};
+
+    uint8_t *p = rec(cmd, OP_SCISSOR, &all, sizeof all);
+    p = rec(p, OP_SET_RT, &rt, sizeof rt);
+    p = rec(p, OP_CLEAR_COLOR, &green, sizeof green);
+    rt.cview[0] = mip1;
+    p = rec(p, OP_SET_RT, &rt, sizeof rt);
+    p = rec(p, OP_CLEAR_COLOR, &blue, sizeof blue);
+    p = rec_chmask(p, UINT32_MAX);
+    p = rec(p, OP_DRAW_TEX, &draw, sizeof draw);
+    p = rec(p, OP_COPY_T2B, &read, sizeof read);
+
+    tex_t scaled;
+    if (vka_rs_on()) {
+        scaled = (tex_t){.magic = t.magic, .mem = mem + 65536, .serial = nvn_new_serial(), .d = t.d};
+        scaled.d.width = 129;
+        scaled.d.levels = 1;
+        nvn_tex_layout(&scaled.d, &scaled.L);
+        mtl_tex_init(&scaled);
+        p_set_rt first = {.n = 1, .color = {&scaled}};
+        p = rec(p, OP_SET_RT, &first, sizeof first);
+        p_draw_tex strip = draw;
+        strip.d.x0 = 128; strip.d.x1 = 129;
+        p_scissor last_column = {128, 0, 1, 16};
+        p = rec(p, OP_SCISSOR, &last_column, sizeof last_column);
+        p = rec(p, OP_DRAW_TEX, &strip, sizeof strip);
+        p = rec(p, OP_SCISSOR, &all, sizeof all);
+    }
+
+    rt.cview[0] = mip0;
+    p = rec(p, OP_SET_RT, &rt, sizeof rt);
+    p = rec(p, OP_CLEAR_COLOR, &red, sizeof red);
+    rt.cview[0] = mip1;
+    p = rec(p, OP_SET_RT, &rt, sizeof rt);
+    p = rec(p, OP_SCISSOR, &crop, sizeof crop);
+    p = rec_chmask(p, 0);
+    p = rec(p, OP_RESET_COUNTER, &counter, sizeof counter);
+    p = rec(p, OP_REPORT_COUNTER, empty_report, sizeof empty_report);
+    p = rec(p, OP_DRAW_TEX, &draw, sizeof draw);
+    p = rec(p, OP_REPORT_COUNTER, masked_report, sizeof masked_report);
+    read.src += 16;
+    p = rec(p, OP_COPY_T2B, &read, sizeof read);
+    rec(p, OP_END, NULL, 0);
+
+    int queries = vka_oq_on();
+    mtl_sub_begin(); mtl_exec(cmd);
+    int ok = mtl_wait(mtl_sub_commit(), 2000000000ull);
+    if (vka_rs_on()) {
+        vka_img *im = ok ? vka_tex_acquire(scaled.serial) : NULL;
+        uint32_t w = im ? im->w : 0, h = im ? im->h : 0;
+        uint32_t expected_w = vkrs_dim(scaled.d.width, vka_rs_q), expected_h = vkrs_dim(scaled.d.height, vka_rs_q);
+        int scaled_ok = im && im->gpu_owned && w == expected_w && h == expected_h;
+        VLOG("selftest: DrawTexture first target use: %ux%u (want %ux%u): %s", w, h, expected_w, expected_h, scaled_ok ? "passed" : "FAILED");
+        ok &= scaled_ok;
+        vka_tex_drop(im);
+        if (ok) {   // Reading the scaled target back restores its native size, so check the first write above first.
+            p_set_rt target = {.n = 1, .color = {&scaled}};
+            p_scissor first_column = {0, 0, 1, 16};
+            p_draw_tex adjacent = draw;
+            adjacent.d.x0 = 1; adjacent.d.x1 = 2;
+            p_copy_b2t pixel = {.tex = &scaled, .src = (uintptr_t)rb + 64, .r = {0, 0, 0, 1, 1, 1}};
+            p = rec(cmd, OP_SET_RT, &target, sizeof target);
+            p = rec(p, OP_SCISSOR, &all, sizeof all);
+            p = rec_chmask(p, UINT32_MAX);
+            p = rec(p, OP_CLEAR_COLOR, &blue, sizeof blue);
+            p = rec(p, OP_SCISSOR, &first_column, sizeof first_column);
+            p = rec(p, OP_DRAW_TEX, &adjacent, sizeof adjacent);   // mip 0 is red
+            p = rec(p, OP_COPY_T2B, &pixel, sizeof pixel);
+            rec(p, OP_END, NULL, 0);
+            mtl_sub_begin(); mtl_exec(cmd);
+            ok = mtl_wait(mtl_sub_commit(), 2000000000ull);
+            uint32_t value; memcpy(&value, rb + 64, sizeof value);
+            ok &= value == 0xffff0000u;
+            VLOG("selftest: DrawTexture outside the guest scissor: %08x (want blue): %s", value, ok ? "passed" : "FAILED");
+        }
+        mtl_tex_release(&scaled);
+    }
+    uint32_t copied, preserved;
+    uint64_t empty, masked;
+    memcpy(&copied, rb, sizeof copied);
+    memcpy(&preserved, rb + 16, sizeof preserved);
+    memcpy(&empty, rb + 32, sizeof empty);
+    memcpy(&masked, rb + 48, sizeof masked);
+    VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    vk.vkGetPhysicalDeviceFeatures2(V.pd, &features);
+    int mip_ok = copied == 0xff00ff00u && preserved == copied;
+    int samples_ok = queries ? empty == 0 && (features.features.occlusionQueryPrecise ? masked == 64 : masked > 0)
+                             : empty == 1 && masked == 1;
+    VLOG("selftest: DrawTexture mip copy %08x, zero-mask texel %08x: %s", copied, preserved, mip_ok ? "passed" : "FAILED");
+    VLOG("selftest: DrawTexture zero-mask samples %llu (empty %llu): %s", (unsigned long long)masked, (unsigned long long)empty,
+         !samples_ok ? "FAILED" : queries ? "passed" : "constant fallback passed");
+    mtl_tex_release(&t);
+    return !ok || !mip_ok || !samples_ok;
+}
+// PEANUTS(upstream-candidate) end
+
 int nxhost_vk_selftest(ANativeWindow *w, int frames) {
     if (w) nxhost_set_window(w);
     if (!vka_init()) { VRED("selftest: no Vulkan device"); return 1; }
@@ -121,6 +244,9 @@ int nxhost_vk_selftest(ANativeWindow *w, int frames) {
     // The window texture, at the pool's start
     tex_t t; memset(&t, 0, sizeof t);
     t.magic = MAGIC('T', 'E', 'X', 0); t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8; t.d.flags = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    // PEANUTS(upstream-candidate): the checker and scissor checks read exact guest texels. IMAGE targets keep their native dimensions.
+    // draw_texture_regressions uses a separate scalable target for the first-write check.
+    if (vka_rs_on()) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     t.d.width = 1280; t.d.height = 720; t.d.depth = 1; t.d.levels = 1;
     nvn_tex_layout(&t.d, &t.L); t.mem = base; t.serial = nvn_new_serial(); mtl_tex_init(&t);
     uint8_t *rb = base + (32u << 20); volatile uint32_t *ev = (volatile uint32_t *)(base + (48u << 20));
@@ -194,6 +320,24 @@ int nxhost_vk_selftest(ANativeWindow *w, int frames) {
         p = rec(p, OP_BIND_PROGRAM, &bp, sizeof bp); p = rec(p, OP_BIND_VATTR, &va, sizeof va); p = rec(p, OP_BIND_VSTREAM, &vs, sizeof vs); p = rec(p, OP_BIND_VBUF, &vb, sizeof vb);
         p = rec(p, OP_BIND_STATE, &cs_, 4 + sizeof col); p = rec(p, OP_ALPHA_REF, &ar, sizeof ar); p = rec(p, OP_BIND_UBO, &ub, sizeof ub); p = rec(p, OP_BIND_TEX, &th, sizeof th); p = rec(p, OP_VIEWPORTS, &vp, sizeof vp); p = rec(p, OP_DRAW, &dr, sizeof dr);
         if (f == 0) {
+            if (V.push_desc) {   // PEANUTS: DrawTexture self-test
+                p_scissor crop = {72, 72, 24, 24};
+                p_draw_tex copy = {.h = th.h[0], .d = {64, 64, 96, 96}, .s = {4, 4, 36, 36}};
+                p = rec(p, OP_SCISSOR, &crop, sizeof crop);
+                p = rec_chmask(p, 0x2);
+                p = rec(p, OP_DRAW_TEX, &copy, sizeof copy);
+                p = rec_chmask(p, UINT32_MAX);
+                p = rec(p, OP_SCISSOR, &all, sizeof all);
+                p_copy_b2t inside = r1, outside = r1;
+                inside.src = (uintptr_t)rb + 80;
+                inside.r.xoffset = 75;
+                inside.r.yoffset = 76;
+                outside.src = (uintptr_t)rb + 96;
+                outside.r.xoffset = 71;
+                outside.r.yoffset = 76;
+                p = rec(p, OP_COPY_T2B, &inside, sizeof inside);
+                p = rec(p, OP_COPY_T2B, &outside, sizeof outside);
+            }
             p = rec(p, OP_BIND_PROGRAM, &bc, sizeof bc); p = rec(p, OP_BIND_SSBO, &sb, sizeof sb); p = rec(p, OP_DISPATCH, &dp, sizeof dp);
             p = rec(p, OP_COPY_T2B, &r1, sizeof r1); p = rec(p, OP_COPY_T2B, &r2, sizeof r2); p = rec(p, OP_COPY_T2B, &r3, sizeof r3); p = rec(p, OP_COPY_T2B, &r4, sizeof r4);
             p = rec(p, OP_COPY_T2B, &edge, sizeof edge);   // PEANUTS: sampler chosen by the view format
@@ -217,6 +361,14 @@ int nxhost_vk_selftest(ANativeWindow *w, int frames) {
             uint32_t e; memcpy(&e, rb + 64, 4); int red = (int)(e & 255);   // PEANUTS: sampler chosen by the view format
             VLOG("selftest: linear checker edge (661,360) red %d (want 173 +/- 2, nearest gives 255)", red);
             bad += red < 171 || red > 175;
+            if (V.push_desc) {   // PEANUTS
+                uint32_t inside, outside;
+                memcpy(&inside, rb + 80, sizeof inside);
+                memcpy(&outside, rb + 96, sizeof outside);
+                int passed = inside == 0xffff00ffu && outside == white;
+                VLOG("selftest: DrawTexture inside scissor %08x, outside %08x: %s", inside, outside, passed ? "passed" : "FAILED");
+                bad += !passed;
+            }
             bad += nc != 1 || sbuf[5] != 4005 || sbuf[255] != 4255;
         }
         uint64_t tk = mtl_present(&t, 1 / 60.0, NULL);
@@ -225,6 +377,7 @@ int nxhost_vk_selftest(ANativeWindow *w, int frames) {
     }
     mtl_present_flush(); mtl_finish();
     bad += streamed_mip_test(cmd, rb + 64);   // PEANUTS(upstream-candidate)
+    bad += draw_texture_regressions(cmd, base + (44u << 20), rb + 128);   // PEANUTS(upstream-candidate)
     // DM_VK_SHLIB=<a game's dmsh_vk.lib>: every shader of it through this device's compiler (any game's library: the chain must match, the game is not checked)
     const char *gl = getenv("DM_VK_SHLIB");
     if (gl && *gl) {

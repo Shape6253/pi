@@ -525,6 +525,10 @@ const char *vka_ctl_dir(void);                                         // vka_ct
 int vka_swap_rb(void);
 
 VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout);   // texture ID id as a view of shape dim (DMSH_VK_DIM_*); VK_NULL_HANDLE = none fits
+// PEANUTS(upstream-candidate): the sampled image and view's physical subresources, plus its extent in guest texels.
+typedef struct { VkImage image; VkImageSubresourceRange range; VkSampler sampler; VkExtent2D extent; } vka_draw_source;
+VkImageView vka_tex_draw_source(int id, int sid, VkCommandBuffer cb, vka_draw_source *source);
+VkImageView vka_tex_draw_target(vka_img *image, VkFormat format, uint32_t level, uint32_t layer);   // PEANUTS
 // (storage: 0 sampled, else VKA_VIEW_* of vka_wbfollow.h: VKA_VIEW_STORAGE a storage view the GPU writes, with VKA_VIEW_RO one the shader only reads)
 void vka_tex_id_desc(int id, char *b, size_t n);   // texture ID id described for a [RED] line
 void vka_tex_id_peek(int id, char *b, size_t n);   // the same with its storage address and its image's (DM_VK_TEX_PEEK)
@@ -720,6 +724,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp);
 int vka_nvn2(void);
 void vka_set_nvn2(int on);
 void vka_draw_force(int on);   // draws on whatever the memory (the selftest, whose memory may be a mapped allocation)
+int vka_draws_on(void);        // PEANUTS(upstream-candidate): shared by draws, dispatches and DrawTexture
 // DM_VK_NANSCAN (vka_nanscan.c): NaN / infinite texels in each pass's float attachments, logged with the pass's shaders
 int vka_nan_on(void);
 // The command encoder thread (vka_enc.c, DM_VK_ENC): the replay thread's vkCmd* calls into its command buffer, made on a thread of their own
@@ -788,6 +793,7 @@ int vka_tex_csa_probe(const int *tids, const uint8_t *dims, const uint8_t *rws, 
 VkImageView vka_tex_alias_copy(int id, VkCommandBuffer cb, uint8_t dim, uint32_t *used_slots, VkFormat *actual);   // PEANUTS: compute storage image alias copy
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines);
 void vka_draw_run_break(void);   // an instanced run (DM_VK_INSTANCE) is not extended past this point (an occlusion query boundary)
+int vka_oq_on(void);             // PEANUTS(upstream-candidate): selects the query mode on first use: 1 for GPU counts, 0 for constant reports
 void vka_oq_draw(void);          // vka_exec.c Occlusion queries: a draw about to be recorded in the open pass (begins a query while counting)
 void vka_oq_pass_end(void);      // the open pass ends, or a clear is recorded inside it: its query ends
 int vka_oq_will_begin(void);     // PEANUTS: the next vka_oq_draw begins a query (DM_VK_OQ_SYSMEM, vka_oqsys.h)
