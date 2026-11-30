@@ -451,6 +451,30 @@ class Rewrites(unittest.TestCase):
         self.assertEqual(m.exts, [])
         if text: self.assertIn('Private', text); self.assertNotIn('ViewportMaskNV', text)
 
+    def test_geometry_viewport_index_declares_multiviewport(self):   # PEANUTS: geometry shader capability
+        source = GS.replace('OpCapability ShaderViewportMaskNV\n', '').replace('OpExtension "SPV_NV_viewport_array2"\n', '')
+        source = source.replace('ViewportMaskNV', 'ViewportIndex').replace('%vm = OpVariable %parr', '%vm = OpVariable %pi')
+        source = source.replace('%p = OpAccessChain %pi %vm %c0\n', '').replace('OpStore %p', 'OpStore %vm').replace('OpLoad %int %p', 'OpLoad %int %vm')
+        m = self.module(source)
+        before_with_index = m.data()
+        self.assertNotIn(57, m.caps)
+        spv.geometry_viewport_cap(m)
+        spv.geometry_viewport_cap(m)
+        self.assertEqual(m.caps.count(57), 1)
+        self.valid(m)
+        ordinary = self.module(source.replace('BuiltIn ViewportIndex', 'Location 0'))
+        before = ordinary.data()
+        spv.geometry_viewport_cap(ordinary)
+        self.assertEqual(ordinary.data(), before)
+
+        import vk_android_spvn as spvn
+        if spvn.available:
+            for initial, expected, added in ((before_with_index, m.data(), True), (before, before, False)):
+                native = spvn.Module(initial)
+                self.assertEqual(spvn.geometry_viewport_cap(native), added)
+                self.assertFalse(spvn.geometry_viewport_cap(native))
+                self.assertEqual(native.data(), expected)
+
 
 class Dominance(unittest.TestCase):
     def test_same_as_set_fixed_point(self):

@@ -233,6 +233,14 @@ def split_input_arrays(m):
     if done: m._reload(py.data())
     return done
 
+def geometry_viewport_cap(m):
+    py = spv.Module(m.data())
+    added = spv.geometry_viewport_cap(py)
+    if added:
+        m._reload(py.data())
+    return added
+
+
 def dual_source(m):
     """On a fresh copy (ps_variants'), by vk_android_spv.py"""
     py = spv.Module(m.data()); done = spv.dual_source(py)

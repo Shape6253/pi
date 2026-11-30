@@ -934,6 +934,15 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** general, in the replay at pipeline time, where the three modules are known (`vka_spvpatch.c` `vka_spv_gs_link`, `vka_shader_gs_link_module` per vertex / pixel pair, after the one-invocation subgroup and claim rewrites): each 32-bit scalar or vector pixel input at a location the geometry module does not write gets an output, stored before every `OpEmitVertex` from the vertex shader's output at that location for the vertex emitted (the `gl_in` index of the position read the translator writes just before; else vertex 0), or a null value when the vertex shader does not write it either. The red line names the geometry and tessellation shaders too. Checked by `t_android_spvpatch` (`selftest/pass.geom` between the selftest's shaders, `spirv-val`) and on the phone (Qualcomm and Turnip).
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md): the terrain's culling geometry shader `5d537f7630ec3671` between vertex `f9c807930abd1234` and pixel `7f7781d3621f0ce6` (location 19).
 
+### Geometry shaders using ViewportIndex need MultiViewport
+
+<!-- PEANUTS(upstream-candidate): document Vulkan geometry shader capability validation. -->
+
+- **Symptom:** Vulkan 1.3 validation rejects a translated geometry shader whose `ViewportIndex` decoration requires `MultiViewport`, and the shader library is built without that entry.
+- **Cause:** the translated module declares the built-in without the corresponding SPIR-V capability.
+- **Fix:** the Android shader builder declares `MultiViewport` once for geometry modules that decorate a variable or an interface block member with `ViewportIndex`.
+- **Found on:** Alien: Isolation (no profile; #1255): geometry shaders `cde1391eabf0f91d` and `d4018030caf28b77`. With the fix both pass Vulkan 1.3 validation and `vkCreateGraphicsPipelines` returns `VK_SUCCESS` for each on an AYANEO Pocket FIT (Adreno 750), on Qualcomm's driver and on Turnip T30. Checked by [the Vulkan shader ABI tests](../../dm/tools/tests/test_vk_android_abi.py) with a synthetic module.
+
 ### Integer textures and images through float declarations keep their bits
 
 - Integer textures and images read and written through float declarations (an `RGBA8_UINT` texture read by `texture3d<float>` and bit-cast, `R16_UINT` / `R32_UINT` buffers through `texture_buffer<float>`, integer stores into a float-declared `texture3d` image) were checked on an Apple GPU: all keep the integer bits, so they need no facts.
