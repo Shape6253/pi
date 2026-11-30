@@ -414,6 +414,23 @@ def strip_unused_caps(m):
     return sorted(CAPS.get(c, str(c)) for c in drop)
 
 
+def geometry_viewport_cap(m):
+    """Declare MultiViewport for a geometry module that uses the ViewportIndex built-in."""
+    viewport_index, multi_viewport = 10, 57
+    if multi_viewport in m.caps:
+        return False
+    # The built-in can decorate a standalone variable or an interface block member.
+    has_viewport = any(d.get(DEC_BUILTIN) == [viewport_index] for d in m.decos.values()) or any(
+        x[0] & 0xffff == OP_MEMBER_DECORATE and x[3:] == [DEC_BUILTIN, viewport_index] for x in m.ins
+    )
+    if has_viewport:
+        at = max(i for i, x in enumerate(m.ins) if x[0] & 0xffff == OP_CAPABILITY) + 1
+        m.ins.insert(at, [2 << 16 | OP_CAPABILITY, multi_viewport])
+        m.caps.append(multi_viewport)
+        return True
+    return False
+
+
 GLSL_PRECISE = {37: 79, 40: 80, 43: 81}   # GLSL.std.450 FMin / FMax / FClamp → NMin / NMax / NClamp
 
 
