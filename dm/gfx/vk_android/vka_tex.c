@@ -2596,6 +2596,9 @@ static VkImageView image_view(vka_img *im, VkFormat fmt, VkImageViewType type, V
 VkImageView vka_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAspectFlags asp, uint32_t level, uint32_t nlevels, uint32_t layer, uint32_t nlayers, const VkComponentMapping *swz) {
     return image_view(im, fmt, type, asp, level, nlevels, layer, nlayers, swz, 0, NULL);   // PEANUTS
 }
+VkImageView vka_tex_draw_target(vka_img *image, VkFormat format, uint32_t level, uint32_t layer) {   // PEANUTS(upstream-candidate)
+    return image_view(image, format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1, NULL, 1, NULL);
+}
 
 // Guest storage → image: every level and layer deswizzled (block-linear) or copied by rows (LINEAR, pitch d.stride) into scratch memory, then one copy per piece
 static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *nbytes);
@@ -3706,10 +3709,20 @@ static int fb_pin_of(int sid) {
 // The aspects of such views since the last vka_tex_fb_loop_take, on the recording thread (views of a pass's own target are never memoized: view_of runs at each draw)
 static _Thread_local uint32_t t_fb_loop;
 uint32_t vka_tex_fb_loop_take(void) { uint32_t m = t_fb_loop; t_fb_loop = 0; return m; }
-static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int storage, VkFormat ovr, int strict, VkFormat *actual) {   // PEANUTS
+static VkSampler samp_id(int id, VkFormat fmt, int *pin);
+static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int storage, VkFormat ovr, int strict, VkFormat *actual, vka_draw_source *source) {   // PEANUTS
     vka_fmt f; const view_t *v = e->has_v ? &e->v : NULL;
     if (!vka_fmt_of(v && v->set_format ? v->format : e->t.d.format, &f)) f = im->f;
     uint32_t tl = im->base + im->levels - im->lvk, l0 = v && v->set_levels ? v->base_level : 0, nl = v && v->set_levels && v->nlevels ? v->nlevels : tl > l0 ? tl - l0 : 1;
+    if (source) {   // PEANUTS(upstream-candidate)
+        if (l0 >= tl) return VK_NULL_HANDLE;
+        if (nl > tl - l0) nl = tl - l0;
+        int pin = -1;
+        source->sampler = samp_id(t_view_sid, e->img ? f.vk : f.view, &pin);
+        if (!source->sampler) return VK_NULL_HANDLE;
+        // Select the guest mip before sparse / soft images drop levels and level children add their offset.
+        if (pin >= 0) { l0 += (uint32_t)pin < nl ? (uint32_t)pin : nl - 1; nl = 1; }
+    }
     if (im->vtrack && !storage && l0 < im->vmin) { uint32_t cut = im->vmin - l0; nl = nl > cut ? nl - cut : 1; l0 = im->vmin; }   // a sparse texture: from its wholly mapped levels
     vksoft_view(im->base, &l0, &nl);   // texture levels → the image's (a sparse texture's left-out levels, a soft texture's level 0)
     l0 += im->lvk;   // (a level child: from its parent's level lvk)
@@ -3765,6 +3778,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     } else if (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_2D) na = 1;
     else if (vt == VK_IMAGE_VIEW_TYPE_3D) { a0 = 0; na = 1; }
     VkImageAspectFlags asp = im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : e->t.stencil || (v && v->set_dsmode && v->dsmode) ? VK_IMAGE_ASPECT_STENCIL_BIT : im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (source) source->range = (VkImageSubresourceRange){asp, l0, nl, a0, na};
     return image_view(im, ovr ? ovr : e->img || storage ? f.vk : f.view, vt, asp, l0, nl, a0, na, storage ? NULL : &m, strict, actual);   // PEANUTS
 }
 
@@ -3882,7 +3896,7 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     if (im && e->img && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
     if (im && e->img && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
-    VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL) : VK_NULL_HANDLE;   // PEANUTS
+    VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL, NULL) : VK_NULL_HANDLE;   // PEANUTS
     if (!view) view = g_null_view;
     *serial = view != g_null_view && im ? im->serial : 0;
     pthread_mutex_lock(&g_tmu);
@@ -3932,10 +3946,16 @@ static int dim_view_type(uint8_t dim) {
     default: return -1;
     }
 }
-static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force, VkFormat *actual, vksm_stamp *stamp);   // PEANUTS
+static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force, VkFormat *actual, vksm_stamp *stamp, vka_draw_source *source);   // PEANUTS
 VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout) {
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
-    return id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, NULL, NULL);   // PEANUTS
+    return id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, NULL, NULL, NULL);   // PEANUTS
+}
+VkImageView vka_tex_draw_source(int id, int sid, VkCommandBuffer cb, vka_draw_source *source) {
+    t_view_sid = sid;
+    VkImageView view = id_view(id, cb, 1, 0, NULL, VK_FORMAT_UNDEFINED, NULL, NULL, source);
+    t_view_sid = 0;
+    return view;
 }
 static int in_fb(const vka_img *im) { for (int i = 0; i < g_nfb; i++) if (g_fb_im[i] == im) return 1; return 0; }   // (a view of a pass's own target is cut to its other levels: view_of)
 // Texture ID id stands for an image the open pass draws into (any level): 1 = colour attachment, 2 = depth / stencil attachment, 0 = neither. A draw sampling it after a
@@ -3967,7 +3987,7 @@ int vka_tex_id_in_pass_rec(int id, uint8_t dim) {
 }
 // vka_tex_id_view for the recording thread (one thread at a time: the replay worker, or the submitting thread inline), with the memo; storage images take the full path
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat *actual) {   // PEANUTS: these views are always in GENERAL
-    if (storage || id <= 0 || id >= (1 << 20) || !VKA_ENV("DM_VK_TEX_MEMO", 1)) return id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, actual, NULL);   // PEANUTS(upstream-candidate)
+    if (storage || id <= 0 || id >= (1 << 20) || !VKA_ENV("DM_VK_TEX_MEMO", 1)) return id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, actual, NULL, NULL);   // PEANUTS(upstream-candidate)
     vmemo *m = vm_slot(id, dim);
     if (vm_hit(m, id, dim)) {
         if (m->im) { m->im->last_frame = vka_frame(); m->im->last_fence = vka_fence_last(); }
@@ -3975,7 +3995,7 @@ VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int sto
         return m->v;
     }
     uint32_t gen = atomic_load_explicit(&g_tgen, memory_order_acquire), ver = g_tver ? atomic_load_explicit(&g_tver[id], memory_order_acquire) : 0;
-    vksm_stamp stamp = {0}; VkFormat fmt = VK_FORMAT_UNDEFINED; vka_img *im = NULL; VkImageView v = id_view(id, cb, dim, 0, &im, VK_FORMAT_UNDEFINED, &fmt, &stamp);   // PEANUTS(upstream-candidate)
+    vksm_stamp stamp = {0}; VkFormat fmt = VK_FORMAT_UNDEFINED; vka_img *im = NULL; VkImageView v = id_view(id, cb, dim, 0, &im, VK_FORMAT_UNDEFINED, &fmt, &stamp, NULL);   // PEANUTS(upstream-candidate)
     if (im) { im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); }
     if (v && im && g_tver && !in_fb(im)) *m = (vmemo){id, dim, ver, gen, im, v, fmt, stamp};   // PEANUTS
     if (actual) *actual = fmt;   // PEANUTS
@@ -4134,11 +4154,11 @@ int vka_tex_id_class_rec(int id) {
 // view); the bindless table is not written. VK_NULL_HANDLE when the format is not of 4-byte texels or the view cannot be made
 VkImageView vka_tex_id_view_bits(int id, VkCommandBuffer cb, VkImageLayout *layout) {
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
-    return id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT, NULL, NULL);   // (dim 1: 2D)   // PEANUTS
+    return id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT, NULL, NULL, NULL);   // (dim 1: 2D)   // PEANUTS
 }
 // PEANUTS: a shader image declared in format decl (vka_imgdecl.h), viewed in decl when it has the texel size of the format the texture is viewed in (the shader reads the
 // texel's bits as decl, as the console's raw loads do); unbound otherwise, as Vulkan leaves a view in another format undefined there
-VkImageView vka_tex_id_view_decl(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_vl_run = 1; VkImageView v = id_view(id, cb, dim, storage, NULL, decl, actual, NULL); t_vl_run = 0; return v; }
+VkImageView vka_tex_id_view_decl(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_vl_run = 1; VkImageView v = id_view(id, cb, dim, storage, NULL, decl, actual, NULL, NULL); t_vl_run = 0; return v; }
 // PEANUTS begin: cross-format compute storage image alias copy
 // Resolves the view format override (class_twin) when a shader binding's numeric class differs from vf.
 // Returns 1 on success (*ovr = override format, or VK_FORMAT_UNDEFINED to use vf->vk directly), 0 if incompatible.
@@ -4340,7 +4360,7 @@ VkImageView vka_tex_alias_copy(int id, VkCommandBuffer cb, uint8_t dim, uint32_t
     return g_csa_r[slot].view;
 }
 // PEANUTS end
-static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force, VkFormat *actual, vksm_stamp *stamp) {   // PEANUTS
+static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force, VkFormat *actual, vksm_stamp *stamp, vka_draw_source *source) {   // PEANUTS
     int writes = wbf_view_writes(storage); storage &= VKA_VIEW_STORAGE;   // (VKA_VIEW_RO: a shader image the shader only reads)
     pthread_mutex_lock(&g_tmu);
     const treg_ent *te = treg_lookup(id);   // PEANUTS(upstream-candidate)
@@ -4360,6 +4380,18 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     // target's r32ui binding was given an RGBA8_UINT view (no atomics, not the shader's declared format) and an RGB9E5 one nothing
     // PEANUTS begin: shared view-format helper with vka_tex_alias_copy
     vka_fmt vf = view_fmt(&e, im);
+    if (source) {   // PEANUTS(upstream-candidate): DrawTexture's coordinates are in guest texels of the registered 2D view.
+        const view_t *v = e.has_v ? &e.v : NULL;
+        uint32_t lv = v && v->set_levels ? v->base_level : 0;
+        if (vf.kind || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || lv >= 32 || im->d.target == NVN_TEXTURE_TARGET_3D ||
+            view_type(v && v->set_target ? v->target : e.t.d.target, 1) != VK_IMAGE_VIEW_TYPE_2D) {
+            pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu);
+            return VK_NULL_HANDLE;
+        }
+        source->extent = (VkExtent2D){e.t.d.width >> lv, e.t.d.height >> lv};
+        if (!source->extent.width) source->extent.width = 1;
+        if (!source->extent.height) source->extent.height = 1;
+    }
     VkFormat ovr = VK_FORMAT_UNDEFINED;
     if (force) {   // (vka_tex_id_view_bits, vka_tex_id_view_decl: a colour format of force's texel size)   // PEANUTS: of force's size, not 4 bytes only
         if (vf.bw != 1 || vf.bh != 1 || (int)vf.bpb != vl_bytes(force) || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
@@ -4380,11 +4412,12 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     if (imo) *imo = im;
     // Strict (unbound rather than the image's own format) for a class reinterpretation, and for a shader image in another format than the image's: the shader declares
     // its image format, and the image's own bits in another one are not what it reads or writes
-    int strict = ovr != VK_FORMAT_UNDEFINED || (storage && vf.vk != im->f.vk);
-    VkImageView vw = view_of(&e, im, vt, storage, ovr, strict, actual);   // PEANUTS
+    int strict = source || ovr != VK_FORMAT_UNDEFINED || (storage && vf.vk != im->f.vk);   // PEANUTS: DrawTexture requires the registered view's format
+    VkImageView vw = view_of(&e, im, vt, storage, ovr, strict, actual, source);
+    if (source && vw) source->image = im->img;
     // The pool table's slot: the texture's own view ("What each slot of the pool tables holds"), written only when it changes
-    VkImageView sv = VK_NULL_HANDLE; int bind_view = VKA_ENV("DM_VK_POOL_SLOT_BIND", 0) != 0;
-    if (g_set && vw && !force && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, &e0) ? VK_NULL_HANDLE : view_of(&e0, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL);   // PEANUTS
+    VkImageView sv = VK_NULL_HANDLE; int bind_view = !source && VKA_ENV("DM_VK_POOL_SLOT_BIND", 0) != 0;
+    if (g_set && vw && !force && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, &e0) ? VK_NULL_HANDLE : view_of(&e0, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL, NULL);   // PEANUTS
     pthread_mutex_lock(&g_tmu);
     int put = sv && slot_put_locked(e0.img ? 2 : 0, id, sv, im->serial, 1);
     if (put && !e0.img && g_pfb_st && sv != g_null_view) g_pfb_st[id] &= (uint8_t)~PFB_NULL;
@@ -4511,18 +4544,35 @@ int vka_tex_id_pending(int id) {
 // FILTER_LINEAR for ordinary non-comparison sampling (04553/04770), or FILTER_MINMAX for min/max reduction (09598/09599). Comparison filtering is independent.
 // Unpaired samplers, including the separate bindless pool, retain their guest state. One sampler ID can still filter other views in the very same draw.
 _Static_assert(VKSF_LINEAR == VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT && VKSF_MINMAX == VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT, "vka_sampfilter.h feature bits");
-VkSampler vka_samp_id_rec(int id, VkFormat fmt) {
-    if (id <= 0 || id >= 4096 * 8) return VK_NULL_HANDLE;   // PEANUTS(upstream-candidate): 32,768 sampler IDs, every pool's span (bindless_init_once)
-    static struct { int id; uint32_t ver; VkFormat fmt; VkSampler s; } memo[2048];   // PEANUTS(upstream-candidate)
-    typeof(memo[0]) *m = &memo[((unsigned)id + 31u * (unsigned)fmt) & 2047];   // PEANUTS(upstream-candidate)
+// The only mip DrawTexture can fetch through this sampler, relative to the registered view.
+static int draw_samp_pin(const samp_par *p) {
+    if (p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST) return fb_samp_pin(p);
+    // sampler_of caps a non-mip sampler at max(0.25, lod_min), with nearest mip selection.
+    if (p->lod_min < 0.5f) return 0;
+    if (p->lod_min >= 31) return 31;   // beyond the last level of any supported image
+    if (!(p->lod_min >= 0.5f)) return -1;
+    int lower = (int)p->lod_min;
+    float fraction = p->lod_min - (float)lower;
+    if (fraction == 0.5f) return -1;   // keep both candidates at a nearest-mip tie
+    return lower + (fraction > 0.5f);
+}
+static VkSampler samp_id(int id, VkFormat fmt, int *pin) {
+    if (id <= 0 || id >= 4096 * 8) return VK_NULL_HANDLE;   // PEANUTS(upstream-candidate): every pool's span
+    static struct { int id; uint32_t ver; VkFormat fmt; VkSampler s; int pin; } memo[2048];
+    typeof(memo[0]) *m = &memo[((unsigned)id + 31u * (unsigned)fmt) & 2047];
     int use_memo = g_sver && VKA_ENV("DM_VK_TEX_MEMO", 1);
     uint32_t ver = use_memo ? atomic_load_explicit(&g_sver[id], memory_order_acquire) : 0;
-    if (use_memo && m->id == id && m->ver == ver && m->fmt == fmt && m->s) return m->s;
+    if (use_memo && m->id == id && m->ver == ver && m->fmt == fmt && m->s) {
+        if (pin) *pin = m->pin;
+        return m->s;
+    }
     pthread_mutex_lock(&g_tmu);
     VkSampler s = VK_NULL_HANDLE;
+    int level = -1;
     if (id < g_nsreg) {   // PEANUTS: sampler chosen by the view format
         if (id >= g_nsres) { int n = g_nsreg; g_sres = realloc(g_sres, (size_t)n * sizeof *g_sres); memset(g_sres + g_nsres, 0, (size_t)(n - g_nsres) * sizeof *g_sres); g_nsres = n; }
         const samp_par *p = &g_sreg[id];   // PEANUTS: sampler chosen by the view format
+        level = draw_samp_pin(p);
         unsigned required = fmt == VK_FORMAT_UNDEFINED ? 0 : vksf_required(p, V.minmax);
         int nearest = required && !(feats(fmt) & required);
         if (!(s = g_sres[id][nearest])) {
@@ -4536,9 +4586,11 @@ VkSampler vka_samp_id_rec(int id, VkFormat fmt) {
         }
     }
     pthread_mutex_unlock(&g_tmu);
-    if (use_memo) *m = (typeof(*m)){id, ver, fmt, s};   // PEANUTS: sampler chosen by the view format
+    if (use_memo) *m = (typeof(*m)){id, ver, fmt, s, level};
+    if (pin) *pin = level;
     return s;
 }
+VkSampler vka_samp_id_rec(int id, VkFormat fmt) { return samp_id(id, fmt, NULL); }
 // PEANUTS: combined image+sampler descriptor memo for the recording thread (avoids separate buffer check, view lookup, frame/fence queries, and sampler lookup on cache hit)
 typedef struct { int tid, sid; uint8_t dim; uint32_t tver, sver, gen; vka_img *im; VkImageView v; VkSampler s; vksm_stamp stamp; } ismemo;
 static ismemo g_ism[4096];

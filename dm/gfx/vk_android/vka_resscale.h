@@ -5,6 +5,7 @@
 // rectangles that touch still touch and neither a gap nor a doubled row appears between them, and a rectangle that covers the texture covers the image exactly
 #ifndef VKA_RESSCALE_H
 #define VKA_RESSCALE_H
+#include <math.h>   // PEANUTS(upstream-candidate): fractional DrawTexture coordinates
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,28 @@ static inline void vkrs_span(int64_t *x0, int64_t *x1, uint32_t q) {
     if (*x1 > *x0 && b <= a) b = a + 1;
     *x0 = a; *x1 = b;
 }
+// PEANUTS(upstream-candidate): ordered integer endpoints, before clipping to the physical target.
+static inline void vkrs_integer_span(double *a, double *b, uint32_t guest, uint32_t physical, uint32_t q) {
+    if (guest == 1 && q < VKRS_ONE) return;   // vkrs_dim keeps the single texel at native size
+    double x = *a, y = *b;
+    *a = floor(x * q / VKRS_ONE); *b = floor(y * q / VKRS_ONE);
+    if (x < guest && y > 0 && x < y) {
+        *a = fmin(*a, physical - 1);
+        *b = fmax(*b, fmax(*a, 0) + 1);
+    }
+}
+// DrawTexture uses floating-point, possibly reversed endpoints. Align an integer span with the scissor and
+// give a collapsed in-bounds strip one pixel. Fractional spans retain their subpixel positions for sampling.
+static inline void vkrs_draw_span(double *a, double *b, uint32_t guest, uint32_t physical, uint32_t q) {
+    double x = *a, y = *b;
+    if (x != floor(x) || y != floor(y)) {
+        double scale = (double)physical / guest;
+        *a = x * scale; *b = y * scale;
+        return;
+    }
+    if (x <= y) vkrs_integer_span(a, b, guest, physical, q);
+    else vkrs_integer_span(b, a, guest, physical, q);
+}
 // The same for an offset and a size inside a texture side of `side` pixels (a copy or clear region): the result lies inside the image's side (vkrs_dim), so a region
 // valid for the texture is valid for the image. 0 = nothing of it is inside. The region is cut to the texture before it is scaled: one that starts past the last
 // pixel has nothing inside (it was answered with the image's last pixel), and one that starts before pixel 0 keeps what it covers (below 1x its span rounded to nothing)
@@ -37,10 +60,9 @@ static inline int vkrs_region(int32_t *off, int32_t *len, uint32_t side, uint32_
     if (a < 0) a = 0;
     if (b > (int64_t)side) b = side;
     if (b <= a) return 0;
-    vkrs_span(&a, &b, q);
-    if (b > lim) b = lim;
-    if (a >= lim) { a = lim - 1; b = lim; }   // (the forced single pixel of a span at the texture's last pixel)
-    *off = (int32_t)a; *len = (int32_t)(b - a);
+    double lo = a, hi = b;   // PEANUTS(upstream-candidate)
+    vkrs_integer_span(&lo, &hi, side, (uint32_t)lim, q);
+    *off = (int32_t)lo; *len = (int32_t)(fmin(hi, lim) - lo);
     return 1;
 }
 // The bytes a scaled image takes for one that takes `bytes` at 1x (an estimate before it is made: the memory limit's question)

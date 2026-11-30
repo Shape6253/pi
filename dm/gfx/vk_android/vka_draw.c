@@ -2,8 +2,9 @@
 // and each draw resolves its program to shaders (vka_shader.c), opens the dynamic-rendering pass of the bound targets if none is open, takes a pipeline keyed on the state
 // Vulkan cannot set dynamically here (vka_pso.c), writes set 0 from the binding records (vka_bind.c's walker: push descriptors when they fit, else a set from the submission
 // slot's pool), sets the dynamic state and draws. The pass stays open across draws and closes at anything else (vka_rp_end), followed by a full barrier.
-// What is not here yet, each logged once: SINT attachments and integer vertex formats (no variants), DrawTexture, line loops and quads through indirect draws,
+// What is not here yet, each logged once: SINT attachments and integer vertex formats (no variants), line loops and quads through indirect draws,
 // tessellation's patch size, texel buffers, viewport swizzles other than a y flip
+// PEANUTS(upstream-candidate): DrawTexture is handled in vka_exec.c.
 // PEANUTS: transform feedback from the vertex stage is captured (vka_tf.c); from a geometry stage, or of an indirect draw, it is not (logged once)
 #if defined(__ANDROID__)
 #include "vka.h"
@@ -58,7 +59,7 @@ static uint64_t g_unp[UNP_N], g_unp_addr; static int g_unp_kind;
 // pipeline compiles there take minutes each. Off there by default, on with placed memory; DM_VK_DRAW=0 / 1 overrides, the selftest turns them on for its own memory
 static int g_force_draws;
 void vka_draw_force(int on) { g_force_draws = on; }
-static int draws_on(void) {
+int vka_draws_on(void) {   // PEANUTS(upstream-candidate)
     int env = VKA_ENV("DM_VK_DRAW", -1); if (env > 0) env = 1;
     int on = g_force_draws || (env >= 0 ? env : (V.placed || V.fd_alias));
     if (!on) VRED_ONCE("draws and dispatches are off (%s): their records are skipped; events, counters and fences still signal", env == 0 ? "DM_VK_DRAW=0" : "no placed guest memory, so the GPU would see no pool; DM_VK_DRAW=1 turns them on");
@@ -861,7 +862,7 @@ void vka_rp_prep_clear(const p_set_rt *rt, int has_rt) {
 // rc is in the attachment's level (the scissored part), nl the layers the clear names: they must be the attachment's own, within the render area
 int vka_rp_clear(const p_set_rt *rt, int has_rt, const vka_dstate *d, const vka_pclear *c) {
     (void)d;
-    if (!g_cb || !has_rt || !draws_on()) return 0;
+    if (!g_cb || !has_rt || !vka_draws_on()) return 0;   // PEANUTS(upstream-candidate)
     if (R.on && !rt_same(rt, has_rt, &R.rt, R.has_rt)) return 0;
     if (!R.on) {
         if (PC.n && (!rt_same(rt, has_rt, &PC.rt, 1) || PC.n == NPC)) pc_flush();
@@ -2942,7 +2943,7 @@ static void rd_run(const vka_dstate *d) {
 }
 // PEANUTS end
 static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw *dw, const p_draw_idx *di) {
-    if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
+    if (!g_cb || !vka_draws_on() || !statics()) { g_skipped++; return; }   // PEANUTS(upstream-candidate)
     if (!(dw ? dw->ind : di->ind) && (dw ? dw->count : di->count) <= 0) return;   // PEANUTS: bounded draw ranges
     if (di && (unsigned)di->itype > NVN_INDEX_TYPE_UNSIGNED_INT) SKIP("unknown index type %d: skipped", di->itype);
     if (RUN.open && RUN.fast && di && !dw && g_inst_on && inst_fast(d, rt, has_rt, sc, has_sc, di)) {   // DM_VK_INSTANCE: the run's next object, no walk
@@ -3944,7 +3945,7 @@ void vka_dobj_census(uint64_t frame) {
     free(g_do); g_do = t; g_do_frame = frame;
 }
 void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
-    if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
+    if (!g_cb || !vka_draws_on() || !statics()) { g_skipped++; return; }   // PEANUTS(upstream-candidate)
     if (!d->inited) vka_dstate_reset(d);
     vka_rp_end();
     vka_shader *sh[VKA_NSTAGE] = {0}; unsigned bad = 0;
