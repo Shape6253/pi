@@ -159,6 +159,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `zip_member` verifies that the metadata agrees and the names differ only in separator spelling, then retries the stored or Deflate read. The ZIP reader checks overlap and CRC, and the shader label uses the central-directory name.
 - **Check:** the ZIP member tests build synthetic archives for both compression methods and check that inconsistent names, metadata and CRCs are rejected.
 
+<!-- PEANUTS(upstream-candidate) -->
+### NVN shaders in CPCK v10 caches
+
+- **Symptom:** the shader split misses NVN shaders stored in `.fxcb` caches.
+- **Cause:** CPCK v10 indexes LZSS-compressed records in a trailing directory. Several directory rows can refer to the same stored range. Each decoded shader record holds a descriptor, one NVN code area and one control section.
+- **Fix:** `cpck_cache_shaders` validates the directory and record bounds, decodes each distinct shader record and adds it as a single-stage program.
+- **Check:** synthetic loose files, SARC and ZIP members produce the expected shader keys. A damaged ZIP member is reported and the split keeps shaders from its intact neighbors. The tests also cover repeated directory entries, overlapping LZSS references and invalid descriptors.
+
 ### LZ4-chained zip members behind a VZIP preamble, and shader binaries of one stage
 
 - **Symptom:** a Switch 2 game's RomFS is one `data.zip` that does not start with a zip's local header, zipfile reads a member of it only to stop on `Bad CRC-32`, and the split finds no shader: every member is listed as stored, yet most are smaller on disk than their file size.
