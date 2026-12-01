@@ -1691,15 +1691,131 @@ def zip_jobs(files, parts=64):
         if cur: jobs.append((p, r, (ZIP, tuple(cur))))
     return jobs, {p for p, _, _ in zs}
 
+# PEANUTS(upstream-candidate) begin: CPCK v10 shader cache.
+def cpck_lzss(d, label):
+    """Decode LZSS with LSB-first flags and a 4 KiB ring filled with spaces before the initial cursor."""
+    size, = field(d, '<I', 0, label)
+    if not 0 < size <= 18 * (len(d) - 4):
+        red(f'{label}: impossible LZSS decoded size {size}')
+    ring = bytearray(b' ' * 4078 + bytes(18))
+    out = bytearray()
+    at, cursor = 4, 4078
+    while len(out) < size and at < len(d):
+        flags = d[at]
+        at += 1
+        for bit in range(8):
+            if len(out) == size:
+                break
+            if flags & (1 << bit):
+                value, = field(d, '<B', at, label)
+                at += 1
+                ring[cursor] = value
+                out.append(value)
+                cursor = (cursor + 1) & 0xfff
+            else:
+                low, high = field(d, '<BB', at, label)
+                at += 2
+                start, count = low | ((high & 0xf0) << 4), (high & 0xf) + 3
+                if count > size - len(out):
+                    red(f'{label}: LZSS reference exceeds the decoded size')
+                for index in range(count):
+                    value = ring[(start + index) & 0xfff]
+                    ring[cursor] = value
+                    out.append(value)
+                    cursor = (cursor + 1) & 0xfff
+    if at != len(d) or len(out) != size:
+        red(f'{label}: LZSS stream does not match its stored and decoded lengths')
+    return bytes(out)
+
+
+def cpck_nvn_stage(d, label):
+    """Read one NVN graphics stage after a variable-length prefix and a 0x60-byte descriptor."""
+    matches = []
+    for match in re.finditer(re.escape(GFX_MAGIC), d):
+        code_at = match.start()
+        desc = code_at - 0x60
+        if desc < 2:   # The stage byte at d[1] belongs to the prefix.
+            continue
+        code_len, ctl_len_, ctl_off = struct.unpack_from('<III', d, desc + 0x54)
+        end, = struct.unpack_from('<I', d, desc + 0x10)
+        if code_len < 0x90:   # Code header, SPH, scheduling word and first instruction.
+            continue
+        if ctl_off != 0x60 + code_len or ctl_len_ != 0x880 or end != ctl_off + ctl_len_ or desc + end > len(d):
+            continue
+        ctl_at = desc + ctl_off
+        ctl, code = d[ctl_at:desc + end], d[code_at:ctl_at]
+        if struct.unpack_from('<I', ctl, 0x20)[0] != ctl_len_ or struct.unpack_from('<I', ctl, 0x704)[0] != code_len:
+            continue
+        stage = sph_stage(code)
+        if (stage, d[1]) not in (('vs', 0), ('ps', 1)) or check(label, stage, ctl, code):
+            continue
+        matches.append((label, stage, ctl, code))
+    if len(matches) != 1:
+        red(f'{label}: expected one NVN graphics stage, found {len(matches)}')
+    return matches[0]
+
+
+def is_cpck_cache(d, label):
+    # Lookup tables also start with CPCK. The extension selects the shader cache layout.
+    return d[:4] == b'CPCK' and label.lower().endswith('.fxcb')
+
+
+def cpck_cache_shaders(d, label):
+    """CPCK v10: a trailing directory of stored ranges, some referenced by multiple rows."""
+    version, count, directory = field(d, '<III', 4, label)
+    if version != 10 or not 16 <= directory <= len(d) or directory + 12 * count != len(d):
+        red(f'{label}: unsupported CPCK version or invalid directory bounds')
+    entries = {}
+    for _, size_flags, offset in struct.iter_unpack('<III', d[directory:]):
+        size, flags = size_flags & 0xffffff, size_flags >> 24
+        if not 16 <= offset < directory or not 0 < size <= directory - offset:
+            red(f'{label}: CPCK entry at {offset:#x} exceeds its data area')
+        if entries.setdefault(offset, (size, flags)) != (size, flags):
+            red(f'{label}: incompatible CPCK aliases at {offset:#x}')
+    end = 16
+    for offset, (size, flags) in sorted(entries.items()):
+        where = f'{label}#CPCK@{offset:#x}'
+        if offset < end:
+            red(f'{where}: CPCK entries overlap')
+        end = offset + size
+        if flags == 0x20:
+            continue   # Raw cache rows do not contain a compiled NVN stage.
+        if flags not in (0x0c, 0x8c):
+            red(f'{where}: unknown CPCK entry flags {flags:#x}')
+        yield cpck_nvn_stage(cpck_lzss(d[offset:end], where), where)
+# PEANUTS end
+
+
 def zip_shaders(path, rel, names, out):
     """A range of zip members (zip_jobs), each inflated and scanned like a loose file: scan_blob, then whole GLSLC outputs (Portal's .nvsb files: a 0x60-byte 'NVSB' header, then one
     GLSLC output of a vertex and a pixel shader)"""
     import zipfile
+    # PEANUTS(upstream-candidate) begin: keep intact ZIP members when a member fails.
+    first, lost = '', 0
     with open(path, 'rb') as source, zipfile.ZipFile(source) as z:
-        for nm in names:
-            d = zip_member(z, nm); n = len(out)
-            scan_blob(d, f'/{rel}/{nm}', out)
-            if len(out) == n and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: out += glslc_shaders(d, f'/{rel}/{nm}', need=False)
+        for name in names:
+            label = f'/{rel}/{name}'
+            seen = len(out)
+            unique = len(out.uniq) if isinstance(out, Shaders) else 0
+            try:
+                d = zip_member(z, name)
+                scan_blob(d, label, out)
+                if len(out) == seen and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d:
+                    out.extend(glslc_shaders(d, label, need=False))
+            except (Exception, SystemExit) as e:
+                # Shaders only appends occurrences and inserts new keys in encounter order.
+                if isinstance(out, Shaders):
+                    del out.seen[seen:]
+                    while len(out.uniq) > unique:
+                        out.uniq.popitem()
+                else:
+                    del out[seen:]
+                why = unreadable_why(e, label)
+                first = first or why
+                lost += 1
+                print(f'[RED] {why} (its shaders are left out)', flush=True)
+    return ('unreadable', first, lost) if lost else None
+    # PEANUTS end
 
 def pgdat_members(d, label):
     """A PlatinumGames DAT archive: 'DAT\\0', u32 file count, then the offsets of five tables: file offsets (u32 each), extensions (4 bytes each), names (u32 name length, then one name of that
@@ -3868,7 +3984,8 @@ def scan_blob(d, label, out, depth=0, left=None):
         if left is None: left = [NEST * max(len(d), sum(len(p) for _, p in parts))] * 2
         for nm, p in parts: scan_blob(p, f'{label}/{nm}', out, depth + 1, left)
         return
-    for m in re.finditer(b'SLCT\x03\x10\0\0', d): out.extend(slct_shaders(d, m.start(), label))
+    if not is_cpck_cache(d, label):   # PEANUTS(upstream-candidate): scan CPCK with its own reader below
+        for m in re.finditer(b'SLCT\x03\x10\0\0', d): out.extend(slct_shaders(d, m.start(), label))
     stored = len(d)   # what the member takes up in its archive
     if d[:4] == b'Yaz0':
         if left is not None:   # charged by its header before it is decoded
@@ -3879,6 +3996,7 @@ def scan_blob(d, label, out, depth=0, left=None):
     else:
         left[0] -= stored
         if left[0] < 0: red(f'{label}: the archive members add up to more than {NEST} times the file (members that overlap)')
+    if is_cpck_cache(d, label): out.extend(cpck_cache_shaders(d, label)); return   # PEANUTS(upstream-candidate)
     if d[:4] == b'SARC':
         for nm, m in sarc_members(d, label): scan_blob(m, f'{label}/{nm}', out, depth + 1, left)
         return
@@ -3934,7 +4052,7 @@ def pixel_input_cover(shaders):
     return cover
 
 # PEANUTS: Diablo III records contain one stage each; Big Ant's blob pairs its vertex and pixel shaders only per draw (AO Tennis 2: 178 vertex, 1,815 pixel, no pair table).
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#NNDX', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#BIGANT@') + shader_readers.SINGLE_STAGE   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#NNDX', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#BIGANT@', '#CPCK@') + shader_readers.SINGLE_STAGE   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs); PEANUTS: CPCK records carry one stage each;
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -4484,7 +4602,7 @@ def scan_whole(path, rel, head, found, trees):   # scan_file_in for a file no ar
     if kind == 'shn':   # PEANUTS: upstream's SHN! branch, through plain_blob
         found += shn_shaders(d, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
-    if kind == 'monolith':
+    if kind == 'monolith' or is_cpck_cache(d, rel):   # PEANUTS(upstream-candidate)
         scan_blob(d, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if kind == 'phyre':
@@ -4502,7 +4620,7 @@ def scan_whole(path, rel, head, found, trees):   # scan_file_in for a file no ar
         try: pairs = unity_shaders(d, '/' + rel, found, trees if not TREES else dict(TREES))
         except unityfs.NoTree: return rel, {}, set(), 'defer'
         return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'prog') for a, b in pairs}, trees
-    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and d[:8] not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and not (CTL_MAGIC in d and GFX_MAGIC in d): return rel, {}, set(), {}   # a SARC may hold Yaz0 members, a NARC packed ones (cra.undo). PEANUTS(upstream-candidate): loose control sections with code areas (Big Ant's shader blob, bigant_shaders)
+    elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not (d[:4] == b'SARC' and (b'Yaz0' in d or b'CPCK' in d)) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and d[:8] not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and not (CTL_MAGIC in d and GFX_MAGIC in d): return rel, {}, set(), {}   # a SARC may hold Yaz0 members, a NARC packed ones (cra.undo). PEANUTS(upstream-candidate): loose control sections with code areas (Big Ant's shader blob, bigant_shaders)
     else:
         scan_blob(d, '/' + rel, found)
         # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
