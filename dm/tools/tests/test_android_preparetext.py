@@ -48,7 +48,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('if (ShaderLibs.addonCase(lack.missing, lack.absent, lack.addons, lack.versions, j.version())) {', m, 'every missing shader from a file the dump does not have, no add-on content, tables of exactly this version: one possible reason is DLC that was not imported')
         self.assertLess(m.index('ShaderLibs.absentOptional(want.getParentFile(), have, j.version()) != null) return null;'), m.index('Lack lack = lack(j, have);'),
                         'the shaders of other listed versions are no failure, and are checked before any message')
-        self.assertIn('ShaderLibs.absentOptional(new File(PackNative.repo(), "dm/games/" + j.titleId()), new File(split, "shader_map.tsv"), j.version())', src,
+        self.assertIn('ShaderLibs.absentOptional(profile, new File(split, "shader_map.tsv"), j.version())', src,   # PEANUTS: the built-in or imported profile
                       'the shaders step leaves them out by its key list, with DMSH_VK_REQUIRE_ALL=1: no Try anyway')
         self.assertLess(m.index('PrepareText.shadersDifferUnread('), m.index('PrepareText.addonNotImported('))
         self.assertLess(m.index('PrepareText.addonNotImported('), m.index('PrepareText.shadersDiffer(j.name(), ver, lack.missing'))

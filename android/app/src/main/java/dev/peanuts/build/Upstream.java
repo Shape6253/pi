@@ -153,6 +153,8 @@ final class Upstream {
     /** Job.tryAnyway(on): the job goes on with its checks relaxed (an untested game version, shaders the profile does not list) */
     static void jobTryAnyway(Object job, boolean on) throws ReflectiveOperationException { call(job.getClass(), job, "tryAnyway", new Class<?>[] {boolean.class}, on); }
 
+    static boolean jobProfileChanged(Object job) throws ReflectiveOperationException { return Boolean.TRUE.equals(call(job.getClass(), job, "profileChanged", new Class<?>[0])); }
+
     static boolean jobTryAnyway(Object job) throws ReflectiveOperationException { return Boolean.TRUE.equals(call(job.getClass(), job, "tryAnyway", new Class<?>[0])); }
 
     /** Job.modArgs(joinedArgv): a modded variant job's extra rewrite-step argv, one token per line (dev.peanuts.build.ModdedBuild.rewriteArgv) */

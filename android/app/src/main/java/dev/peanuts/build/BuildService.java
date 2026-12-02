@@ -673,10 +673,11 @@ public final class BuildService extends Service {
         BuildHistory h = BuildPipeline.history(this);   // this device's own times (BuildTime.measured), the fallback's where it timed none
         percent = new BuildPercent(BuildTime.measured(h == null ? null : h.list()), Upstream.shaderTotal(r.titleId), r.companionPackage != null && !r.companionPackage.isEmpty());
         BuildPipeline.percent(percent);   // Builds › Now: each step's own percent
+        boolean kit = Kits.remote() && LocalProfiles.directory(r.titleId) == null;
         try {
             if (r.buildDestination != null && !new File(r.buildDestination).isDirectory())
                 throw new IOException("The game's build folder cannot be reached. Connect its storage again, or pick another Build destination, then tap Retry.\n" + r.buildDestination);
-            stepKit(r);
+            if (kit) stepKit(r);
             File dump = stepImport(r);
             log("game file: " + fileLine(dump));
             try {
@@ -715,9 +716,12 @@ public final class BuildService extends Service {
             }
             if (prepareFailed != null) throw prepareFailed;
             if (!Kits.remote()) GenericProfile.forget(pack);
-            try { Kits.keep(this, r.titleId, pack); } catch (IOException e) { log("build kit: its play files were not kept in the pack (" + e.getMessage() + ")"); }   // play takes them from the APK then
+            if (kit) {
+                try { Kits.keep(this, r.titleId, pack); }
+                catch (IOException e) { log("build kit: its play files were not kept in the pack (" + e.getMessage() + ")"); }
+            }
             ok = true;
-            message = name + " is ready to play." + reused(r, dump) + shadersLeftOut(r, dump) + Kits.builtWith(this, r.titleId);
+            message = name + " is ready to play." + reused(r, dump) + shadersLeftOut(r, dump) + (kit ? Kits.builtWith(this, r.titleId) : "");
             progress("done", 100, message);
             dev.peanuts.ui.CrackedCount.never(() -> cracked(r, dump, startedAt), e -> Log.w(TAG, "peanuts cracked: the build is not counted: " + e));   // after done; a failure in it is logged, never the build's
             startCheck(r, dump);
@@ -759,7 +763,8 @@ public final class BuildService extends Service {
 
     /** (a) the .nup or direct NSP/XCI ExeFS folder from an NSP/XCI, or the base as it is */
     private File stepImport(BuildRequest r) throws IOException {
-        if (r.base == null || !r.base.exists()) throw new BuildListener.Failure("The game's base file is missing." + (r.base == null ? "" : "\n" + r.base), BuildListener.FILE_MISSING);
+        if (!dev.nxnative.android.PickedNup.available(this, r.base))
+            throw new BuildListener.Failure("The game's base file is missing." + (r.base == null ? "" : "\n" + r.base), BuildListener.FILE_MISSING);
         if (r.update != null && !r.update.exists()) throw new BuildListener.Failure("The game's update file is missing.\n" + r.update, BuildListener.FILE_MISSING);
         if (NspDirect.isDirect(r.base)) {
             NspDirect.Manifest cur = NspDirect.read(r.base);
@@ -1175,7 +1180,7 @@ public final class BuildService extends Service {
     private void prefetchKits(BuildQueue q) {
         if (!Kits.remote()) return;
         java.util.List<String> ids = new java.util.ArrayList<>();
-        for (BuildQueue.Item it : q.waiting()) ids.add(it.titleId());
+        for (BuildQueue.Item it : q.waiting()) if (LocalProfiles.directory(it.titleId()) == null) ids.add(it.titleId());
         if (ids.size() < 2) return;   // one game: its own build gets its kit
         long[] s = Kits.status(this, ids);
         if (s[0] == s[1]) return;
@@ -1185,7 +1190,6 @@ public final class BuildService extends Service {
 
     /** A remote APK carries no shader tables: the game's build kit comes first (Kits), so a missing one stops the build in seconds, before anything is imported */
     private void stepKit(BuildRequest r) throws IOException {
-        if (!Kits.remote()) return;
         progress("import", percent.hold(SystemClock.elapsedRealtime()), "Getting the build kit");
         Kits.fetch(this, r.titleId, name, (done, total) -> progress("import", percent.hold(SystemClock.elapsedRealtime()), "Getting the build kit, " + BuildLogBundle.size(done) + " of " + BuildLogBundle.size(total)), this::log);
     }

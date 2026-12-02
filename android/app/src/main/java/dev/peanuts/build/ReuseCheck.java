@@ -81,6 +81,7 @@ public final class ReuseCheck {
         // for nothing, and held every other game's check (startAny takes one at a time; found in review)
         String state = jobState(jobFile);
         if (!"done".equals(state)) return "its job is " + (state == null ? "unreadable" : state);
+        if (!GenericProfile.ready(c, titleId)) return "the build must prepare the runtime profile";
         if (!charging(c)) return NOT_PLUGGED;
         if (gameRunning(c)) return "a game runs";
         try {

@@ -134,7 +134,7 @@ final class Prepare {
         if (jf.isFile()) {
             try {
                 existing = Upstream.jobRead(jf);
-                anyBuild = Boolean.TRUE.equals(Upstream.call(existing.getClass(), existing, "tryAnyway", new Class<?>[0]));
+                anyBuild = Upstream.jobTryAnyway(existing);
             } catch (ReflectiveOperationException | RuntimeException e) {
                 existing = null;   // another format or damaged: a new job replaces it
             }
@@ -148,13 +148,14 @@ final class Prepare {
             try { reimported = PackNote.stale(Upstream.jobPack(existing)); } catch (ReflectiveOperationException | RuntimeException e) { /* no pack named: not stale */ }
             if (reimported) { anyBuild = false; log("prepare: " + dump.getName() + " was imported again since its pack was made: the shaders and the pack are made again"); }
         }
+        boolean local = LocalProfiles.directory(id) != null;
         // 2. the dump. A version this app's profile does not list (otherBuild) used to be retried silently here ("Try anyway" done for the player without asking:
         // found in review, the DQ3 HD-2D case — ~10 minutes lost on a build the sheet never warned about). Now it only goes on when the sheet's own
         // Version row got the player's explicit "Build anyway" for this request (consent); a resumed job that was already marked tryAnyway (anyBuild from the
         // existing job.json) still resumes as it was, since that choice was already made once
         Object r = Upstream.dumpCheck(dump, fresh, anyBuild);
         String error = (String) Upstream.get(r, "error");
-        if (error != null && !anyBuild && Boolean.TRUE.equals(Upstream.get(r, "otherBuild"))) {
+        if (error != null && !local && !anyBuild && Boolean.TRUE.equals(Upstream.get(r, "otherBuild"))) {
             if (!consent && !had) {
                 String detail = Upstream.str(Upstream.get(r, "detail"));
                 throw new BuildListener.Failure(UNTESTED + "\n" + error + (detail.isEmpty() ? "" : "\n" + detail)
@@ -170,6 +171,8 @@ final class Prepare {
             // not a missing one (found in review; this used to say FILE_MISSING and offer "pick the file again", which does not fix a bad dump)
             boolean other = Boolean.TRUE.equals(Upstream.get(r, "otherBuild"));
             String detail = Upstream.str(Upstream.get(r, "detail"));
+            if (local && other)
+                throw new BuildListener.Failure(error + (detail.isEmpty() ? "" : "\n" + detail), BuildListener.WRONG_VERSION);
             String flat = other ? null : VersionFolder.why(dump);   // one version's folder: where its files go, not "pick the folder above it" (GitHub issue #370)
             // the card's first line in the player's words; the checker's own sentence (file names, folders, title IDs) goes to Details. A version's folder
             // (VersionFolder) is the exception: its sentence is the fix, so it is the first line
@@ -192,7 +195,11 @@ final class Prepare {
                             + "Build destination, then tap Build.\n" + Upstream.jobPack(existing), BuildListener.OTHER);
                 same = false;
             }
-            if (same && (s.equals("running") || s.equals("paused") || s.equals("failed") || s.equals("pending"))) job = existing;   // resumed where it stopped
+            // A finished job with a different profile owns stale split and shader caches. The packer
+            // clears those caches when it resumes that job with its original profile digest.
+            boolean resume = s.equals("done") ? Upstream.jobProfileChanged(existing)
+                    : s.equals("running") || s.equals("paused") || s.equals("failed") || s.equals("pending");
+            if (same && resume) job = existing;
             else if (same && s.equals("done") && Upstream.jobPack(existing).isDirectory() && Upstream.packRead(Upstream.jobPack(existing)) != null
                     && current(Upstream.jobPack(existing), dumpR, id) && !noOrig(Upstream.jobPack(existing))) {   // (a pack an app update left behind is redone below: step 3; so is one without main.orig.bin)
                 // already prepared by an earlier run: the game only needs listing
@@ -223,7 +230,7 @@ final class Prepare {
                 boolean stale = reimported || PackNote.stale(packDir);
                 // ...and both when a newer build kit changed what a build reads (a fix of the game's tables or patches, Kits.fix): the job places the new kit,
                 // and the rewrite and the shaders keep what did not change (rewrite_reuse, shader_reuse)
-                boolean kitFix = Kits.FIX_BUILD.equals(Kits.fix(c, id, packDir));
+                boolean kitFix = !local && Kits.FIX_BUILD.equals(Kits.fix(c, id, packDir));
                 boolean code = blocking != null || noOrig(packDir) || Boolean.FALSE.equals(Upstream.packCode(c, pack, dumpR)) || kitFix, sh = shaders != null || stale || needsShaderRepair(packDir, id) || kitFix;
                 job = Upstream.jobAdopt(r, packDir, code, sh);
                 Upstream.jobSave(job);
@@ -415,7 +422,15 @@ final class Prepare {
      * since, main.orig.bin there, its code and shaders this app's ({@link #current}). A pack that cannot be judged counts as fitting: it is not offered
      */
     boolean upToDate(File packDir, File dump, String titleId) {
-        try { return packDir == null || !packDir.isDirectory() || !PackNote.stale(packDir) && !noOrig(packDir) && current(packDir, dump, titleId); }
+        if (packDir == null || !packDir.isDirectory()) return true;
+        try {
+            File file = Upstream.jobFileOf(Upstream.workOf(dump, titleId));
+            if (file.isFile()) {
+                Object job = Upstream.jobRead(file);
+                if (packDir.equals(Upstream.jobPack(job)) && Upstream.jobProfileChanged(job)) return false;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) { /* The pack itself can still be checked. */ }
+        try { return !PackNote.stale(packDir) && !noOrig(packDir) && current(packDir, dump, titleId); }
         catch (IOException | RuntimeException e) { return true; }
     }
 
@@ -427,7 +442,7 @@ final class Prepare {
         try {
             Object pack = Upstream.packRead(packDir);
             return pack != null && Upstream.packBlocking(c, pack, dump) == null && !Boolean.FALSE.equals(Upstream.packCode(c, pack, dump)) && Upstream.packShaders(packDir, id) == null && !needsShaderRepair(packDir, id)
-                    && !Kits.FIX_BUILD.equals(Kits.fix(c, id, packDir));   // a newer build kit for what a build reads: not current
+                    && (LocalProfiles.directory(id) != null || !Kits.FIX_BUILD.equals(Kits.fix(c, id, packDir)));
         } catch (ReflectiveOperationException | RuntimeException e) { return true; }   // cannot judge: as before
     }
 
@@ -436,13 +451,17 @@ final class Prepare {
         if (PackNote.without(pack) != null) return false;   // the player's explicit choice to build without add-on content
         File library = new File(pack, "shaders/v-" + dev.nxnative.android.BuildConfig.NX_DMSH_VK_CHAIN + "/dmsh_vk.lib");
         if (!library.isFile()) return false;   // the normal version check already rebuilds it
+        File local = LocalProfiles.directory(titleId);
         try {
             Object p = Upstream.packRead(pack);
             @SuppressWarnings("unchecked") java.util.List<String> builds = (java.util.List<String>) Upstream.get(p, "builds");
-            if (!RuntimeShaderMap.matchesBuild(Kits.tables(c, titleId), titleId, builds)) return false;
+            boolean matches = local == null ? RuntimeShaderMap.matchesBuild(Kits.tables(c, titleId), titleId, builds)
+                    : RuntimeShaderMap.matchesBuild(local, builds);
+            if (!matches) return false;
         } catch (ReflectiveOperationException | RuntimeException e) { return false; }   // cannot establish that this map describes the pack
         int missing;
-        try { missing = RuntimeShaderMap.missingStatic(Kits.tables(c, titleId), titleId, library); }
+        try { missing = local == null ? RuntimeShaderMap.missingStatic(Kits.tables(c, titleId), titleId, library)
+                : RuntimeShaderMap.missingStatic(local, titleId, library); }
         catch (IOException e) {   // a library that cannot be read, is another game's or has a cut entry table is what this repair is for: its shaders are made again
             log("prepare: the shader library of " + titleId + " cannot be checked (" + e.getMessage() + "): rebuilding shaders");
             return true;
@@ -479,7 +498,7 @@ final class Prepare {
                 // Nor is a stopped one whose extra arguments are not this build's (the mod's patch folders changed, or an update of the app writes them
                 // another way): resumed, it went on with the folders and the module list it was created with
                 String had = Upstream.str(Upstream.call(existing.getClass(), existing, "modArgs", new Class<?>[0]));
-                if (!s.equals("done") && had.equals(modArgs == null ? "" : modArgs)) job = existing;
+                if (!s.equals("done") && !Upstream.jobProfileChanged(existing) && had.equals(modArgs == null ? "" : modArgs)) job = existing;
             } catch (ReflectiveOperationException | RuntimeException e) { /* damaged: a fresh job replaces it */ }
         }
         boolean resumedMod = job != null;

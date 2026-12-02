@@ -7,8 +7,14 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -37,25 +43,36 @@ public final class RuntimeShaderMap {
         return !runtimeKeys(tools, titleId).isEmpty();
     }
 
+    static boolean compilesAtRunTime(File profile) throws IOException {
+        return !runtimeKeys(profile).isEmpty();
+    }
+
+    private static Set<Long> runtimeKeys(File profile) throws IOException {
+        File table = new File(profile, "shader_map.tsv");
+        try (BufferedReader r = Files.newBufferedReader(table.toPath(), StandardCharsets.UTF_8)) {
+            return runtimeKeys(r, table.getName());
+        }
+    }
+
     private static Set<Long> runtimeKeys(InputStream tools, String titleId) throws IOException {
-        Set<Long> keys = new HashSet<>();
         String name = "dm/games/" + titleId + "/shader_map.tsv";
-        try (ZipInputStream zip = new ZipInputStream(tools)) {
-            for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
-                if (!name.equals(e.getName())) continue;
-                BufferedReader r = new BufferedReader(new InputStreamReader(zip, StandardCharsets.UTF_8));
-                for (String line; (line = r.readLine()) != null; ) {
-                    if (line.startsWith("#")) continue;
-                    String[] cols = line.split("\t");
-                    if (cols.length >= 5 && cols[4].startsWith("/glslc_capture/")) {
-                        try { keys.add(Long.parseUnsignedLong(cols[3], 16)); }
-                        catch (NumberFormatException ex) { throw new IOException("The app's list for this game is damaged. Install the app again, then tap Retry.\nInvalid run-time shader key in " + name, ex); }
-                    }
-                }
-                return keys;
-            }
+        try (BufferedReader r = table(tools, name)) {
+            if (r != null) return runtimeKeys(r, name);
         }
         throw new IOException("The app's list for this game is missing. Install the app again, then tap Retry.\n" + titleId);
+    }
+
+    private static Set<Long> runtimeKeys(BufferedReader r, String name) throws IOException {
+        Set<Long> keys = new HashSet<>();
+        for (String line; (line = r.readLine()) != null; ) {
+            if (line.startsWith("#")) continue;
+            String[] cols = line.split("\t");
+            if (cols.length >= 5 && cols[4].startsWith("/glslc_capture/")) {
+                try { keys.add(Long.parseUnsignedLong(cols[3], 16)); }
+                catch (NumberFormatException ex) { throw new IOException(DAMAGED + "Invalid run-time shader key in " + name, ex); }
+            }
+        }
+        return keys;
     }
 
     /**
@@ -65,20 +82,27 @@ public final class RuntimeShaderMap {
      */
     static String captureKeys(InputStream tools, String titleId) throws IOException {
         String name = "dm/games/" + titleId + "/game.tsv";
-        try (ZipInputStream zip = new ZipInputStream(tools)) {
-            for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
-                if (!name.equals(e.getName())) continue;
-                BufferedReader r = new BufferedReader(new InputStreamReader(zip, StandardCharsets.UTF_8));
-                for (String line; (line = r.readLine()) != null; ) {
-                    String[] cols = line.split("\t");
-                    if (cols.length < 2 || !cols[0].equals("capture_keys")) continue;
-                    String keys = cols[1].trim();
-                    // one environment line of button steps only: no touch of the env file's own syntax
-                    if (!keys.matches("[A-Za-z0-9:+~*/.,-]{1,256}")) throw new IOException("The app's list for this game is damaged. Install the app again, then tap Retry.\nInvalid capture_keys in " + name);
-                    return keys;
-                }
-                return "";
-            }
+        try (BufferedReader r = table(tools, name)) {
+            return r == null ? "" : captureKeys(r, name);
+        }
+    }
+
+    static String captureKeys(File profile) throws IOException {
+        File table = new File(profile, "game.tsv");
+        try (BufferedReader r = Files.newBufferedReader(table.toPath(), StandardCharsets.UTF_8)) {
+            return captureKeys(r, table.getName());
+        }
+    }
+
+    private static String captureKeys(BufferedReader r, String name) throws IOException {
+        for (String line; (line = r.readLine()) != null; ) {
+            String[] cols = gameCells(line);
+            if (cols.length < 2 || !cols[0].equals("capture_keys")) continue;
+            String keys = cols[1];
+            if (keys.isEmpty()) return "";
+            // one environment line of button steps only: no touch of the env file's own syntax
+            if (!keys.matches("[A-Za-z0-9:+~*/.,-]{1,256}")) throw new IOException(DAMAGED + "Invalid capture_keys in " + name);
+            return keys;
         }
         return "";
     }
@@ -88,25 +112,63 @@ public final class RuntimeShaderMap {
         return missingKeys(runtimeKeys(tools, titleId), titleId, library);
     }
 
-    /** A first build may lack only boot-generated outputs; every file-based key must still be present. Null preserves normal failure handling. */
-    public static java.util.List<String> missingRuntime(File profile, File found) throws IOException {
-        Set<String> expected = new HashSet<>(), runtime = new HashSet<>(), have = new HashSet<>();
-        for (File file : new File[] {profile, found}) {
-            try (BufferedReader r = java.nio.file.Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
-                for (String line; (line = r.readLine()) != null; ) {
-                    String[] cols = line.split("\t");
-                    if (cols.length < 5 || !cols[0].endsWith(".bin")) continue;
-                    if (file == profile) {
-                        expected.add(cols[3]);
-                        if (cols[4].startsWith("/glslc_capture/")) runtime.add(cols[3]);
-                    } else have.add(cols[3]);
+    static int missing(File profile, String titleId, File library) throws IOException {
+        return missingKeys(runtimeKeys(profile), titleId, library);
+    }
+
+    /** Compare every data row, including its package and index. Imported maps can list packages in another order. */
+    public static boolean sameRows(File profile, File split, boolean ignoreOrder) throws IOException {
+        List<String> expected = tableRows(profile), actual = tableRows(split);
+        if (expected.equals(actual)) return true;
+        if (!ignoreOrder || expected.size() != actual.size()) return false;
+        expected.sort(null);
+        actual.sort(null);
+        return expected.equals(actual);
+    }
+
+    private static List<String> tableRows(File map) throws IOException {
+        List<String> rows = new ArrayList<>();
+        try (BufferedReader r = Files.newBufferedReader(map.toPath(), StandardCharsets.UTF_8)) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (isDataRow(line)) rows.add(line);
+            }
+        }
+        return rows;
+    }
+
+    private static boolean isDataRow(String line) {
+        return !line.trim().isEmpty() && !line.startsWith("#") && !line.startsWith("package\t");
+    }
+
+    /** A first build may lack only boot-generated outputs; every file-based record must still be present. */
+    public static List<String> missingRuntime(File profile, File found) throws IOException {
+        if (!profile.isFile()) return null;
+        Map<String, String[]> have = new HashMap<>();
+        try (BufferedReader r = Files.newBufferedReader(found.toPath(), StandardCharsets.UTF_8)) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (!isDataRow(line)) continue;
+                String[] row = line.split("\t", 5);
+                if (row.length != 5 || !row[0].endsWith(".bin") || have.putIfAbsent(row[3], row) != null)
+                    return null;
+            }
+        }
+        Set<String> missing = new TreeSet<>();
+        try (BufferedReader r = Files.newBufferedReader(profile.toPath(), StandardCharsets.UTF_8)) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (!isDataRow(line)) continue;
+                String[] expected = line.split("\t", 5);
+                if (expected.length != 5 || !expected[0].endsWith(".bin")) return null;
+                String[] actual = have.remove(expected[3]);
+                if (actual == null) {
+                    if (!expected[4].startsWith("/glslc_capture/")) return null;
+                    missing.add(expected[3]);
+                // A missing record can shift the later indices in its package.
+                } else if (!expected[0].equals(actual[0]) || !expected[2].equals(actual[2]) || !expected[4].equals(actual[4])) {
+                    return null;
                 }
             }
         }
-        if (!expected.containsAll(have)) return null;   // a changed or different build
-        expected.removeAll(have);
-        if (expected.isEmpty() || !runtime.containsAll(expected)) return null;
-        return new java.util.ArrayList<>(new java.util.TreeSet<>(expected));
+        return have.isEmpty() && !missing.isEmpty() ? new ArrayList<>(missing) : null;
     }
 
     // PEANUTS begin: a profile whose shaders are all compiled by the game at run time (The Binding of Isaac: Afterbirth+, 43 GLSLC outputs at boot)
@@ -117,7 +179,7 @@ public final class RuntimeShaderMap {
      */
     public static boolean allRuntime(File profileMap) throws IOException {
         boolean any = false;
-        try (BufferedReader r = java.nio.file.Files.newBufferedReader(profileMap.toPath(), StandardCharsets.UTF_8)) {
+        try (BufferedReader r = Files.newBufferedReader(profileMap.toPath(), StandardCharsets.UTF_8)) {
             for (String line; (line = r.readLine()) != null; ) {
                 String[] cols = line.split("\t");
                 if (cols.length < 5 || !cols[0].endsWith(".bin")) continue;
@@ -130,20 +192,25 @@ public final class RuntimeShaderMap {
     // PEANUTS end
 
     /** The shipped shader map describes the package build, not every registered older game version. */
-    static boolean matchesBuild(InputStream tools, String titleId, java.util.List<String> actual) throws IOException {
-        String name = "dm/games/" + titleId + "/game.tsv", primary = null;
-        java.util.Map<String, String[]> builds = new java.util.HashMap<>();
-        try (ZipInputStream zip = new ZipInputStream(tools)) {
-            for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
-                if (!name.equals(e.getName())) continue;
-                BufferedReader r = new BufferedReader(new InputStreamReader(zip, StandardCharsets.UTF_8));
-                for (String line; (line = r.readLine()) != null; ) {
-                    String[] cols = line.split("\t");
-                    if (cols.length > 1 && cols[0].equals("package")) primary = cols[1];
-                    if (cols.length > 3 && cols[0].equals("build")) builds.put(cols[1], cols);
-                }
-                break;
-            }
+    static boolean matchesBuild(InputStream tools, String titleId, List<String> actual) throws IOException {
+        try (BufferedReader r = table(tools, "dm/games/" + titleId + "/game.tsv")) {
+            return r != null && matchesBuild(r, actual);
+        }
+    }
+
+    static boolean matchesBuild(File profile, List<String> actual) throws IOException {
+        try (BufferedReader r = Files.newBufferedReader(new File(profile, "game.tsv").toPath(), StandardCharsets.UTF_8)) {
+            return matchesBuild(r, actual);
+        }
+    }
+
+    private static boolean matchesBuild(BufferedReader r, List<String> actual) throws IOException {
+        String primary = null;
+        Map<String, String[]> builds = new HashMap<>();
+        for (String line; (line = r.readLine()) != null; ) {
+            String[] cols = gameCells(line);
+            if (cols.length > 1 && cols[0].equals("package")) primary = cols[1];
+            if (cols.length > 3 && cols[0].equals("build")) builds.put(cols[1], cols);
         }
         String[] expected = builds.get(primary);
         if (expected == null) return false;
@@ -174,20 +241,54 @@ public final class RuntimeShaderMap {
                 boolean map = name.equals(root + "shader_map.tsv"), opt = name.equals(root + "shader_optional.tsv");
                 if (!map && !opt) continue;
                 if (map) found = true;
-                BufferedReader r = new BufferedReader(new InputStreamReader(zip, StandardCharsets.UTF_8));
-                for (String line; (line = r.readLine()) != null; ) {
-                    if (line.isEmpty() || line.startsWith("#") || line.startsWith("package\t")) continue;
-                    String[] cols = line.split("\t");
-                    try {
-                        if (map && cols.length >= 5 && cols[0].endsWith(".bin") && !cols[4].startsWith("/glslc_capture/")) keys.add(Long.parseUnsignedLong(cols[3], 16));
-                        else if (opt) optional.add(Long.parseUnsignedLong(cols[0], 16));
-                    } catch (NumberFormatException ex) { throw new IOException("Invalid shader key in " + name, ex); }
-                }
+                readStatic(new BufferedReader(new InputStreamReader(zip, StandardCharsets.UTF_8)), name, map, map ? keys : optional);
             }
         }
         if (!found) return 0;   // a generated profile may live only with its pack: no shipped map to compare
         keys.removeAll(optional);
         return selected ? 0 : missingKeys(keys, titleId, library);
+    }
+
+    static int missingStatic(File profile, String titleId, File library) throws IOException {
+        File map = new File(profile, "shader_map.tsv"), optional = new File(profile, "shader_optional.tsv");
+        if (!map.isFile() || new File(profile, "shader_seen.tsv").isFile()) return 0;
+        Set<Long> keys = new HashSet<>();
+        try (BufferedReader r = Files.newBufferedReader(map.toPath(), StandardCharsets.UTF_8)) {
+            readStatic(r, map.getName(), true, keys);
+        }
+        if (optional.isFile()) {
+            Set<Long> omit = new HashSet<>();
+            try (BufferedReader r = Files.newBufferedReader(optional.toPath(), StandardCharsets.UTF_8)) {
+                readStatic(r, optional.getName(), false, omit);
+            }
+            keys.removeAll(omit);
+        }
+        return missingKeys(keys, titleId, library);
+    }
+
+    private static void readStatic(BufferedReader r, String name, boolean map, Set<Long> keys) throws IOException {
+        for (String line; (line = r.readLine()) != null; ) {
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("package\t")) continue;
+            String[] cols = line.split("\t");
+            try {
+                if (map && cols.length >= 5 && cols[0].endsWith(".bin") && !cols[4].startsWith("/glslc_capture/")) keys.add(Long.parseUnsignedLong(cols[3], 16));
+                else if (!map) keys.add(Long.parseUnsignedLong(cols[0], 16));
+            } catch (NumberFormatException ex) { throw new IOException("Invalid shader key in " + name, ex); }
+        }
+    }
+
+    private static BufferedReader table(InputStream tools, String name) throws IOException {
+        ZipInputStream zip = new ZipInputStream(tools);
+        try {
+            for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
+                if (name.equals(e.getName())) return new BufferedReader(new InputStreamReader(zip, StandardCharsets.UTF_8));
+            }
+        } catch (IOException | RuntimeException e) {
+            try { zip.close(); } catch (IOException close) { e.addSuppressed(close); }
+            throw e;
+        }
+        zip.close();
+        return null;
     }
 
     private static int missingKeys(Set<Long> keys, String titleId, File library) throws IOException {

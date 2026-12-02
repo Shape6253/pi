@@ -57,6 +57,42 @@ class OutputsThatWent(unittest.TestCase):
         self.assertIn('".android.key"', fake, 'the simulated rewrite writes the key the check looks for')
 
 
+# PEANUTS: invalidate build outputs when the installed profile changes.
+class ProfileChanges(unittest.TestCase):
+    def test_resumed_job_invalidates_outputs_before_recording_profile(self):
+        job = (SRC.parent / 'Job.java').read_text(encoding='utf-8')
+        self.assertIn('o.put("profile_digest", LocalProfiles.digest(r.titleId))', job)
+        self.assertIn('!java.util.Objects.equals(o.optString("profile_digest", null), LocalProfiles.digest(titleId()))', job)
+        reset = job[job.index('synchronized void resetProfileSteps()'):job.index('synchronized boolean takeUpgrade()')]
+        self.assertIn('for (String step : STEPS) resetStep(step);', reset)
+        self.assertIn('o.remove("shader_cache");', reset)
+        self.assertIn('o.put("profile_digest", digest);', reset)
+        self.assertIn('o.put("apk", apk());', reset)
+        service = PACK_SERVICE.read_text(encoding='utf-8')
+        work = service[service.index('private void work()'):service.index('private void finished(')]
+        transition = work[work.index('if (j.profileChanged())'):work.index('// Identify against')]
+        for old in ('Outputs.delete(new File(j.dir(), "split"))', 'Job.deleteTree(j.splitScan(this))', 'j.deleteResults(this)', 'Job.deleteTree(new File(j.dir(), "lib"))'):
+            self.assertLess(transition.index(old), transition.index('j.resetProfileSteps()'))
+        self.assertLess(work.index('j.resetProfileSteps()'), work.index('dropMissing(j, "before it goes on")'))
+        running = work.index('j.state("running", null, null);')
+        self.assertLess(work.index('j.resetProfileSteps()'), running)
+        self.assertLess(work.index('save(j, true);', running), work.index('while ((i = nextStep(j)) >= 0)'))
+
+    def test_finished_job_resumes_with_its_previous_profile_digest(self):
+        prepare = (REPO / 'android/app/src/main/java/dev/peanuts/build/Prepare.java').read_text(encoding='utf-8')
+        self.assertLess(prepare.index('s.equals("done") ? Upstream.jobProfileChanged(existing)'),
+                        prepare.index('if (same && resume) job = existing;'))
+        self.assertLess(prepare.index('if (same && resume) job = existing;'), prepare.index('Upstream.jobAdopt('))
+
+    def test_mod_variant_job_is_replanned_for_a_new_profile(self):
+        service = PACK_SERVICE.read_text(encoding='utf-8')
+        transition = service[service.index('if (j.profileChanged())'):service.index('// Identify against')]
+        self.assertRegex(transition, r'if \(!j.modArgs\(\).isEmpty\(\)\) \{[\s\S]*?return;')
+        prepare = (REPO / 'android/app/src/main/java/dev/peanuts/build/Prepare.java').read_text(encoding='utf-8')
+        mod = prepare[prepare.index('private File runModded0('):]
+        self.assertIn('!Upstream.jobProfileChanged(existing) && had.equals', mod)
+        self.assertIn('Upstream.jobReuseShaders(job, normalPackShaders)', mod)
+
 
 class ShaderResultsInAppStorage(unittest.TestCase):
     """The shaders step's results (DMSH_VK_RESULTS) are a file a shader. Beside the job on shared storage each was written, synced and renamed through FUSE,

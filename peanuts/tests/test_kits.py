@@ -81,7 +81,9 @@ class Wiring(unittest.TestCase):
         self.assertLess(s.index('stepKit(r);'), s.index('File dump = stepImport(r);'), 'the kit before the import: a missing one stops in seconds')
         self.assertIn('Kits.keep(this, r.titleId, pack)', s)
         p = read(APP / 'src/ondevice/java/dev/nxnative/android/PackService.java')
-        self.assertIn('if (dev.peanuts.build.Kits.remote()) dev.peanuts.build.Kits.place(this, PackNative.repo(), j.titleId());', p)
+        self.assertIn('boolean kit = Kits.remote() && LocalProfiles.directory(r.titleId) == null;', s)
+        self.assertIn('if (kit) stepKit(r);', s)
+        self.assertRegex(p, r'if \(dev\.peanuts\.build\.Kits\.remote\(\) && LocalProfiles\.directory\(j\.titleId\(\)\) == null\)\s+dev\.peanuts\.build\.Kits\.place\(this, PackNative\.repo\(\), j\.titleId\(\)\);')
         for f in ('Prepare.java', 'RuntimeShaders.java'):
             self.assertNotIn('getAssets().open("pack/tools.zip")', read(BUILD / f), f + ' reads the tables through Kits.tables')
 

@@ -2,6 +2,8 @@ package dev.nxnative.android;
 
 import android.content.Context;
 
+import dev.peanuts.build.LocalProfiles;   // PEANUTS: remember which installed profile produced the job's outputs
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -60,6 +62,7 @@ final class Job {
         JSONObject o = new JSONObject().put("format", FORMAT).put("title_id", r.titleId).put("name", Profile.of(r.titleId) != null ? Profile.of(r.titleId).name : r.titleId).put("version", r.version)
                 .put("dump", r.dump.getPath()).put("work", r.work.getPath()).put("apk", apk()).put("state", "pending").put("reason", "").put("error", "")
                 .put("step", STEPS[0]).put("created", System.currentTimeMillis()).put("try_anyway", r.untested);
+        o.put("profile_digest", LocalProfiles.digest(r.titleId));   // PEANUTS: absent for bundled profiles and legacy jobs
         // the fake engine never writes over a real pack: its pack is a placeholder in ondevice/
         File pack = "fake".equals(BuildConfig.NX_PACK_ENGINE) ? new File(r.work, "ondevice/fake-pack") : appPack;
         o.put("pack", pack.getPath());
@@ -138,13 +141,30 @@ final class Job {
         }
     }
 
-    /** Whether the job's translated shaders came from another chain (or engine) than this APK's: then they are translated again */
+    /** PEANUTS: Whether this app or installed profile needs the job's outputs made again */
     synchronized boolean apkChanged() {
         JSONObject a = o.optJSONObject("apk"), b = apk();
         if (a == null) return true;
         for (String k : new String[] {"engine", "dmsh_chain", "dmsh_vk_chain", "xlate_source"}) if (!b.optString(k).equals(a.optString(k))) return true;
-        return false;
+        return profileChanged();   // PEANUTS: the current app may now load an installed profile for this job
     }
+
+    // PEANUTS begin: an installed profile may replace the bundled profile of a job saved by another APK.
+    synchronized boolean profileChanged() {
+        return !java.util.Objects.equals(o.optString("profile_digest", null), LocalProfiles.digest(titleId()));
+    }
+
+    /** The resume's caches have been discarded. Record the current profile together with the pending steps. */
+    synchronized void resetProfileSteps() throws JSONException {
+        for (String step : STEPS) resetStep(step);
+        o.remove("shader_cache");
+        o.remove("code_modules");
+        String digest = LocalProfiles.digest(titleId());
+        if (digest != null) o.put("try_anyway", false);
+        o.put("profile_digest", digest);
+        o.put("apk", apk());
+    }
+    // PEANUTS end
 
     // PEANUTS begin: the in-place shader upgrade (dev.peanuts.build.ShaderUpgrade, PackService.upgrade)
     /**
@@ -153,7 +173,7 @@ final class Job {
      */
     synchronized boolean takeUpgrade() {
         JSONObject a = o.optJSONObject("apk"), b = apk();
-        if (!"done".equals(state()) || a == null || !dev.peanuts.build.ShaderUpgrade.onlyVkChainDiffers(a::optString, b::optString)) return false;
+        if (!"done".equals(state()) || a == null || profileChanged() || !dev.peanuts.build.ShaderUpgrade.onlyVkChainDiffers(a::optString, b::optString)) return false;
         try { o.put("apk", b); } catch (JSONException e) { throw new IllegalStateException(e); }
         return true;
     }
@@ -164,7 +184,7 @@ final class Job {
      * background update held during the upgrade no longer translates what the upgrade wrote). → whether it changed
      */
     synchronized boolean doneByUpgrade() {
-        if ("done".equals(state()) || adopted().isEmpty() || !modArgs().isEmpty() || !"done".equals(stepState("identify")) || !"done".equals(stepState("rewrite"))) return false;
+        if ("done".equals(state()) || adopted().isEmpty() || !modArgs().isEmpty() || profileChanged() || !"done".equals(stepState("identify")) || !"done".equals(stepState("rewrite"))) return false;
         try {
             for (String s : new String[] {"split", "shaders", "pack"}) stepState(s, "done");
             o.put("apk", apk());
@@ -180,10 +200,15 @@ final class Job {
     synchronized void resetChainSteps() throws JSONException {
         // the split is the dump's and stays valid, but a finished job deleted it: then it is made again too
         int from = Outputs.complete(new File(dir(), "split")) ? FIRST_CHAIN_STEP : FIRST_CHAIN_STEP - 1;
-        for (int i = from; i < STEPS.length; i++) o.getJSONObject("steps").put(STEPS[i], new JSONObject().put("state", "pending").put("done", 0).put("total", 0).put("stage", ""));
+        for (int i = from; i < STEPS.length; i++) resetStep(STEPS[i]);   // PEANUTS: reuse the pending step state
         o.remove("shader_cache");
         o.put("apk", apk());
         if ("done".equals(state())) o.put("state", "paused").put("reason", "apk");
+    }
+
+    // PEANUTS: share the pending step state with a reset for an imported profile.
+    private void resetStep(String step) throws JSONException {
+        o.getJSONObject("steps").put(step, new JSONObject().put("state", "pending").put("done", 0).put("total", 0).put("stage", ""));
     }
 
     synchronized void save() throws IOException {
@@ -520,7 +545,7 @@ final class Job {
         try {
             for (int i = 0; i < n; i++) {
                 if (!r[i]) continue;
-                o.getJSONObject("steps").put(STEPS[i], new JSONObject().put("state", "pending").put("done", 0).put("total", 0).put("stage", ""));
+                resetStep(STEPS[i]);   // PEANUTS: reuse the pending step state
                 // a library taken from the pack (Job.adopt, code only) that went with it: the shaders step builds its own in ondevice/lib
                 if (i == SHADERS) o.remove("shader_cache");
                 out.add(STEPS[i]);

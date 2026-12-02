@@ -106,9 +106,10 @@ public final class ModBuildService extends Service {
         BuildLogShare.line(this, r.titleId, BuildLog.START + "build of " + name + " (" + r.titleId + ") with mods, variant " + r.variantId + ", " + Upstream.buildTag(this)
                 + ", engine " + dev.nxnative.android.BuildConfig.NX_PACK_ENGINE + "\ngame file: " + r.dump + "\nwork folder: " + r.workDir + "\npack: " + r.packDir);
         BuildLogShare.remember(this, r.titleId, r.workDir);
+        boolean kit = Kits.remote() && LocalProfiles.directory(r.titleId) == null;
         try {
-            // a remote APK: the game's build kit, as for its own build (in the cache since that build, or downloaded now: Kits.fetch says why it cannot)
-            Kits.fetch(this, r.titleId, name, (done, total) -> progress(0, "Getting the build kit"), line -> BuildLogShare.line(this, r.titleId, line));
+            // A built-in game in a remote APK uses the same kit as its unmodded build.
+            if (kit) Kits.fetch(this, r.titleId, name, (done, total) -> progress(0, "Getting the build kit"), line -> BuildLogShare.line(this, r.titleId, line));
             File normalShaders = ModdedBuild.normalShadersDir(r.normalPack);
             Prepare p = new Prepare(this);
             prepare = p;
@@ -118,9 +119,13 @@ public final class ModBuildService extends Service {
             } finally {
                 prepare = null;
             }
+            GenericProfile.recordVariantProfile(pack, r.titleId);
             ok = true;
             if (!Kits.remote()) GenericProfile.forget(pack);
-            try { Kits.keep(this, r.titleId, pack); } catch (java.io.IOException e) { BuildLogShare.line(this, r.titleId, "build kit: its play files were not kept in the pack (" + e.getMessage() + ")"); }
+            if (kit) {
+                try { Kits.keep(this, r.titleId, pack); }
+                catch (IOException e) { BuildLogShare.line(this, r.titleId, "build kit: its play files were not kept in the pack (" + e.getMessage() + ")"); }
+            }
             ModdedBuild.markVariant(pack, r.variantId);   // known as a variant wherever it lies: never taken for the game's own pack (ModdedBuild.isVariantPack)
             message = name + " is ready to play with mods.";
             BuildLogShare.line(this, r.titleId, "mods: the build is " + pack);

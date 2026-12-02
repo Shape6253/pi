@@ -23,10 +23,15 @@ import java.io.*;
 public final class RuntimeShaderMapTest {
     public static void main(String[] args) throws Exception {
         try {
-            if (args.length == 2 && args[1].equals("all-runtime")) System.out.println(RuntimeShaderMap.allRuntime(new File(args[0])));   // PEANUTS
-            else if (args.length > 2 && args[2].equals("capture-keys")) System.out.println("[" + RuntimeShaderMap.captureKeys(new FileInputStream(args[0]), args[1]) + "]");
+            File source = new File(args[0]);
+            if (args.length == 2 && args[1].equals("all-runtime")) System.out.println(RuntimeShaderMap.allRuntime(source));   // PEANUTS
+            else if (args.length > 2 && args[2].equals("capture-keys")) System.out.println("[" + (source.isDirectory() ? RuntimeShaderMap.captureKeys(source) : RuntimeShaderMap.captureKeys(new FileInputStream(source), args[1])) + "]");
+            else if (args.length > 3 && args[3].equals("same-rows")) System.out.println(RuntimeShaderMap.sameRows(source, new File(args[2]), Boolean.parseBoolean(args[1])));
             else if (args.length > 3 && args[3].equals("runtime-files")) System.out.println(RuntimeShaderMap.missingRuntime(new File(args[0]), new File(args[2])));
-            else if (args.length > 4) System.out.println(RuntimeShaderMap.matchesBuild(new FileInputStream(args[0]), args[1], java.util.Arrays.asList(args[4].split(","))));
+            else if (args.length > 4) {
+                var builds = java.util.Arrays.asList(args[4].split(","));
+                System.out.println(source.isDirectory() ? RuntimeShaderMap.matchesBuild(source, builds) : RuntimeShaderMap.matchesBuild(new FileInputStream(source), args[1], builds));
+            }
             else if (args.length > 3) System.out.println(RuntimeShaderMap.missingStatic(new FileInputStream(args[0]), args[1], new File(args[2])));
             else if (args.length > 2) System.out.println(RuntimeShaderMap.missing(new FileInputStream(args[0]), args[1], new File(args[2])));
             else System.out.println(RuntimeShaderMap.compilesAtRunTime(new FileInputStream(args[0]), args[1]));
@@ -94,6 +99,26 @@ public final class RuntimeShaderMapTest {
 
     def test_missing_profile_is_an_error(self):
         self.assertTrue(self.detect({'README': 'no profiles'}, 'target').startswith('error: '))
+
+    def test_imported_maps_compare_full_rows_in_any_order(self):
+        want, have = self.root / 'profile.tsv', self.root / 'split.tsv'
+        vertex = 'vs_data.bin\t0\tvertex\tffffffffffffffff\t/data/vertex'
+        pixel = 'ps_data.bin\t0\tpixel\t0000000000000001\t/data/pixel'
+        want.write_bytes(f'# Imported\r\n{vertex}\r\n{pixel}\r\n'.encode())
+        have.write_text(f'package\tindex\tstage\tdm_ctl_sha16\tsource\n{pixel}\n{vertex}\n')
+        command = ['java', '-cp', str(self.root), 'dev.peanuts.build.RuntimeShaderMapTest', str(want)]
+
+        def matches(ignore_order):
+            return subprocess.check_output([*command, ignore_order, str(have), 'same-rows'], text=True).strip()
+
+        self.assertEqual(matches('true'), 'true')
+        self.assertEqual(matches('false'), 'false')
+        wrong_index = vertex.replace('\t0\t', '\t1\t', 1)
+        have.write_text(f'{pixel}\n{wrong_index}\n')
+        self.assertEqual(matches('true'), 'false')
+        want.write_text(f'{vertex}\n{vertex}\n{pixel}\n')
+        have.write_text(f'{pixel}\n{pixel}\n{vertex}\n')
+        self.assertEqual(matches('true'), 'false')
 
     def library(self, title, keys):
         header = bytearray(128)
@@ -199,6 +224,8 @@ public final class RuntimeShaderMapTest {
         self.assertEqual(self.runtime_files(profile, incomplete), 'null')
         extra = static + '\nvs_other.bin\t0\tvertex\t123456789abcdef0\t/other/file\n'
         self.assertEqual(self.runtime_files(profile, extra), 'null')
+        changed = static.replace('vs_data.bin', 'vs_other.bin', 1)
+        self.assertEqual(self.runtime_files(profile, changed), 'null')
 
     def test_static_repair_map_build_matches_module_ids(self):
         title = '01006B601380E000'
@@ -238,6 +265,15 @@ public final class RuntimeShaderMapTest {
         flagged = sorted(p.parent.name for p in (REPO / 'dm/games').glob('*/shader_map.tsv') if self.all_runtime(p.read_text()) == 'true')
         self.assertLessEqual(set(flagged), {'010021C000B6A000', '0100CAC01C2E4000', '0100F8D01A06E000'})   # The Binding of Isaac: Afterbirth+ once its profile is in, Power Rangers: Rita's Rewind (#1209) and ASTLIBRA Revision (#896): every shader a run-time capture
     # PEANUTS end
+
+    def test_imported_game_cells_with_whitespace(self):
+        profile = self.root / 'installed'
+        profile.mkdir()
+        build = 'main=' + 'a' * 32
+        (profile / 'game.tsv').write_text(f'\u00a0capture_keys \t 8:A \r\n package \t v0 \r\n build \t v0 \t 1.0.0 \t {build} \r\n', encoding='utf-8')
+        command = ['java', '-cp', str(self.root), 'dev.peanuts.build.RuntimeShaderMapTest', str(profile), 'unused']
+        self.assertEqual(subprocess.check_output([*command, 'capture-keys'], text=True).strip(), '[8:A]')
+        self.assertEqual(subprocess.check_output([*command, 'unused', 'static', build], text=True).strip(), 'true')
 
 if __name__ == '__main__':
     unittest.main()
