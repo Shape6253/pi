@@ -15,12 +15,14 @@ call `Haptics` themselves, and both would play.
 | `MainActivity.buildSettings()` | `dev.peanuts.ui.SettingsPage.lay(this, content);` last: the rows into the ten sections (`SettingsSections`), a sidebar or a drawer of them |
 | `MainActivity.refresh()` | `dev.peanuts.ui.Library.fill(this, gameBox, games, Ondevice.cardView(), Ondevice::shows, this::gameCard, this::manage, this::refresh);` in place of the "Your games" block |
 | `MainActivity.build()` | `else if (dev.peanuts.ui.BuildsPage.lay(this, content)) { ... }` before `buildHome`: the Builds page in Home's place while it is open |
+| `MainActivity.addGame()` | Setup and Settings › Library open the picker for one dump when profile import is available |
+| `MainActivity.added()` | A picked dump without a profile can open its Build area to load one |
 | `MainActivity.fromIntent()` | `dev.peanuts.ui.BuildsPage.fromIntent(this, i);` a build's notification opens the Builds page |
 | `MainActivity.onActivityResult()` | `if (dev.peanuts.ui.LibrarySettings.result(this, request, result, data)) return;` first (requests 60–66) |
 | `AndroidManifest.xml` | `CatalogActivity` under `@style/Theme.Banana`; no Peanuts launcher entry (MainActivity keeps LAUNCHER) |
 | `src/ondevice/AndroidManifest.xml` | the `BuildService` line (import → Prepare → companion) |
 
-`gameCard`, `manage`, `refresh` stay private in MainActivity: the hook passes them as method references (`addGame` stays in MainActivity, unused by Home since SPEC3).
+`gameCard`, `manage`, `refresh` stay private in MainActivity: the hook passes them as method references. The first-run card and Settings › Library use `MainActivity.addGame` to pick a single game in builds with profile import.
 
 ## Pieces
 

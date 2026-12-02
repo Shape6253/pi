@@ -122,6 +122,20 @@ final class Game implements GameList.View {
 
     static Game put(Context c, Game g) { return put(c, g, null); }
 
+    /** PEANUTS: update a scanned game's pack if its list entry still refers to the previous one. */
+    static void updatePack(Context c, String titleId, String gameDir, String previousPack, String packDir) {
+        synchronized (Game.class) {
+            List<Game> list = load(c);
+            for (int i = 0; i < list.size(); i++) {
+                Game g = list.get(i);
+                if (!g.titleId.equalsIgnoreCase(titleId) || !g.gameDir.equals(gameDir) || !g.packDir.equals(previousPack)) continue;
+                list.set(i, new Game(g.titleId, g.name, g.gameDir, packDir, g.used));
+                save(c, list);
+                return;
+            }
+        }
+    }
+
     /** The entry was just started: it is the one played last (the entry kept when duplicates are merged) */
     static void touch(Context c, Game g) {
         synchronized (Game.class) {

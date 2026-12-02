@@ -7,7 +7,7 @@ import java.util.List;
 /**
  * The first-run setup's steps as data (dev.peanuts.ui.SetupPage draws them): a welcome, four steps (file access, keys, firmware, the game folders, which
  * also take the update and DLC folders) and the end. What makes a step done, which a player may leave for later, where the setup goes on, and how far the
- * peanut has cracked: whole on the welcome, a quarter for each step done that the player has reached, open at the end. File access and a game folder are
+ * peanut has cracked: whole on the welcome, a quarter for each step done that the player has reached, open at the end. File access and games are
  * needed to finish: keys and firmware are needed before the first build, which asks for them then. Plain Java (no android.*):
  * peanuts/tests/test_setup_steps.py runs SetupStepsJvmTest on it.
  */
@@ -33,6 +33,7 @@ public final class SetupSteps {
         public boolean access;                  // Android's All files access
         public boolean keys, firmware;          // prod.keys in the app; the firmware's fonts read
         public int gameFolders, addonFolders;   // the folder lists' sizes
+        public int addedGames;                 // games added individually to the library
         public boolean keysLater, firmwareLater;   // Later on Keys or Firmware
         public Step furthest = Step.WELCOME;    // the furthest screen the player has reached: the peanut cracks only for a step reached
     }
@@ -43,7 +44,7 @@ public final class SetupSteps {
             case ACCESS: return st.access;
             case KEYS: return st.keys;
             case FIRMWARE: return st.firmware;
-            case GAMES: return st.gameFolders > 0;
+            case GAMES: return st.gameFolders > 0 || st.addedGames > 0;
             default: return false;
         }
     }
@@ -70,13 +71,12 @@ public final class SetupSteps {
     /** "Step 2 of 4": the step's number, 0 for the welcome and the end */
     public static int number(Step s) { return COUNTED.indexOf(s) + 1; }
 
-    /** Whether the setup can end (Show my games, and Continue on the games): a game folder is set */
-    public static boolean canFinish(State st) { return st.gameFolders > 0; }
+    /** Whether the setup can end: a game or game folder has been added. */
+    public static boolean canFinish(State st) { return done(Step.GAMES, st); }
 
-    /** Whether a step's Continue may go on: file access needs to be allowed and the games a folder; Keys and Firmware may be passed by Later (marked left) */
+    /** Whether a step's Continue may go on. Keys and Firmware can be added later. */
     public static boolean canGoOn(Step s, State st) {
-        if (s == Step.ACCESS) return st.access;
-        return s != Step.GAMES || st.gameFolders > 0;
+        return s != Step.ACCESS && s != Step.GAMES || done(s, st);
     }
 
     /**

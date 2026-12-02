@@ -46,6 +46,7 @@ import dev.peanuts.build.BuildPipeline;
 import dev.peanuts.build.BuildQueue;
 import dev.peanuts.build.BuildRequest;
 import dev.peanuts.build.GameEnv;
+import dev.peanuts.build.LocalProfiles;
 import dev.peanuts.build.UpdateFound;
 
 import java.io.File;
@@ -63,6 +64,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Banana's Home is the library (SPEC.md, SPEC3.md): {@link #fill} is the one call MainActivity.refresh makes for its game box. It lays out the tabs (All,
@@ -89,6 +91,12 @@ public final class Library {
     static List<LibraryScanner.Title> titlesNow() { return lastTitles; }
     private static List<CompanionPort.Item> catalog = new ArrayList<>();
     private static boolean catalogFetched, everScanned;
+    private static ProfileOpen profileToOpen;
+
+    private static final class ProfileOpen {
+        final String titleId, gameDir;
+        ProfileOpen(String titleId, String gameDir) { this.titleId = titleId; this.gameDir = gameDir; }
+    }
     /** Whether this process scanned the folders once: before that the library has no game that is not in upstream's list (PackImportUi waits for it) */
     static boolean scannedOnce() { return everScanned; }
     // icons, listed and canon are shared by the main thread and the scan threads (two scans can overlap after the activity is made anew)
@@ -133,10 +141,13 @@ public final class Library {
 
     /** A build as the card shows it */
     static final class Build {
-        final int id; final String titleId, name;
+        final int id; final String titleId, name, gameDir;
         String step = "import", detail = "Starting"; int percent; boolean failed; String error = "", code = "";
         boolean reimport;   // Import again: a stop in its import step is not resumed (Resume would build from the old .nup), the sheet is opened instead
-        Build(int id, String titleId, String name) { this.id = id; this.titleId = titleId; this.name = name; }
+        Build(int id, String titleId, String name, File game) {
+            this.id = id; this.titleId = titleId; this.name = name;
+            gameDir = game == null ? null : game.getPath();
+        }
     }
 
     private final Activity a;
@@ -502,7 +513,7 @@ public final class Library {
         watch(a);
         l.render();
         preloadIcons(a);
-        if (!everScanned && !l.scanning && PeanutsPrefs.gameDir(a) != null) l.scan();
+        if (profileToOpen != null || !everScanned && (PeanutsPrefs.gameDir(a) != null || !LocalProfiles.launcherRows().isEmpty())) l.scan();
         if (!staleTimerStarted) { staleTimerStarted = true; UI.postDelayed(staleTick, STALE_TICK_MS); }
     }
 
@@ -520,19 +531,31 @@ public final class Library {
         if (!current.scanning) current.scan();
     }
 
-    /** The game sheet of a title (MainActivity's Manage › Build again, a cover's tap): the scanned title, else one made from upstream's list entry */
-    static void openSheet(Activity a, String titleId) { GameSheet.open(a, titleId); }
-
     /** A game the scan found: its name and the file or folder its page stands for until a build lists it (the .nup, the dump folder, else the base's file);
      *  null when the scan does not know it (dev.nxnative.android.GamePagePort.openBuild) */
-    public static String[] scannedGame(String titleId) {
+    public static String[] scannedGame(String titleId) { return scannedGame(titleId, null); }
+
+    public static String[] scannedGame(String titleId, String gameDir) {
         for (LibraryScanner.Title t : lastTitles) {
             if (!t.titleId.equalsIgnoreCase(titleId)) continue;
             File f = t.launch != null ? t.launch : t.base != null ? t.base.file : t.home;
-            if (f == null) return null;
-            return new String[] {t.name.isEmpty() ? t.titleId : t.name, f.getPath()};
+            if (f != null && (gameDir == null || samePath(gameDir, f.getPath())))
+                return new String[] {t.name.isEmpty() ? t.titleId : t.name, f.getPath()};
         }
         return null;
+    }
+
+    /** Keep a directly picked game in the list so its profile sheet stays available across picker cancellation and restart. */
+    public static boolean offerProfileForPickedGame(Activity a, String titleId, Supplier<String> addCard) {
+        if (!ProfileImportUi.offered(titleId)) return false;
+        GameSheet.open(a, titleId, addCard.get());
+        return true;
+    }
+
+    static void profileInstalled(String titleId, String gameDir) {
+        profileToOpen = new ProfileOpen(titleId, gameDir);
+        Library library = current;
+        if (library != null && !library.a.isFinishing() && !library.a.isDestroyed()) library.scan();
     }
 
     // ---- The covers kept from earlier runs ----
@@ -571,30 +594,40 @@ public final class Library {
 
     private void scan() {
         if (scanning) return;
+        ProfileOpen installedProfile = profileToOpen;
         scanning = true;
         render();
         new Thread(() -> { try {
             List<LibraryScanner.Title> t = new LibraryScanner(a).scan();
-            // a scanned game that is ready and not in upstream's list goes into it: its card is then Banana's own
+            // A ready game goes into the list so Play can start it from its card.
             List<Upstream.Entry> list = Upstream.games(a);
             staleGames(list, a);
             for (LibraryScanner.Title x : t) {
-                if (x.status != LibraryScanner.Status.READY || x.launch == null || x.packDir == null || listedIn(list, x)) continue;
-                if (!listed.add(x.launch.getPath())) continue;
-                Upstream.addToList(a, x.launch, x.packDir, x.titleId, x.name);
+                if (x.status != LibraryScanner.Status.READY || x.launch == null || x.packDir == null) continue;
+                Upstream.Entry entry = listedIn(list, x);
+                if (entry == null) {
+                    if (listed.add(x.launch.getPath())) Upstream.addToList(a, x.launch, x.packDir, x.titleId, x.name);
+                } else if (LocalProfiles.directory(x.titleId) != null && !entry.ready && !samePath(entry.packDir, x.packDir.getPath())) {
+                    Upstream.updatePack(a, entry, x.packDir);
+                }
             }
             // the games show as soon as the folders are read; the companion catalog (network: a slow or failing GitHub held the whole library empty for a minute)
             // follows in its own post, and only its badges wait for it
             UI.post(() -> {
+                scanning = false;
+                if (current != this) return;
                 lastTitles = t; everScanned = true;
                 dev.peanuts.ctl.Ctl.libraryChanged();
                 dev.peanuts.launch.FrontendFolder.changed(a);   // a Rescan brings the Frontend folder up to date too
-                if (current != this) return;
-                titles = t; gen++; scanning = false; companions.clear();
+                titles = t; gen++; companions.clear();
                 everScannedHere = true;
                 kits();
+                boolean openProfile = consumeProfileScan(installedProfile);
+                if (openProfile && filter == NO_PROFILE) filter = BUILD;
                 if (box != null && box.isAttachedToWindow()) refresh.run(); else render();   // upstream's list again too (Prepare and the add above put games into it)
                 PackImportUi.scanned(a);   // a pack picked while Android made the process anew (GitHub issue #44) goes on now that the game is known
+                if (openProfile) GameSheet.open(a, installedProfile.titleId, installedProfile.gameDir);
+                if (profileToOpen != null && !a.isFinishing() && !a.isDestroyed()) scan();
             });
             for (LibraryScanner.Title x : t) {   // the icons not kept yet (preloadIcons has the others), before anything slow: the catalog and the build ids below
                 if (icons.containsKey(x.titleId)) { LibraryScanner.keep(a, x); continue; }   // a .nup without an icon of its own gets this one beside it (issue #158)
@@ -616,8 +649,21 @@ public final class Library {
             for (LibraryScanner.Title x : t)   // the fonts and build id every ready game's env needs (GameEnv)
                 if (x.status == LibraryScanner.Status.READY && x.launch != null) { GameEnv.ensureFonts(a, x.titleId); GameEnv.ensureBuildId(a, x.titleId, x.launch); }
         } catch (RuntimeException e) {   // a failed scan must not leave the library "scanning" for good
-            UI.post(() -> { scanning = false; if (current == this) { render(); PackImportUi.scanned(a); } });   // a waiting pick: its checks say what is wrong
+            UI.post(() -> {
+                scanning = false;
+                if (current != this) return;
+                consumeProfileScan(installedProfile);
+                render();
+                PackImportUi.scanned(a);   // a waiting pick: its checks say what is wrong
+                if (profileToOpen != null && !a.isFinishing() && !a.isDestroyed()) scan();
+            });
         } }, "peanuts-scan").start();
+    }
+
+    private boolean consumeProfileScan(ProfileOpen scannedProfile) {
+        if (scannedProfile == null || scannedProfile != profileToOpen || a.isFinishing() || a.isDestroyed()) return false;
+        profileToOpen = null;
+        return true;
     }
 
     /**
@@ -641,9 +687,11 @@ public final class Library {
         }, "peanuts-stale").start();
     }
 
-    private static boolean listedIn(List<Upstream.Entry> list, LibraryScanner.Title t) {
-        for (Upstream.Entry e : list) if (samePath(e.gameDir, t.launch.getPath())) return true;
-        return false;
+    private static Upstream.Entry listedIn(List<Upstream.Entry> list, LibraryScanner.Title t) {
+        for (Upstream.Entry e : list) {
+            if (e.titleId.equals(t.titleId) && samePath(e.gameDir, t.launch.getPath())) return e;
+        }
+        return null;
     }
 
     /**
@@ -842,22 +890,36 @@ public final class Library {
 
     private static boolean samePath(String x, String y) { return x.equals(y) || canonical(x).equals(canonical(y)); }
 
-    /** The scanned title of an ID, else one made from upstream's list entry (a game added with Add game, outside the game folder) */
-    private LibraryScanner.Title titleFor(String titleId) {
-        for (LibraryScanner.Title t : titles) if (t.titleId.equalsIgnoreCase(titleId)) return t;
+    private LibraryScanner.Title titleFor(String titleId) { return titleFor(titleId, null); }
+
+    private LibraryScanner.Title titleFor(Build b) {
+        if (LocalProfiles.directory(b.titleId) == null || b.gameDir == null) return titleFor(b.titleId);
+        LibraryScanner.Title picked = titleFor(b.titleId, b.gameDir);
+        if (picked != null) return picked;
+        for (LibraryScanner.Title t : titles) {
+            if (t.titleId.equalsIgnoreCase(b.titleId) && t.originals.stream().anyMatch(s -> samePath(b.gameDir, s.file.getPath()))) return t;
+        }
+        return null;
+    }
+
+    /** Follow a selected game path before falling back to the stored entry for that same path. */
+    private LibraryScanner.Title titleFor(String titleId, String gameDir) {
+        for (LibraryScanner.Title t : titles) {
+            if (t.titleId.equalsIgnoreCase(titleId) && (gameDir == null || t.base != null && samePath(gameDir, t.base.file.getPath()))) return t;
+        }
         for (Object g : games) {
             Upstream.Entry e = Upstream.entryOf(g);
-            if (e == null || !e.titleId.equalsIgnoreCase(titleId)) continue;
+            if (e == null || !e.titleId.equalsIgnoreCase(titleId) || gameDir != null && !samePath(gameDir, e.gameDir)) continue;
             LibraryScanner.Title t = new LibraryScanner.Title(e.titleId);
             File game = new File(e.gameDir);
-            t.name = e.name.isEmpty() ? e.titleId : e.name;
+            t.name = e.name.isEmpty() || e.name.equals(e.titleId) ? Upstream.profiles().getOrDefault(e.titleId, e.titleId) : e.name;
             t.base = new LibraryScanner.Source(game, LibraryScanner.BASE, e.titleId, e.titleId, 0, "", "");
             t.home = dev.peanuts.build.NspDirect.gameHome(game);
             t.launch = game;
             t.packDir = e.packDir.isEmpty() ? null : new File(e.packDir);
             boolean directMissing = t.base.isDirect() && !dev.peanuts.build.NspDirect.missingFiles(game).isEmpty();
             t.status = !Upstream.hasProfile(e.titleId) ? LibraryScanner.Status.NO_PROFILE
-                    : directMissing ? LibraryScanner.Status.BUILD : LibraryScanner.Status.READY;
+                    : directMissing || LocalProfiles.directory(e.titleId) != null ? LibraryScanner.Status.BUILD : LibraryScanner.Status.READY;
             if (directMissing) t.versionState = LibraryScanner.VersionState.FILE_GONE;
             return t;
         }
@@ -881,6 +943,11 @@ public final class Library {
     }
 
     static Library of(Activity a) { return current != null && current.a == a ? current : null; }
+
+    static int addedGames(Activity a) {
+        Library library = of(a);
+        return LocalProfiles.available() && library != null ? library.games.size() : 0;
+    }
     static Library now() { return current; }
 
     /** The activity this library draws in */
@@ -893,7 +960,9 @@ public final class Library {
     String chosenTitle() { return chosenId; }
     boolean hiddenShown() { return showHidden; }
     boolean scanningNow() { return scanning; }
+    int gamesFound() { return rows().size(); }
     LibraryScanner.Title title(String titleId) { return titleFor(titleId); }
+    LibraryScanner.Title title(String titleId, String gameDir) { return titleFor(titleId, gameDir); }
 
     /** Sets the filter chip and the Find text (null: as it is) and draws Home again; the Building filter exists only while something builds (render puts All back) */
     void view(String filterName, String findText) {
@@ -924,7 +993,8 @@ public final class Library {
                 if (!Upstream.hasProfile(entry.titleId)) return NO_PROFILE;
                 if (title != null && title.versionState == LibraryScanner.VersionState.FILE_GONE) return BUILD;
                 if (title == null && directMissing()) return BUILD;
-                return READY;
+                if (LocalProfiles.directory(entry.titleId) == null) return READY;
+                if (title == null) return BUILD;
             }
             return title.status == LibraryScanner.Status.READY ? READY : title.status == LibraryScanner.Status.BUILD ? BUILD : NO_PROFILE;
         }
@@ -1090,7 +1160,7 @@ public final class Library {
 
     /** A game Build all leaves out: its page asks first (its file is gone, this app does not list its version, or its .nup does not hold what was chosen there) */
     private boolean asksFirst(LibraryScanner.Title t) {
-        return t.home == null || t.versionState == LibraryScanner.VersionState.FILE_GONE || t.versionState == LibraryScanner.VersionState.UNSUPPORTED || GameSheet.wouldAsk(a, t) || GameSheet.differs(a, t);
+        return t.home == null || t.versionState == LibraryScanner.VersionState.FILE_GONE || GameSheet.wouldAsk(a, t) || GameSheet.differs(a, t);
     }
 
     /** Whether these built games' packs fit this app (they are read: off the main thread), then the buttons again */
@@ -1107,7 +1177,10 @@ public final class Library {
                     checkingPacks = false;
                     for (Map.Entry<String, Boolean> e : read.entrySet()) if (!packsBuilt.contains(e.getKey())) packFits.put(e.getKey(), e.getValue());
                     Library l = current;   // Home may have been made anew meanwhile
-                    if (l != null && !l.a.isFinishing()) { List<Row> rows = l.rows(); l.tools(rows, PeanutsPrefs.gameDir(l.a) != null && PeanutsPrefs.setupDone(l.a) && !rows.isEmpty()); }
+                    if (l != null && !l.a.isFinishing()) {
+                        List<Row> rows = l.rows();
+                        l.tools(rows, !SetupPage.needed(l.a) && !rows.isEmpty());
+                    }
                 });
             }
         }, "peanuts-build-all-packs").start();
@@ -1208,7 +1281,7 @@ public final class Library {
         if (r == 0 || b != null && b.id == r) return;
         BuildQueue.Item it = BuildPipeline.queue(a).get(r);
         if (it == null) return;
-        Build n = new Build(r, it.titleId(), it.name());
+        Build n = new Build(r, it.titleId(), it.name(), it.request.replaceNup != null ? it.request.replaceNup : it.request.base);
         n.reimport = it.request.replaceNup != null;
         build = n;
         BuildPipeline.attach(r, listener(r));
@@ -1233,7 +1306,7 @@ public final class Library {
 
     /** A stopped item as the build card's Build: its message, code and step, as the build reported them */
     private static Build stoppedBuild(BuildQueue.Item i) {
-        Build b = new Build(i.id, i.titleId(), i.name());
+        Build b = new Build(i.id, i.titleId(), i.name(), i.request.replaceNup != null ? i.request.replaceNup : i.request.base);
         b.failed = true;
         b.error = i.message;
         b.code = i.code;
@@ -2057,6 +2130,7 @@ public final class Library {
             if (building) return "Open Builds";
             if (st == READY) return askFound ? "Update…" : kitFix ? "Rebuild…" : r.game != null ? "Play" : "Open";
             if (st == BUILD) return "Build…";
+            if (ProfileImportUi.offered(r.id())) return "Load profile…";
             return r.game != null ? null : "Details";
         }
 
@@ -2151,8 +2225,8 @@ public final class Library {
         k.plays = !k.building && st == READY && r.game != null;
         if (k.building) { k.tap = () -> BuildsPage.open(a, r.id()); k.hold = manageOrSheet; }   // Builds shows it (its steps, its place, why it stopped); hold: its page's Build area says it too
         else if (st == READY) { UpdateFound.Found f = k.found; k.tap = k.askFound ? () -> askFound(r, f) : k.kitFix ? () -> askKitFix(r) : k.plays ? () -> play(r) : () -> sheet(r.title); k.hold = manageOrSheet; }
-        else if (st == BUILD) { k.tap = r.title != null ? () -> sheet(r.title) : () -> toPage(r, null); k.hold = k.tap; }
-        else { k.tap = manageOrSheet; k.hold = manageOrSheet; }   // listed: Banana's Manage (the sentence, Remove from list); scanned: the sheet (Profile.missing's sentence)
+        else if (st == BUILD) { k.tap = r.title != null ? () -> sheet(r.title) : () -> GameSheet.open(a, r.id(), r.entry.gameDir); k.hold = k.tap; }
+        else { k.tap = ProfileImportUi.offered(r.id()) && r.entry != null ? () -> GameSheet.open(a, r.id(), r.entry.gameDir) : manageOrSheet; k.hold = manageOrSheet; }   // listed: Banana's Manage (the sentence, Remove from list); scanned: the sheet (Profile.missing's sentence)
         k.frame = cover;
         return k;
     }
@@ -2983,7 +3057,7 @@ public final class Library {
         Map<String, File> packs = new HashMap<>();
         for (Row r : rows()) {
             String id = r.id() == null ? "" : r.id().toUpperCase(java.util.Locale.ROOT);
-            if (id.isEmpty()) continue;
+            if (id.isEmpty() || LocalProfiles.directory(id) != null) continue;
             if (!ids.contains(id)) ids.add(id);
             File pack = r.entry != null && r.entry.packDir != null && !r.entry.packDir.isEmpty() ? new File(r.entry.packDir)   // (Kits.fix: none without the pack's kit record)
                     : r.title != null && r.title.status == LibraryScanner.Status.READY ? r.title.packDir : null;
@@ -3040,7 +3114,9 @@ public final class Library {
     private static long today() { return System.currentTimeMillis() / 86_400_000L; }
 
     /** A built game whose newer build kit (kits()) is not put off for today: its cover and card say "A fix is ready", A asks (askKitFix) */
-    private boolean kitFix(Row r) { return r.status() == READY && kitFixes.containsKey(r.id()) && PeanutsPrefs.kitFixSeen(a, r.id()) != today(); }
+    private boolean kitFix(Row r) {
+        return LocalProfiles.directory(r.id()) == null && r.status() == READY && kitFixes.containsKey(r.id()) && PeanutsPrefs.kitFixSeen(a, r.id()) != today();
+    }
 
     private void askFound(Row r, UpdateFound.Found f) {
         AlertDialog.Builder d = new AlertDialog.Builder(a).setTitle(UpdateFound.what(f, updateName(r, f))).setMessage(UpdateFound.ask(f, r.name()))
@@ -3168,6 +3244,7 @@ public final class Library {
             k.primary = tap; k.primaryLabel = "Build…"; k.primaryIcon = R.drawable.ic_build;   // the sheet, as the tap
         } else {
             k.kind = BottomScreen.Card.K_NO_PROFILE; k.state = a.getString(R.string.not_supported_yet);
+            if (ProfileImportUi.offered(r.id())) { k.primary = tap; k.primaryLabel = "Load profile…"; k.primaryIcon = R.drawable.ic_build; }
             if (r.game != null) { k.second = hold; k.secondLabel = "Game page"; }
         }
         BottomScreen.focus(k, null);
@@ -3224,7 +3301,7 @@ public final class Library {
     private void pushBuild() {
         Build b = build;
         if (b == null) { BottomScreen.build(null); return; }
-        LibraryScanner.Title t = titleFor(b.titleId);
+        LibraryScanner.Title t = titleFor(b);
         BottomScreen.build(buildInfo(b.titleId, t != null ? t.name : b.name));
     }
 
@@ -3289,8 +3366,12 @@ public final class Library {
     }
 
     private View buildCard(Build b) {
-        LibraryScanner.Title t = titleFor(b.titleId);
+        LibraryScanner.Title t = titleFor(b);
         String name = t != null ? t.name : b.name;
+        Runnable openSheet = () -> {
+            if (t != null) sheet(t);
+            else Toast.makeText(a, "The game's files could not be found.", Toast.LENGTH_LONG).show();
+        };
         LinearLayout c = PUi.card(a);
         int p16 = PUi.dp(a, 16);
         c.setPadding(p16, p16, p16, p16);
@@ -3313,7 +3394,7 @@ public final class Library {
         buildStatus.setPadding(0, PUi.dp(a, 2), 0, 0);
         info.addView(buildStatus);
         top.addView(info, PUi.weight());
-        top.addView(PUi.more(a, "Manage " + name, Haptics.on(Haptics.Word.CLICK, v -> { if (t != null) sheet(t); })));
+        top.addView(PUi.more(a, "Manage " + name, Haptics.on(Haptics.Word.CLICK, v -> openSheet.run())));
         c.addView(top);
         buildBody = PUi.body(a, "");
         PUi.add(c, buildBody, 12);
@@ -3331,7 +3412,6 @@ public final class Library {
             // update"/"Pick the file again"/"Resume" all just reopened the sheet, same as plain "Retry"). Only two actions are actually honest to offer from
             // the card without a file picker of its own: open the sheet (unchanged — it already has the Version row, the re-pick chevrons and the relabeled
             // Build/"Build anyway" button, so "open the sheet" is never a dead end), or really resume the job (now implemented, below)
-            Runnable openSheet = () -> { if (t != null) sheet(t); };
             String code = b.reimport && b.step.equals("import") && !BuildListener.OUT_OF_SPACE.equals(b.code) ? BuildListener.FILE_MISSING : b.code;   // an import again that stopped: the sheet has Import again; Resume would build from the old .nup
             switch (code) {
                 case BuildListener.ADDON_MISSING: {
@@ -3434,14 +3514,16 @@ public final class Library {
         if (buildGoOn != null) buildGoOn.setVisibility(!b.failed && BuildPipeline.goOnOffered(b.titleId) ? View.VISIBLE : View.GONE);   // #803
         if (b.failed) {
             String first = b.error.split("\n")[0].trim();
-            LibraryScanner.Title bt = titleFor(b.titleId);
+            LibraryScanner.Title bt = titleFor(b);
             boolean btNup = bt != null && bt.base != null && bt.base.isNup();
+            boolean localProfile = LocalProfiles.directory(b.titleId) != null;
             String action = b.reimport && b.step.equals("import") && !BuildListener.OUT_OF_SPACE.equals(b.code) ? " Open the game page and tap Import again."
                     : BuildListener.ADDON_MISSING.equals(b.code) ? (btNup && PeanutsPrefs.addonDirs(a).isEmpty() && !GameSheet.dlcFound(bt) ? " No update and DLC folder is set. Tap Add a DLC folder, then import the game again."
                             : btNup && GameSheet.dlcFound(bt) ? " DLC for this game was found. Tap Import again with DLC to add it." : " Add the DLC on the game page's DLC card.")
                     : BuildListener.FILE_DAMAGED.equals(b.code) || BuildListener.NO_KIT.equals(b.code) ? ""   // its message says what to do (Compressed.failure, Kits.fetch)
                     : BuildListener.FILE_MISSING.equals(b.code) ? " Open the game page to pick the file again."
-                    : BuildListener.WRONG_VERSION.equals(b.code) ? (first.contains("Build anyway") ? "" : " To try it anyway, open the game page and tap Build anyway. Or choose the version it recommends on its Update card.")
+                    : BuildListener.WRONG_VERSION.equals(b.code) ? (localProfile ? " Open the game page to check the versions supported by the profile."
+                            : first.contains("Build anyway") ? "" : " To try it anyway, open the game page and tap Build anyway. Or choose the version it recommends on its Update card.")
                     : BuildListener.INVALID_DUMP.equals(b.code) ? (bt != null && bt.base != null && dev.peanuts.build.VersionFolder.is(bt.base.file) ? ""   // its message says where the files go (GitHub issue #370)
                             : " Details says why. Open the game page to check the files, or dump the game again.")
                     : BuildListener.OUT_OF_SPACE.equals(b.code) ? (first.contains("Free up") || first.contains("Free some") ? "" : " Free up some space, then tap Retry.")   // the packer's own sentence says "Free some space" (PrepareText)
@@ -3465,7 +3547,9 @@ public final class Library {
     /** The game's page at its Build area (it was the game's sheet, a dialog) */
     private void sheet(LibraryScanner.Title t) {
         if (t == null) return;
-        GameSheet.open(a, t.titleId);
+        File game = t.launch != null ? t.launch : t.base != null ? t.base.file : null;
+        if (game == null) GameSheet.open(a, t.titleId);
+        else GameSheet.open(a, t.titleId, game.getPath());
     }
 
     /** Whether this title is being built now */
@@ -3561,7 +3645,7 @@ public final class Library {
     /** The pipeline took the game (id): the build card when it starts now, else its place in the queue (a toast when say) */
     private void took(GameSheet.State s, int id, boolean say) {
         if (BuildPipeline.running() == id) {
-            build = new Build(id, s.titleId, s.name);
+            build = new Build(id, s.titleId, s.name, s.replaceNup != null ? s.replaceNup : s.base);
             build.reimport = s.replaceNup != null;
             BuildPipeline.attach(id, listener(id));
         } else {   // into the build queue (issue #348): its cover says its place; the card follows it when it starts (followQueue)

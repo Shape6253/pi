@@ -10,6 +10,12 @@ The importer needs your own `prod.keys`. Nothing in the repository supplies keys
 
 A game with no profile in `dm/games` (the builder stops with `no profile for <id>`) needs one first: [NEW-GAME.md](NEW-GAME.md) walks it from the dump to a pull request.
 
+## Load a profile on Android
+
+In a Peanuts Native build with the generic host and on-device packer, open the game's card and choose **Load profile…**. Use **Add game** first if the dump folder, `.nup` or plaintext `.nsp` is outside your library folders. Choose a ZIP containing one top-level folder named after the base game's 16-digit uppercase Title ID. Put `game.tsv`, `shader_map.tsv` and `shader_pairs.tsv` directly in that folder, using the [game profile format](../../dm/games/README.md). Include `shader_facts.tsv` for NVN shaders, along with any other shader tables the game needs. A game with no NVN shaders can use an empty pair table. The `build` row for each supported version gives the build IDs of the modules the packer loads for that version.
+
+Use profiles for games that run with the app's current host and tools. The archive accepts data tables and rejects per-game patch plans, cheats, scripts, and binaries. The app checks the archive with its build tools before installing it. Build the game from your own files after the profile loads. The app generates the host's runtime profile during Build and keeps the imported files in its private storage.
+
 ## Setup
 
 | | Packer environment | Importer (for `.nsp` / `.xci`) |

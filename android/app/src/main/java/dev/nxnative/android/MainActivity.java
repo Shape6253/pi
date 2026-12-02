@@ -889,7 +889,7 @@ public final class MainActivity extends Activity {
     // PEANUTS: the card's Update shaders opens this fork's build sheet, as the Build again row does (upstream: Ondevice.prepare(this, new File(g.gameDir), true)): a build
     // from the sheet keeps the pack's note, its companion and its builds with mods in step (dev.peanuts.build.Prepare), which upstream's own Prepare card does not know
     void updateShaders(Game g) {
-        Runnable sheet = () -> { if (isFinishing() || isDestroyed()) return; page(false); dev.peanuts.ui.GameSheet.open(this, g.titleId); };
+        Runnable sheet = () -> { if (isFinishing() || isDestroyed()) return; page(false); dev.peanuts.ui.GameSheet.open(this, g.titleId, g.gameDir); };
         if (dev.peanuts.build.ShaderUpgradeUi.before(this, g.titleId, new File(g.packDir), shaderInputs(g.titleId), false, sheet)) return;   // PEANUTS: an in-place upgrade first (seconds); the sheet then shows what is left
         sheet.run();
     }
@@ -1010,7 +1010,8 @@ public final class MainActivity extends Activity {
     }
 
     /** Add game: the dump is a folder (base/, updates/) or one .nup file (NUP.md); the user says which, then the system picker opens for it */
-    void addGame() {
+    public void addGame() {   // PEANUTS: first-run and library settings actions
+        if (settingsPage) page(false);   // PEANUTS: the added game opens on Home
         if (!Environment.isExternalStorageManager()) { addWithoutAccess(); return; }
         new PadFocus.Builder(this).setTitle("Add game: your dump is…")
                 .setItems(new String[] {"A folder (with base/, and updates/ if any)", "A .nup file, or an NSP Box .nsp file"}, (d, w) -> {
@@ -1220,7 +1221,14 @@ public final class MainActivity extends Activity {
                     continue;
                 }
                 String why = Profile.missing(k.id, single ? null : g.getName());
-                if (why != null) { k.unsupported = true; k.error = why; continue; }
+                if (why != null) {
+                    k.unsupported = true; k.error = why;
+                    // PEANUTS begin: a directly picked dump may load a profile.
+                    k.dump = single && (g.isDirectory() || g.getName().endsWith(".nup")) && Pack.isDump(g);
+                    if (k.dump) Game.key(g.getPath(), k.id);   // cache its build key off the main thread for cardFor
+                    // PEANUTS end
+                    continue;
+                }
                 k.name = Profile.of(k.id).name;
                 k.dump = Pack.isDump(g);
                 String pp = Folders.pickedPack(this, k.id);
@@ -1244,6 +1252,7 @@ public final class MainActivity extends Activity {
         if (single) {
             Pick k = picks.get(0);
             if (k.error != null) {
+                if (k.unsupported && k.dump && dev.peanuts.ui.Library.offerProfileForPickedGame(this, k.id, () -> cardFor(k.game, k.id, true).gameDir)) return;   // PEANUTS: Load profile from Add game
                 if (k.plain != null) Ui.explain(this, "Cannot use this NSP", k.plain, k.error).setPositiveButton("OK", null).show();
                 else error(k.error);
                 return;
@@ -1332,10 +1341,21 @@ public final class MainActivity extends Activity {
      * and Import pack… put it (the card says "Needs preparing" and its button prepares). An existing entry of the same game (the same file, or the same title and
      * build: GameList.matches) is kept as it is
      */
-    Game cardFor(File game, String id) {
+    Game cardFor(File game, String id) { return cardFor(game, id, false); }   // PEANUTS: profile import follows the picked path
+
+    private Game cardFor(File game, String id, boolean followPickedPath) {
         List<Game> list = Game.load(this);
         List<Integer> same = GameList.matches(list, id, game.getPath(), Game.key(game.getPath(), id), Game::key);
-        if (!same.isEmpty()) return list.get(same.get(0));
+        if (!same.isEmpty()) {
+            Game prior = list.get(same.get(0));
+            // PEANUTS: picking a second copy of the same build must open that copy after its profile loads.
+            if (!followPickedPath || (prior.titleId.equalsIgnoreCase(id) && prior.gameDir.equals(game.getPath()))) return prior;
+            Game picked = Game.put(this, prior.titleId.equalsIgnoreCase(id)
+                    ? new Game(id, prior.name, game.getPath(), prior.packDir)
+                    : new Game(id, id, game.getPath(), AppStorage.pack(this, id).getPath()));
+            refresh();
+            return picked;
+        }
         Profile p = Profile.of(id);
         Game g = Game.put(this, new Game(id, p == null ? id : p.name, game.getPath(), AppStorage.pack(this, id).getPath()));
         refresh();
@@ -1481,7 +1501,8 @@ public final class MainActivity extends Activity {
         if (bad != null) {
             BuildCheck.Result b = BuildCheck.build(p, gd);
             boolean untested = p.unfinishedModule() == null && PackCheck.rewriting(this, p.dir, gd, p.titleId) == null
-                    && (b.kind == BuildCheck.Kind.UNSUPPORTED || b.kind == BuildCheck.Kind.ROMFS);
+                    && (b.kind == BuildCheck.Kind.UNSUPPORTED || b.kind == BuildCheck.Kind.ROMFS)
+                    && dev.peanuts.build.GenericProfile.ready(this, p.titleId);   // PEANUTS: Play anyway still needs the local profile's runtime files
             if (!untested) {
                 int cut = bad.indexOf("\n\n");   // BuildCheck: the build IDs that differ follow the sentence
                 packProblem(g, cut > 0 ? bad.substring(0, cut) : bad, cut > 0 ? bad.substring(cut + 2) : "", pickPack);

@@ -195,6 +195,12 @@ LICENSE).
      the extra `title_id`: `dev.peanuts.launch.FrontendFolder.titleIdOf(this, i)` reads the title ID of an entry a frontend sends (`<name> [<title ID>].nutshell`,
      by the extra `game` or the data's URI), so the entry starts as its title ID does, as a home screen shortcut; anything else goes on as before.
      `peanuts/docs/LAUNCHERS.md` "Frontend folder".
+   - Imported game profiles — `NxApp.java` initializes `LocalProfiles` in every process. `Profile.java` merges the local launcher rows with the built-in profiles.
+     `MainActivity.java` keeps the card of a directly picked unsupported dump and opens its profile sheet. `PickedNup.java` checks direct paths and persisted read grants
+     for the library's Build checks. `Game.java` updates the pack path when a scan finds a ready pack for the same dump.
+     `BuildCheck.java`, `DumpCheck.java` and `DumpLayout.java` require the registered build and its exact packed modules. `PackService.java` runs the build tools on staged profiles,
+     supplies the selected profile directory during Build and generates the generic host's runtime data. `PackCheck.java` checks imported profile data and the
+     runtime it needs to start. `ScreenMode.java` uses the installed profile's operation mode. Imported preparation pairs are generated with the imported profile.
 3. **Settings go through upstream's own mechanisms**: `env.txt` keys named `PN_*`, `settings.tsv` rows, `DM_CTL` lines. No new settings UI inside upstream classes.
 
 ## Banana Native

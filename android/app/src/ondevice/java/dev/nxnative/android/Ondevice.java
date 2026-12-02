@@ -703,7 +703,7 @@ final class Ondevice {
             // PEANUTS: a finished job of an earlier app version (its shaders or code are another version's: the card comes back with "Resume" after an update). Its
             // game is built again from this fork's build sheet, which keeps the pack's note, its companion and its builds with mods in step (dev.peanuts.build.Prepare);
             // upstream's own job from here made the shaders again and nothing else
-            if ("done".equals(job.state()) && job.apkChanged() && Profile.missing(job.titleId(), job.name()) == null) { dev.peanuts.ui.GameSheet.open(a, job.titleId()); return; }
+            if ("done".equals(job.state()) && job.apkChanged() && Profile.missing(job.titleId(), job.name()) == null) { dev.peanuts.ui.GameSheet.open(a, job.titleId(), job.dump().getPath()); return; }   // PEANUTS: reopen the sheet for the selected game
             String missing = Profile.missing(job.titleId(), job.name());
             if (missing != null) { a.error(missing); return; }   // the button is hidden then; a click queued before it was is answered the same way
             if (a.needAccess(job.dump())) return;

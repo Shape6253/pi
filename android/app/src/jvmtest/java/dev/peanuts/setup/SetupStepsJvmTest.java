@@ -61,6 +61,14 @@ public final class SetupStepsJvmTest {
         eq(false, SetupSteps.left(Step.GAMES, st));
         eq(0.75f, SetupSteps.crack(Step.FIRMWARE, st));
 
+        // An individually added game also completes the Games step.
+        st.addedGames = 1;
+        eq(Step.DONE, SetupSteps.first(st));
+        eq(true, SetupSteps.canFinish(st));
+        eq(true, SetupSteps.canGoOn(Step.GAMES, st));
+        eq(1f, SetupSteps.crack(Step.GAMES, st));
+        st.addedGames = 0;
+
         // a game folder: the end, the seam run through; open on the end itself
         st.furthest = Step.GAMES;
         st.gameFolders = 2;

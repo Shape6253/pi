@@ -44,7 +44,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('SetupPage.leave(box);', render)
         self.assertNotIn('setupCard', lib, 'the old first-run card is gone')
         page = src(UI / 'SetupPage.java')
-        self.assertIn('return PeanutsPrefs.gameDirs(a).isEmpty() || !PeanutsPrefs.setupDone(a);', page)
+        self.assertIn('return !PeanutsPrefs.setupDone(a) || PeanutsPrefs.gameDirs(a).isEmpty() && Library.addedGames(a) == 0;', page)
 
     def test_folders_are_the_lists(self):
         page = src(UI / 'SetupPage.java')

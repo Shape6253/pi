@@ -42,6 +42,10 @@ public final class LibrarySettings {
 
     private LibrarySettings() {}
 
+    static void addGame(Activity a) {
+        if (a instanceof dev.nxnative.android.MainActivity) ((dev.nxnative.android.MainActivity) a).addGame();
+    }
+
     /** The section and its card, added to the Settings column before upstream's own sections */
     public static void add(Activity a, LinearLayout content) {
         rowsOf = a;
@@ -50,6 +54,8 @@ public final class LibrarySettings {
         LinearLayout card = PUi.add(content, PUi.listCard(a), 8);
         // a row that opens a picker or another screen ticks; Rescan, which acts at once, clicks (Haptics)
         LibraryFolders.rows(a, card);   // each folder a row, then Add folder (issue #546)
+        if (dev.peanuts.build.LocalProfiles.available())
+            card.addView(new PUi.Setting(a, "", "Add game", Haptics.on(Haptics.Word.TICK, v -> addGame(a))).chevron(a).view);
         keysRow = new PUi.Setting(a, "🔑", "Keys", Haptics.on(Haptics.Word.TICK, v -> pickKeys(a))).chevron(a);
         card.addView(keysRow.view);
         fontsRow = new PUi.Setting(a, "🔤", "Firmware", Haptics.on(Haptics.Word.TICK, v -> pickFirmwareSource(a))).chevron(a);
@@ -416,6 +422,7 @@ public final class LibrarySettings {
         if (BuildLogUi.result(a, request, result, data)) return true;   // Share build log's Save to a folder (REQ_SAVE 71)
         if (PackImportUi.result(a, request, result, data)) return true;   // the game sheet's Import pack… (72, 73)
         if (KitImportUi.result(a, request, result, data)) return true;   // Use a kit file… (91)
+        if (ProfileImportUi.result(a, request, result, data)) return true;
         if (dev.peanuts.mods.CheatImportUi.result(a, request, result, data)) return true;   // Mods & Cheats' Add (83, 84 when it started the pick) and a source's Save as a ZIP (93)
         if (request == ThemePage.REQUEST) { if (result == Activity.RESULT_OK) ThemePage.recreate(a); return true; }   // a theme was chosen: Settings comes back in it (87)
         if (GamePictures.result(a, request, result, data)) return true;   // Game options › Pictures: a game's cover or banner (88, 89)

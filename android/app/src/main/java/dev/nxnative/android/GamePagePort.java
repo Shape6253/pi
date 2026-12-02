@@ -26,7 +26,7 @@ public final class GamePagePort {
         if (harvesting || !dev.peanuts.ui.GamePage.used(a)) return false;
         boolean listed = listed(a, g);   // PEANUTS: the Build area of a game without a build
         if (!listed) {   // a game without a build: its own page, until the build lists it (then upstream's page, with every area)
-            Game now = byTitle(a, g.titleId);
+            Game now = byTitle(a, g.titleId, g.gameDir);   // PEANUTS: keep the selected dump
             if (now != null) { content.post(() -> a.gameSettings(now)); return true; }   // (posted: this is inside the page's own build)
             scanned(a, content, g, again, close);
             return true;
@@ -40,16 +40,17 @@ public final class GamePagePort {
         f.again = again;
         f.close = close;
         f.top = a::gameSettingsTop;
-        if (f.missing == null) f.play = () -> a.launch(g);
+        f.sheet = dev.peanuts.ui.GameSheet.forPage(a, g.titleId, g.name, g.gameDir);   // PEANUTS: its Build area
+        boolean needsBuild = f.sheet.localBuildNeeded();
+        if (f.missing == null && !needsBuild) f.play = () -> a.launch(g);
         f.edition = Edition.offered(g) && Edition.on(a, g.titleId);
-        f.built = g.packDir != null && new File(g.packDir, "pack.tsv").isFile();
+        f.built = !needsBuild && g.packDir != null && new File(g.packDir, "pack.tsv").isFile();
         if (f.missing == null) {
             java.util.List<Recommend.State> st = Prefs.recStates(a, g.titleId);
             if (Recommend.line(st, (s, v) -> Prefs.recCardName(a, g.titleId, s, v)) != null) f.recommended = Recommend.changedCount(st) == 0;
         }
         f.savesLine = UserSaves.several(a, g) ? UserSaves.saveOf(a, g, "save").replace(" of " + g.name, "") : null;
         f.meta = done -> GameMeta.loadControl(new File(g.gameDir), Edition.control(a, g), m -> done.meta(m.icon, m.version, m.publisher));
-        f.sheet = dev.peanuts.ui.GameSheet.forPage(a, g.titleId, g.name);   // PEANUTS: its Build area
         String area = dev.peanuts.ui.GamePage.area(g.titleId);
         String was = tab();
         harvesting = true;
@@ -79,7 +80,7 @@ public final class GamePagePort {
         f.top = a::gameSettingsTop;
         f.scanned = true;
         f.built = false;
-        f.sheet = dev.peanuts.ui.GameSheet.forPage(a, g.titleId, g.name);
+        f.sheet = dev.peanuts.ui.GameSheet.forPage(a, g.titleId, g.name, g.gameDir);
         dev.peanuts.ui.GamePage.lay(a, content, f);
     }
 
@@ -89,8 +90,9 @@ public final class GamePagePort {
         return false;
     }
 
-    private static Game byTitle(Context c, String titleId) {
-        for (Game x : Game.load(c)) if (x.titleId.equalsIgnoreCase(titleId)) return x;
+    private static Game byTitle(Context c, String titleId, String gameDir) {
+        for (Game x : Game.load(c))
+            if (x.titleId.equalsIgnoreCase(titleId) && (gameDir == null || x.gameDir.equals(gameDir))) return x;
         return null;
     }
 
@@ -99,12 +101,14 @@ public final class GamePagePort {
      * page): the game in upstream's list, else a page made for the game the library found (its .nup, dump folder or base file as the game's folder until the
      * build lists it). Nothing when the library does not know the game
      */
-    public static void openBuild(android.app.Activity act, String titleId) {
+    public static void openBuild(android.app.Activity act, String titleId) { openBuild(act, titleId, null); }
+
+    public static void openBuild(android.app.Activity act, String titleId, String gameDir) {
         if (!(act instanceof MainActivity) || titleId == null) return;
         MainActivity a = (MainActivity) act;
-        Game g = byTitle(a, titleId);
+        Game g = byTitle(a, titleId, gameDir);
         if (g == null) {
-            String[] t = dev.peanuts.ui.Library.scannedGame(titleId);   // {name, game file or folder}
+            String[] t = dev.peanuts.ui.Library.scannedGame(titleId, gameDir);   // {name, game file or folder}
             if (t == null) return;
             g = new Game(titleId.toUpperCase(java.util.Locale.ROOT), t[0], t[1], "");
         }

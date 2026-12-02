@@ -105,10 +105,12 @@ public final class GameSheet {
     private ProgressBar liveBar;
     private View liveGoOn;
 
-    private GameSheet(Activity a, String titleId, String name) {
+    private GameSheet(Activity a, String titleId, String name, String gameDir) {
         this.a = a;
         this.titleId = titleId;
-        this.title = titleOf(titleId);
+        Library lib = Library.of(a);
+        this.title = gameDir != null && lib != null && (ProfileImportUi.offered(titleId) || dev.peanuts.build.LocalProfiles.directory(titleId) != null)
+                ? lib.title(titleId, gameDir) : titleOf(titleId);
         this.name = title != null && !title.name.isEmpty() ? title.name : name;
         this.companion = CompanionPort.forTitle(Library.catalogNow(), titleId);
         if (title != null) chosenUpdate = chosenOf(a, title);
@@ -117,10 +119,11 @@ public final class GameSheet {
     }
 
     /** The build of a game for its page (GamePagePort makes it once a page): its scanned files, and its choices as they were stored */
-    public static GameSheet forPage(Activity a, String titleId, String name) { return new GameSheet(a, titleId, name); }
+    public static GameSheet forPage(Activity a, String titleId, String name, String gameDir) { return new GameSheet(a, titleId, name, gameDir); }
 
     /** The game's page at its Build area (a cover's tap, Update shaders, a stopped build's Open the game page; MainActivity's and Ondevice's old sheet calls) */
-    public static void open(Activity a, String titleId) { dev.nxnative.android.GamePagePort.openBuild(a, titleId); }
+    public static void open(Activity a, String titleId) { open(a, titleId, null); }
+    public static void open(Activity a, String titleId, String gameDir) { dev.nxnative.android.GamePagePort.openBuild(a, titleId, gameDir); }
 
     /** The scan's title of a game, null when the scan does not know it */
     static LibraryScanner.Title titleOf(String titleId) {
@@ -137,10 +140,16 @@ public final class GameSheet {
 
     // ---- The tile and the page's one button ----
 
+    /** Whether a local-profile game has a playable pack for the selected dump. */
+    public boolean localBuildNeeded() {
+        return dev.peanuts.build.LocalProfiles.directory(titleId) != null
+                && (title == null || title.status != LibraryScanner.Status.READY);
+    }
+
     /** The Build tile's line: what happens now, else what was found or how it is built */
     CharSequence tileLine() {
         if (title == null) return "Rebuild, import again";
-        if (unknown()) return a.getString(R.string.not_supported_yet);
+        if (unknown()) return ProfileImportUi.offered(titleId) ? "Load a profile" : a.getString(R.string.not_supported_yet);
         Library lib = Library.now();
         if (lib != null && lib.building(titleId)) {
             BuildSteps.Now n = BuildSteps.now(a);
@@ -192,7 +201,14 @@ public final class GameSheet {
 
     /** The yellow button of a game without a build (null: the page has none, as for a built game, whose button is Play, or one that builds now) */
     Primary primary() {
-        if (title == null || unknown() || title.status == LibraryScanner.Status.READY) return null;
+        if (title == null || title.status == LibraryScanner.Status.READY) return null;
+        if (unknown()) {
+            if (!ProfileImportUi.offered(titleId)) return null;
+            Primary load = new Primary();
+            load.label = "Load profile…";
+            load.run = () -> ProfileImportUi.pick(a, titleId, title.base == null ? null : title.base.file.getPath());
+            return load;
+        }
         Library lib = Library.now();
         if (lib == null || lib.building(titleId)) return null;
         Primary p = new Primary();
@@ -219,12 +235,12 @@ public final class GameSheet {
         if (!directMissing().isEmpty()) return "Put the missing NSP/XCI file back first";
         if (fileGone()) return "Pick the file again first";
         if (title.home == null) return "Add a game folder first in Settings › Library";
-        if (chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED) return "Untested game version";
+        if (!localProfile() && chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED) return "Untested game version";
         return null;
     }
 
     private boolean fileGone() {
-        return title.base != null && !title.base.file.exists() || chosenUpdate != null && !chosenUpdate.file.exists() || !directMissing().isEmpty();
+        return LibraryScanner.fileGone(a, title.base) || LibraryScanner.fileGone(a, chosenUpdate);
     }
 
     // ---- Direct NSP/XCI (Settings › Library › Space › Load NSP / XCI directly; dev.peanuts.build.NspDirect, BuildService.stepImport) ----
@@ -403,7 +419,7 @@ public final class GameSheet {
             return;
         }
         if (unknown()) {
-            PUi.add(box, info(Upstream.profileMissing(title.titleId, title.name)), 4);
+            PUi.add(box, info(ProfileImportUi.offered(titleId) ? "Load a profile ZIP to build this game." : Upstream.profileMissing(title.titleId, title.name)), 4);
             return;
         }
         Library lib = Library.now();
@@ -684,7 +700,7 @@ public final class GameSheet {
         // Base
         LibraryScanner.Source b = title.base;
         List<File> directMissing = directMissing();
-        boolean baseGone = b != null && (!b.file.exists() || !directMissing.isEmpty());
+        boolean baseGone = LibraryScanner.fileGone(a, b);
         boolean directNew = isDirectBuild();
         String baseName = b == null ? null : b.isDirect() ? directBaseName(b) : b.file.getName();
         String baseValue = b == null ? "None found" : b.isDirect() ? "Direct NSP/XCI" : b.isDump() ? "Dump folder" : b.isNup() ? ".nup" : versionText(b.version);
@@ -724,7 +740,8 @@ public final class GameSheet {
                     : updateGone ? chosenUpdate.file.getName() + " is no longer where the app found it. Pick it again."
                     : (newest != null && chosenUpdate.version == newest.version ? "The newest update found in your folders." : "The update you picked."))
                     + (again ? " The game's .nup holds " + (inside(title) == 0 ? "no update" : "update " + versionWords(inside(title))) + " now: " + upLine + "." : "") + (title.supportedBuilds.isEmpty() ? ""
-                    : " This app version builds " + supportedShortText() + "." + (vs == LibraryScanner.VersionState.SUPPORTED_OTHER ? " Its first build is slower: it looks at every shader."
+                    : (localProfile() ? " The imported profile supports " : " This app version builds ") + supportedShortText() + "." + (vs == LibraryScanner.VersionState.SUPPORTED_OTHER ? " Its first build is slower: it looks at every shader."
+                    : vs == LibraryScanner.VersionState.UNSUPPORTED && localProfile() ? " Build checks the game files for a matching build."
                     : vs == LibraryScanner.VersionState.UNSUPPORTED ? " " + (out ? "Choose" : "Choose another") + " has the others found and No update, or Build anyway below tries this one." : ""));
             show(start("update", "update", "Update " + upValue, text, chosenUpdate == null ? null : chosenUpdate.file.getName()), keys(building ? null : new String[] {"A", chosenUpdate == null ? "Choose" : "Choose another"},
                     yKey(), new String[] {"B", "Back"}));
@@ -1000,8 +1017,10 @@ public final class GameSheet {
         list.addView(destination.view);
         explain(destination.view, () -> show(start("destination", "folder", "Destination", "Where the build goes: its .nup and its pack. The default is Settings › Library's first build "
                 + "folder; Add folder there adds another.", dest), keys(building ? null : new String[] {"A", "Change"}, yKey(), new String[] {"B", "Back"})));
-        View kitRow = KitsUi.sheetRow(a, titleId, title.name, title.packDir);   // the game's build kit and What's new (dev.peanuts.build.Kits)
-        if (kitRow != null) list.addView(kitRow);
+        if (!localProfile()) {
+            View kitRow = KitsUi.sheetRow(a, titleId, title.name, title.packDir);   // the game's build kit and What's new (dev.peanuts.build.Kits)
+            if (kitRow != null) list.addView(kitRow);
+        }
         // Space
         PUi.Setting space = new PUi.Setting(a, "💾", "Space", null);
         tile(space, "storage");
@@ -1121,7 +1140,7 @@ public final class GameSheet {
     // ---- The quiet ways, each with its reason ----
 
     private void quiet(boolean building, boolean nupBase) {
-        boolean unsupported = chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED && !fileGone();
+        boolean unsupported = !localProfile() && chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED && !fileGone();
         boolean any = unsupported && !building && probing == null || nupBase || PackImportUi.offered(title);
         if (!any) return;
         section("More ways");
@@ -1416,13 +1435,15 @@ public final class GameSheet {
      */
     private void startBuild() {
         if (title == null || probing != null) return;   // probing: the picked update is still being read, and its version decides the request
-        if (chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED) {
+        if (!localProfile() && chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED) {
             PUi.confirmDanger(a, "Build anyway?", "Version " + versionText(chosenUpdate != null ? chosenUpdate.version : LibraryScanner.baseVersion(title))
                             + " is untested. This app version supports " + supportedShortText() + ". The build goes on without that check, so the game may not start, "
                             + "may crash or may draw parts wrongly, and its first build is slower because it looks at every shader. Your game files and saves do not change.",
                     "Build anyway", () -> doStartBuild(true));
         } else doStartBuild(false);
     }
+
+    private boolean localProfile() { return dev.peanuts.build.LocalProfiles.directory(title.titleId) != null; }
 
     private void doStartBuild(boolean anyway) {
         View anchor = box != null ? box : a.getWindow().getDecorView();
@@ -1559,10 +1580,10 @@ public final class GameSheet {
      * profile's builds. The same rule as {@link #chosenVersionState}, from the stored choices.
      */
     static boolean wouldAsk(Activity a, LibraryScanner.Title t) {
-        if (t.supportedBuilds.isEmpty()) return false;
+        if (t.supportedBuilds.isEmpty() || dev.peanuts.build.LocalProfiles.directory(t.titleId) != null) return false;
         LibraryScanner.Source chosen = storedUpdate(a, t);
         long have = chosen != null ? chosen.version : LibraryScanner.baseVersion(t);
-        return !t.supportedBuilds.containsKey(have);
+        return have >= 0 && !t.supportedBuilds.containsKey(have);
     }
 
     private static String versionText(long v) { return v == 0 ? "v0" : (v & 0xFFFF) == 0 ? "v" + (v >> 16) : "v" + v; }

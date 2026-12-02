@@ -333,6 +333,63 @@ def game_nup(root, seed):
     return out
 
 
+class ProfileFromAddGame(unittest.TestCase):
+    def test_a_directly_picked_dump_gets_a_profile_sheet_before_the_missing_profile_error(self):
+        activity = text(UP / 'MainActivity.java')
+        add_all = method(activity, 'private void addAll(')
+        self.assertIn('k.dump = single && (g.isDirectory() || g.getName().endsWith(".nup")) && Pack.isDump(g);', add_all)
+        added = method(activity, 'private void added(')
+        hook = 'if (k.unsupported && k.dump && dev.peanuts.ui.Library.offerProfileForPickedGame(this, k.id, () -> cardFor(k.game, k.id, true).gameDir)) return;'
+        self.assertLess(added.index(hook), added.index('else error(k.error);'))
+        offer = method(text(OWN / 'ui/Library.java'), 'public static boolean offerProfileForPickedGame(')
+        self.assertLess(offer.index('if (!ProfileImportUi.offered(titleId)) return false;'), offer.index('GameSheet.open(a, titleId, addCard.get());'))
+
+    def test_profile_load_keeps_the_selected_dump_when_another_has_the_same_title(self):
+        lib = text(OWN / 'ui/Library.java')
+        picker = text(OWN / 'ui/ProfileImportUi.java')
+        self.assertIn('.putString(TITLE, titleId).putString(GAME, gameDir).apply();', picker)
+        self.assertIn('gameDir = pending.getString(GAME, null);', picker)
+        self.assertIn('Library.profileInstalled(titleId, gameDir);', picker)
+        self.assertIn('GameSheet.open(a, installedProfile.titleId, installedProfile.gameDir);', lib)
+        self.assertIn('GameSheet.open(a, r.id(), r.entry.gameDir)', lib)
+        card = method(text(UP / 'MainActivity.java'), 'private Game cardFor(File game, String id, boolean followPickedPath)')
+        self.assertIn('prior.gameDir.equals(game.getPath())', card)
+        self.assertIn('new Game(id, prior.name, game.getPath(), prior.packDir)', card)
+        port = text(UP / 'GamePagePort.java')
+        self.assertIn('x.titleId.equalsIgnoreCase(titleId) && (gameDir == null || x.gameDir.equals(gameDir))', port)
+        self.assertIn('GameSheet.forPage(a, g.titleId, g.name, g.gameDir)', port)
+        self.assertIn('lib.title(titleId, gameDir)', text(OWN / 'ui/GameSheet.java'))
+        lookup = method(lib, 'private LibraryScanner.Title titleFor(String titleId, String gameDir)')
+        self.assertIn('samePath(gameDir, t.base.file.getPath())', lookup)
+        self.assertIn('gameDir != null && !samePath(gameDir, e.gameDir)', lookup)
+        scanner = text(OWN / 'ui/LibraryScanner.java')
+        self.assertIn('Title picked = group(sameDump).get(entry.titleId);', scanner)
+        self.assertIn('samePath(s.file.getPath(), entry.gameDir)', scanner)
+
+    def test_a_ready_pack_found_for_a_listed_local_game_updates_its_play_path(self):
+        library = text(OWN / 'ui/Library.java')
+        scan = method(library, 'private void scan()')
+        self.assertIn('if (x.status != LibraryScanner.Status.READY || x.launch == null || x.packDir == null) continue;', scan)
+        self.assertIn('LocalProfiles.directory(x.titleId) != null && !entry.ready', scan)
+        self.assertIn('Upstream.updatePack(a, entry, x.packDir);', scan)
+        listed = method(library, 'private static Upstream.Entry listedIn(')
+        self.assertIn('e.titleId.equals(t.titleId) && samePath(e.gameDir, t.launch.getPath())', listed)
+        upstream = method(text(OWN / 'ui/Upstream.java'), 'static void updatePack(')
+        self.assertIn('entry.titleId, entry.gameDir, entry.packDir, pack.getPath()', upstream)
+        update = method(text(UP / 'Game.java'), 'static void updatePack(')
+        self.assertIn('synchronized (Game.class)', update)
+        self.assertIn('!g.packDir.equals(previousPack)', update)
+        self.assertIn('list.set(i, new Game(g.titleId, g.name, g.gameDir, packDir, g.used));', update)
+
+    def test_the_build_path_accepts_a_document_with_its_persisted_read_grant(self):
+        for rel, grant in (('ui/GameSheet.java', 'LibraryScanner.fileGone(a, title.base)'),
+                           ('ui/LibraryScanner.java', 'PickedNup.available(c, source.file)'),
+                           ('build/BuildPipeline.java', 'PickedNup.available(ctx, r.base)'),
+                           ('build/ModBuildPipeline.java', 'PickedNup.available(ctx, r.dump)'),
+                           ('build/BuildService.java', 'PickedNup.available(this, r.base)')):
+            self.assertIn(grant, text(OWN / rel))
+
+
 @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'no JDK')
 class FirstImportJvm(unittest.TestCase):
     def test_import(self):
