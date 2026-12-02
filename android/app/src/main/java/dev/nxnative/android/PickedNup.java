@@ -34,7 +34,7 @@ import java.io.IOException;
  * A folder dump is not read this way: the game opens thousands of RomFS files by path, which would each need a descriptor from the provider. Folders are copied into
  * the app (GameCopy) or read with All files access.
  */
-final class PickedNup implements Nup.Opener {
+public final class PickedNup implements Nup.Opener {   // PEANUTS: the library build checks the persisted read grant
     private static final String PREFS = "picked";
     private final Context app;
     private final File root;   // app storage, once: owns() is asked for every .nup path
@@ -173,6 +173,11 @@ final class PickedNup implements Nup.Opener {
         try {
             c.getContentResolver().releasePersistableUriPermission(Uri.parse(u), Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (SecurityException e) { /* not held any more */ }
+    }
+
+    // PEANUTS: a document picked for use in place has a stand-in path, even with a valid read grant.
+    public static boolean available(Context c, File f) {
+        return f != null && (f.exists() || granted(c, f));
     }
 
     /** Whether the app still holds the read permission of a picked .nup (the readiness check says which part is missing) */

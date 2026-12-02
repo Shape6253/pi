@@ -56,6 +56,14 @@ public class Context {
         return new AssetFileDescriptor(apk, before.length, tools.length);
     }
 }''',
+            'dev/peanuts/build/LocalProfiles.java': '''package dev.peanuts.build;
+public class LocalProfiles {
+    public static String digest(String id) { return "0123456701234567".equals(id) ? "0123456789abcdef".repeat(4) : null; }
+}''',
+            'dev/peanuts/build/ModdedBuild.java': '''package dev.peanuts.build;
+public class ModdedBuild {
+    public static boolean isVariantPack(java.io.File f) { return f.getName().equals("mod"); }
+}''',
             'android/content/res/AssetFileDescriptor.java': '''package android.content.res;
 import java.io.*;
 public class AssetFileDescriptor implements Closeable {
@@ -77,6 +85,65 @@ import java.util.List;
 
 public class Check {
     static Path file(String env) { return Path.of(env.split("=", 2)[1]); }
+
+    static void checkLocal(Context c) throws Exception {
+        String id = "0123456701234567";
+        Path runtime = GenericProfile.runtimeDirectory(c, id).toPath();
+        assert !GenericProfile.ready(c, id);
+        try { GenericProfile.envLines(c, id); assert false; } catch (java.io.IOException expected) { }
+        Files.createDirectories(runtime);
+        byte[] profile = {1, 2, 3, 4, 1, 0, 0, 0, 8};
+        Files.write(runtime.resolve("profile.bin"), profile);
+        assert !GenericProfile.ready(c, id);
+        Files.write(runtime.resolve("pairs"), new byte[15]);
+        assert !GenericProfile.ready(c, id);
+        Files.write(runtime.resolve("pairs"), new byte[16]);
+        assert GenericProfile.ready(c, id);
+        int opens = c.opens;
+        List<String> env = GenericProfile.envLines(c, id);
+        assert c.opens == opens;
+        assert file(env.get(0)).equals(runtime.resolve("profile.bin"));
+        assert env.get(1).equals("DM_PROFILE_SEED=");
+        assert file(env.get(2)).equals(runtime.resolve("pairs"));
+        assert env.get(3).equals("DM_PROFILE_PROGRAMS=");
+        Path normal = Files.createDirectory(Path.of("normal"));
+        Files.write(normal.resolve("profile.bin"), new byte[]{1});
+        assert GenericProfile.envLines(c, id, normal.toFile()).equals(env);
+        Path variant = Path.of("mod"), override = variant.resolve("profile.bin");
+        byte[] modded = profile.clone();
+        modded[8] = 5;
+        Files.write(override, modded);
+        assert GenericProfile.staleVariantProfile(c, id, variant.toFile());  // legacy bundled variant, same schema
+        GenericProfile.recordVariantProfile(variant.toFile(), id);
+        assert !GenericProfile.staleVariantProfile(c, id, variant.toFile());
+        Path mod = file(GenericProfile.envLines(c, id, variant.toFile()).get(0));
+        assert Files.readAllBytes(mod)[8] == 5;
+        c.pm.lastUpdateTime++;
+        assert !GenericProfile.ready(c, id);
+        Path updated = GenericProfile.runtimeDirectory(c, id).toPath();
+        assert !updated.equals(runtime);
+
+        Path stage = Files.createDirectory(updated.resolveSibling(updated.getFileName() + ".tmp"));
+        profile[4] = 2;
+        Files.write(stage.resolve("profile.bin"), profile);
+        Files.write(stage.resolve("pairs"), new byte[16]);
+        GenericProfile.promoteRuntime(stage.toFile(), updated.toFile(), id);
+        assert !Files.exists(runtime);
+        assert GenericProfile.ready(c, id);
+        assert GenericProfile.staleVariantProfile(c, id, variant.toFile());
+        try {
+            GenericProfile.envLines(c, id, variant.toFile());
+            assert false : "selected a stale variant";
+        } catch (java.io.IOException expected) {
+            assert expected.getMessage().contains("Build with mods again");
+        }
+        assert file(GenericProfile.envLines(c, id).get(0)).equals(updated.resolve("profile.bin"));
+        modded[4] = 2;
+        Files.write(override, modded);
+        assert !GenericProfile.staleVariantProfile(c, id, variant.toFile());
+        assert Files.readAllBytes(file(GenericProfile.envLines(c, id, variant.toFile()).get(0)))[8] == 5;
+    }
+
     public static void main(String[] args) throws Exception {
         Context c = new Context();
         c.tools = Files.readAllBytes(Path.of("tools.zip"));
@@ -144,7 +211,16 @@ public class Check {
         List<String> moved = GenericProfile.envLines(c, "title", before.toFile());
         assert Arrays.equals(Files.readAllBytes(file(moved.get(0))), later) && Arrays.equals(Files.readAllBytes(file(moved.get(2))), pairs) : moved;
         assert GenericProfile.envLines(c, "never", before.toFile()).get(2).equals("DM_PROFILE_PAIRS=");   // never started there: no list, and it starts
+        checkLocal(c);
         BuildConfig.NX_KITS = "bundled";
+
+        assert GenericProfile.staleVariantProfile(c, "title", pack.toFile());  // local variant, now bundled
+        GenericProfile.recordVariantProfile(pack.toFile(), "title");
+        c.profile = new byte[8];
+        Files.write(override, c.profile);
+        assert !GenericProfile.staleVariantProfile(c, "title", pack.toFile());
+        c.profile[4] = 1;
+        assert GenericProfile.staleVariantProfile(c, "title", pack.toFile());
         BuildConfig.NX_GENERIC_HOST = false;
         assert GenericProfile.envLines(c, "title", pack.toFile()).isEmpty();
     }

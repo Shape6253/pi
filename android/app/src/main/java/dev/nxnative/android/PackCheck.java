@@ -2,6 +2,9 @@ package dev.nxnative.android;
 
 import android.content.Context;
 
+import dev.peanuts.build.GenericProfile;   // PEANUTS: installed profiles
+import dev.peanuts.build.LocalProfiles;   // PEANUTS: installed profiles
+
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -38,6 +41,7 @@ final class PackCheck {
      * a job rewriting this pack's code now or stopped while it did (the job beside the dump, or the one the launcher shows), or code of another game build (build)
      */
     static String blocking(Context c, Pack p, File game) {
+        if (!GenericProfile.ready(c, p.titleId)) return "Build this game to prepare its installed profile for this app version.";   // PEANUTS: imported profile
         String m = p.unfinishedModule();
         if (m != null) return "The pack's game code is unfinished (" + m + ".android.key is missing: an update of the pack was stopped part way). Prepare again finishes it (a few minutes; shaders are kept).";
         Job j = rewriting(c, p.dir, game, p.titleId);
@@ -80,6 +84,8 @@ final class PackCheck {
         String[] mods = p.modules;
         String gv = p.gameVersion(game);   // the dump's version with the pack's build (BuildCheck.build)
         StringBuilder id = new StringBuilder(p.dir.getPath()).append('|').append(game.getPath());
+        String local = LocalProfiles.digest(p.titleId);   // PEANUTS: a verdict from before the profile was installed cannot apply to it
+        if (local != null) id.append('|').append(local);
         for (String m : mods) {
             File k = new File(p.dir, m + ".android.key");
             id.append('|').append(k.length()).append(':').append(k.lastModified()).append(':').append(mod(game, gv, m).stamp());
@@ -127,6 +133,16 @@ final class PackCheck {
         Map<String, byte[]> t = tools(c);
         if (t == null) return null;
         String gd = "dm/games/" + p.titleId + "/";
+        // PEANUTS begin: the packer reads this title's game.tsv via DM_GAMES_DIR
+        File local = LocalProfiles.directory(p.titleId);
+        if (local != null) {
+            try {
+                t = new HashMap<>(t);
+                t.put(gd + "game.tsv", Files.readAllBytes(new File(local, "game.tsv").toPath()));
+                t.remove(gd + "patches.py");   // rewrite_key includes patches from the selected profile directory
+            } catch (IOException e) { return null; }
+        }
+        // PEANUTS end
         if (!t.containsKey(gd + "game.tsv")) return null;   // the APK carries the profiles of its own games only: another game's pack is not this APK's to judge
         byte[] packGt = null;   // the game.tsv the pack was made with (pack_android.py copies it after the rewrite): an earlier formula's key counts with it (RewriteKey)
         File gf = new File(p.dir, "game.tsv");

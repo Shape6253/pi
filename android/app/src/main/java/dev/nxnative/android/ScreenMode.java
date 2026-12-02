@@ -8,6 +8,8 @@ package dev.nxnative.android;
 import android.content.Context;
 import android.view.InputDevice;   // PEANUTS: builtInPad (the Handheld default skips handhelds)
 
+import dev.peanuts.build.LocalProfiles;   // PEANUTS: imported profile settings
+
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -49,16 +51,16 @@ final class ScreenMode {
     }
 
     /** The mode the host starts the game in without a line (its profile's op_mode) */
-    static int profile(String id) { return HANDHELD.contains(id) ? 1 : 0; }
+    static int profile(String id) { return HANDHELD.contains(id) || LocalProfiles.handheld(id) ? 1 : 0; }   // PEANUTS: honour the installed profile’s default mode
 
     /** The mode a game has when nothing is chosen for it */
-    static int own(String id) { return HANDHELD.contains(id) || PREFER_HANDHELD.contains(id) ? 1 : 0; }
+    static int own(String id) { return profile(id) == 1 || PREFER_HANDHELD.contains(id) ? 1 : 0; }
 
     /** null: the player chooses; "": no row (the game's Resolution sets the mode); else the text of a row that cannot be changed */
     static String fixed(String id) {
         Profile p = Profile.of(id);
         if (p != null && (p.resolution.startsWith("scale:") || p.renderCfg())) return "";
-        if (HANDHELD.contains(id) && !FREE.contains(id)) return "Handheld: this game needs it (touch or pointer)";
+        if ((HANDHELD.contains(id) && !FREE.contains(id)) || LocalProfiles.needsTouch(id)) return "Handheld: this game needs it (touch or pointer)";   // PEANUTS: honour imported profiles that require touch
         return null;
     }
 
@@ -82,10 +84,11 @@ final class ScreenMode {
         else Prefs.of(c).edit().putInt(Prefs.gameKey(KEY, id), v).commit();
     }
 
-    /** The host's line (DM_OPMODE: 1 console, 0 handheld): none for a fixed game, nor when the choice is the profile's own mode */
+    /** PEANUTS: the host's line (DM_OPMODE: 1 console, 0 handheld), when the effective mode differs from the profile's default. */
     static void env(Context c, String id, List<String> env) {
-        if (fixed(id) != null) return;
-        int m = mode(c, id);
+        String fixed = fixed(id);
+        if (fixed != null && fixed.isEmpty()) return;   // Resolution sets the mode
+        int m = fixed != null ? 1 : mode(c, id);
         if (m != profile(id)) env.add("DM_OPMODE=" + (1 - m));
     }
 

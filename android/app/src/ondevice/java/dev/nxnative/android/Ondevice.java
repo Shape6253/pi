@@ -541,7 +541,7 @@ final class Ondevice {
             DumpCheck.Result r = f.r;
             if (!r.ok()) {
                 if (card) return;
-                if (r.otherBuild) untested(r, start, packOverride, again);   // a build this app does not list: say so, and offer Try anyway
+                if (r.canTryAnyway()) untested(r, start, packOverride, again);   // PEANUTS: only a bundled profile offers Try anyway
                 else Ui.explain(a, "Cannot build this game", r.error, r.detail).setPositiveButton("OK", null).show();   // PEANUTS: build text in the player's words (0.1.8)
                 show();
                 return;

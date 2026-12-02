@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.MessageDigest;
 import java.util.LinkedHashMap;
+import java.util.List;   // PEANUTS: installed profile module sets
 import java.util.Locale;
 import java.util.Map;
 
@@ -155,11 +156,15 @@ final class BuildCheck {
      */
     static Result build(Pack p, File game) {
         Map<String, String> want = builds(p);
+        List<String> configured = Profile.localModules(p.titleId);   // PEANUTS: an imported profile requires build IDs for all its packed modules
+        if (!configured.isEmpty() && !want.containsKey("main"))
+            return new Result(Kind.OTHER_BUILD, "Build this game again to record its code build for the installed profile.", "The pack has no main build ID.");
         if (want.isEmpty()) return OK;   // a pack from before the build rows: nothing to compare
         String name = p.name.isEmpty() ? p.titleId : p.name;
         StringBuilder diff = new StringBuilder();
         String firstMod = null, firstWant = null, firstHave = null;
         String gv = p.gameVersion(game);   // the dump's version with the pack's build IDs (the same code under another version number plays as it is), else the pack's
+        Map<String, String> actual = configured.isEmpty() ? null : new LinkedHashMap<>();   // PEANUTS: verify the profile against full NSO IDs, even for an old pack with shorter IDs
         for (Map.Entry<String, String> e : want.entrySet()) {
             Mod nso = mod(game, gv, e.getKey());
             if (nso.error != null) return new Result(Kind.UNREADABLE, nso.error, nso.label + ": " + nso.error);
@@ -172,6 +177,7 @@ final class BuildCheck {
             } catch (IOException ex) {
                 return new Result(Kind.UNREADABLE, nso.label + " cannot be read: " + ex.getMessage(), nso.label + ": " + ex.getMessage());
             }
+            if (actual != null) actual.put(e.getKey(), id);   // PEANUTS
             if (!id.startsWith(e.getValue())) {
                 diff.append(diff.length() == 0 ? "" : "; ").append(e.getKey()).append(": pack ").append(shortId(e.getValue())).append(", game ").append(shortId(id))
                         .append(" (").append(nso.label).append(')');
@@ -184,7 +190,13 @@ final class BuildCheck {
                     + "). Its code would crash with this game: Prepare again rewrites the game's code from this dump (a few minutes; shaders are kept).\n\nBuild IDs that differ: " + diff, diff.toString());
         Profile prof = Profile.of(p.titleId);
         Map<Long, Map<String, String>> sup = prof == null ? Map.of() : prof.buildMap();
-        if (!sup.isEmpty()) {
+        if (!configured.isEmpty()) {   // PEANUTS: the pack and its dump must have the complete module set of a registered build
+            long version = parse(gv);
+            boolean complete = version >= 0 && DumpLayout.matchesModules(DumpLayout.packModules(game, version, configured), want);
+            if (!complete || sup.values().stream().noneMatch(row -> DumpLayout.matchesModules(want.keySet(), row) && sameBuild(row, actual)))
+                return new Result(Kind.OTHER_BUILD, "The pack does not match a build registered by the installed profile. Build again from a supported game version.",
+                        "Pack modules: " + String.join(", ", want.keySet()) + (prof == null ? "" : "\n" + prof.supported()));
+        } else if (!sup.isEmpty()) {
             // one of the profile's builds, by its build IDs (not by the version number: a dump may keep that build's code in another package, DumpLayout)
             boolean ok = false;
             for (Map<String, String> row : sup.values()) ok |= sameBuild(row, want);

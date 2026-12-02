@@ -113,7 +113,7 @@ class Wiring(unittest.TestCase):
 
     def test_launcher_makes_them(self):
         src = (APP / 'src/main/java/dev/peanuts/build/GenericProfile.java').read_text(encoding='utf-8')
-        self.assertIn('File pairs = pairs(c, new File(dir, titleId + ".pairs"), installed, titleId, packDir);', src)
+        self.assertIn('pairs(c, new File(dir, titleId + ".pairs"), installed, titleId, packDir);', src)
         self.assertIn('ProfilePairs.fromZip(in.getChannel(), fd.getStartOffset(), fd.getLength(), titleId)', src)
         self.assertIn('ProfilePairs.fromStream(in, titleId)', src)
         self.assertIn('"DM_PROFILE_PAIRS=" + (pairs != null && pairs.length() > 0 ? pairs.getPath() : "")', src)

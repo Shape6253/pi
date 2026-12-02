@@ -607,7 +607,10 @@ public final class BuildPipeline {
         if (r == null) return "Nothing to build.";
         if (r.titleId == null || !r.titleId.matches("[0-9A-Fa-f]{16}")) return "The app cannot tell which game this is. Rescan your games, then build again.";
         if (r.base == null) return "Pick the game's base file first.";
-        if (!r.base.exists()) { Log.w(TAG, "check: the base file is missing: " + r.base); return "The game's base file is missing. Open the game page to pick it again."; }
+        if (!dev.nxnative.android.PickedNup.available(ctx, r.base)) {
+            Log.w(TAG, "check: the base file is missing: " + r.base);
+            return "The game's base file is missing. Open the game page to pick it again.";
+        }
         if (r.needsImport() && r.gameDir == null && r.buildDestination == null && dev.peanuts.PeanutsPrefs.buildDir(ctx) == null)
             return "Add a game folder in Settings › Library, or pick a Build destination, then build.";
         return null;

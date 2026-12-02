@@ -32,7 +32,7 @@ public final class ModBuildPipeline {
 
     /** Starts the modded build; returns its id (for {@link #cancel}), or 0 when the request is not buildable (the listener is told why) */
     public static int start(Context ctx, ModBuildRequest req, BuildListener l) {
-        String why = check(req);
+        String why = check(ctx, req);
         if (why != null) { if (l != null) MAIN.post(() -> l.done(false, why, BuildListener.OTHER)); return 0; }
         int id = NEXT.getAndIncrement();
         if (l != null) LISTENERS.put(id, l);
@@ -64,10 +64,10 @@ public final class ModBuildPipeline {
         try { ctx.startService(new android.content.Intent(ctx, ModBuildService.class).setAction(ModBuildService.ACTION_CANCEL)); } catch (RuntimeException e) { Log.w(TAG, "cancel: " + e); }
     }
 
-    private static String check(ModBuildRequest r) {
+    private static String check(Context ctx, ModBuildRequest r) {
         if (r == null) return "Nothing to build.";
         if (r.titleId == null || !r.titleId.matches("[0-9A-Fa-f]{16}")) return "The app cannot tell which game this is. Rescan your games, then try again.";
-        if (r.dump == null || !r.dump.exists()) return "The game files are missing. Build the game without mods first.";
+        if (!dev.nxnative.android.PickedNup.available(ctx, r.dump)) return "The game files are missing. Build the game without mods first.";
         if (r.normalPack == null || !new File(r.normalPack, "pack.tsv").isFile()) return "The game is not built yet. Build it without mods first, then Build with mods.";
         if (r.variantId == null || r.variantId.isEmpty()) return "No mods are enabled that need a build.";
         // without them the job is a build of the game itself: into the variant's folder, and remembered as the game's own job (PackService keeps a job with

@@ -3,6 +3,7 @@ package dev.nxnative.android;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;   // PEANUTS: installed profile module sets
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -375,14 +376,17 @@ final class DumpLayout {
             return other.equals(f.titleId) ? Profile.missing(f.titleId, null) : Profile.notIncluded(f.titleId, null);
         }
         Map<Long, Map<String, String>> builds = prof.buildMap();
+        List<String> configuredModules = Profile.localModules(f.titleId);   // PEANUTS: modules the packer considers for an imported profile
         for (int i = have.size() - 1; i >= 0 && f.version < 0; i--) {
             long v = have.get(i);
+            List<String> present = packModules(dump, v, configuredModules);   // PEANUTS: use the same ExeFS as the packer
             for (Map.Entry<Long, Map<String, String>> row : builds.entrySet()) {
+                if (!configuredModules.isEmpty() && !matchesModules(present, row.getValue())) continue;   // PEANUTS: every packed module must be registered for this build
                 Map<String, String> ids = ids(dump, v, row.getValue());
                 if (ids != null) { f.version = v; f.build = row.getKey(); f.buildIds.putAll(ids); break; }
             }
         }
-        if (f.version < 0 && anyBuild) {   // Try anyway: the newest version that has its code, its main.npdm and a RomFS, with its modules' own build IDs
+        if (f.version < 0 && anyBuild && configuredModules.isEmpty()) {   // PEANUTS: imports require a registered build. Try anyway: the newest version that has its code, its main.npdm and a RomFS, with its modules' own build IDs
             Map<String, String> first = builds.isEmpty() ? Map.of() : builds.values().iterator().next();
             for (int i = have.size() - 1; i >= 0 && f.version < 0; i--) {
                 long v = have.get(i);
@@ -407,6 +411,7 @@ final class DumpLayout {
             long newest = have.get(have.size() - 1);   // PEANUTS: build text in the player's words (0.1.8)
             String shown = shownVersion(dump, newest);
             f.detail = "The game files hold " + describe(dump) + ".\n" + prof.supported();
+            if (!configuredModules.isEmpty()) return "The installed profile does not support the builds in these game files. Use a game version listed by the profile.";   // PEANUTS
             return "These game files hold " + (shown != null ? prof.name + " " + shown + ", a version" : "a version of " + prof.name) + " this app has not been tested with. It is tested with "
                     + prof.supportedShort() + ". Dump that version, or use Try anyway, but the game may not start or may crash.";
         }
@@ -484,7 +489,7 @@ final class DumpLayout {
         } catch (IOException | RuntimeException e) {
             return null;
         }
-        return s == null || s.isBlank() ? null : s.trim();
+        return s == null || s.trim().isEmpty() ? null : s.trim();   // PEANUTS: Android 12
     }
 
     /**
@@ -498,6 +503,23 @@ final class DumpLayout {
         for (int i = vs.size() - 1; i >= 0; i--) if (ids(dump, vs.get(i), build) != null) return vs.get(i);
         return -1;
     }
+
+    // PEANUTS begin: pack_android.py's dump_modules only takes configured modules present in the selected ExeFS.
+    static List<String> packModules(File dump, long v, List<String> configured) {
+        if (configured.isEmpty()) return configured;
+        // A folder version in find() has its own main, so the packer uses its ExeFS as a whole.
+        File exefs = Nup.isNup(dump) ? null : new File(dir(dump, v), "exefs");
+        List<String> present = new ArrayList<>();
+        for (String module : configured) {
+            if (exefs == null ? BuildCheck.mod(dump, Long.toString(v), module).exists() : new File(exefs, module).isFile())
+                present.add(module);
+        }
+        return present;
+    }
+    static boolean matchesModules(Collection<String> present, Map<String, String> row) {
+        return present.size() == row.size() && present.containsAll(row.keySet());
+    }
+    // PEANUTS end
 
     /** A version's modules' build IDs when they are all of this profile build row's, else null */
     private static Map<String, String> ids(File dump, long v, Map<String, String> row) {

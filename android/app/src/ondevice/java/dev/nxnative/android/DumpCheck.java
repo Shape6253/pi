@@ -29,11 +29,12 @@ final class DumpCheck {
         Map<String, String> buildIds = new LinkedHashMap<>();   // module → its NSO build ID (32 hex digits)
         int dlc;
         long free;
-        boolean otherBuild;   // refused only for its build (DumpLayout.Found.otherBuild): Try anyway can prepare it
+        boolean otherBuild;   // PEANUTS: canTryAnyway distinguishes installed profiles
         boolean untested;     // checked with Try anyway: a build the profile does not list
         String detail = "";   // the technical part of error, for Details
 
         boolean ok() { return error == null; }
+        boolean canTryAnyway() { return otherBuild && Profile.localModules(titleId).isEmpty(); }   // PEANUTS
     }
 
     private DumpCheck() {}

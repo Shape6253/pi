@@ -1122,21 +1122,30 @@ public final class PackService extends Service {
         }
     }
 
+    // PEANUTS begin: validate installed profiles against registered builds before starting or resuming a job
+    private String identify(Job j) {
+        File nxKeys = dev.peanuts.PeanutsPrefs.keysFile(this);   // PEANUTS: let RomfsCheck read a direct NSP
+        if (nxKeys.isFile()) dev.peanuts.build.NspDirect.setKeysPath(nxKeys.getPath());   // PEANUTS
+        DumpCheck.Result r = DumpCheck.check(j.dump(), false, j.tryAnyway());
+        if (!r.ok()) {
+            String fix = r.canTryAnyway() ? PrepareText.FIX_ANYWAY : PrepareText.FIX_RETRY;
+            failure = new PrepareText.Failure(r.error, r.detail, fix);
+            return r.error;
+        }
+        if (!r.titleId.equals(j.titleId()) || r.version != j.version()) return "the game files changed after this build started: they are now " + r.titleId + ", " + Profile.versionName(r.version);   // PEANUTS: build text in the player's words (0.1.8)
+        return null;
+    }
+    // PEANUTS end
+
     /** Runs step i; null when it is done, else why it failed */
     private String step(Job j, int i) throws IOException {
         String s = Job.STEPS[i];
-        if (s.equals("identify")) {
-            File nxKeys = dev.peanuts.PeanutsPrefs.keysFile(this);   // PEANUTS: direct NSP RomfsCheck needs prod.keys path
-            if (nxKeys.isFile()) dev.peanuts.build.NspDirect.setKeysPath(nxKeys.getPath());   // PEANUTS
-            DumpCheck.Result r = DumpCheck.check(j.dump(), false, j.tryAnyway());
-            if (!r.ok()) {
-                failure = new PrepareText.Failure(r.error, r.detail, r.otherBuild ? PrepareText.FIX_ANYWAY : PrepareText.FIX_RETRY);
-                return r.error;
-            }
-            if (!r.titleId.equals(j.titleId()) || r.version != j.version()) return "the game files changed after this build started: they are now " + r.titleId + ", " + Profile.versionName(r.version);   // PEANUTS: build text in the player's words (0.1.8)
-            j.stepProgress(s, 1, 1, "identify");
-            return null;
+        if (s.equals("identify")) {   // PEANUTS: reuse the installed profile check for resumed jobs
+            String bad = identify(j);
+            if (bad == null) j.stepProgress(s, 1, 1, "identify");
+            return bad;
         }
+        File installedProfile = LocalProfiles.directory(j.titleId());   // PEANUTS: selected only for this job
         File od = j.dir(), dump = j.dump(), pack = j.pack();
         String v = String.valueOf(j.version());
         // The update's RomFS and main: folders of the dump, or (a .nup) <file>.nup:update/<version>/romfs and …/exefs/main (base/… for version 0), which the

@@ -10,14 +10,16 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.List;
 
 import dev.nxnative.android.BuildConfig;
 
-/** Makes the generic host's per-title APK assets, and the game's pairs from tools.zip, available as ordinary files to the game and pack processes. */
+/** Makes generic host runtime files available from the APK, a build kit or an imported profile. */
 public final class GenericProfile {
     private GenericProfile() {}
 
@@ -27,9 +29,11 @@ public final class GenericProfile {
         return envLines(c, titleId, null);
     }
 
-    /** A modded pack can supply its own module list in profile.bin. Its pipeline seed still comes from the APK. */
+    /** A modded pack can supply its own module list in profile.bin. The unmodded profile supplies the prewarm data. */
     public static List<String> envLines(Context c, String titleId, File packDir) throws IOException {
         if (!BuildConfig.NX_GENERIC_HOST || titleId == null || titleId.isEmpty()) return Collections.emptyList();
+        File runtime = runtimeDirectory(c, titleId);
+        if (runtime != null && !complete(runtime)) throw new IOException("Build this game to prepare its installed profile for this app version.");
         File dir = new File(c.getFilesDir(), "peanuts/profiles");
         Files.createDirectories(dir.toPath());
         long installed;
@@ -39,22 +43,34 @@ public final class GenericProfile {
             installed = 0;   // Still usable. Refresh the assets on this launch.
         }
 
-        File override = packDir == null ? null : new File(packDir, "profile.bin");
-        boolean kept = plays(c, titleId, packDir);
+        boolean variant = packDir != null && ModdedBuild.isVariantPack(packDir);
+        if (variant && !variantDigestMatches(packDir, titleId))
+            throw new IOException("Build with mods again to use the current game profile.");
+        File override = packDir != null && (runtime == null || variant) ? new File(packDir, "profile.bin") : null;
+        boolean kept = runtime == null && plays(c, titleId, packDir);
         File profile;
         if (override != null && override.isFile()) {
+            if (runtime != null && !sameSchema(override, new FileInputStream(new File(runtime, "profile.bin"))))
+                throw new IOException("Build with mods again to prepare its profile for this app version.");
             try (InputStream in = new FileInputStream(override)) {
                 profile = install(in, new File(dir, titleId + ".mod.profile.bin"), 0);
             }
+        } else if (runtime != null) {
+            profile = new File(runtime, "profile.bin");
         } else if (kept) {   // a remote build's own, from its build kit (a fix of the play files replaces it)
             profile = Kits.kept(packDir, Kits.PROFILE);
         } else {
             profile = asset(c, new File(dir, titleId + ".profile.bin"), installed, true);
         }
-        File seed = kept ? Kits.kept(packDir, Kits.SEED) : asset(c, new File(dir, titleId + ".seed"), installed, false);
         // The game's programs (vertex and pixel shader pairs): their shader parts are compiled before the game starts (vka_pso.c pp_prepare).
-        File pairs = pairs(c, new File(dir, titleId + ".pairs"), installed, titleId, packDir);
-        File programs = kept ? Kits.kept(packDir, Kits.PROGRAMS) : asset(c, new File(dir, titleId + ".programs"), installed, false);
+        File seed = null, pairs, programs = null;
+        if (runtime != null) {
+            pairs = new File(runtime, "pairs");
+        } else {
+            seed = kept ? Kits.kept(packDir, Kits.SEED) : asset(c, new File(dir, titleId + ".seed"), installed, false);
+            pairs = pairs(c, new File(dir, titleId + ".pairs"), installed, titleId, packDir);
+            programs = kept ? Kits.kept(packDir, Kits.PROGRAMS) : asset(c, new File(dir, titleId + ".programs"), installed, false);
+        }
         return java.util.Arrays.asList("DM_PROFILE_PATH=" + profile.getPath(),
                 "DM_PROFILE_SEED=" + (seed != null && seed.length() > 0 ? seed.getPath() : ""),
                 "DM_PROFILE_PAIRS=" + (pairs != null && pairs.length() > 0 ? pairs.getPath() : ""),
@@ -72,7 +88,7 @@ public final class GenericProfile {
         byte[] own;
         try (InputStream in = c.getAssets().open("profiles/" + titleId + ".profile.bin")) { own = form(in); }
         catch (FileNotFoundException e) { return true; }   // nothing else to play with
-        try (InputStream in = new FileInputStream(f)) { return java.util.Arrays.equals(own, form(in)); }
+        try (InputStream in = new FileInputStream(f)) { return sameSchema(own, form(in)); }
     }
 
     private static byte[] form(InputStream in) throws IOException {
@@ -89,6 +105,95 @@ public final class GenericProfile {
         if (l == null) return;
         for (File f : l) f.delete();
         d.delete();
+    }
+
+    /** The runtime data for the current installation of the APK and profile, or null for a built-in title. */
+    public static File runtimeDirectory(Context c, String titleId) throws IOException {
+        if (!BuildConfig.NX_GENERIC_HOST) return null;
+        String digest = LocalProfiles.digest(titleId);
+        if (digest == null) return null;
+        try {
+            long installed = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).lastUpdateTime;
+            return new File(c.getFilesDir(), "peanuts/profile-runtime/" + titleId.toUpperCase(java.util.Locale.ROOT) + "-" + digest + "-" + installed);
+        } catch (PackageManager.NameNotFoundException e) {
+            throw new IOException("Cannot identify the app version for the installed profile.", e);
+        }
+    }
+
+    public static boolean complete(File runtime) {
+        File profile = new File(runtime, "profile.bin");
+        File pairs = new File(runtime, "pairs");
+        return profile.isFile() && profile.length() >= 8 && pairs.isFile() && pairs.length() % 16 == 0;
+    }
+
+    /** Publish generated runtime data within private app storage. */
+    public static void promoteRuntime(File stage, File runtime, String titleId) throws IOException {
+        Files.move(stage.toPath(), runtime.toPath(), StandardCopyOption.ATOMIC_MOVE);
+        File[] older = runtime.getParentFile().listFiles((dir, name) -> name.startsWith(titleId + "-") && !name.equals(runtime.getName()));
+        if (older != null) for (File old : older) {
+            new File(old, "profile.bin").delete();
+            new File(old, "pairs").delete();
+            old.delete();
+        }
+    }
+
+    public static boolean ready(Context c, String titleId) {
+        try {
+            File runtime = runtimeDirectory(c, titleId);
+            return runtime == null || complete(runtime);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static final String VARIANT_DIGEST = ".local-profile-digest";
+
+    /** A legacy variant has no digest and belongs to a bundled profile. */
+    public static void recordVariantProfile(File variant, String titleId) throws IOException {
+        Path mark = new File(variant, VARIANT_DIGEST).toPath();
+        String digest = LocalProfiles.digest(titleId);
+        if (digest == null) Files.deleteIfExists(mark);
+        else Files.write(mark, digest.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static boolean variantDigestMatches(File variant, String titleId) {
+        File mark = new File(variant, VARIANT_DIGEST);
+        String digest = LocalProfiles.digest(titleId);
+        if (digest == null) return !mark.exists();
+        try {
+            return mark.length() == digest.length() && digest.equals(new String(Files.readAllBytes(mark.toPath()),
+                    StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Check a variant's own profile against the app's current profile data (magic and schema version). */
+    public static boolean staleVariantProfile(Context c, String titleId, File variantPack) {
+        if (!variantDigestMatches(variantPack, titleId)) return true;
+        File own = new File(variantPack, "profile.bin");
+        if (!own.isFile()) return false;
+        File runtime;
+        try { runtime = runtimeDirectory(c, titleId); }
+        catch (IOException e) { return false; }
+        if (runtime != null && !complete(runtime)) return false;   // the normal build must generate this app version's profile first
+        try {
+            InputStream expected = runtime == null ? c.getAssets().open("profiles/" + titleId + ".profile.bin")
+                    : new FileInputStream(new File(runtime, "profile.bin"));
+            return !sameSchema(own, expected);
+        } catch (IOException e) {
+            return runtime != null;
+        }
+    }
+
+    private static boolean sameSchema(File own, InputStream base) throws IOException {
+        try (InputStream expected = base; InputStream actual = new FileInputStream(own)) {
+            return sameSchema(form(expected), form(actual));
+        }
+    }
+
+    private static boolean sameSchema(byte[] expected, byte[] actual) {
+        return expected.length == 8 && java.util.Arrays.equals(expected, actual);
     }
 
     private static File asset(Context c, File dest, long installed, boolean required) throws IOException {

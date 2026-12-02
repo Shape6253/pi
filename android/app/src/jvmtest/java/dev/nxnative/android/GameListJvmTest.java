@@ -88,6 +88,57 @@ public final class GameListJvmTest {
         if (romfs) write(new File(dir, "romfs/Shader/x.txt"), "romfs of " + dir.getName() + "\n");
     }
 
+    // PEANUTS: check the modules of each imported profile build.
+    static void importedModules(File repo, File run, String python) throws Exception {
+        String tid = "0100FACADE040000";
+        String builds = "0 main=" + id(1) + ";65536 main=" + id(2) + " sdk=" + id(3);
+        Profile.localRows(() -> tid + "\tImport\t0\t\t" + builds,
+                id -> tid.equals(id) ? List.of("main", "sdk") : List.of());
+        try {
+            File base = new File(run, "import-base");
+            version(new File(base, "base"), tid, 1, true);
+            Files.delete(new File(base, "base/exefs/sdk").toPath());
+            write(new File(base, "base/exefs/rtld"), nso(9, 4096));
+            File extra = new File(run, "import-extra");
+            version(new File(extra, "base"), tid, 1, true);
+            File update = new File(run, "import-update");
+            version(new File(update, "base"), tid, 1, true);
+            version(new File(update, "updates/65536"), tid, 2, true);
+            File missing = new File(run, "import-missing");
+            version(new File(missing, "base"), tid, 1, true);
+            version(new File(missing, "updates/65536"), tid, 2, true);
+            Files.delete(new File(missing, "updates/65536/exefs/sdk").toPath());
+            Pack basePack = pack(new File(run, "import-base-pack"), tid, "0", "main=" + id(1));
+            Pack updatePack = pack(new File(run, "import-update-pack"), tid, "65536", "main=" + id(2), "sdk=" + id(3));
+            Pack extraRtldPack = pack(new File(run, "import-extra-rtld-pack"), tid, "0", "main=" + id(1), "rtld=" + id(9));
+            Pack missingSdkPack = pack(new File(run, "import-missing-sdk-pack"), tid, "65536", "main=" + id(2));
+            for (File folder : List.of(base, extra, update, missing)) {
+                File nup = nup(repo, folder, new File(run, folder.getName() + ".nup"), python);
+                for (File dump : List.of(folder, nup)) {
+                    DumpLayout.Found found = DumpLayout.find(dump);
+                    if (folder == base || folder == update) {
+                        long expected = folder == base ? 0 : 65536;
+                        check(found.error == null && found.build == expected, dump + ": matching module set " + found.error);
+                        check(BuildCheck.build(folder == base ? basePack : updatePack, dump).ok(), dump + ": pack with complete module set");
+                        if (folder == base) check(BuildCheck.build(extraRtldPack, dump).kind == BuildCheck.Kind.OTHER_BUILD, dump + ": pack includes a module outside the imported profile");
+                        if (folder == update) check(BuildCheck.build(missingSdkPack, dump).kind == BuildCheck.Kind.OTHER_BUILD, dump + ": pack omitted a registered module");
+                    } else {
+                        check(found.otherBuild && found.error != null, dump + ": extra or missing loaded SDK");
+                        DumpLayout.Found forced = DumpLayout.find(dump, true);
+                        check(forced.otherBuild && found.error.equals(forced.error), dump + ": an import always requires a registered build");
+                    }
+                }
+            }
+            // The folder packer uses the selected update's entire ExeFS. Its base-only SDK stays out.
+            String mainOnly = tid + "\tImport\t0\t\t65536 main=" + id(2);
+            Profile.localRows(() -> mainOnly, id -> tid.equals(id) ? List.of("main", "sdk") : List.of());
+            check(DumpLayout.find(missing).build == 65536 && BuildCheck.build(missingSdkPack, missing).ok(),
+                    "a base-only SDK does not invalidate the pack of a main-only update");
+        } finally {
+            Profile.localRows(() -> "", id -> List.of());
+        }
+    }
+
     /**
      * The three layouts (DumpLayout), each as a folder and as a .nup of it: the base alone, an update alone that carries the whole game, both; an update with its
      * own code and the base's RomFS; the build Prepare starts from found by its build IDs wherever it is; another version refused with what it holds and the
@@ -323,6 +374,7 @@ public final class GameListJvmTest {
         String python = a[2];
         buildCheck(repo, run, python);
         layouts(repo, run, python);
+        importedModules(repo, run, python);   // PEANUTS: exercise the imported profile layouts
         romfsChecks(repo, run, python);
         gameList(run);
         System.out.println("ok " + n);
