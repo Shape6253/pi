@@ -36,6 +36,8 @@ import java.util.Date;
 import dev.peanuts.build.BuildMemory;   // PEANUTS
 import java.util.List;
 import java.util.Locale;
+import java.util.LinkedHashMap;   // PEANUTS: builds waiting for a short tool
+import java.util.Map;   // PEANUTS
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -98,10 +100,10 @@ public final class PackService extends Service {
     private volatile Intent afterCheck;   // PEANUTS: a job's start that came during the check: it runs once the check has stopped
     private volatile Job checkJob;   // PEANUTS: the done job the check runs with: save and publish write and send nothing of it (a build that binds meanwhile must not take it for its own)
     private volatile Job pausedWaiting;   // PEANUTS: a job paused while it waited for the check (ACTION_PAUSE): told to the clients and the notification at the check's end
-    // PEANUTS: the in-place shader upgrade (upgrade): one at a time in the process, whatever service object asked it (a client that unbinds lets this one go
-    // while its thread runs on), and a job's start that came meanwhile (onStartCommand), run once it has ended
-    private static final java.util.concurrent.atomic.AtomicBoolean upgrading = new java.util.concurrent.atomic.AtomicBoolean();
-    private static final List<Runnable> afterUpgrade = new CopyOnWriteArrayList<>();   // every job start that came meanwhile (review m6), each re-checked when run (m9)
+    // PEANUTS: one short tool (shader upgrade or profile validation) at a time, including across service instances. The main thread owns this state.
+    private static String shortTool;
+    private static String upgradedPack;   // PEANUTS: only a successful upgrade can finish its own waiting jobs
+    private static final Map<File, java.util.function.BooleanSupplier> afterShortTool = new LinkedHashMap<>();
     private PrepareText.Failure failure;   // what the last step that failed said for the card (step() sets it with its reason; the worker thread only)
     private volatile boolean heatOverride;   // Go on anyway: the heat pause is lifted while this service runs the job
     // PEANUTS begin: the heat pause holds the step in hand where it is instead of ending it (#803: the code step was interrupted at each pause and began
@@ -168,7 +170,7 @@ public final class PackService extends Service {
                         + "); later builds on this device go on through SEVERE too (critical or worse still pauses)");   // PEANUTS
                 policy();
             }
-            else if (worker == null) stopSelf(startId);
+            else if (worker == null && afterShortTool.isEmpty()) stopSelf(startId);   // PEANUTS: keep builds waiting for the profile checker attached
             return START_STICKY;
         }
         if (ACTION_PAUSE.equals(action)) {
@@ -190,6 +192,19 @@ public final class PackService extends Service {
                                          // note take a paused job for one the policy holds ("Waiting", ongoing, alive), which nothing removed then
                 }
                 return START_STICKY;
+            }
+            // PEANUTS end
+            // PEANUTS begin: pause a build before its deferred start runs.
+            if (worker == null && job != null && afterShortTool.remove(job.file) != null) {
+                logPause(job, (from != null ? from : "an intent without \"from\"") + ", a job that waited for " + shortTool);
+                job.state("paused", "user", null);
+                try { job.save(); } catch (IOException e) { Log.e(TAG, "job.json: " + e); }
+                publish(job, true);
+                if (afterShortTool.isEmpty()) {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf(startId);
+                }
+                return START_NOT_STICKY;
             }
             // PEANUTS end
             boolean running = worker != null && worker.isAlive();
@@ -225,7 +240,7 @@ public final class PackService extends Service {
             // - while a worker's end is still to post (finished, checkKept's): that post decides the foreground and the service. Answered under the notification
             //   in the foreground then, and nothing removed or stopped: a removed foreground made the post's start of a job that waited for the check one from
             //   the background, and a service that stops with a foreground start unanswered ends the process
-            boolean ending = worker != null;
+            boolean ending = worker != null || !afterShortTool.isEmpty();
             int id = ending && !checkRunning ? NOTE : NOTE_CHECK;   // a job's end to post: its notification is the one in the foreground
             try { startForeground(id, id == NOTE ? note(job) : note((Job) null), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC); }
             catch (RuntimeException e) { Log.w(TAG, "check: startForeground refused: " + e); }
@@ -237,11 +252,13 @@ public final class PackService extends Service {
         // PEANUTS: a sticky restart also resumes a job the policy paused (heat, battery: PackPolicy.resumesAfterRestart), which waits in the pause again
         boolean go = check || !checkAsked && j != null && (intent == null ? PackPolicy.resumesAfterRestart(j.state(), j.reason()) : !"done".equals(j.state()) || j.apkChanged());   // PEANUTS: check ||, !checkAsked: a check's start never runs a job (an app update's job waits for the user)
         if (go && intent == null) stepLog(j, "going on after Android ended the job's process (a sticky restart; " + readings() + ")");
-        if (!go && (worker == null || !worker.isAlive())) {
+        if (!go && (worker == null || !worker.isAlive())) {   // PEANUTS: leave a finishing worker its foreground until its completion callback
             // startForegroundService must be answered by startForeground even when there is nothing to do
             if (intent != null) startForeground(j);
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf(startId);
+            if (worker == null && afterShortTool.isEmpty()) {   // PEANUTS: a later deferred build still needs the service
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
         // PEANUTS begin: a job's start during the full check (checkKept): the check stops (it goes on another time) and this start runs once it has; a start
@@ -254,39 +271,50 @@ public final class PackService extends Service {
             return START_STICKY;
         }
         // PEANUTS end
-        if (worker != null && worker.isAlive()) {
+        if (worker != null && worker.isAlive()) {   // PEANUTS: finished(w) ignores an old worker after a new start
             startForeground(job);
             return START_STICKY;
         }
-        // PEANUTS begin: a start during an in-place shader upgrade (upgrade below: seconds; the packer runs one tool at a time in this process). A job's runs once
-        // the upgrade has ended, started again then while this service is in the foreground; a check's is not run (ReuseCheck asks again another time)
-        if (upgrading.get()) {
+        // PEANUTS begin: a job starting during a short tool runs when it ends, while the service is still in the foreground. ReuseCheck retries on its own.
+        if (shortTool != null) {
             if (check) {
                 checking = false;
-                boolean waiting = !afterUpgrade.isEmpty();   // a job's start waits already: its notification stays in the foreground, and the service with it
+                boolean waiting = !afterShortTool.isEmpty();   // a waiting job's foreground notification stays
                 try { startForeground(waiting ? NOTE : NOTE_CHECK, note(waiting ? job : null), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC); } catch (RuntimeException e) { Log.w(TAG, "check: startForeground refused: " + e); }
                 if (!waiting) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId); }
                 return START_NOT_STICKY;
             }
             final Intent again = intent != null ? intent : new Intent(this, PackService.class).setAction(ACTION_START).putExtra(EXTRA_JOB, j.file.getPath());
-            stepLog(j, "a job starts while the game's shaders are being upgraded: it runs once that has ended (seconds)");
+            stepLog(j, "a job starts during " + shortTool + ": it runs once that has ended");
             job = j;   // its notification while it waits (note), and what a client that binds is told
-            startForeground(j);
             final File jf = j.file;
-            afterUpgrade.add(() -> {
-                // re-checked now (review m9): a job that only had this pack's shaders left, which the upgrade has just made, is done without translating them again
-                try {
-                    Job w = Job.read(jf);
-                    if (Pack.libraryProblem(w.pack(), w.titleId()) == null && w.doneByUpgrade()) {
-                        w.save();
-                        Log.i(TAG, "upgrade: " + w.titleId() + ": the job that waited had only the shaders left, which the upgrade made: it is done (" + jf + ")");
-                        publish(w, true);
-                        stopForeground(STOP_FOREGROUND_REMOVE);
-                        stopSelf();
-                        return;
-                    }
-                } catch (IOException | RuntimeException e) { Log.w(TAG, "upgrade: the job that waited: " + e); }
-                try { startForegroundService(again); } catch (RuntimeException e) { Log.w(TAG, "upgrade: the job that waited could not start: " + e); }
+            if (!startForeground(j)) {
+                afterShortTool.remove(jf);
+                if (afterShortTool.isEmpty()) stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            boolean upgrade = "shader upgrade".equals(shortTool);
+            afterShortTool.put(jf, () -> {
+                if (upgrade) {
+                    // Recheck a job whose last remaining step the upgrade may have completed.
+                    try {
+                        Job w = Job.read(jf);
+                        if (upgradedPack != null && GameList.samePath(w.pack().getPath(), upgradedPack)
+                                && Pack.libraryProblem(w.pack(), w.titleId()) == null && w.doneByUpgrade()) {
+                            w.save();
+                            Log.i(TAG, "upgrade: " + w.titleId() + ": the job that waited had only the shaders left, which the upgrade made: it is done (" + jf + ")");
+                            publish(w, true);
+                            if (afterShortTool.isEmpty()) {
+                                stopForeground(STOP_FOREGROUND_REMOVE);
+                                stopSelf();
+                            }
+                            return false;
+                        }
+                    } catch (IOException | RuntimeException e) { Log.w(TAG, "upgrade: the job that waited: " + e); }
+                }
+                // Continue the original foreground start on the main thread so a pause never falls between two deliveries.
+                onStartCommand(again, flags, startId);
+                return worker != null;
             });
             return START_STICKY;
         }
@@ -296,7 +324,7 @@ public final class PackService extends Service {
             // Android refused a foreground service here (a start from the background): the job stays as it is, the launcher's Resume starts it
             checking = false;   // PEANUTS: the check waits for its next start (ReuseCheck)
             if (check) job = null;   // PEANUTS: nor is its done job the service's job, which a client that binds is sent (found in review)
-            stopSelf(startId);
+            if (afterShortTool.isEmpty()) stopSelf(startId);
             return START_NOT_STICKY;
         }
         // PEANUTS begin: the check runs the done job's shaders step again with --check and changes nothing of the job (checkKept)
@@ -347,6 +375,17 @@ public final class PackService extends Service {
     /** Android 14+'s daily dataSync limit (6 h): pause cleanly and stop within the seconds Android gives (else it ends the app) */
     @Override public void onTimeout(int startId, int fgsType) {
         Job j = job;
+        // PEANUTS begin: the timeout stops every deferred build. Its caller waits for a terminal state in its own job.json.
+        for (File file : afterShortTool.keySet()) {
+            if (j != null && file.equals(j.file)) continue;
+            try {
+                Job waiting = Job.read(file);
+                waiting.state("paused", "timeout", null);
+                waiting.save();
+            } catch (IOException e) { Log.w(TAG, "timeout: " + file + ": " + e); }
+        }
+        afterShortTool.clear();
+        // PEANUTS end
         stepLog(j, "pausing: timeout: Android's daily limit for background work (6 h of dataSync) is reached; " + readings());
         if (j != null && j == checkJob) {   // PEANUTS: the full check stops and goes on another time; no notification stays (note() says "Checking ..." and is ongoing: found in review)
             requestStop("timeout");
@@ -727,6 +766,7 @@ public final class PackService extends Service {
         Job j = job;
         worker = null;
         publish(j, true);
+        if (startWaitingBuild()) return;   // PEANUTS: keep the next build in the foreground
         stopForeground(STOP_FOREGROUND_DETACH);
         if (j != null) nm.notify(NOTE, note(j));
         stopSelf();
@@ -836,7 +876,8 @@ public final class PackService extends Service {
         if (to == null) return;
         String busy = libs == null || libs.isEmpty() || pack.isEmpty() || !title.matches("[0-9A-Fa-f]{16}") ? "nothing to upgrade"
                 : engine.simulated() ? "a simulated packer" : worker != null ? "a build or a full check runs" : null;
-        if (busy != null || !upgrading.compareAndSet(false, true)) { upgradeDone(to, dev.peanuts.build.ShaderUpgrade.BUSY, "", busy != null ? busy : "another upgrade runs"); return; }
+        if (busy != null || shortTool != null) { upgradeDone(to, dev.peanuts.build.ShaderUpgrade.BUSY, "", busy != null ? busy : shortTool + " runs"); return; }
+        shortTool = "shader upgrade";
         File log = dev.peanuts.build.ShaderUpgrade.logFile(getFilesDir(), title);
         Thread t = new Thread(() -> {
             int code = dev.peanuts.build.ShaderUpgrade.ERROR;
@@ -868,19 +909,31 @@ public final class PackService extends Service {
                 Log.e(TAG, "upgrade", e);
                 line = String.valueOf(e);
             } finally {
-                upgrading.set(false);
                 Log.i(TAG, "upgrade: " + title + " " + pack + ": code " + code + " after " + (SystemClock.elapsedRealtime() - t0) + " ms: " + line + " (log " + log + ")");
                 final int c = code;
                 final String f = from, l = line;
-                new Handler(Looper.getMainLooper()).post(() -> {
+                main.post(() -> {
                     upgradeDone(to, c, f, l);
-                    List<Runnable> next = new ArrayList<>(afterUpgrade);
-                    afterUpgrade.clear();
-                    for (Runnable n : next) n.run();
+                    upgradedPack = c == dev.peanuts.build.ShaderUpgrade.UPGRADED ? pack : null;
+                    finishShortTool();
                 });
             }
         }, "nxpack-upgrade");
         t.start();
+    }
+
+    private static void finishShortTool() {
+        shortTool = null;
+        startWaitingBuild();
+    }
+
+    /** Drain completed or refused starts. The worker completion callback starts the next build. */
+    private static boolean startWaitingBuild() {
+        while (!afterShortTool.isEmpty()) {
+            File file = afterShortTool.keySet().iterator().next();
+            if (afterShortTool.remove(file).getAsBoolean()) return true;
+        }
+        return false;
     }
 
     /**
@@ -935,7 +988,8 @@ public final class PackService extends Service {
         if (to == null) return;
         String busy = mods == null || mods.isEmpty() || !title.matches("[0-9A-Fa-f]{16}") ? "nothing to translate"
                 : engine.simulated() ? "a simulated packer" : worker != null ? "a build or a full check runs" : null;
-        if (busy != null || !upgrading.compareAndSet(false, true)) { modShadersDone(to, dev.peanuts.mods.ModShaders.BUSY, busy != null ? busy : "another tool runs"); return; }
+        if (busy != null || shortTool != null) { modShadersDone(to, dev.peanuts.mods.ModShaders.BUSY, busy != null ? busy : shortTool + " runs"); return; }
+        shortTool = "mod shaders";
         File log = dev.peanuts.mods.ModShaders.logFile(getFilesDir(), title);
         modShadersRunning = true;
         Thread t = new Thread(() -> {
@@ -976,16 +1030,13 @@ public final class PackService extends Service {
                 Log.e(TAG, "mod shaders", e);
                 line = String.valueOf(e);
             } finally {
-                upgrading.set(false);
                 modShadersRunning = false;
                 Log.i(TAG, "mod shaders: " + title + ": code " + code + " after " + (SystemClock.elapsedRealtime() - t0) + " ms: " + line + " (log " + log + ")");
                 final int c = code;
                 final String l = line;
-                new Handler(Looper.getMainLooper()).post(() -> {
+                main.post(() -> {
                     modShadersDone(to, c, l);
-                    List<Runnable> next = new ArrayList<>(afterUpgrade);
-                    afterUpgrade.clear();
-                    for (Runnable n : next) n.run();
+                    finishShortTool();
                 });
             }
         }, "nxpack-mod-shaders");
