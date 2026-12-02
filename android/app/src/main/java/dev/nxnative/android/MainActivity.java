@@ -1224,7 +1224,7 @@ public final class MainActivity extends Activity {
                 if (why != null) {
                     k.unsupported = true; k.error = why;
                     // PEANUTS begin: a directly picked dump may load a profile.
-                    k.dump = single && (g.isDirectory() || g.getName().endsWith(".nup")) && Pack.isDump(g);
+                    k.dump = single && Pack.isDump(g);
                     if (k.dump) Game.key(g.getPath(), k.id);   // cache its build key off the main thread for cardFor
                     // PEANUTS end
                     continue;

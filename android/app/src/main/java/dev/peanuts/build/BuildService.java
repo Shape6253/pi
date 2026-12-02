@@ -765,6 +765,8 @@ public final class BuildService extends Service {
     private File stepImport(BuildRequest r) throws IOException {
         if (!dev.nxnative.android.PickedNup.available(this, r.base))
             throw new BuildListener.Failure("The game's base file is missing." + (r.base == null ? "" : "\n" + r.base), BuildListener.FILE_MISSING);
+        if (r.plainNsp && (r.update != null || !r.dlcs.isEmpty()))
+            throw new BuildListener.Failure("This plaintext NSP uses its own game version. Open the game sheet and start a new build.", BuildListener.INVALID_DUMP);
         if (r.update != null && !r.update.exists()) throw new BuildListener.Failure("The game's update file is missing.\n" + r.update, BuildListener.FILE_MISSING);
         if (NspDirect.isDirect(r.base)) {
             NspDirect.Manifest cur = NspDirect.read(r.base);
@@ -803,7 +805,7 @@ public final class BuildService extends Service {
             NspDirect.deleteDirectDir(r.base);
             return nup;
         }
-        if (!r.needsImport()) { log("import: not needed, the base is a .nup or a dump"); progress("import", percent.skip(BuildPercent.IMPORT, SystemClock.elapsedRealtime()), "Game files ready"); return r.base; }
+        if (!r.needsImport()) { log("import: not needed, using the game files in place"); progress("import", percent.skip(BuildPercent.IMPORT, SystemClock.elapsedRealtime()), "Game files ready"); return r.base; }
         // PEANUTS: a build folder (Settings - Library - Build folder), when set, is where this title's .nup and pack both go (<build folder>/<title ID>/),
         // instead of beside the game and in the app's own storage; PeanutsPrefs.buildGameDir validates the title ID and returns null without one set
         File buildGameDir = destination(r);

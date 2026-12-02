@@ -49,6 +49,12 @@ public final class NspJvmTest {
         check(Nup.companions(dlc).isEmpty() == false || true, "companions of a DLC");
         java.util.List<Long> v = DumpLayout.versions(newer);
         check(v.size() == 2 && v.get(0) < v.get(1), "versions " + v);
+        // PEANUTS: imported profiles use the newest registered snapshot.
+        String profile = Nup.open(older).programId() + "\tSnapshot\t0\tinputs\t131072 main=00020000";
+        Profile.localRows(() -> profile + ";196608 main=00030000", id -> java.util.List.of("main"));
+        check(DumpLayout.snapshotBuild(older) == 196608, "the newer supported snapshot beside the selected older file");
+        Profile.localRows(() -> profile, id -> java.util.List.of("main"));
+        check(DumpLayout.snapshotBuild(newer) == 131072, "the older supported snapshot beside an unsupported newer file");
         Nup.Pkg po = Nup.open(older).newest();
         check(Nup.holder(newer, po.selector()).equals(older), "the holder of " + po.selector());
         check(DumpLayout.path(newer, po.version, "romfs").startsWith(older.getPath() + ":" + po.selector()), "the path of the older version: " + DumpLayout.path(newer, po.version, "romfs"));

@@ -337,7 +337,7 @@ class ProfileFromAddGame(unittest.TestCase):
     def test_a_directly_picked_dump_gets_a_profile_sheet_before_the_missing_profile_error(self):
         activity = text(UP / 'MainActivity.java')
         add_all = method(activity, 'private void addAll(')
-        self.assertIn('k.dump = single && (g.isDirectory() || g.getName().endsWith(".nup")) && Pack.isDump(g);', add_all)
+        self.assertIn('k.dump = single && Pack.isDump(g);', add_all)
         added = method(activity, 'private void added(')
         hook = 'if (k.unsupported && k.dump && dev.peanuts.ui.Library.offerProfileForPickedGame(this, k.id, () -> cardFor(k.game, k.id, true).gameDir)) return;'
         self.assertLess(added.index(hook), added.index('else error(k.error);'))
