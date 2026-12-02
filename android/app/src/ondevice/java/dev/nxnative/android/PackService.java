@@ -34,6 +34,8 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import dev.peanuts.build.BuildMemory;   // PEANUTS
+import dev.peanuts.build.LocalProfiles;   // PEANUTS
+import dev.peanuts.build.ProfileValidation;   // PEANUTS
 import java.util.List;
 import java.util.Locale;
 import java.util.LinkedHashMap;   // PEANUTS: builds waiting for a short tool
@@ -1053,6 +1055,35 @@ public final class PackService extends Service {
     }
     // PEANUTS end
 
+    // PEANUTS begin: check the private staging directory before LocalProfiles publishes it.
+    private void validateProfile(Message message) {
+        Messenger reply = message.replyTo;
+        if (reply == null) return;
+        File profile;
+        try {
+            File requested = new File(message.getData().getString(ProfileValidation.PATH, ""));
+            File root = LocalProfiles.root();
+            if (engine.simulated() || root == null || !requested.isAbsolute()) throw new IOException();
+            profile = requested.getCanonicalFile();
+            File stage = profile.getParentFile();
+            if (stage == null || !root.getParentFile().getCanonicalFile().equals(stage.getParentFile())
+                    || !stage.getName().startsWith(".profile-import-") || !new File(profile, "game.tsv").isFile()) throw new IOException();
+        } catch (IOException e) {
+            ProfileValidation.reply(reply, "The profile checker could not open the staged profile.");
+            return;
+        }
+        if (worker != null || shortTool != null) {
+            ProfileValidation.reply(reply, "The builder is busy. Try loading the profile again when it finishes.");
+            return;
+        }
+        shortTool = "profile validation";
+        new Thread(() -> ProfileValidation.check(profile, engine::run, error -> main.post(() -> {
+            ProfileValidation.reply(reply, error);
+            finishShortTool();
+        })), "nxpack-profile-validation").start();
+    }
+    // PEANUTS end
+
     /** Waits while the policy pauses the job; false when the job is to stop */
     private boolean waitWhileAuto(Job j) throws InterruptedException {
         // PEANUTS: a step that could not be held ended while the job said paused (hold, #803), and the pause is over: the next step runs as running
@@ -1819,6 +1850,9 @@ public final class PackService extends Service {
                 return true;
             case MSG_MOD_SHADERS_STOP:   // PEANUTS: Play without them
                 if (modShadersRunning) engine.interrupt();
+                return true;
+            case ProfileValidation.REQUEST:   // PEANUTS: check a staged local profile with the build tools
+                validateProfile(m);
                 return true;
             default:
                 return false;

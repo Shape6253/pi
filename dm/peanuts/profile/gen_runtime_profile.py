@@ -10,12 +10,14 @@
 #                                                          generic host reads this file instead of the title's shipped asset when it sits beside the
 #                                                          pack as profile.bin, dev.peanuts.build.GenericProfile.envLines(Context,String,File))
 #        gen_runtime_profile.py seed <title id> <out.bin>      (the title's vk_prewarm.bin, copied verbatim; empty file when it has none)
-#        gen_runtime_profile.py schema-stamp <out.c>           (the schema version this script's field tables imply, as a small .c; compiled once into the generic host)
+#        gen_runtime_profile.py installed <profile dir> <staging dir> (the local profile's data and pairs for the generic Android host)
+#        gen_runtime_profile.py validate-installed <profile dir> (check a staged import using the runtime encoder and shader tools)
+#        gen_runtime_profile.py schema-stamp <out.h>           (the schema version and binary layout size used by the generic host)
 #        gen_runtime_profile.py schema                          (prints the schema version, for scripts)
 #        gen_runtime_profile.py check-all                        (every dm/games/* profile: the build guard - fails if header() emits a macro this script
 #                                                                  does not know, so an upstream addition is never silently wrong; see
 #                                                                  peanuts/scripts/check-runtime-profile.sh, which also builds and runs the equivalence test)
-import re, struct, sys, zlib
+import json, os, re, runpy, struct, sys, zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -491,6 +493,100 @@ def schema_stamp_h():
             f'#pragma once\n#define DM_PROFILE_SCHEMA_VERSION {schema_version()}u\n#define DM_PROFILE_LAYOUT_SIZE {layout_size()}\n')
 
 
+def pairs_bytes(g):
+    """The preparation step's distinct vertex and pixel shader pairs, 16 bytes per pair."""
+    seen = set()
+    result = bytearray()
+    key = re.compile(r'[0-9a-fA-F]{16}')
+    for name in ('shader_pairs.tsv', 'pso_pairs.tsv'):
+        path = g.table(name)
+        if not path.is_file(): continue
+        with path.open(encoding='utf-8') as f:
+            for line in f:
+                cols = line.split()
+                if len(cols) < 2 or not (key.fullmatch(cols[0]) and key.fullmatch(cols[1])): continue
+                pair = cols[0] + cols[1]
+                if pair in seen: continue
+                seen.add(pair)
+                result.extend(bytes.fromhex(pair))
+    return result
+
+
+def shader_fact_valid(field, value, key):
+    # The translator uses int32 fields and its graphics state has 32 inputs and 8 outputs.
+    def int32(n):
+        return type(n) is int and -(1 << 31) <= n < 1 << 31
+
+    if field in ('attr', 'fout'):
+        slots = 32 if field == 'attr' else 8
+        return isinstance(value, dict) and all(
+            re.fullmatch(r'[0-9]{1,2}', k) and int(k) < slots and isinstance(v, str) for k, v in value.items()
+        )
+    if field in ('tex', 'img'):
+        return isinstance(value, dict) and all(
+            isinstance(v, str) or isinstance(v, dict) and all(isinstance(v.get(k, ''), str) for k in ('type', 'fmt'))
+            for v in value.values()
+        )
+    if field == 'shared':
+        return int32(value) and value >= 0
+    if field in ('mesh_topology', 'gl_depth_spec'):
+        return int32(value)
+    if field == 'local':
+        return isinstance(value, list) and len(value) == 3 and all(type(n) is int and 0 < n <= 0xffff for n in value)
+    if field == 'mesh':
+        return isinstance(value, list) and len(value) >= 3 and all(int32(n) for n in value)
+    if field == 'pair':
+        return isinstance(value, list) and all(isinstance(k, str) and key.fullmatch(k) for k in value)
+    return False
+
+
+def validate_shader_tables(g, stages, group_for_source):
+    next_index = {}
+    with g.table('shader_map.tsv').open(encoding='utf-8') as table:
+        for n, line in enumerate(table, 1):
+            if not line.strip() or line.startswith(('#', 'package\t')): continue
+            cols = line.rstrip('\n').split('\t')
+            prefix, sep, group = cols[0].partition('_')
+            if len(cols) < 5 or not sep or not group.endswith('.bin') or stages.get(prefix) != cols[2]:
+                sys.exit(f'shader_map.tsv:{n}: shader package and stage do not match')
+            package = cols[0]
+            if package != f'{prefix}_{group_for_source(cols[4])}.bin':
+                sys.exit(f'shader_map.tsv:{n}: shader package does not match the source group')
+            index = next_index.get(package, 0)
+            if cols[1] != str(index):
+                sys.exit(f'shader_map.tsv:{n}: expected record index {index} in {package}')
+            next_index[package] = index + 1
+
+    key = re.compile(r'[0-9a-f]{16}')
+    for name in ('shader_pairs.tsv', 'pso_pairs.tsv', 'shader_facts.tsv', 'shader_facts_manual.tsv', 'shader_optional.tsv'):
+        path = g.table(name)
+        if not path.is_file():
+            if name == 'shader_pairs.tsv': sys.exit(f'{name} is required (it may be empty).')
+            continue
+        with path.open(encoding='utf-8') as table:
+            for n, row in enumerate(table, 1):
+                if name == 'shader_optional.tsv':
+                    if row != '\n' and not row.startswith('#') and not key.fullmatch(row.rstrip('\n').split('\t', 1)[0]):
+                        sys.exit(f'{name}:{n}: expected a 16-digit shader key')
+                    continue
+                if not row.strip() or row.startswith('#'): continue
+                try:
+                    if name.endswith('pairs.tsv'):
+                        pair = row.split()
+                        if len(pair) != 2 or not all(key.fullmatch(k) for k in pair):
+                            raise ValueError('expected two shader keys')
+                        continue
+                    shader, value = row.split('\t', 1)
+                    facts = json.loads(value)
+                    if not key.fullmatch(shader) or not isinstance(facts, dict):
+                        raise ValueError('expected a shader key and a JSON object')
+                    for field, fact in facts.items():
+                        if not shader_fact_valid(field, fact, key):
+                            raise ValueError(f'invalid shader fact {field!r}')
+                except ValueError as e:
+                    sys.exit(f'{name}:{n}: {e}')
+
+
 def main():
     a = sys.argv[1:]
     if len(a) == 3 and a[0] == 'profile':
@@ -501,6 +597,20 @@ def main():
     elif len(a) == 3 and a[0] == 'seed':
         g = gamepy.load(a[1]); p = g.dir / gamepy.SEED
         Path(a[2]).write_bytes(p.read_bytes() if p.is_file() else b'')
+    elif len(a) == 3 and a[0] == 'installed':
+        g, dest = gamepy.load(str(Path(a[1]).resolve())), Path(a[2])
+        (dest / 'profile.bin').write_bytes(build_profile_bytes(g))
+        (dest / 'pairs').write_bytes(pairs_bytes(g))
+    elif len(a) == 2 and a[0] == 'validate-installed':
+        g = gamepy.load(str(Path(a[1]).resolve()))
+        build_profile_bytes(g)  # Includes game.py's header checks and the generic host's binary layout checks.
+        os.environ['DM_GAME'] = str(g.dir)
+        tools = HERE.parent.parent / 'gfx' / 'tools'
+        try:
+            splitter = runpy.run_path(str(tools / 'shader_split.py'))  # Exercise the splitter's profile setup without having a dump to scan.
+        except KeyError as e:
+            sys.exit(str(e.args[0]).replace(f'{g.dir}/', ''))
+        validate_shader_tables(g, splitter['STAGE_NAME'], splitter['group'])
     elif len(a) == 2 and a[0] == 'schema-stamp':
         Path(a[1]).write_text(schema_stamp_h())
     elif a == ['schema']:
@@ -511,7 +621,7 @@ def main():
         print(f'gen_runtime_profile.py check-all: {len(games)} profiles, all macros known, schema {schema_version():#010x}, layout {layout_size()} bytes')
     else:
         sys.exit('usage: gen_runtime_profile.py profile <id> <out.bin> | profile-modules <id> <out.bin> <mod1,mod2,...> | seed <id> <out.bin> | '
-                 'schema-stamp <out.h> | schema | check-all')
+                 'installed <profile dir> <staging dir> | validate-installed <profile dir> | schema-stamp <out.h> | schema | check-all')
 
 
 if __name__ == '__main__':

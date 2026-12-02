@@ -12,9 +12,26 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-/** Reads the shipped profile without starting the packer's native engine in the launcher process. */
+/** Reads the profile without starting the packer's native engine in the launcher process. */
 public final class RuntimeShaderMap {
+    private static final String DAMAGED = "The app's list for this game is damaged. Install the app again, then tap Retry.\n";
     private RuntimeShaderMap() {}
+
+    /** Cells in game.tsv, trimmed as in the build tools and profile importer. */
+    static String[] gameCells(String line) {
+        String[] cells = line.split("\t", -1);
+        for (int i = 0; i < cells.length; i++) cells[i] = stripGameCell(cells[i]);
+        return cells;
+    }
+
+    static String stripGameCell(String value) {
+        int start = 0, end = value.length();
+        while (start < end && space(value.charAt(start))) start++;
+        while (end > start && space(value.charAt(end - 1))) end--;
+        return value.substring(start, end);
+    }
+
+    private static boolean space(char c) { return Character.isWhitespace(c) || Character.isSpaceChar(c); }
 
     static boolean compilesAtRunTime(InputStream tools, String titleId) throws IOException {
         return !runtimeKeys(tools, titleId).isEmpty();

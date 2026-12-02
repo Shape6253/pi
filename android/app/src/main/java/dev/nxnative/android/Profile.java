@@ -11,15 +11,17 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Function;   // PEANUTS: the installed profile registry supplies its packed modules.
+import java.util.function.Supplier;   // PEANUTS: the installed profile registry supplies its rows.
 
 /**
  * A game this APK runs: its profile (dm/games/&lt;title ID&gt;) was compiled into a host of its own, libnxhost_&lt;title ID&gt;.so (build.gradle nxGames,
  * src/main/cpp/CMakeLists.txt), and what the launcher needs of it comes from build.gradle as BuildConfig.NX_PROFILES: one line per game, tab-separated: title ID,
  * name, the shader count Prepare translates, the shader inputs digest, the builds (game.tsv build rows, "version module=build ID …", ';' between builds), and, when the APK has them, the readiness rows (the profile's readiness.tsv: "level|fact|min|what", ';' between rows: Readiness.parseReqs), its status row (playable or bring-up; dm/games/README.md "Readiness rows"), the shader delta rows (vk_delta.tsv's "from" rows: "version=count", ',' between them), its "stamp" rows ("version:old SHA-256:new SHA-256", ';' between them), what Game resolution sets (resolutionEnv), the RomFS checks (romfsChecks), the GPU timestamp mode (gpuTs), the default Game resolution (window), whether the game is paced (decoupled), dynamic resolution (drs), the default frame limit (fpsLimit) and whether the game's DLSS runs on the host's stand-in (dlss), and, after the vegetation flag and the option rows, the 3D scene overlays (scenes), the Resolution presets (presets), the Speedhack's layers (skipLayers) and the recommended settings (recommend).
- * A game without a profile here cannot run in this APK (its host has no profile for it): the launcher says so instead of starting it.
+ * PEANUTS: Generic-host builds also register installed profiles through localRows.
  * No Android classes: the JVM test (android/app/src/jvmtest) runs it on the Mac.
  */
-final class Profile {
+public final class Profile {   // PEANUTS: the library and local profile registry read the supported titles.
     final String titleId, name, shaderInputs, builds, reqs, status;
     final int shaderTotal;
     String delta = "";   // the shader delta manifest's "from" rows: "version=shaders to translate", ',' between them (ShaderLibs.toTranslate)
@@ -698,14 +700,50 @@ final class Profile {
         return Collections.unmodifiableList(out);
     }
 
-    private static List<Profile> all;
+    // PEANUTS begin: The Android registry supplies rows without adding Android dependencies to Profile.
+    private static final class BuiltIn {
+        private static final List<Profile> ALL = parse(kitIndex(BuildConfig.NX_PROFILES));
+    }
 
-    /** The games this APK runs, in build.gradle's order (the first is the default) */
+    private static volatile Supplier<String> localRows = () -> "";
+    private static volatile Function<String, List<String>> localModules = id -> List.of();
+    private static String lastRows = "";
+    private static List<Profile> all;
+    private static Map<String, String> names;
+
+    public static void localRows(Supplier<String> rows, Function<String, List<String>> modules) {
+        localModules = modules;
+        localRows = rows;
+    }
+
+    static List<String> localModules(String titleId) { return localModules.apply(titleId); }
+
+    public static boolean builtIn(String titleId) {
+        for (Profile p : BuiltIn.ALL) if (p.titleId.equals(titleId)) return true;
+        return false;
+    }
+
+    /** Build-time profiles come first, in build.gradle's order (the first is the default). */
     static synchronized List<Profile> all() {
-        if (all == null) all = parse(kitIndex(BuildConfig.NX_PROFILES));   // PEANUTS: a remote APK's build kit index: a fix release's rows of this APK's games
+        String rows = localRows.get();
+        if (all == null || !lastRows.equals(rows)) {
+            List<Profile> profiles = new ArrayList<>(BuiltIn.ALL);
+            for (Profile p : parse(rows)) if (!builtIn(p.titleId)) profiles.add(p);
+            Map<String, String> byId = new LinkedHashMap<>();
+            for (Profile p : profiles) byId.put(p.titleId, p.name);
+            names = Collections.unmodifiableMap(byId);
+            all = Collections.unmodifiableList(profiles);
+            lastRows = rows;
+        }
         return all;
     }
 
+    /** The library asks for names and membership several times per card. */
+    public static synchronized Map<String, String> names() {
+        all();
+        return names;
+    }
+    // PEANUTS end
     // PEANUTS begin: the build kit index (dev.peanuts.build.Kits.index), called by name so Profile compiles without Peanuts' classes (its JVM tests)
     private static String kitIndex(String table) {
         try {
@@ -714,9 +752,10 @@ final class Profile {
             return t;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) { return table; }
     }
+
     // PEANUTS end
 
-    /** This APK's profile of a title ID, null when it has none */
+    /** The built-in or installed profile of a title ID, null when there is none. */
     static Profile of(String titleId) {
         for (Profile p : all()) if (p.titleId.equals(titleId)) return p;
         return null;
@@ -726,9 +765,8 @@ final class Profile {
     static Profile first() { return all().get(0); }
 
     /**
-     * Why this APK cannot run a title, in one plain sentence (null when it has its profile). Nothing inside this app can fix it (the host has the profile compiled in),
-     * so the sentence says what to get and no button offers Prepare or Retry. name: the game's name when known (a pack's, a job's), else null. The title IDs this app
-     * runs are in Settings › About
+     * PEANUTS: Why this APK cannot run a title, in one plain sentence (null when it has a built-in or installed profile).
+     * name: the game's name when known (a pack's, a job's), else null.
      */
     static String missing(String titleId, String name) {
         if (of(titleId) != null) return null;
