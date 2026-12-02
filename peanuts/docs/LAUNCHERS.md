@@ -182,6 +182,15 @@ adb shell am start -n dev.nxnative.android.peanuts/dev.peanuts.launch.LaunchActi
 (`--ez run true` only tells `am` the extra's type is boolean; `FrontendLaunch` itself does not read a
 `run` extra, since a known, ready title always starts at once by itself. It is harmless either way.)
 
+## NeoStation
+
+1. In Peanuts Native, open **Settings › Library › Add folder › Frontend** and select the `switch` subfolder of a shared ROM folder.
+2. In [NeoStation](https://github.com/misobadev/neostation-frontend), add its parent with **Settings › Directories › Add ROM Folder** and rescan.
+   Use a build of NeoStation that supports `.nutshell` files. Opening an entry starts the corresponding game in Peanuts Native.
+3. To use NeoStation's artwork, set **Settings › Directories › User Data Location** in NeoStation to a shared folder.
+   Scrape **Box Art 2D** and **Fanart** for your Switch games. Then select that folder or its `media` subfolder in Peanuts Native
+   under **Settings › Library › Add folder › Frontend pictures**.
+
 ## The frontend's pictures
 
 Settings › Library › Add folder › Frontend pictures takes each game's cover and banner from what the frontend
@@ -192,6 +201,7 @@ The app only reads the folder and copies the pictures into its own storage; noth
 |---|---|---|---|
 | ES-DE | `ES-DE` (or its `downloaded_media`) | `switch/covers` | `switch/fanart`, `titlescreens`, `screenshots` |
 | Cocoon | Cocoon's data folder (or its `downloaded_media`) | `switch/icon` | `switch/hero`, `screenshot_title`, `screenshot_gameplay` |
+| NeoStation | Shared NeoStation user-data folder (or its `media`) | `switch/box2d` | `switch/fanarts`, `screenshots` |
 
 A picture belongs to a game when its name holds the game's title ID (or its update's or a DLC's, as Cocoon's
 `Name [ID][v0].png` and `pinned_<package>_game-<ID>.png`), else when it is named as one of the game's files or
