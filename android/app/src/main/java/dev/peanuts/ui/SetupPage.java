@@ -72,9 +72,21 @@ final class SetupPage {
     static boolean keysRejected;
     private static final java.util.Map<View, Boolean> HIDDEN = new java.util.WeakHashMap<>();
 
-    /** Whether Home shows the setup. */
+    /** Whether Home shows the setup: no game folder yet, or the setup not ended, while the app lists no games yet (SetupSteps.needed) */
     static boolean needed(Activity a) {
-        return !PeanutsPrefs.setupDone(a) || PeanutsPrefs.gameDirs(a).isEmpty() && Library.addedGames(a) == 0;
+        boolean done = PeanutsPrefs.setupDone(a);
+        // A game added from this setup can advance through Games and finish normally.
+        Step step = SetupSteps.of(PeanutsPrefs.setupStep(a));
+        if (!done && (step == Step.GAMES || step == Step.DONE) && Library.addedGames(a) > 0) return true;
+        if (SetupSteps.needed(PeanutsPrefs.gameDirs(a).size(), done, listedGames(a))) return true;
+        if (!done) PeanutsPrefs.setupDone(a, true);   // an install from before the setup that has games: set up, so what waits for the setup (the update page, the start questions) comes too
+        return false;
+    }
+
+    /** The games in the launcher's own list (added, or built here), read where FrontendFolder reads it; 0 when the list is damaged, as the launcher then starts it empty */
+    private static int listedGames(Activity a) {
+        try { return new org.json.JSONArray(a.getSharedPreferences("games", android.content.Context.MODE_MULTI_PROCESS).getString("list", "[]")).length(); }
+        catch (org.json.JSONException e) { return 0; }
     }
 
     // ---- State ----
@@ -564,6 +576,17 @@ final class SetupPage {
             single.setTag("add:game");
             chips.addView(single);
         }
+        if (Environment.isExternalStorageManager()) {   // #1384: Android's picker refuses the storage's top and Download, so these go in by path
+            File root = Environment.getExternalStorageDirectory(), download = new File(root, Environment.DIRECTORY_DOWNLOADS), games = new File(root, "Games");
+            List<String> dirs = FolderKinds.GAMES.list(a);
+            if (download.isDirectory() && FolderList.holding(dirs, download.getPath()) == null)
+                chips.addView(chip(a, "folder", "Use Download", null, Chip.ADD, v -> LibraryFolders.picked(a, FolderKinds.GAMES, download.getPath(), false)));
+            if (FolderList.holding(dirs, games.getPath()) == null)
+                chips.addView(chip(a, "add", games.isDirectory() ? "Use the Games folder" : "Make a Games folder", null, Chip.ADD, v -> {
+                    if (games.isDirectory() || games.mkdirs()) LibraryFolders.picked(a, FolderKinds.GAMES, games.getPath(), false);
+                    else LibrarySettings.error(a, "The Games folder could not be made. Add a folder instead.");
+                }));
+        }
         body.addView(chips, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         View addons = link(a, "update", st.addonFolders == 0 ? "Updates and DLC in a folder of their own? Add it too" : "Add another update and DLC folder",
                 v -> LibraryFolders.pick(a, FolderKinds.ADDONS, false));
@@ -841,7 +864,7 @@ final class SetupPage {
 
     private static int gamesFound(Activity a) {
         Library lib = Library.of(a);
-        return lib == null ? 0 : lib.gamesFound();
+        return lib == null ? 0 : lib.gamesShown();
     }
 
     /** What the library found in a folder ("6 games", "4 updates, 2 DLC"), null before the scan has */

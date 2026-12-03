@@ -85,7 +85,7 @@ class Wiring(unittest.TestCase):
 
     def test_ways_in(self):
         main = read(UP / 'MainActivity.java')
-        self.assertIn('else if (dev.peanuts.ui.BuildsPage.lay(this, content)) { accessCard = null; gameBox = null; overlayRow = null; }   // PEANUTS:', main)
+        self.assertIn('else if (dev.peanuts.ui.BuildsPage.lay(this, content)) { gameBox = null; overlayRow = null; }   // PEANUTS:', main)
         self.assertIn('dev.peanuts.ui.BuildsPage.fromIntent(this, i);   // PEANUTS:', main)
         self.assertIn('if (BuildsPage.onBack(a)) return true;', read(UI / 'SettingsPage.java'), 'Back from the Builds page: Home')
         lib = read(UI / 'Library.java')
@@ -112,6 +112,14 @@ class Wiring(unittest.TestCase):
         self.assertIn('r.companionOnly() ? "Ready, without its companion"', page, 'the game plays: no red Stopped for its companion')
         self.assertIn('if (x.ready() || x.companionOnly()) ready++;', page)
         self.assertIn('public boolean companionOnly() { return stopped() && stage == COMPANION; }', read(BUILD / 'BuildHistory.java'))
+        # a failed Prepare with no companion chosen skips the companion step, so its stage stays Prepare's: not "Ready, without its companion" (#1442)
+        service = read(BUILD / 'BuildService.java')
+        self.assertIn('if (prepareFailed == null || r.companionPackage != null && !r.companionPackage.isEmpty()) stepCompanion(r, pack);', service)
+        # with a companion chosen it still installs, but its progress keeps Prepare's step, so the stage never moves to the companion (#1442)
+        self.assertIn('afterFailedPrepare = prepareFailed != null;', service)
+        self.assertIn('if (afterFailedPrepare && "companion".equals(step)) step = "prepare";', service)
+        self.assertLess(service.index('if (afterFailedPrepare && "companion".equals(step)) step = "prepare";'), service.index('BuildPipeline.queue(this).step(id, step);'), 'before the queue and the clock see the step')
+        self.assertIn('else if ("prepare".equals(step)) { synchronized (CLOCK) { if (stage < BuildHistory.CODE) clockStage(BuildHistory.CODE, 0, 0); } }', read(BUILD / 'BuildPipeline.java'), '"prepare" never moves a later stage back')
 
     def test_builds_page(self):
         page = read(UI / 'BuildsPage.java')
@@ -123,6 +131,13 @@ class Wiring(unittest.TestCase):
         self.assertIn('GamePagePort.showSettings(a, "Folders")', page, 'the build folder stays in Settings › Library: one place')
         self.assertIn('long wait = BuildQueue.startsIn(BuildPipeline.waitReason(), java.util.Calendar.getInstance());', page, "Up next's time counts the night's wait")
         self.assertIn('if (wait >= 0) head.addView(PUi.small(a, "All done at about "', page, 'no time while the queue waits for the charger')
+
+    def test_pause_says_what_it_does(self):
+        # Pause stops the running step at once (BuildService's ACTION_PAUSE: Prepare.cancel, the packer's job paused) and holds the queue; the toast said
+        # "The build pauses after its step", and on the Thor the step stopped within a second. Two lines at most: Android cuts a toast after them
+        page = read(UI / 'BuildsPage.java')
+        self.assertNotIn('pauses after its step', page)
+        self.assertIn('"The build stops now. Resume goes on where it stopped."', page)
 
     def test_only_while_charging_and_overnight(self):
         """Settings › Library › Builds: two waits of the queue the player sets; a new build waits for them, the one that builds goes on"""

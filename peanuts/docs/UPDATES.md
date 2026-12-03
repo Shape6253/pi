@@ -6,8 +6,10 @@ picks the release (`UpdateCheck`); everything after that is here, through marked
 
 ## What the player sees
 
-- Once a start the app asks GitHub for a newer version. A newer one opens its page once. After that a button in Home's header (its caption: **Update**, the percent,
+- Once a start the app asks GitHub for a newer version (a pre-release only with **Beta updates** on). A newer one opens its page once. After that a button in Home's header (its caption: **Update**, the percent,
   **Paused**, **Install**) and Settings › App › **App update** lead to it. **Skip** removes the button until the next version; **Check for updates** still finds it.
+- A pre-release is a beta: "(beta)" after its version, and on its page a note on what that means. Switching **Beta updates** changes the offer at once
+  (`Updates.betaChanged`, [RELEASING.md](RELEASING.md#beta-channel)).
 - **Update** downloads, checks and hands the file to Android, which always asks. Leaving the page does not stop the download; the app closing pauses it.
 - Every failure says what happened, what is kept and what to do (`Problem`), with the button that does it. The installed app stays as it is, always.
 - After the update a pop-up says so. Settings › App › **Changelog** opens the notes of the version that runs in the same view: kept by the update, else asked of GitHub
@@ -56,8 +58,7 @@ says the same.
 ## For a release
 
 - One `.apk` in a release: every app up to 0.1.10 takes the first one in the list.
-- A hotfix needs a new version number: `-<number>` at the end of a tag is not part of it, so `v0.1.11-2` is never offered to 0.1.11.
-- The tag keeps its `-<number>`: 0.1.1 and 0.1.2 close when they see a release without one (`UpdateCheck.TAG`).
+- Tags, hotfixes (`vX.Y.Z.W`, seen from 0.1.11 on), version codes and the beta channel (pre-releases only with Settings › App › **Beta updates**): [RELEASING.md](RELEASING.md).
 - A release's SHA-256 is GitHub's own digest of the file; without one the app does not install it.
 
 ## Trying it

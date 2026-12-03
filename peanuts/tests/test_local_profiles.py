@@ -85,6 +85,8 @@ class LocalProfilesTest(unittest.TestCase):
             no_nvn = dict(PROFILE, **{'shader_map.tsv': '', 'game.tsv': GAME.replace('Synthetic shader keys.', 'No NVN shaders.')})
             no_nvn.pop('shader_seen.tsv')
             no_nvn['shader_pairs.tsv'] = ''
+            groups_row = 'shader_groups\t/data/=data\n'
+            self.zip_file(work / 'valid-no-nvn.zip', dict(no_nvn, **{'game.tsv': no_nvn['game.tsv'].replace(groups_row, '')}))
             variants = {
                 'wrong-id': (dict(PROFILE, **{'game.tsv': GAME.replace(TITLE, OTHER, 1)}), 'title ID'),
                 'wrong-program': (dict(PROFILE, **{'game.tsv': GAME.replace('program_id\t' + TITLE, 'program_id\t' + OTHER)}), 'program ID'),
@@ -115,7 +117,7 @@ class LocalProfilesTest(unittest.TestCase):
                 'bad-manual-facts': (dict(PROFILE, **{'shader_facts_manual.tsv': 'ffffffffffffffff\t[]\n'}), 'shader_facts_manual.tsv'),
                 'bad-pairs': (dict(PROFILE, **{'pso_pairs.tsv': 'broken\n'}), 'pso_pairs.tsv'),
                 'bad-optional': (dict(PROFILE, **{'shader_optional.tsv': 'not-a-key\tolder update\r\n'}), 'shader_optional.tsv'),
-                'no-nvn-missing-groups': (dict(no_nvn, **{'game.tsv': no_nvn['game.tsv'].replace('shader_groups\t/data/=data\n', '')}), 'shader_groups'),
+                'nvn-missing-groups': (dict(PROFILE, **{'game.tsv': GAME.replace(groups_row, '')}), 'shader_groups'),
                 'no-nvn-missing-pairs': ({k: v for k, v in no_nvn.items() if k != 'shader_pairs.tsv'}, 'shader_pairs.tsv'),
                 'no-nvn-empty-selection': (dict(no_nvn, **{'shader_seen.tsv': ''}), 'shader_seen.tsv'),
                 'touch-console': (dict(PROFILE, **{'game.tsv': GAME.replace('op_mode\thandheld\n', '') + 'pad_layout\ttouch\n'}), 'pad_layout touch needs op_mode handheld'),
@@ -237,6 +239,12 @@ public final class LocalProfilesCheck {{
         assert console.name.equals("Fixture Console") && console.display(131072L).equals("1.0.2");
         assert !LocalProfiles.handheld(CONSOLE);
         assert console.shaderInputs.equals(args[1]) : console.shaderInputs + " vs " + args[1];
+
+        LocalProfiles.initialize(new Context(new File("private-no-nvn")));
+        try (InputStream in = Files.newInputStream(Path.of("valid-no-nvn.zip"))) {{
+            LocalProfiles.install(in, TITLE, LocalProfilesCheck::validate);
+        }}
+        assert Profile.of(TITLE).shaderTotal == 0;
     }}
 
     private static void reject(String file, String title, String message) throws IOException {{

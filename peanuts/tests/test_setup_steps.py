@@ -44,13 +44,24 @@ class Wiring(unittest.TestCase):
         self.assertIn('SetupPage.leave(box);', render)
         self.assertNotIn('setupCard', lib, 'the old first-run card is gone')
         page = src(UI / 'SetupPage.java')
-        self.assertIn('return !PeanutsPrefs.setupDone(a) || PeanutsPrefs.gameDirs(a).isEmpty() && Library.addedGames(a) == 0;', page)
+        needed = between(page, 'static boolean needed(Activity a) {', '\n    }\n')
+        self.assertIn('SetupSteps.needed(PeanutsPrefs.gameDirs(a).size(), done, listedGames(a))', needed, 'not over games the app lists already (an update from 0.1.9)')
+        self.assertIn('if (!done) PeanutsPrefs.setupDone(a, true);', needed, 'such an install counts as set up from then on')
+        self.assertIn('if (!done && (step == Step.GAMES || step == Step.DONE) && Library.addedGames(a) > 0) return true;', needed)
 
     def test_folders_are_the_lists(self):
         page = src(UI / 'SetupPage.java')
         self.assertIn('LibraryFolders.pick(a, FolderKinds.GAMES, false)', page)
         self.assertIn('LibraryFolders.pick(a, FolderKinds.ADDONS, false)', page, 'the update and DLC folders: a link in the games step')
         self.assertIn('LibraryFolders.folderSheet(a, k, d)', page, "a folder's chip opens its sheet, with Remove")
+
+    def test_a_way_past_the_picker(self):
+        # #1384: Android's folder picker refuses the storage's top and Download, so a player with no other folder was stuck on the games step
+        games = between(src(UI / 'SetupPage.java'), 'private static void games(', '\n    }\n')
+        self.assertIn('if (Environment.isExternalStorageManager()) {', games, 'by path only with All files access')
+        self.assertIn('LibraryFolders.picked(a, FolderKinds.GAMES, download.getPath(), false)', games, 'Download as a game folder, without the picker')
+        self.assertIn('games.isDirectory() || games.mkdirs()', games, 'a Games folder made and added, without the picker')
+        self.assertIn('LibraryFolders.picked(a, FolderKinds.GAMES, games.getPath(), false)', games)
 
     def test_the_peanut_cracks(self):
         page = src(UI / 'SetupPage.java')
@@ -99,6 +110,17 @@ class Wiring(unittest.TestCase):
         self.assertIn('else if (started && explain != null && (openSettings == null || setup)) panel.showExplain(explain);', bottom)
         page = src(UI / 'SetupPage.java')
         self.assertIn('BottomScreen.setup(a, explain(a, s, st));', page)
+
+
+class ProgressCard(unittest.TestCase):
+    def test_a_hidden_card_does_not_rebuild_home(self):
+        # The setup page hides upstream's progress card (SetupPage.chrome). Read from the view, show() took it for a newly shown card on every tick
+        # and rebuilt Home once a second, and the setup's buttons lost their taps after an update that left a build job behind
+        ondevice = (APP / 'ondevice/java/dev/nxnative/android/Ondevice.java').read_text(encoding='utf-8')
+        show = between(ondevice, '        void show() {', '\n        }\n')
+        self.assertIn('boolean was = shown;', show)
+        self.assertNotIn('getVisibility()', show)
+        self.assertIn('if (!was) view.setVisibility(View.VISIBLE);', show, 'a card the setup page hid stays hidden until the setup ends')
 
 
 class Text(unittest.TestCase):

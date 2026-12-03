@@ -216,10 +216,23 @@ class IssueForms(unittest.TestCase):
         want = []
         for g in games:
             want += [f'{g["name"]} {b["display"] or "update v" + str(b["number"])} ({g["title_id"]})' for b in g['builds']]
+        want = list(dict.fromkeys(want))   # builds that show one version are one option (#1380)
         want += [forms_mod.OTHER_VERSION, forms_mod.ANOTHER_GAME]
         for name in ('1_game_problem.yml', '2_build_problem.yml'):
             self.assertEqual(element(self.forms[name], 'game')['attributes']['options'], want, name)
             self.assertFalse(required(element(self.forms[name], 'game_other')), name)
+
+    def test_builds_that_show_one_version_are_one_option(self):   # #1380: two byte-identical builds of a game share a display version
+        from unittest import mock
+        games = {'games': [
+            {'name': 'Fixture Quest', 'title_id': '0100000000AAA000', 'builds': [
+                {'display': '1.2.0', 'number': 262144}, {'display': '1.2.0', 'number': 196608}, {'display': '1.0.0', 'number': 0}, {'display': '', 'number': 65536}]},
+            {'name': 'Other Game', 'title_id': '0100000000BBB000', 'builds': [{'display': '1.2.0', 'number': 131072}]},
+        ]}
+        with mock.patch.object(forms_mod.catalog, 'build', lambda root, warn=None: games):
+            got = forms_mod.game_versions()
+        self.assertEqual(got, ['Fixture Quest 1.2.0 (0100000000AAA000)', 'Fixture Quest 1.0.0 (0100000000AAA000)', 'Fixture Quest update v65536 (0100000000AAA000)',
+                               'Other Game 1.2.0 (0100000000BBB000)'], 'each option once, in the catalog\'s order; another game\'s same version stays')
 
     def test_the_newest_version_comes_first(self):
         v = (ROOT / 'peanuts/VERSION').read_text(encoding='utf-8').strip()
@@ -235,7 +248,10 @@ class IssueForms(unittest.TestCase):
                 '0.2.1': ['0.2.1 (the newest)', '0.2.0', '0.1.x or older'],
                 '0.2.2': ['0.2.2 (the newest)', '0.2.1', '0.2.0', '0.1.x or older'],
                 '0.2.3': ['0.2.3 (the newest)', '0.2.2', '0.2.1', '0.2.0 or older'],
-                '1.0.0': ['1.0.0 (the newest)', '0.x or older']}
+                '1.0.0': ['1.0.0 (the newest)', '0.x or older'],
+                '0.1.11.1': ['0.1.11.1 (the newest)', '0.1.11', '0.1.10', '0.1.9', '0.1.8 or older'],
+                '0.1.11.3': ['0.1.11.3 (the newest)', '0.1.11.2', '0.1.11.1', '0.1.11', '0.1.10', '0.1.9', '0.1.8 or older'],
+                '0.2.0.1': ['0.2.0.1 (the newest)', '0.2.0', '0.1.x or older']}
         for v, opts in want.items():
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / 'peanuts').mkdir()

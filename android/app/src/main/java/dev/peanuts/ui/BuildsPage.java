@@ -348,7 +348,7 @@ public final class BuildsPage {
         } else PUi.add(card, PUi.small(a, n.detail), 8);
         LinearLayout buttons = PUi.row(a);
         buttons.setGravity(Gravity.CENTER_VERTICAL);
-        Button pause = n.mods ? null : PUi.button(a, "Pause", PUi.Kind.TONAL, Haptics.on(Haptics.Word.CLICK, v -> { BuildPipeline.pause(a); Toast.makeText(a, "The build pauses after its step. Resume goes on from there.", Toast.LENGTH_LONG).show(); }));
+        Button pause = n.mods ? null : PUi.button(a, "Pause", PUi.Kind.TONAL, Haptics.on(Haptics.Word.CLICK, v -> { BuildPipeline.pause(a); Toast.makeText(a, "The build stops now. Resume goes on where it stopped.", Toast.LENGTH_LONG).show(); }));
         Button stop = PUi.button(a, "Stop", pause == null ? PUi.Kind.TONAL : PUi.Kind.SOFT, v -> stopAsk(a, n));
         if (pause != null) { buttons.addView(pause, PUi.wrap()); keyed.add(pause); }
         LinearLayout.LayoutParams sl = PUi.wrap();
@@ -727,7 +727,8 @@ public final class BuildsPage {
 
     /**
      * What helps after a build stopped, by why (as the build card's buttons were): Resume after a stop by the player or a build that made no progress; Free up
-     * space and Retry after a full storage; Import again with DLC, Add a DLC folder or the game page, and Try anyway, when its shaders need DLC; the game page
+     * space and Retry after a full storage; Allow build kit downloads (or Try again) and Use a kit file… for a missing build kit;
+     * Import again with DLC, Add a DLC folder or the game page, and Try anyway, when its shaders need DLC; the game page
      * for a file that is gone, damaged or of an untested version; Retry otherwise. Then Share build log, and outside the game's page its page and Dismiss.
      * inArea: the game's own Build area (no game page button, no Dismiss)
      */
@@ -758,6 +759,9 @@ public final class BuildsPage {
                 main.add(PUi.button(a, "Try anyway", PUi.Kind.SOFT, v -> PUi.confirmDanger(a, "Try anyway?", "This builds " + t.name + " without the shaders that come with its DLC. "
                         + "The base game runs, and what the DLC adds is drawn without them. Import again with DLC makes them later. "
                         + "Your game files and saves do not change.", "Try anyway", () -> lib.tryAnyway(t))));
+                break;
+            case BuildListener.NO_KIT:   // the build card's buttons: the stop's notification opens this page
+                for (View k : Library.kitButtons(a, () -> lib.resumeBuild(t), t.titleId)) main.add(k);
                 break;
             case BuildListener.FILE_MISSING:
             case BuildListener.FILE_DAMAGED:

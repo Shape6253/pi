@@ -467,11 +467,12 @@ static void onepass_draw(VkCommandBuffer cb, uint32_t idx, VkPipeline pipe, VkPi
 }
 
 // ---------- The CRT look: the picture drawn into the letterbox as a CRT shows it (vka_present_crt.h, crt/crt.frag) ---------- PEANUTS
-// DM_VK_CRT (live; the launcher's Display › CRT filter): 0 off, 1 scanlines, 2 a flat CRT (scanlines, an aperture-grille mask, a light vignette), 3 a curved CRT.
+// DM_VK_CRT (live; the launcher's Display › CRT filter): 0 off, 1 scanlines, 2 a flat CRT (scanlines, an aperture-grille mask, a light vignette), 3 a curved CRT,
+// 4 a handheld LCD's dot matrix, 5 an LCD's subpixel columns (LCD3x) (DM_VK_CRT_LINES is then their rows of cells).
 // It replaces the present's scaling step (the blit, the rotated copy or FSR), so it costs one full-screen pass with one bilinear sample per pixel. DM_VK_CRT_LINES (live,
 // 0 = the look's own) sets the number of scanlines over the picture's height; each look keeps its lines at least 3 screen pixels apart, so that they do not alias
 static struct { int state; VkFormat fmt; VkPipeline pipe; VkPipelineLayout lay; VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet set[NFRAME]; VkSampler samp; } g_crt;
-static int crt_mode(void) { int m = VKA_ENV("DM_VK_CRT", 0); return m >= 1 && m <= 3 ? m : 0; }
+static int crt_mode(void) { int m = VKA_ENV("DM_VK_CRT", 0); return m >= 1 && m <= 5 ? m : 0; }
 // The layout, sets and sampler once, the pipeline per swapchain format: 1 = ready. A failure is logged once and leaves the present's own scaling
 static int crt_ready(VkFormat fmt) {
     if (g_crt.state > 0 && g_crt.fmt == fmt) return 1;
@@ -512,8 +513,9 @@ static int crt_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, i
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_crt.set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
     vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
     int m[6]; VkViewport v; letterbox_turn(dx, dy, dw, dh, &v, m);   // the swapchain pixel q to the letterbox's: as fsr_copy's RCAS pass
-    // The looks: scanlines over the height, scanline strength, mask strength, curvature; vignette, brightness (to make up for the dark between the lines and stripes)
-    static const float looks[4][6] = {{0}, {360, 0.55f, 0, 0, 0, 1.20f}, {270, 0.70f, 0.30f, 0, 0.20f, 1.40f}, {270, 0.70f, 0.30f, 0.035f, 0.40f, 1.45f}};
+    // The looks: scanlines over the height, scanline strength, mask strength, curvature; vignette, brightness (to make up for the dark between the lines and stripes);
+    // dot matrix and LCD3x (crt.frag's own looks: only the rows and curvature count; LCD3x's cells are 6 screen pixels on a 1080-line picture, 2 per subpixel column)
+    static const float looks[6][7] = {{0}, {360, 0.55f, 0, 0, 0, 1.20f}, {270, 0.70f, 0.30f, 0, 0.20f, 1.40f}, {270, 0.70f, 0.30f, 0.035f, 0.40f, 1.45f}, {270, 0, 0, 0, 0, 1, 1}, {180, 0, 0, 0, 0, 1, 2}};
     const float *L = looks[crt_mode()];
     float lines = (float)VKA_ENVF("DM_VK_CRT_LINES", 0); if (lines <= 0) lines = L[0];
     if (lines > dh / 3.0f) lines = dh / 3.0f;
@@ -523,7 +525,7 @@ static int crt_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, i
     if (vka_present_origin_ll()) { uv[1] = (cy + ch) / th; uv[3] = -uv[3]; }   // lower-left origin: the window texture is stored bottom-up (PEANUTS: the window's origin, vka_present_origin_ll)
     uint32_t pc[20];
     memcpy(&pc[0], m, sizeof m);
-    float f[14] = {(float)dw, (float)dh, uv[0], uv[1], uv[2], uv[3], lines, L[1], L[2], L[3], L[4], L[5], mask_pitch, 0};
+    float f[14] = {(float)dw, (float)dh, uv[0], uv[1], uv[2], uv[3], lines, L[1], L[2], L[3], L[4], L[5], mask_pitch, L[6]};
     memcpy(&pc[6], f, sizeof f);
     onepass_draw(cb, idx, g_crt.pipe, g_crt.lay, g_crt.set[k], pc, sizeof pc, &v);
     return 1;
@@ -1253,11 +1255,12 @@ int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void)ti
 int mtl_link_wait_ticks(int ticks, uint64_t timeout_ns) { (void)ticks; (void)timeout_ns; return 0; }
 // PEANUTS begin: the panel's measured refresh for the host's pacing clocks, and the statistics line (vka_panel.h)
 // A pacing period in whole refreshes of the panel (DM_VK_PACE_PANEL, live, default 1): the acquire pacer's slot period (hle_nvn.c), the frame limiter's (hle_fpslock.c)
-// and the vi vsync event's (hle_sdk16.c). The period as given when the switch is off, nothing is measured yet, or it is no whole number of refreshes within 2 %.
-// Any thread
+// and the vi vsync event's (hle_sdk16.c). The period as given when the switch is off, nothing is measured yet, it is no whole number of refreshes within 2 %,
+// or local play is on (vkpanel_tick). Any thread
+struct coop_node *dm_coop_node_made(void) __attribute__((weak));   // dm/host/hle_coop.c: absent in a build without the co-op module
+static int local_play(void) { return &dm_coop_node_made && dm_coop_node_made(); }
 uint64_t vka_panel_tick(uint64_t period_ns) {
-    uint64_t p = atomic_load_explicit(&g_panel_ns, memory_order_relaxed);
-    return p && VKA_ENV("DM_VK_PACE_PANEL", 1) ? vkpanel_fit(period_ns, p) : period_ns;
+    return vkpanel_tick(period_ns, atomic_load_explicit(&g_panel_ns, memory_order_relaxed), VKA_ENV("DM_VK_PACE_PANEL", 1), local_play());
 }
 // One line per statistics window of the game's thread (hle_nvn.c tsummary, after its on-screen line): the panel's period, what the acquire pacer ticks on, and how
 // many refreshes each game frame stayed on screen. iv_ms: the window's on-screen intervals (-1 discarded, 0 no reading); nominal_ns / tick_ns: the pacer's period on
@@ -1273,7 +1276,7 @@ void vka_panel_line(unsigned long long frame, const double *iv_ms, unsigned n, u
         double k = floor(iv_ms[i] / ref + 0.5); h[k < 2 ? 1 : k > 3 ? 4 : (int)k]++;
     }
     const char *src = !nominal_ns ? "no pacing" : !VKA_ENV("DM_VK_PACE_PANEL", 1) ? "fallback: DM_VK_PACE_PANEL=0" : !p ? "fallback: no measured refresh"
-                    : vkpanel_fit(nominal_ns, p) == nominal_ns && tick_ns == nominal_ns && nominal_ns % p ? "fallback: no whole number of refreshes" : "panel";
+                    : local_play() ? "fallback: local play" : vkpanel_fit(nominal_ns, p) == nominal_ns && tick_ns == nominal_ns && nominal_ns % p ? "fallback: no whole number of refreshes" : "panel";
     int rs = &nxhost_peanuts_rt_state ? nxhost_peanuts_rt_state() : -1; char comp[64];
     if (rs == 1) snprintf(comp, sizeof comp, "loaded, its page asked for %u times", &peanuts_frame_polls ? peanuts_frame_polls() : 0);
     else snprintf(comp, sizeof comp, "%s", rs < 0 ? "not in this build" : rs == 0 ? "pending" : rs == 2 ? "none" : "refused");

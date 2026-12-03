@@ -111,7 +111,7 @@ A kit release must not become a second way to ship code to every player, outside
 - **Who changes it.** Only igawa6 and davdxpx change `signing-key.pub`: it is one of the protected files in `.github/CODEOWNERS`, and
   `.github/workflows/protected-files.yml` fails and closes any other account's pull request that touches one.
 - **The player decides.** A remote APK fetches nothing, no manifest, no kit, no check in the background, until the player allows it: the build
-  card's **Allow downloads** when a kit is missing, or **Download build kits** in Settings › App › Build kits. Kits on the phone and kit files
+  card's or the Builds page's **Allow build kit downloads** when a kit is missing, or **Download build kits** in Settings › App › Build kits. Kits on the phone and kit files
   the player picks need no network and no yes. The answer is `files/peanuts/kits/allowed` (`Kits.allowed`).
 
 ## Making and checking kits
@@ -131,9 +131,9 @@ A kit release must not become a second way to ship code to every player, outside
 
 `release-kits.sh <version> [--only <title ID>]... [--allow] [--dry-run]` checks before it uploads anything: `PN_KITS_KEY` is set, `kits.py
 verify` (every release game, or each `--only` game), `dm/games` and `peanuts/kits/games` as committed (a published kit must come back from the tag byte for byte), for a
-fix nothing changed outside `dm/games/<title ID>/` and `peanuts/kits/` and no `patches.py` against the tag `v<version>-1`, and no published
+fix nothing changed outside `dm/games/<title ID>/` and `peanuts/kits/` and no `patches.py` against the tag `v<version>-1` (a hotfix's `v<version>` when it has no `-1`), and no published
 version changed or gone. Then it signs. `--only` publishes those games' kits and index rows into the published manifest and index of the version; the
-first publish of a version takes every game. Afterwards it deletes the kits no manifest of the last three versions names. `--dry-run` checks and downloads, but uploads,
+first publish of a version takes every game. Afterwards it deletes the kits no manifest of the last three versions names (a hotfix X.Y.Z.W is one). `--dry-run` checks and downloads, but uploads,
 deletes and writes nothing.
 
 ### Kits on a phone without GitHub
@@ -152,8 +152,8 @@ deletes and writes nothing.
 - **Build**: before anything is imported, `Kits.fetch` gets this version's newest manifest (four seconds at most, the one in hand
   otherwise), then the game's kit when the cache lacks it, from
   `https://github.com/igawa6/peanuts-native/releases/download/kits/<file>`. The SHA-256 must match the manifest's, or the file is not used.
-  A failure stops the build before anything is written (`BuildListener.NO_KIT`): the card offers **Try again** and **Use a kit file…**.
-  Before the player allowed downloads, a kit on the phone still builds, and a missing one stops the build with **Allow downloads** in place of
+  A failure stops the build before anything is written (`BuildListener.NO_KIT`): the card and the Builds page offer **Try again** and **Use a kit file…**.
+  Before the player allowed downloads, a kit on the phone still builds, and a missing one stops the build with **Allow build kit downloads** in place of
   **Try again**.
 - **The kit a build took stays pinned** (`pin-<title ID>.tsv` in the cache, a manifest of one row): the packer, the table readers and the pack's
   record use it even when a background check brings a newer manifest during the build, and pruning keeps it. Without internet a build stops at
@@ -177,7 +177,14 @@ deletes and writes nothing.
 - **Builds with mods** get the game's kit first too.
 - **Ready ahead** (`KitsAhead`, Settings › App › Build kits), once downloads are allowed: **For my games** (the default) keeps the library's
   games' kits on the phone, **For all games** every game's, **Only when I build** none. A daily check on Wi-Fi, or on any network with **Use
-  mobile data**, and one check when a scan finds a new game.
+  mobile data**, and one check when a scan finds a new game. A choice there that downloads (turning on **Download build kits**, **For my
+  games**, **For all games**, turning on **Use mobile data**, **Check now**), and **Download for my games** in the question after an update
+  from a bundled app ("Your games stay as they are"), starts the download at once and shows it in a dialog: kits on the
+  phone of the kits wanted, their megabytes of the total (the manifest's sizes), and the game whose kit downloads now. **Hide** leaves it
+  running and Build kits shows it again while it runs; **Cancel** drops the kit downloading now (its part file goes) and stops. It ends with
+  all kits on the phone, or what stopped it: no Wi-Fi with **Use mobile data** off (**Use mobile data this time**, or **Wait for Wi-Fi**),
+  GitHub not reachable (**Try again**), or kits that failed (**Retry**). The job and the dialog share one run (`KitsAhead.go`): a check that
+  comes while one runs waits for its end, and keeps the app up meanwhile. Each kit asks the Wi-Fi rule again before it downloads.
 - **Use a kit file…**: a kit downloaded on another device. It is checked when the APK's manifest or the last one fetched names its
   SHA-256. A file no manifest names is taken only when it holds no Python at all and has the app's own `game.tsv` and play files byte for
   byte, so only the tables differ: `game.tsv`'s rows become the game's environment, and no kit brings code. It is
@@ -226,8 +233,16 @@ Without a kit the mod is not installed, and nothing is left of the try.
   offers **Convert**, Mods & Cheats offers it once when it opens, and Play asks before it starts such a mod. The kit is got as above, and the mod is
   converted where it lies (`PortInstall.convert`): its files go to the port's places, its code goes, and what the mod then holds is what an install of it
   holds, record and kept files too. Nothing is added again, and about 330 MB of space is needed meanwhile.
-- **By a port before mod kits.** It works, but has no record. Its row offers **Add again**, and the mod that is added takes its place, with its switch
-  and its place in the order (`ModStore.takePlace`).
+- **By a port before mod kits.** It works, but has no record, and without the mod's own archives (`.port/src/`) a later version could not make its texts
+  and pictures. Its row offers **Add again**, and the mod that is added takes its place, with its switch and its place in the order (`ModStore.takePlace`).
+- **A converted folder added by hand.** A folder some app already converted is not the mod's download, so no kit knows it. With its record and archives
+  (`.port/`) it is taken over as it is, record and all, and its kit updates it (`PortInstall.carried`). Without them it is refused, with the way to the
+  download, since a mod added so could never be updated.
+
+A mod is never there twice. Every copy of a port's mod (its record names the port; or it has none and has the port's name, as `Name (2)` too, or the
+mod's own files) gives way to the one whose record was written last: at an install of the mod, and once a run when its game's Mods section opens, which
+merges copies an earlier app left beside each other (`PortInstall.merge`). The one that stays has the switch and the place of the first copy in the order.
+Copies without any record stay as they are: their row says what they need.
 
 ### The version and its text
 
@@ -307,7 +322,8 @@ A remote APK installs over one that carried every game's tables, skipped version
 - A later bundled release always plays with its own files, and a build there removes what a remote app kept (`<pack>/kit/`).
 - Android installs no older version over a newer one. The app says so and never offers to uninstall, which can delete saves.
 
-For a release: the kits of the exact version are published before the APK, or every build stops until they are.
+For a release: the kits of the exact version are published before the APK, or every build stops until they are. A hotfix X.Y.Z.W is a version of its own
+with its own manifest and index ([RELEASING.md](RELEASING.md#build-kits-of-a-hotfix)); the app never falls back to another version's.
 
 ## Privacy
 

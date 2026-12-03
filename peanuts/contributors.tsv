@@ -6,9 +6,10 @@
 #   text       what it is, as a sentence for players; empty for someone whose games say it all (peanuts/games.tsv)
 #   requests   the pull requests of an important contribution, as plain numbers (#711 to #713); empty otherwise
 intermission88	Tools	The builder for PC, Mac and Linux	With packs on every thread on Windows, and Oodle and Unreal shaders on macOS and Apple Silicon.	#13, #70, #72, #328, #481, #889
-intermission88	App	Stats on the bottom screen	Play time, the stats page, its console mode and frame rate cap, and its new look.	#282, #289, #523, #955 to #957
-intermission88	App	The overlay's pill	And an overlay that hides while the stats page shows.	#516, #538
+intermission88	App	Stats on the bottom screen	Play time, the stats page, its console mode and frame rate cap, and its new look.	#282, #289, #523, #955 to #957, #1410
+intermission88	App	The overlay's pill	And an overlay that hides while the stats page shows, the in-game menu's look, and its settings on one row each.	#516, #538, #1201, #1419
 intermission88	App	Sort on Home	By last played, name, recently added and play time.	#557
+intermission88	Graphics		The CRT filter's Dot matrix and LCD3x looks, and the filter on the bottom screen's companion too.	#1543, #1548
 intermission88	Project		The guide for adding a game (`peanuts/docs/NEW-GAME.md`).	#34
 intermission88	Graphics		Multisample resolves into a smaller texture, Resolution scale for integer targets, images viewed in the format the shader declares, and movie colours by the stream.	#629, #734, #962, #1094
 intermission88	Speed		Kirby and the Forgotten Land's frame limits on its own clock, caps for games that pace by whole refreshes, and a lock that can spin before it sleeps.	#624, #963, #992
@@ -16,8 +17,8 @@ intermission88	Games		LEGO MARVEL Super Heroes' streets, EA SPORTS FC 27's secon
 intermission88	Tools		The on-device packer keeps ptcl shaders, the Unreal shader step on exFAT drives, the NVN sampler builder's getters, and a title's icon beside its .nup.	#37, #38, #71, #268
 intermission88	In the game	The overlay	A live frame-time graph, 1% low and chip temperature.	
 intermission88	Games		Kirby's frame stalls through texture placement, Mario Kart 8 Deluxe packs with update 4.0.1, Tomodachi Life on the AYN Thor, Digimon Story Time Stranger's errors and Tetris Effect's launch crash.	#40, #86, #114
-davdxpx	App	Peanuts Local	Local wireless play on the same Wi-Fi: the co-op module, the host's side, player IDs, rooms to host and join, the Players tab with Remove, and the guide.	#1221 to #1226
-davdxpx	Mods	CTGP Deluxe in Mario Kart 8 Deluxe	Converts the original download on the device: all 64 tracks, 16 extra cups beside the game's own, title screen, speedometer, second music, song titles, records and trophies of their own.	#1135, #1256
+davdxpx	App	Peanuts Local	Local wireless play on the same Wi-Fi: the co-op module, the host's side, player IDs, rooms to host and join, the Players tab with Remove, and the guide. Big packets go over the room's own link, and every player runs on the host's clock, so phones with different screens stay in step.	#1221 to #1226, #1483, #1505
+davdxpx	Mods	CTGP Deluxe in Mario Kart 8 Deluxe	Converts the original download on the device: all 64 tracks, 16 extra cups beside the game's own, title screen, speedometer, second music, song titles, records and trophies of their own. Add again and a picked atmosphere folder never make a second copy.	#1135, #1256, #1489, #1493
 davdxpx	App	amiibo	A stand of the host's own with no keys, the amiibo area of a game's page with import, and the card, tab and show while a game looks for one.	#711 to #713, #1329
 davdxpx	App	Home	Five views, the phone dock, filter tabs only where there are games, Continue and New, the jump by letter, the tablet split, the pad's own buttons, and long libraries that stay quick.	#897, #1115
 davdxpx	App	Themes and pictures	Ten themes beside Classic over both screens, and a cover and banner of your own for every game.	#1095, #1107
@@ -33,11 +34,15 @@ davdxpx	Builds	Building from .nsz and .xcz	Compressed files in the app and in th
 davdxpx	Builds	Share build log	One zip with everything a build left.	#139
 davdxpx	Builds	Import pack	A pack made on a computer or another phone, before the first build.	#260, #404
 davdxpx	Builds		One packer job at a time, XCI files read from their secure partition (Hyrule Warriors: Age of Calamity), damaged files named at the import, one progress bar for every build, about 10 MB less app, and the pack's pairs made on the phone.	#151, #404, #764, #1089
+davdxpx	Builds		The 0.1.11 hotfix: Hogwarts Legacy and other big games find their shaders without running out of memory, Xenoblade Chronicles: Definitive Edition and Hades build on the phone again, DLC of a newer key generation imports, a stopped build offers the kit download and says where and why it stopped, and a game's page no longer stalls. Sparking! ZERO's code rewrite runs first and alone again, a stopped build stays stopped after a restart, Pause and Build all say what they do, and the build kit download shows how far it is, with Hide and Cancel.	#1474, #1475, #1477, #1478, #1484, #1506, #1508, #1510, #1514, #1518, #1523, #1528, #1529
+davdxpx	Storage		Clear storage says what goes first and shows that it counts, Free up space says that it deletes, and backups leave out the keys.	#1485, #1520, #1530
+davdxpx	Builds		A build that fails says why, with an ID of its own and Retry only where a retry can help; a game that closes is told by where it happened, and crash logs name the game's thread and the code it was in.	#1498, #1500, #1501
+davdxpx	App		Allow file access as one row on Home, and a companion's Remove, its versions list, a mod's switch and an amiibo import that show they are working.	#1522, #1531, #1532
 davdxpx	Mods	Cheats for every game	Code cheats on Android, live status and reload, import of zip, txt and folders in every common layout, the Mods & Cheats page, the in-game tab and number fields.	#436 to #441
 davdxpx	Mods	Cheats after a game update	A cheat file keeps working on a newer version of the game: each place is found again by the code around it and checked before a cheat writes there.	#677
 davdxpx	Mods	Save cheats as a ZIP	The cheats you added leave the app again, byte for byte, in the folders a Switch with Atmosphère reads.	#1330
 davdxpx	Mods	Mod kits	A ported mod's conversion as a signed kit with versions, What's new, Update and Go back, CTGP Deluxe first.	#1343
-davdxpx	Mods	Code mods with hooks	exlaunch modules start and their hooks work (Pokémon Compass), and Cobalt for Fire Emblem Engage gets an SD card and its plugins.	#1101, #1133
+davdxpx	Mods	Code mods with hooks	exlaunch modules start, their hooks work and the Mods card says so (Pokémon Compass), and Cobalt for Fire Emblem Engage gets an SD card and its plugins.	#1101, #1133, #1497
 davdxpx	Mods	.pchtxt patches	Applied as they are, no PC and no IPS, and Ryujinx zips install as they are packed.	#1092
 davdxpx	Mods	A mod's own shaders	Models and effects a mod brings draw completely, its shaders are translated once.	#1147
 davdxpx	Mods	DLC mods and the order of mods	A mod for a DLC changes that DLC, and you choose which mod wins.	#1091, #1253
@@ -49,11 +54,11 @@ davdxpx	App	Game page	The game at the left and its areas at the right, the same 
 davdxpx	App	Settings	Ten sections, one search, the bottom screen that explains each row, About with Peanuts cracked, and an icon of its own for every row and folder.	#312, #315, #405, #827, #1118
 davdxpx	App	Users and Miis	Users with pictures, Miis drawn from your own firmware, an editor, import from other emulators, and the question Who's playing? at the start.	#321, #400
 davdxpx	Saves	Saves for each user	The Saves tab and Settings work on the save of the user you pick, and a save can be copied to another user.	#432, #442
-davdxpx	App	First-run setup	One question at a time, and the peanut cracks open as you go.	#698
+davdxpx	App	First-run setup	One question at a time, and the peanut cracks open as you go. After an update Set up works and built games stay, and a phone whose folder picker shows nothing has a way past.	#698, #1464, #1504
 davdxpx	App	Several game folders	Games, updates and DLC from the phone and the SD card in one library.	#696, #1024
 davdxpx	App	Frontends	The Frontend folder for Cocoon and others, and covers and banners from ES-DE and Cocoon.	#681, #1137
 davdxpx	App	Menu sounds	A soft tone for each step, choice and Play, with one switch shared with the in-game menus.	#1019
-davdxpx	App	App updates	A page with the whole notes, a download that goes on where it stopped, every failure in words, and a Changelog in Settings.	#1344, #1345
+davdxpx	App	App updates	A page with the whole notes, a download that goes on where it stopped, every failure in words, and a Changelog in Settings. Hotfix versions and a Beta channel: the update page marks a beta, and the switch works at once.	#1344, #1345, #1481, #1502
 davdxpx	App	GPU driver page	Picking and adding a driver, and Mali phones pointed to a PanVK build that can run games.	#106, #296
 davdxpx	Screens	The launcher on the second screen	The focused game, its build or the logo on the bottom screen, with motion, a start page and the pad's buttons.	#94
 davdxpx	Screens	Swap screens	The game on the other display and the companion on the built-in one, also after Recents.	#136
@@ -101,6 +106,7 @@ gerdguerrero	Games		Fire Emblem Engage 2.0.0's memory alignment.	#540
 thehobbit85	Import		Games with more than 64 add-on files, files cut off in the copy named on the card, shaders on a microSD card, and solid .nsz files on every shared storage.	#689, #692, #697, #877
 thehobbit85	App		Home-screen shortcuts with the whole cover, Fill only where it works, and the console's own controls that stay connected.	#701, #874, #875
 thehobbit85	Tools		Shader libraries only with the package they were built from, and the upstream marker check.	#690, #708
+thehobbit85	Builds		Hades and the other games without shader_groups build again, Polish and Thai only for a game that can list them, and each version once in the issue forms.	#1465, #1467, #1468
 zelkibuilds	Tools		The importer and large .nup files on macOS.	#549, #1053
 zelkibuilds	Speed		A game's own default frame rate at its start.	#1052
 Tauburn42	Games		Trails in the Sky 1st Chapter out of its lowest resolution.	#822
@@ -119,6 +125,7 @@ darth0n3	Games
 Filip722	Speed		Attachment checks reused within a draw, and descriptor updates only for what was removed.	#1054, #1059
 ddagent	Graphics		Virtual-pool buffers across the GPU and CPU paths.	#883
 ddagent	Host		The two-part gesture call.	#912
+ddagent	Games		Mega Man Star Force Legacy Collection's launch crash in 0.1.10.	#1527
 ArchOwlen	Project		The first issue and discussion forms.	#5
 rossmessing	Import		Good dumps with unused hash levels are no longer called damaged.	#1149
 rossmessing	Host		Touch history as on the console, the window's origin, the .hvp shader reader (groundwork for Brotato), and a game's own error text that no longer keeps the log open.	#1062, #1274 to #1276

@@ -44,8 +44,8 @@ class Game:
             out[ver] = dict([('display', disp)] + [tuple(m.split('=', 1)) for m in mods])
         return out
 
-    def pairs(self, key):   # "a=b c=d" → [(a, b), (c, d)]
-        return [tuple(w.split('=', 1)) for w in self.words(key)]
+    def pairs(self, key, default=None):   # "a=b c=d" → [(a, b), (c, d)]; default: as get's (a missing key raises without one)
+        return [tuple(w.split('=', 1)) for w in self.words(key, default)]
 
     def cheats(self):
         """The profile's cheat files (cheats rows, a path relative to the profile folder each): [Path]. Each is an Atmosphère-format file named as dmnt and the host's

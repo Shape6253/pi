@@ -61,7 +61,7 @@ import javax.net.ssl.HttpsURLConnection;
  * <p>
  * Test apps never check, unless their files folder (Android/data/&lt;app&gt;/files/update.txt, adb) holds KEY=VALUE lines: repo=&lt;owner/name&gt; (a GitHub
  * repository), forgejo=&lt;owner/name&gt; (a repository on git.eden-emu.dev), url=&lt;https URL of a releases list in the APIs' JSON; its assets may be on its
- * own host or GitHub's&gt;, version=&lt;X.Y.Z the app takes as its own&gt; (a test app's versionName is no release version); the sources named are asked, in
+ * own host or GitHub's&gt;, version=&lt;X.Y.Z or X.Y.Z.W the app takes as its own&gt; (a test app's versionName is no release version); the sources named are asked, in
  * that order. Settings › Updates › Check for updates checks at once.
  */
 final class Updater {
@@ -352,13 +352,16 @@ final class Updater {
 
     private static dev.peanuts.update.Offer offer(UpdateCheck.Update u) {
         UpdateCheck.Source s = u.release.source;
-        return new dev.peanuts.update.Offer(u.tag(), UpdateCheck.text(u.version), u.release.body, u.apk.name, u.apk.url, u.apk.size, u.sha256, s.name, s.page, url -> UpdateCheck.allowedAsset(url, s));
+        return new dev.peanuts.update.Offer(u.tag(), UpdateCheck.text(u.version), u.release.body, u.apk.name, u.apk.url, u.apk.size, u.sha256, s.name, s.page, u.release.prerelease, url -> UpdateCheck.allowedAsset(url, s));
     }
 
     private static dev.peanuts.update.Updates.Source peanuts(Context c) {
         Context app = c.getApplicationContext();
         return new dev.peanuts.update.Updates.Source() {
             private UpdateCheck.Source from;
+            private boolean ownBeta;
+
+            @Override public boolean beta() { return ownBeta; }
 
             @Override public dev.peanuts.update.Offer newest() throws IOException {
                 List<List<UpdateCheck.Release>> got = new ArrayList<>();
@@ -368,7 +371,9 @@ final class Updater {
                 }
                 if (got.isEmpty() && bad != null) throw bad;
                 if (got.isEmpty() && wrong != null) throw wrong;
-                UpdateCheck.Update u = UpdateCheck.pickAll(got, UpdateCheck.appVersion(version(app)));
+                int[] cur = UpdateCheck.appVersion(version(app));
+                ownBeta = UpdateCheck.ownBeta(got, cur);
+                UpdateCheck.Update u = UpdateCheck.pickAll(got, cur, dev.peanuts.PeanutsPrefs.betaUpdates(app));
                 if (u != null) from = u.release.source;
                 return u == null ? null : offer(u);
             }

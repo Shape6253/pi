@@ -32,13 +32,14 @@ _spec.loader.exec_module(catalog)
 # ---- Inputs ----
 
 def game_versions(root=ROOT):
-    """One option per game and version this app plays, in name order, the newest version first"""
+    """One option per game and version this app plays, in name order, the newest version first. Builds of one game that show the same version
+    (byte-identical updates, such as two update numbers of one display version) are one option: a player could not tell two of them apart (#1380)"""
     out = []
     for g in catalog.build(root, warn=lambda m: None)['games']:
         for b in g['builds']:
             shown = b['display'] or f'update v{b["number"]}'
             out.append(f'{g["name"]} {shown} ({g["title_id"]})')
-    return out
+    return list(dict.fromkeys(out))
 
 
 def current(root=ROOT):
@@ -47,10 +48,13 @@ def current(root=ROOT):
 
 
 def versions(root=ROOT):
-    """The release options: the newest (peanuts/VERSION) and the two before it, then older ones and test builds"""
+    """The release options: the newest (peanuts/VERSION) and the two before it, then older ones and test builds. A hotfix X.Y.Z.W lists its
+    earlier hotfixes and X.Y.Z before them"""
     v = current(root)
-    major, minor, patch = (int(x) for x in v.split('.'))
+    major, minor, patch, *hotfix = (int(x) for x in v.split('.'))
     out = [f'{v} (the newest)']
+    if hotfix:
+        out += [f'{major}.{minor}.{patch}.{h}' for h in range(hotfix[0] - 1, 0, -1)] + [f'{major}.{minor}.{patch}']
     out += [f'{major}.{minor}.{p}' for p in range(patch - 1, max(patch - 3, -1), -1)]
     if patch - 3 >= 0:
         out.append(f'{major}.{minor}.{patch - 3} or older')

@@ -73,7 +73,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(a.count('Kits.allowed(c)'), 3, 'the daily check, a check now and the check at the start wait for the yes')
         self.assertIn('if (!allowed(c))', read(BUILD / 'Kits.java'))
         lib = read(APP / 'src/main/java/dev/peanuts/ui/Library.java')
-        self.assertIn('"Allow downloads"', lib, 'the build card asks')
+        self.assertIn('"Allow build kit downloads"', lib, 'the build card asks')
         self.assertIn('Download build kits', read(APP / 'src/main/java/dev/peanuts/ui/KitsUi.java'), 'and Settings has the switch')
 
     def test_build_gets_the_kit_first(self):
@@ -97,6 +97,47 @@ class Wiring(unittest.TestCase):
         k = read(BUILD / 'Kits.java')
         self.assertIn('static final String BASE = "https://github.com/igawa6/peanuts-native/releases/download/kits/";', k, 'only the app\'s own releases')
         self.assertNotIn('import android.util', k, 'Kits runs on a plain JVM in this test')
+
+    def test_no_dead_end_after_the_notification(self):
+        """The stop's notification opens the Builds page: a missing kit offers the yes there too, not a Retry that stops again (#1377)"""
+        ui = APP / 'src/main/java/dev/peanuts/ui'
+        lib, page = read(ui / 'Library.java'), read(ui / 'BuildsPage.java')
+        self.assertIn('View[] k = kitButtons(a, () -> resumeBuild(t), t.titleId);', lib, 'the build card')
+        case = page[page.index('case BuildListener.NO_KIT:'):]
+        self.assertIn('Library.kitButtons(a, () -> lib.resumeBuild(t), t.titleId)', case[:case.index('break;')], "the Builds page and the game's Build area")
+        helper = lib[lib.index('static View[] kitButtons('):]
+        helper = helper[:helper.index('\n    }\n')]
+        self.assertIn('Kits.allow(a, true)', helper[helper.index('"Allow build kit downloads"'):], 'the button allows downloads')
+        self.assertIn('resume.run();', helper[helper.index('Kits.allow(a, true)'):], 'and then the build goes on')
+        self.assertIn('Tap Allow build kit downloads', read(BUILD / 'Kits.java'), 'the message names the button')
+
+    def test_download_dialog(self):
+        """Settings › App › Build kits: a choice that downloads shows the real download in a dialog; the job and the player share one run; a build's download is as it was"""
+        a, ui, k = read(BUILD / 'KitsAhead.java'), read(APP / 'src/main/java/dev/peanuts/ui/KitsUi.java'), read(BUILD / 'Kits.java')
+        go = a[a.index('private static synchronized Kits.Tally go('):]
+        self.assertIn('if (worker != null) return run;', go[:go.index('worker = new Thread(')], 'never two runs at once')
+        self.assertIn('go(this, p.getJobId(), false, () -> jobFinished(p, false));', a, 'a job joins the run going on and ends with it')
+        self.assertIn('by == p.getJobId()) run.stop = true;', a, "a job's stop never stops the player's run")
+        self.assertIn('return mobile || mayDownload(app);', a, 'the Wi-Fi rule before each kit, also for the player')
+        self.assertIn('if (!PeanutsPrefs.kitsAhead(a).equals("build")) download(a, after[0]); }', ui, 'Download build kits turned on')
+        self.assertIn('if (v.getTag().equals("build")) KitsAhead.stop(a); else download(a, after[0]);', ui, 'For my games or For all games; Only when I build shows none')
+        self.assertIn('if (on) download(a, after[0]);', ui, 'Use mobile data turned on')
+        self.assertIn('KitsAhead.now(a); download(a, after[0]);', ui, 'Check now')
+        self.assertIn('if (KitsAhead.running()) progress(a, after[0]);', ui, 'Build kits opened again while it runs shows it')
+        self.assertIn('default boolean stopped() { return false; }', k, "a build's download never stops for the dialog's Cancel")
+        self.assertNotIn('Tally', k[k.index('public static File fetch('):k.index('/** Games whose last fetch took')], "fetch (a build's kit) is as it was")
+        self.assertIn('ahead(c, titleIds, log, new Tally()); }', k, 'Build all fetches its queue as before')
+        self.assertIn('Kits.ahead(this, ids, line -> Log.i(TAG, line));', read(BUILD / 'BuildService.java'))
+        self.assertIn('t.stop || Thread.currentThread().isInterrupted()', k, "a build's Cancel still stops its fetch of the queue's kits")
+        dl = k[k.index('private static void download('):k.index('/** An https GET')]
+        self.assertIn('part.delete();', dl[dl.index('catch (IOException e)'):], 'a stopped download leaves no part file, and only a checked one becomes a kit')
+        s = read(APP / 'src/main/java/dev/peanuts/ui/SmallerApp.java')
+        yes = s[s.index('setPositiveButton('):s.index('setNegativeButton(')]
+        self.assertIn('KitsAhead.now(a); KitsUi.download(a, null); }', yes, '"Your games stay as they are" › Download for my games shows the download')
+        for p in (APP / 'src/main/java/dev/peanuts').rglob('*.java'):   # a player's tap that starts kit downloads shows them; the daily check and a library scan (KitsAhead) do not
+            if p.name in ('KitsUi.java', 'KitsAhead.java'): continue
+            for line in read(p).splitlines():
+                if 'KitsAhead.now(' in line: self.assertIn('KitsUi.download(', line, f'{p.name}: {line.strip()}')
 
     def test_player_words(self):
         """UI-RULES: no separator glyphs, no dashes, no emoji in what the kits code shows"""
