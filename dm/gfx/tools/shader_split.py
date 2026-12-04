@@ -237,6 +237,18 @@ class Shaders:
     def __iadd__(self, items): self.extend(items); return self
     def __len__(self): return len(self.seen)
 
+    # PEANUTS(upstream-candidate) begin: restore shader results after a failed ZIP member.
+    def mark(self):
+        return len(self.seen), len(self.uniq)
+
+    def rollback(self, mark):
+        seen, unique = mark
+        del self.seen[seen:]
+        # New keys are inserted only at the end of uniq.
+        while len(self.uniq) > unique:
+            self.uniq.popitem()
+    # PEANUTS end
+
 def check(where, st, ctl, code):
     """control section and code area consistent; returns the reason if not"""
     if ctl[:4] != CTL_MAGIC or len(ctl) < 0x24 or len(ctl) < ctl_len(ctl): return 'bad control section'
@@ -1721,20 +1733,17 @@ def zip_shaders(path, rel, names, out):
         for name in names:
             label = f'/{rel}/{name}'
             seen = len(out)
-            unique = len(out.uniq) if isinstance(out, Shaders) else 0
+            mark = out.mark() if isinstance(out, Shaders) else None
             try:
                 d = zip_member(z, name)
                 scan_blob(d, label, out)
                 if len(out) == seen and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d:
                     out.extend(glslc_shaders(d, label, need=False))
             except (Exception, SystemExit) as e:
-                # Shaders only appends occurrences and inserts new keys in encounter order.
-                if isinstance(out, Shaders):
-                    del out.seen[seen:]
-                    while len(out.uniq) > unique:
-                        out.uniq.popitem()
-                else:
+                if mark is None:
                     del out[seen:]
+                else:
+                    out.rollback(mark)
                 why = unreadable_why(e, label)
                 first = first or why
                 lost += 1
