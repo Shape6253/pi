@@ -1,0 +1,7 @@
+format	1
+
+# The 1.8.0 campaign server uses a UDP wildcard bind that the offline host rejects.
+# Use CryNetwork's in-process transport and preserve the port placeholder.
+cut	45ce2b6625a3577162a1015d9f358ab6	0x2cc9888	00302e302e302e303a256400	003c6c6f63616c3e3a256400	CryNetwork campaign server uses the in-process transport
+
+binding	what=CryNetwork campaign server uses the in-process transport	now=build	goal=host	purpose=runtime	why=the offline socket service rejects the UDP socket used to start the campaign server	blocked=the bind string has only been checked in 1.8.0
