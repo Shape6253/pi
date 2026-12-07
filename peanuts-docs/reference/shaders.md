@@ -173,6 +173,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** CPCK v10 indexes LZSS-compressed records in a trailing directory. Several directory rows can refer to the same stored range. Each decoded shader record holds a descriptor, one NVN code area and one control section.
 - **Fix:** `cpck_cache_shaders` validates the directory and record bounds, decodes each distinct shader record and adds it as a single-stage program.
 - **Check:** synthetic loose files, SARC and ZIP members produce the expected shader keys. A damaged ZIP member is reported and the split keeps shaders from its intact neighbors. The tests also cover repeated directory entries, overlapping LZSS references and invalid descriptors.
+- **Found on:** Crysis Remastered 1.8.0. In the [author's local split](https://github.com/igawa6/peanuts-native/pull/1273#issuecomment-7411718801), the splitter found 12 unique shaders without the CPCK reader and 11,944 with it. Correct Vulkan rendering also requires the [`DrawTexture` fix](https://github.com/igawa6/peanuts-native/pull/1266). Without it, some textures render black. With night vision on, the scene is black while the HUD stays visible.
 
 ### LZ4-chained zip members behind a VZIP preamble, and shader binaries of one stage
 
