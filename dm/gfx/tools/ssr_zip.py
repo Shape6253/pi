@@ -6,5 +6,5 @@ JOB = b'PK\x03\x04'
 
 
 def scan(ss, path, rel, head, args, found, trees):
-    ss.zip_shaders(path, rel, args[2][1], found)
-    return rel, ss.uniq_keys(found), ss.var_pairs(found), trees
+    lost = ss.zip_shaders(path, rel, args[2][1], found)
+    return rel, ss.uniq_keys(found), ss.var_pairs(found), lost or trees
