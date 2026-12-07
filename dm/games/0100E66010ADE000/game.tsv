@@ -18,7 +18,7 @@ shader_versions	v524288
 # every module main imports from
 modules	main sdk
 romfs_marker	gamec1c/objectslb.pak
-zip_store	.cry:.pak:.metallib
+zip_store	.cry:.pak
 
 # ---- Memory ----
 # The first Pocket FIT run requested a 0xa5200000-byte heap; leave it 2.625 GiB.
