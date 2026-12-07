@@ -1,0 +1,5 @@
+# Fresh Android save through the title and menus into Contact.
+android_save	new
+android_keys	14:A,19:Plus,27:Plus,33:Plus,40:A*9/2
+android_secs	90
+android_reach	2400@85
