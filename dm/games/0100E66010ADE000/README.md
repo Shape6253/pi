@@ -4,7 +4,11 @@
 
 Switch update 1.8.0 (`v524288`), SDK 10.8.0. CryEngine with NVN graphics and FMOD. The profile registers `main` and `sdk` for this update.
 
-**Status (current): Android bring-up.** The offline network service can prevent CryNetwork's campaign server from starting. Starting a new campaign can return to the menu. The local run that reached the first checkpoint used a separate game patch, and campaign startup remains open for this profile.
+**Status (current): Android bring-up.** A local test with the campaign transport fix reached the first checkpoint on an AYANEO Pocket FIT with the Qualcomm system driver and Turnip.
+
+## Starting a new campaign
+
+CryNetwork's campaign server asks the offline socket service for a UDP socket. The service returns `ENETDOWN`, and starting a new campaign can return to the menu. The [profile's rewrite row](patches.tsv) selects CryNetwork's in-process transport for the matching 1.8.0 `main` build and preserves the port. The packer applies the row when it rewrites the player's module.
 
 ## Shaders
 
