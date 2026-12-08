@@ -69,6 +69,7 @@ One row per profile; the notes are each profile's `README.md`.
 | [Advance Wars 1+2: Re-Boot Camp](0100300012F2A000/README.md) | `0100300012F2A000` | 1.0.0 (base) | 10.4.1 | Unity 2020.2.1f3 IL2CPP | NVN |
 | [AI: THE SOMNIUM FILES](010089B00D09C000/README.md) | `010089B00D09C000` | 1.0.1 | 6.4.2 | Unity 2017.4.17f1 IL2CPP | NVN |
 | [AO Tennis 2](010047000E9AA000/README.md) | `010047000E9AA000` | 1.7.0 | 8.3.0 | Big Ant Studios' engine | NVN <!-- PEANUTS: Peanuts-only profile --> |
+| [Alien: Isolation](010075D00E8BA000/README.md) | `010075D00E8BA000` | 1.1.5_64113 (Android bring-up) | 8.2.0 | Feral Interactive's NVN port, Havok, Wwise | NVN <!-- PEANUTS: Peanuts-only profile --> |
 | [ASTLIBRA Revision](0100F8D01A06E000/README.md) | `0100F8D01A06E000` | 1.1.0 | 16.2.0 | KEIZO's own engine | NVN <!-- PEANUTS: Peanuts-only profile --> |
 | [ASTRAL CHAIN](01007300020FA000/README.md) | `01007300020FA000` | 1.0.1 | 6.4.0 | PlatinumGames' engine | NVN |
 | [AI: THE SOMNIUM FILES - nirvanA Initiative](0100713016CCC000/README.md) | `0100713016CCC000` | 1.0.2 | 13.3.5 | Unity 2020.3.30f1 IL2CPP | NVN |
