@@ -1,0 +1,8 @@
+# Boot smoke route, phone only: a fresh save and no presses, through the intro movies to the title menu (60 fps there; the mission runs at 30).
+# Measured on Android only (AYANEO Pocket FIT, Turnip T30 and the Qualcomm system driver with DM_VK_SHUFFLE_LDS=1, fresh saves, 2026-12-07): frame 1183 at 43.5 s (Turnip) and 1224 at 43.7 s (Qualcomm), so frame 1200 by 60 s leaves a margin. Not run on the Mac host.
+android_save	new
+android_secs	75
+android_reach	1200@60
+android_window	50	15
+android_shots	30,60
+android_hang	20

@@ -1,0 +1,39 @@
+# Alien: Isolation 1.1.5_64113, SDK 8.2.0. Android bring-up profile.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010075D00E8BA000
+program_id	010075D00E8BA000
+
+# ---- App ----
+name	Alien: Isolation
+ipa	AlienIsolation.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.1.5_64113	main=1fedf6bf6d8c7392f122cef2ab8ed7b5	subsdk0=8df876f80ce4ceee62360b31405c452f	subsdk1=c8a3cc0b1d1858330a881c0c2fc87940	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	data/data/sound_switch/german_dialogue.pck
+zip_store	.bnk:.fzip:.gz:.pak:.pak_switch:.pck:.png:.webm:.wem
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# Standard memory estimate from the rewritten Android modules.
+mem_used	0x6800000
+# The NPDM declares no system resource memory.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/data/=data /resources/=resources
+shader_note	GLSLC programs from the NVNC cache and embedded shaders (provisional profile)
+# Two cached compute programs differ at runtime only in this compile identifier.
+shader_key_skip	0x7d0+0x8
