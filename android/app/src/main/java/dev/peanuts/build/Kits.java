@@ -478,6 +478,7 @@ public final class Kits {
                         + "Allow unsigned build kits off in Settings › App › Build kits, then build it again.", BuildListener.OTHER);
             }
             log.line(UNSIGNED_LOG + unsignedWhat(c, titleId));
+            if (KitRuntime.needed(c, titleId)) log.line("build kit: the unsigned kit holds no play files: the build makes the game's runtime data on this phone from the kit's tables (KitRuntime)");
             return unsigned(c, titleId);
         }
         if (unsigned(c, titleId).isFile()) log.line("build kit: an unsigned kit file of this game is on this phone, but Allow unsigned build kits is off: not used");
@@ -943,7 +944,10 @@ public final class Kits {
     /** Removes every unsigned kit (the player's Remove unsigned kits); the yes stays with each file's SHA-256, so the same file is not asked about again */
     public static int removeUnsigned(Context c) {
         int n = 0;
-        for (String id : unsignedGames(c)) if (unsigned(c, id).delete()) n++;
+        for (String id : unsignedGames(c)) {
+            if (unsigned(c, id).delete()) n++;
+            KitRuntime.forget(c, id);   // the runtime data made on this phone from it
+        }
         return n;
     }
 
@@ -1193,7 +1197,13 @@ public final class Kits {
     public static String runNote(Context c, String titleId, File pack) {
         if (!builtUnsigned(pack)) return null;
         return "[nxlaunch] build kit: UNSIGNED (accepted by the player, not checked by the project): the pack was built with an unsigned build kit"
-                + (unsignedAllowed(c) ? "" : "; Allow unsigned build kits is off now");
+                + (unsignedAllowed(c) ? "" : "; Allow unsigned build kits is off now") + runtimeNote(pack);
+    }
+
+    /** runNote and shareLine: the runtime data of a pack the phone made from its unsigned kit's tables (KitRuntime), "" otherwise */
+    private static String runtimeNote(File pack) {
+        String sha = KitRuntime.madeHere(pack);
+        return sha == null ? "" : "; its runtime data was made on this phone from the kit's tables (profile.bin SHA-256 " + sha + ")";
     }
 
     /** The shared build log's line (BuildLogShare summary.txt): the switch, and whether this game builds or was built with an unsigned kit */
@@ -1202,7 +1212,7 @@ public final class Kits {
         boolean uns = unsigned(c, titleId).isFile(), built = builtUnsigned(pack);
         return "Allow unsigned build kits " + (unsignedAllowed(c) ? "on" : "off")
                 + (uns ? "; UNSIGNED kit on this phone for this game, " + (isUnsigned(c, titleId) ? "used: " + unsignedWhat(c, titleId) : "not used") : "")
-                + (built ? "; its pack was built with an UNSIGNED kit" : "")
+                + (built ? "; its pack was built with an UNSIGNED kit" + runtimeNote(pack) : "")
                 + (!uns && !built ? "; this game uses signed kits" : "");
     }
 
@@ -1335,13 +1345,18 @@ public final class Kits {
         if (!d.isDirectory() && !d.mkdirs()) throw new IOException("cannot make " + d);
         try (FileInputStream in = new FileInputStream(kit)) { write(new File(d, PAIRS), ProfilePairs.fromZip(in.getChannel(), 0, kit.length(), titleId)); }
         Map<String, byte[]> got = playFiles(kit, titleId);
+        String madeHere = null;
+        if (uns && !got.containsKey(PROFILE)) {   // an unsigned kit without play files: the runtime data the packer made from its tables (KitRuntime)
+            File made = KitRuntime.current(c, titleId);
+            if (made != null) { got.put(PROFILE, Files.readAllBytes(made.toPath())); madeHere = sha256(got.get(PROFILE)); }
+        }
         for (String name : new String[] {PROFILE, SEED, PROGRAMS}) {
             File f = new File(d, name);
             if (got.containsKey(name)) write(f, got.get(name)); else f.delete();
         }
         if (uns) {   // which unsigned kit it was (its SHA-256): the cover, the game's log and a shared build log say so (mark, runNote, shareLine)
-            write(new File(d, RECORD), ("title_id\t" + titleId + "\nversion\t\nsha256\t" + sha256(Files.readAllBytes(kit.toPath())) + "\nbuild\t\nplay\t\n" + UNSIGNED_ROW + "\t1\n")
-                    .getBytes(StandardCharsets.UTF_8));
+            write(new File(d, RECORD), ("title_id\t" + titleId + "\nversion\t\nsha256\t" + sha256(Files.readAllBytes(kit.toPath())) + "\nbuild\t\nplay\t\n" + UNSIGNED_ROW + "\t1\n"
+                    + (madeHere != null ? KitRuntime.ROW + "\t" + madeHere + "\n" : "")).getBytes(StandardCharsets.UTF_8));
             return;
         }
         String[] keys = own ? null : stepKeys(kit, titleId);   // what the build's steps took from it (fix asks a newer kit against them)

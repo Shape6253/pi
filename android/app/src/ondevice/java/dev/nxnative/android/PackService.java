@@ -724,6 +724,7 @@ public final class PackService extends Service {
                     dev.peanuts.build.Kits.fetch(this, j.titleId(), j.name(), (done, total) -> { }, line -> stepLog(j, line));
                 dev.peanuts.build.Kits.place(this, PackNative.repo(), j.titleId());   // PEANUTS: a remote APK's build kit, over the game's folder of the unpacked tools
             }
+            if (dev.peanuts.build.Kits.remote() && !kitRuntime(j)) return;   // PEANUTS: an unsigned kit without play files: its runtime data, from the tables just placed
             int i;
             while ((i = nextStep(j)) >= 0) {   // PEANUTS: nextStep (the rewrite beside)
                 if (!waitWhileAuto(j)) break;
@@ -1123,6 +1124,79 @@ public final class PackService extends Service {
         b.putString(dev.peanuts.mods.ModShaders.KEY_LINE, line);
         r.setData(b);
         try { to.send(r); } catch (RemoteException e) { Log.w(TAG, "mod shaders: the launcher is gone: " + e); }
+    }
+    // PEANUTS end
+
+    // PEANUTS begin: an unsigned build kit without play files (dev.peanuts.build.KitRuntime): the game's runtime data, made by the app's own generator from the kit's
+    // tables Kits.place just put in the game's folder, before any step reads it (GenericProfile). Made again only when the kit or the data's form changed
+    private boolean kitRuntime(Job j) throws IOException {
+        String id = j.titleId();
+        if (engine.simulated() || !dev.peanuts.build.KitRuntime.needed(this, id)) return true;
+        if (dev.peanuts.build.KitRuntime.current(this, id) != null) {
+            stepLog(j, "build kit: the runtime data made on this phone from the unsigned kit's tables is current");
+            return true;
+        }
+        File out = dev.peanuts.build.KitRuntime.staging(this, id), logs = new File(j.dir(), "logs"), log = new File(logs, "runtime.log");
+        logs.mkdirs();
+        Files.deleteIfExists(out.toPath());
+        int code = engine.run(dev.peanuts.build.KitCheck.TOOL, new String[] {"profile", id, out.getPath()}, log.getPath());
+        if (code == 0 && out.length() >= 8) {
+            String sha = dev.peanuts.build.KitRuntime.made(this, id, out);
+            stepLog(j, "build kit: runtime data made on this phone from the unsigned kit's tables (gen_runtime_profile.py profile): profile.bin SHA-256 " + sha);
+            return true;
+        }
+        Files.deleteIfExists(out.toPath());
+        String why = dev.peanuts.build.KitCheck.reason(log, new File(PackNative.repo(), "dm/games/" + id));
+        stepLog(j, "build kit: the runtime data could not be made from the unsigned kit's tables: code " + code + ", " + why + " (log: " + log + ")");
+        j.fail(PrepareText.toolStopped("Making the game's runtime data from its unsigned build kit", code, why, log.getPath()));
+        save(j, true);
+        return false;
+    }
+
+    // An unsigned build kit's tables, checked with the app's own tools while the player is asked about the kit (dev.peanuts.build.KitCheck): one short tool, as the
+    // shader upgrade; stopped by MSG_STOP, or here when it outlives the launcher's time (a launcher that went away)
+    private static volatile boolean kitChecking;
+    private static int kitChecks;   // which check the time limit below is of (the main thread's)
+
+    private void kitCheck(Message m) {
+        Messenger to = m.replyTo;
+        if (to == null) return;
+        Bundle d = m.getData();
+        String title = d.getString(dev.peanuts.build.KitCheck.KEY_TITLE, "");
+        File kit = dev.peanuts.build.KitCheck.kitFile(this, d.getString(dev.peanuts.build.KitCheck.KEY_KIT, ""));
+        if (kit == null || !title.matches("[0-9A-F]{16}")) { dev.peanuts.build.KitCheck.done(to, dev.peanuts.build.KitCheck.FAILED); return; }
+        if (engine.simulated()) { dev.peanuts.build.KitCheck.done(to, ""); return; }   // a simulated packer has no tools to check with
+        if (worker != null || shortTool != null) { dev.peanuts.build.KitCheck.done(to, dev.peanuts.build.KitCheck.BUSY); return; }
+        shortTool = "kit check";
+        kitChecking = true;
+        int which = ++kitChecks;
+        Thread t = new Thread(() -> {
+            String error = dev.peanuts.build.KitCheck.FAILED;
+            File work = new File(getCacheDir(), "kit-check"), log = new File(getCacheDir(), "kit-check.log");
+            long t0 = SystemClock.elapsedRealtime();
+            try {
+                Job.deleteTree(work);
+                Files.deleteIfExists(log.toPath());
+                File game = dev.peanuts.build.KitCheck.unpack(kit, title, work);
+                int code = engine.run(dev.peanuts.build.KitCheck.TOOL, new String[] {"validate-tables", game.getPath()}, log.getPath());
+                error = code == 0 ? "" : code == PackEngine.INTERRUPTED ? dev.peanuts.build.KitCheck.STOPPED
+                        : "Its tables do not pass the app's build tools: " + dev.peanuts.build.KitCheck.reason(log, game) + ". The kit was not used.";
+                Log.i(TAG, "kit check: " + title + ": exit " + code + " after " + (SystemClock.elapsedRealtime() - t0) + " ms");
+            } catch (Throwable e) {   // the end below runs whatever happened: a short tool left set would hold every later job's start
+                Log.e(TAG, "kit check", e);
+            } finally {
+                kitChecking = false;
+                Job.deleteTree(work);
+                String said = error;
+                main.post(() -> {
+                    dev.peanuts.build.KitCheck.done(to, said);
+                    finishShortTool();
+                });
+            }
+        }, "nxpack-kit-check");
+        t.start();
+        main.postDelayed(() -> { if (kitChecking && kitChecks == which) { Log.w(TAG, "kit check: still running after the launcher's time, stopped"); engine.interrupt(); } },
+                dev.peanuts.build.KitCheck.TIMEOUT_MS + 10_000);
     }
     // PEANUTS end
 
@@ -1928,6 +2002,12 @@ public final class PackService extends Service {
                 return true;
             case MSG_MOD_SHADERS_STOP:   // PEANUTS: Play without them
                 if (modShadersRunning) engine.interrupt();
+                return true;
+            case dev.peanuts.build.KitCheck.MSG_CHECK:   // PEANUTS: an unsigned build kit's tables, before the player's yes counts
+                kitCheck(m);
+                return true;
+            case dev.peanuts.build.KitCheck.MSG_STOP:   // PEANUTS: the player's Cancel, or the launcher's time ran out
+                if (kitChecking) engine.interrupt();
                 return true;
             default:
                 return false;
