@@ -93,19 +93,28 @@ public final class KitImportUi {
         m.append(KitsUi.UNSIGNED_WARNING);
         android.content.Context app = a.getApplicationContext();
         new Sheet(a).setTitle("Use an unsigned build kit?").setMessage(m)
-                .setPositiveButton("Use this kit", (d, w) -> new Thread(() -> {
-                    String err = null;
-                    try { Kits.acceptUnsigned(app, u.sha256); } catch (IOException e) { err = e.getMessage(); }
-                    String said = err;
-                    a.runOnUiThread(() -> {
-                        if (a.isFinishing() || a.isDestroyed()) { end(); return; }
-                        if (said != null) { Feel.refused(a); new Sheet(a).setTitle("Kit file not used").setMessage(said).setPositiveButton("OK", null).setOnDismissListener(x -> end()).show(); return; }
-                        Library.kitsChanged();   // the game's cover says Unsigned kit at once
-                        Toasts.makeText(a, u.adds ? "Unsigned build kit used. Close and open the app to see " + game + "." : "Unsigned build kit used. Builds of " + game + " use it.", Toast.LENGTH_LONG).show();
-                        if (then != null) then.run();
-                        end();
-                    });
-                }, "kit-yes").start())
+                .setPositiveButton("Use this kit", (d, w) -> {
+                    // its tables checked with the app's own build tools first (KitCheck): Cancel or B stops the check, and the kit is not used
+                    dev.peanuts.build.KitCheck.Cancel cancel = new dev.peanuts.build.KitCheck.Cancel();
+                    AlertDialog checking = new Sheet(a).setTitle("Checking the kit")
+                            .setMessage("The app's build tools check the kit's tables. This takes up to " + dev.peanuts.build.KitCheck.TIMEOUT_MS / 60_000 + " minutes.")
+                            .setNegativeButton("Cancel", (x, y) -> cancel.cancel()).setOnCancelListener(x -> cancel.cancel()).show();
+                    new Thread(() -> {
+                        String err = dev.peanuts.build.KitCheck.run(app, u.sha256, u.titleId, cancel);
+                        if (err != null) Kits.declineUnsigned(app, u.sha256);
+                        else try { Kits.acceptUnsigned(app, u.sha256); } catch (IOException e) { err = e.getMessage(); }
+                        String said = err;
+                        a.runOnUiThread(() -> {
+                            if (checking.isShowing()) checking.dismiss();
+                            if (a.isFinishing() || a.isDestroyed()) { end(); return; }
+                            if (said != null) { Feel.refused(a); new Sheet(a).setTitle("Kit file not used").setMessage(said).setPositiveButton("OK", null).setOnDismissListener(x -> end()).show(); return; }
+                            Library.kitsChanged();   // the game's cover says Unsigned kit at once
+                            Toasts.makeText(a, u.adds ? "Unsigned build kit used. Close and open the app to see " + game + "." : "Unsigned build kit used. Builds of " + game + " use it.", Toast.LENGTH_LONG).show();
+                            if (then != null) then.run();
+                            end();
+                        });
+                    }, "kit-yes").start();
+                })
                 .setNegativeButton("Cancel", (d, w) -> { Kits.declineUnsigned(app, u.sha256); end(); })
                 .setOnCancelListener(d -> { Kits.declineUnsigned(app, u.sha256); end(); })
                 .show();

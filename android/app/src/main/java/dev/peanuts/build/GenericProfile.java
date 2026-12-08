@@ -77,7 +77,10 @@ public final class GenericProfile {
         if (f == null || !Kits.remote()) return false;
         byte[] own;
         try (InputStream in = c.getAssets().open("profiles/" + titleId + ".profile.bin")) { own = form(in); }
-        catch (FileNotFoundException e) { return true; }   // nothing else to play with
+        catch (FileNotFoundException e) {   // a game a build kit added: nothing else to play with; runtime data the phone made only while it has the host's form (KitRuntime)
+            if (KitRuntime.stale(c, packDir)) throw new IOException(KitRuntime.STALE);
+            return true;
+        }
         try (InputStream in = new FileInputStream(f)) { return java.util.Arrays.equals(own, form(in)); }
     }
 
@@ -93,7 +96,12 @@ public final class GenericProfile {
         File kit = Kits.kit(c, titleId);
         if (kit == null) return null;
         java.util.Map<String, byte[]> got = Kits.playFiles(kit, titleId);
-        if (!got.containsKey(Kits.PROFILE)) return null;
+        if (!got.containsKey(Kits.PROFILE)) {   // an unsigned kit without play files: the runtime data the packer made from its tables (KitRuntime), its only play file
+            if (!Kits.isUnsigned(c, titleId)) return null;
+            File made = KitRuntime.current(c, titleId);
+            if (made == null) throw new IOException(KitRuntime.NOT_MADE);
+            return new File[] {made, null, null};
+        }
         String[] names = {Kits.PROFILE, Kits.SEED, Kits.PROGRAMS};
         File[] out = new File[3];
         for (int i = 0; i < 3; i++)
