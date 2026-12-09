@@ -42,5 +42,5 @@ On the local 1.8.0 package, the full split took 28.15 s and the targeted split t
 ## Open
 
 - Rerun the smoke route on the current Android build with both graphics dependencies and collect fresh logs for each driver.
-- Campaign startup still depends on the profile's transport patch. Host support for the local UDP socket would remove that dependency.
+- Campaign startup still depends on the profile's transport patch. Host support for the local UDP socket would remove that dependency: [#667](https://github.com/igawa6/peanuts-native/issues/667) (loopback sockets for an in-process UDP server).
 - The full split reported CRC errors in terrain texture archives. All 11,944 expected shaders were still found.
