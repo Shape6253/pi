@@ -6,8 +6,6 @@ program_id	0100E66010ADE000
 
 # ---- App ----
 name	Crysis Remastered
-ipa	CrysisRemastered.ipa
-app_category	public.app-category.games
 
 # ---- Versions ----
 build	v524288	1.8.0	main=45ce2b6625a3577162a1015d9f358ab6	sdk=2f08862a30911f87a13b11f7dd0f509d
