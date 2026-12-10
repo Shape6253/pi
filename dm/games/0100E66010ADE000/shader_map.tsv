@@ -1,4 +1,4 @@
-# kind: evidence  Crysis Remastered shaders (provisional profile) ( in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)
+# kind: evidence  NVN shaders from CryEngine CPCK v10 caches and main (provisional profile) ( in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)
 # column 5 records where each key first appears; no PC shader pairing supplied
 package	index	stage	dm_ctl_sha16	source
 ps_engine.bin	0	pixel	08acd862b8070db2	/engine/shadercache.pak/Shaders/Cache/NX/cgpshaders/_shared@common_causticspassps.fxcb#CPCK@0x3a37b
@@ -11855,6 +11855,7 @@ vs_engine.bin	2151	vertex	91fefc050a1a5c70	/engine/shadercache.pak/Shaders/Cache
 vs_engine.bin	2152	vertex	0004c68894b2c7d4	/engine/shadercache.pak/Shaders/Cache/NX/cgvshaders/watervortex@watervs.fxcb#CPCK@0xb54f
 vs_main.bin	0	vertex	48360a694f407296	main#RAW@0x2d1bce0
 ps_main.bin	0	pixel	0ddb16608c8d70e5	main#RAW@0x2d1d310
+cs_main.bin	0	compute	9ae3702d96f08163	main#RAW@0x2d1e7d0
 vs_main.bin	1	vertex	6e316aef583cf99f	main#RAW@0x2d1f780
 vs_main.bin	2	vertex	557ae5a493f951f7	main#RAW@0x2d21090
 ps_main.bin	1	pixel	bc8611ebc03b7d02	main#RAW@0x2d223f0

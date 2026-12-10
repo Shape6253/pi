@@ -29,7 +29,7 @@ CryNetwork's campaign server asks the offline socket service for a UDP socket. T
 
 ## Shaders
 
-The CPCK v10 reader is needed for shader preparation. The local split found 12 unique shaders without it and 11,944 with it (2,181 vertex and 9,763 pixel shaders). [CPCK reader and split results](https://github.com/igawa6/peanuts-native/pull/1273)
+The CPCK v10 reader is needed for shader preparation. The local split found 13 unique shaders without it and 11,945 with it (2,181 vertex, 9,763 pixel and 1 compute shader). [CPCK reader and split results](https://github.com/igawa6/peanuts-native/pull/1273)
 
 The profile's shader map records stages, hashes and source locations. The Android packer builds the Vulkan library locally from the player's files.
 
@@ -39,8 +39,10 @@ On the local 1.8.0 package, the full split took 28.15 s and the targeted split t
 
 - **Night vision on Vulkan.** The scene could turn black while the HUD stayed visible. The `DrawTexture` fix restored the scene in the local Android test on an AYANEO Pocket FIT with the Qualcomm system driver. [Vulkan fix and comparison](https://github.com/igawa6/peanuts-native/pull/1266#issuecomment-7483946853)
 
+- **Objects vanished when the camera stopped.** Objects, fire and characters disappeared a second or two after the camera stopped, on both drivers. The split had left out the engine's compute shader in `main`, and without it the game's occlusion results read 0 samples. The split fix (`cry_record` in `dm/gfx/tools/shader_split.py`) comes with #1273.
+
 ## Open
 
 - Rerun the smoke route on the current Android build with both graphics dependencies and collect fresh logs for each driver.
 - Campaign startup still depends on the profile's transport patch. Host support for the local UDP socket would remove that dependency: [#667](https://github.com/igawa6/peanuts-native/issues/667) (loopback sockets for an in-process UDP server).
-- The full split reported CRC errors in terrain texture archives. All 11,944 expected shaders were still found.
+- The full split reported CRC errors in terrain texture archives. All 11,945 expected shaders were still found.
