@@ -72,6 +72,7 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_ppcover
 	$(B)/t_android_auto
 	$(B)/t_android_dgate
+	$(B)/t_android_ubround
 	$(B)/t_android_presentpin   # the present's pin only on a serial miss (vka_presentpin.h)
 	$(B)/t_android_imgdecl   # the declared-format scan (vka_imgdecl.h)
 	$(B)/t_android_dynsrc
@@ -648,6 +649,8 @@ $(B)/t_android_auto: t_android_auto.c $(VKA)/vka_auto.h $(VKA)/vka_psogate.h | $
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_auto.c
 $(B)/t_android_dgate: t_android_dgate.c $(VKA)/vka_dgate.h $(VKA)/vka_dgates.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_dgate.c
+$(B)/t_android_ubround: t_android_ubround.c $(VKA)/vka_ubround.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ubround.c
 $(B)/t_android_presentpin: t_android_presentpin.c $(VKA)/vka_presentpin.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_presentpin.c
 # the storage image formats a module declares, by set 0 binding (vka_imgdecl.h vkid_spv_scan)
@@ -915,7 +918,7 @@ run: $(B)/t_android_memuahead
 $(B)/t_android_spvpatch: t_android_spvpatch.c $(VKA)/vka_spvpatch.c $(VKA)/vka_spvpatch.h $(VKA)/vka_spv_operands.h $(VKA)/vka_selftest_spv.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_spvpatch.c $(VKA)/vka_spvpatch.c
 # coalesced inline uniform buffer updates (engine/gfx/vk_android/vka_ub_defer.h)
-run: $(B)/t_android_ubdefer
+run: $(B)/t_android_ubdefer $(B)/t_android_ubround
 $(B)/t_android_ubdefer: t_android_ubdefer.c $(VKA)/vka_ub_defer.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ubdefer.c
 

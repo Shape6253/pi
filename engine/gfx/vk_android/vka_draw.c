@@ -23,6 +23,7 @@ static void fbl_pass_begin(void);   // feedback loops (below, beside DY)
 #include "vka_tbuf.h"   // how a texel buffer is read: in place, through the CPU's copy or through a copy the GPU makes (tbuf_view)
 #include "../nvn/nvn_dirty.h"   // static texel buffers (tbuf_static): the CPU's writes as the dirty tracker sees them
 #include "vka_wbfollow.h"
+#include "vka_ubround.h"   // the bound size of a uniform buffer
 #include "vka_csalias.h"   // cross-format compute storage image aliasing
 #include "vka_dloop.h"   // depth feedback loop keep-pass decision
 #include "vka_oqsys.h"   // DM_VK_OQ_SYSMEM
@@ -1028,9 +1029,20 @@ static void ubs_tick(void) {
          g_ubs_ov_calls / nf, g_ubs_ov_scan / nf);
     g_ubs_n = g_ubs_bytes = g_ubs_memo = g_ubs_place = g_ubs_copy = g_ubs_ov_calls = g_ubs_ov_scan = g_ubs_inc = g_ubs_hz_skip = 0; memset(g_ubs_b, 0, sizeof g_ubs_b); t0 = now; f0 = f;
 }
+// The size a uniform buffer is bound with: the game's size rounded up to 256 bytes (DM_VK_UB_ROUND, below), at most the device's range; 0 or more than the range: the
+// range, or 64 KB if smaller. ubo_desc binds it and ub_hazard tests it, so a deferred inline update in the rounded bytes ends the pass as one in the game's size does
+static uint64_t ub_bind_size(uint64_t size) {
+    if (VKA_ENV("DM_VK_UB_ROUND", 1)) size = vka_ub_round(size, V.ub_range);
+    return !size || size > V.ub_range ? (size ? V.ub_range : (65536 < V.ub_range ? 65536 : V.ub_range)) : size;
+}
 // A uniform buffer: bound in place when Vulkan's offset alignment allows (and no inline update is deferred over it in the open pass), else a scratch copy
 static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
-    if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
+    // Maxwell sizes a constant buffer in 256-byte units (CB_SIZE), so a shader reads up to the next 256 bytes past the size the game bound; Vulkan's robust
+    // access reads zeros there. Crysis Remastered binds its colour-grading constants (fragment 007291a16bcf796e, 128 bytes read) with 64 bytes in some
+    // frames: the LUT went black and the whole 3D picture with it. DM_VK_UB_ROUND (live, default 1, a default gate; 0: the game's size) binds the rounded size; a copy of
+    // the CPU's bytes falls back to the game's size where the rounded range cannot be read
+    uint64_t asked = size;
+    size = ub_bind_size(size);
     VkBuffer b; VkDeviceSize o;
     uint64_t run = vka_gpu_addr_run(addr, size, &b, &o);   // resolve virtual pool UBOs
     if (UB.q.n && ub_overlaps(addr, run ? run : size)) {
@@ -1047,14 +1059,23 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         // a list of 130-300 entries, about a third of the replay's frame on the Retroid, 2026-12-03)
         int pi = VKA_ENV("DM_VK_UB_INC", 1) ? vka_ub_memo_prev(&UB.q, addr, sz, oth) : -1, clean;
         if (pi >= 0) { memcpy(s.ptr, UB.m_span[pi].ptr, (size_t)sz); ub_apply(addr, s.ptr, (size_t)sz); clean = 1; g_ubs_inc++; }
-        else { clean = vka_tex_gw_read(addr, sz, s.ptr); if (!clean && !cpu_read(addr, s.ptr, (size_t)sz)) memset(s.ptr, 0, (size_t)sz); }
+        else {
+            clean = vka_tex_gw_read(addr, sz, s.ptr);
+            if (!clean && !cpu_read(addr, s.ptr, (size_t)sz)) {
+                memset(s.ptr, 0, (size_t)sz);
+                if (asked && sz > asked && !vka_tex_gw_read(addr, asked, s.ptr) && !cpu_read(addr, s.ptr, (size_t)asked))
+                    memset(s.ptr, 0, (size_t)sz);
+            }
+        }
         mi = vka_ub_memo_put(&UB.q, addr, sz, oth); UB.m_span[mi] = s; UB.q.m[mi].clean = clean;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; return 1;
     }
     if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { g_ubs_place++; *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
     g_ubs_copy++;   // DM_VK_UB_STATS
     vka_span s; if (!vka_scratch(size, V.ub_align, &s)) return 0;
-    if (!cpu_read(addr, s.ptr, size)) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
+    int rd = cpu_read(addr, s.ptr, size);
+    if (!rd && asked && size > asked) { memset(s.ptr, 0, size); rd = cpu_read(addr, s.ptr, asked); }   // the rounded range unreadable: the game's bytes, zeros after
+    if (!rd) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
     else if (run) VRED_ONCE("uniform buffer at %#llx is not %llu-byte aligned: bound as a copy of the CPU's bytes", (unsigned long long)addr, (unsigned long long)V.ub_align);
     else { UNPLACED(UNP_UNIFORM, addr); VRED_ONCE("uniform buffer at %#llx is not in placed guest RAM: bound as a copy of the CPU's bytes", (unsigned long long)addr); }   // counted
     *bi = (VkDescriptorBufferInfo){s.buf, s.off, size}; return 1;
@@ -2293,7 +2314,7 @@ static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int 
             if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                 if (ub_overlaps(r[i].addr, r[i].size ? r[i].size : V.sb_range)) return 1;
             } else if (r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                uint64_t sz = !r[i].size || r[i].size > V.ub_range ? (r[i].size ? V.ub_range : (65536 < V.ub_range ? 65536 : V.ub_range)) : r[i].size;
+                uint64_t sz = ub_bind_size(r[i].size);   // the size ubo_desc binds
                 if (ub_overlaps(r[i].addr, sz)) {
                     // DM_VK_UB_INC: a clean shadow of this range made in the pass with no other write since says no pending opaque write or copy is over it
                     if (VKA_ENV("DM_VK_UB_INC", 1) && vka_ub_memo_prev(&UB.q, r[i].addr, sz, vka_tex_gw_other()) >= 0) { g_ubs_hz_skip++; continue; }
