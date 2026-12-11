@@ -1273,6 +1273,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) (at the title); [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md#files-and-shaders) (`stage 0 cb0`, at boot: the first command buffer draws before the game has bound any uniform buffer).
 - **Check:** a pass dump of the frame (`DM_NVN_PASSDUMP=<frame>`, frame 0 for the boot) shows the draw (`j` line) and its stage's `K` line with no `B … cb` line, and the frame's `[nvn]` call counts show whether the game called `CommandBufferBindUniformBuffer` at all.
 
+### A uniform buffer bound smaller than the shader reads (Android)
+
+- **Symptom:** Crysis Remastered's 3D picture goes black for a frame or several, the HUD stays: first dark palm crowns, then the whole screen, more often the longer the game runs.
+- **Cause:** the game sometimes binds the constant buffer of its colour-grading pass (pixel shader `007291a16bcf796e`, which reads 128 bytes of it) with 64 bytes (`nvnCommandBufferBindUniformBuffer`, recorded as given). Maxwell sizes a constant buffer in 256-byte units (`CB_SIZE`), so on the Switch the shader still reads the game's bytes past 64. The replay bound the 64 bytes, and Vulkan's robust buffer access returns zeros past them: the colour-grading table the pass rebuilds every four frames came out (0, 0, 0, 1), and the tonemap read black through it. A trace of the sizes bound (a local diagnostic build): all 365 good table rebuilds bound 0x80 bytes, all 17 black ones 0x40, same buffer and address.
+- **Fix:** `vka_draw.c` `ubo_desc` binds a uniform buffer with its size rounded up to 256 bytes (`vka_ubround.h`, tested by `t_android_ubround`) (at most the device's `maxUniformBufferRange`). A copy of the CPU's bytes whose rounded range cannot be read keeps the game's bytes with zeros after. `DM_VK_UB_ROUND` (live; default 1 as a default gate, epoch 3: a game whose `baseline` is below it keeps 0, the game's size).
+- **Found on:** Crysis Remastered (0100E66010ADE000; Adreno 750, Turnip 27.0.0-R2; 30-second windows counting the tonemap frames whose table read zero: 0 of 16,341 with the rounding, 20 of 3,620 with `DM_VK_UB_ROUND=0`; about 30 fps with the rounding).
+- **Check:** `DM_VK_TEX_STATS=181aec52f9b3d130` logs the tonemap's table reads (`binding 264`); a black frame is a line with `x 0.0%`.
+
 ### Compute dispatches share the copy encoder
 
 - **Symptom:** GPU time per frame doubles with many small dispatches (Age of Calamity: GPU 9 → 18 ms a frame on the Mac; the iPhone's 15 → 51 ms, 17 fps).
