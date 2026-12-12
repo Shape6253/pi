@@ -96,6 +96,10 @@ static void t_region(void) {
     CHECK(a >= 32 && b >= 32, "an offscreen strip stays outside the target");
     a = .25; b = 3.75; vkrs_draw_span(&a, &b, 64, 32, 2);
     CHECK(a == .125 && b == 1.875, "fractional endpoints retain the sampling transform");
+    a = 32.5; b = 65; vkrs_draw_span(&a, &b, 65, 32, 2);
+    CHECK(fabs(a - 16) < 1e-9 && fabs(b - 32) < 1e-9, "fractional endpoints scale by the image's own size on an odd side: %g..%g", a, b);
+    a = -2; b = -1; vkrs_draw_span(&a, &b, 64, 32, 2);
+    CHECK(a <= 0 && b <= 0, "a strip before pixel 0 stays outside the target: %g..%g", a, b);
     o = 1900; l = 40; { int ok = vkrs_region(&o, &l, 1920, 6); CHECK(!ok || (uint32_t)(o + l) <= 2880, "a region over the texture's edge is cut to the image: %d+%d", o, l); }
     // Two rectangles of one size at different offsets round to within a pixel of each other (vka_exec.c copy_t2t takes the smaller extent for a plain copy)
     for (size_t k = 0; k < 6; k++) for (int32_t w = 1; w < 64; w++) for (int32_t x = 0; x < 16; x++) for (int32_t y = 0; y < 16; y++) {

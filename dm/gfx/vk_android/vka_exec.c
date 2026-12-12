@@ -944,13 +944,7 @@ static int scissored(const vka_img *im, uint32_t lv, VkRect2D *rc) {   // 1 = th
     *rc = (VkRect2D){{0, 0}, {w, h}};
     if (!S.has_sc) return 0;
     int64_t x0 = S.sc.x > 0 ? S.sc.x : 0, y0 = S.sc.y > 0 ? S.sc.y : 0, x1 = (int64_t)S.sc.x + S.sc.w, y1 = (int64_t)S.sc.y + S.sc.h;
-    if (im->rsc) {   // PEANUTS(upstream-candidate): use the same integer edge rule as DrawTexture.
-        int32_t x = S.sc.x, y = S.sc.y, width = S.sc.w, height = S.sc.h;
-        if (!vkrs_region(&x, &width, im->d.width, vka_rs_q) || !vkrs_region(&y, &height, im->d.height, vka_rs_q))
-            *rc = (VkRect2D){0};
-        else *rc = (VkRect2D){{x, y}, {width, height}};
-        return !(!rc->offset.x && !rc->offset.y && rc->extent.width == w && rc->extent.height == h);
-    }
+    if (im->rsc) { vkrs_span(&x0, &x1, vka_rs_q); vkrs_span(&y0, &y1, vka_rs_q); }   // PEANUTS: the scissor in a scaled target's pixels (DM_RES_SCALE), as the draws' is (vka_draw.c rs_sc)
     if (x1 > w) x1 = w; if (y1 > h) y1 = h;
     if (x1 <= x0 || y1 <= y0) { rc->extent = (VkExtent2D){0, 0}; return 1; }
     *rc = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
@@ -1443,6 +1437,16 @@ static VkPipeline draw_texture_pipeline(VkFormat format, VkSampleCountFlagBits s
     return p;
 }
 
+// The scissor in the target's pixels. On a scaled target it takes vkrs_draw_span's edge rule, so a strip in the last guest column or row is not cut away;
+// clears keep the draws' rule (scissored).
+static VkRect2D draw_texture_scissor(const vka_img *im, uint32_t lv) {
+    VkRect2D rc;
+    if (!im->rsc || !S.has_sc) { scissored(im, lv, &rc); return rc; }
+    int32_t x = S.sc.x, y = S.sc.y, w = S.sc.w, h = S.sc.h;
+    if (!vkrs_region(&x, &w, im->d.width, vka_rs_q) || !vkrs_region(&y, &h, im->d.height, vka_rs_q)) return (VkRect2D){0};
+    return (VkRect2D){{x, y}, {(uint32_t)w, (uint32_t)h}};
+}
+
 static int draw_texture(const p_draw_tex *c) {
     if (!S.has_rt) return 1;
     if (!isfinite(c->d.x0) || !isfinite(c->d.y0) || !isfinite(c->d.x1) || !isfinite(c->d.y1) ||
@@ -1492,8 +1496,7 @@ static int draw_texture(const p_draw_tex *c) {
             complete = 0;
             continue;
         }
-        VkRect2D sc;
-        scissored(dst, lv, &sc);
+        VkRect2D sc = draw_texture_scissor(dst, lv);
         uint32_t w, h;
         level_size(dst, lv, &w, &h);
         double x0 = c->d.x0, x1 = c->d.x1, y0 = c->d.y0, y1 = c->d.y1;
@@ -1518,7 +1521,8 @@ static int draw_texture(const p_draw_tex *c) {
         if (!dv) { complete = 0; continue; }
         VkPipeline p = draw_texture_pipeline(f.view, dst->samples, mask);
         if (!p) { complete = 0; continue; }
-        int whole = mask == 0xf && !rect.offset.x && !rect.offset.y && rect.extent.width == w && rect.extent.height == h;
+        // A render condition the GPU decides can drop the draw but not the pass's load operation: the target must then keep its contents.
+        int whole = g_rcg_cur < 0 && mask == 0xf && !rect.offset.x && !rect.offset.y && rect.extent.width == w && rect.extent.height == h;
         VkRenderingAttachmentInfo color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
             .loadOp = whole ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp = mask ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE};
@@ -2216,6 +2220,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_DISPATCH: mdx_write(); rcg_settle(); if (!draw_skip() && g_cb) { rcg_draw_begin(); vka_dispatch(&S.d, a); rcg_draw_end(); } break;
         case OP_TF_STATE: vka_tf_state(a, g_cb); break;   // PEANUTS: transform feedback's byte counts, and what was captured copied out at End / Pause (vka_tf.c); the state itself: vka_state_op above
         case OP_DRAW_TEX:   // PEANUTS(upstream-candidate)
+            rcg_settle();   // before draw_skip, as the other draws: without a predicate the record-time answer counts
             if (!draw_skip()) {
                 int done = 0;
                 if (g_cb && vka_draws_on()) { rcg_draw_begin(); done = draw_texture(a); rcg_draw_end(); }
