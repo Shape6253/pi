@@ -51,10 +51,15 @@ public final class KitRuntime {
         return Kits.isUnsigned(c, titleId) && !Kits.playFiles(Kits.unsigned(c, titleId), titleId).containsKey(Kits.PROFILE);
     }
 
-    /** The packer's output (staging) becomes the game's runtime data, stamped with the kit it was made from; its SHA-256 */
-    public static String made(Context c, String titleId, File out) throws IOException {
+    /**
+     * The SHA-256 of the unsigned kit the game's runtime data is made from; null when none is needed. The packer reads it before it places the kit's tables and
+     * stamps the data with it: the player can use another kit file while a build runs
+     */
+    public static String kit(Context c, String titleId) throws IOException { return needed(c, titleId) ? sha256(Kits.unsigned(c, titleId)) : null; }
+
+    /** The packer's output (staging) becomes the game's runtime data, stamped with the kit whose tables it was made from (kit, its SHA-256); its SHA-256 */
+    public static String made(Context c, String titleId, File out, String kit) throws IOException {
         if (!out.isFile() || out.length() < 8) throw new IOException("the generator wrote no runtime data");
-        String kit = sha256(Kits.unsigned(c, titleId));
         Files.move(out.toPath(), file(c, titleId).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         String sha = sha256(file(c, titleId));
         Kits.replace(stamp(c, titleId), ("kit\t" + kit + "\nprofile\t" + sha + "\n").getBytes(StandardCharsets.UTF_8));
@@ -82,6 +87,16 @@ public final class KitRuntime {
         File profile = Kits.kept(pack, Kits.PROFILE);
         if (profile == null || madeHere(pack) == null) return false;
         try { return !hostForm(c, profile); } catch (IOException e) { return false; }
+    }
+
+    /**
+     * Whether the pack lacks the runtime data of the game's current unsigned kit: none was made from this kit yet (the player used another kit file, or removed the
+     * kit and used it again), or the pack keeps another. Only a packer job makes it, so the next build must run one though its code and shaders fit (Prepare)
+     */
+    public static boolean due(Context c, String titleId, File pack) throws IOException {
+        if (!needed(c, titleId)) return false;
+        File made = current(c, titleId);
+        return made == null || Kits.kept(pack, Kits.PROFILE) == null || !sha256(made).equals(madeHere(pack));
     }
 
     /** The SHA-256 of the pack's runtime data when the phone made it (the kit record's runtime row), null otherwise */

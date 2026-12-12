@@ -675,10 +675,13 @@ public final class Ctl {
         File dump = new File(g.gameDir);
         if (!Up.isDump(dump)) throw new Request.Bad("not_a_dump", "Prepare again works from a dump or a .nup; " + dump.getName() + " is neither.");
         home(a);
-        // while the library builds or its queue waits, Prepare again goes into the build queue (issue #348), as Storage › Prepare again does (Ondevice.prepare)
-        if (BuildPipeline.busy()) {
+        // while the library builds or its queue waits, Prepare again goes into the build queue (issue #348), as Storage › Prepare again does (Ondevice.prepare);
+        // so does a game whose runtime data the phone has to make again from its unsigned kit (Library.runtimeBehind)
+        boolean busy = BuildPipeline.busy();
+        if (busy || dev.peanuts.ui.Library.runtimeBehind(a, dump)) {
             if (CtlPort.building(a, id)) throw new Request.Bad("busy", g.name + " is being built now.");
             if (!dev.peanuts.ui.Library.queuePrepare(a, dump)) throw new Request.Bad("refused", "Prepare again could not be added to the build queue.");
+            if (!busy) { res.ok("The build started. Its progress is under \"build\" and, while it prepares, under \"job\"."); return; }
             if (!queuedAnswer(res, id)) throw new Request.Bad("refused", "Prepare again could not be added to the build queue.");
             return;
         }

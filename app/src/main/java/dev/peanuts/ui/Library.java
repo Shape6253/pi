@@ -1068,10 +1068,13 @@ public final class Library {
     /**
      * Upstream's own Prepare (Ondevice.prepare: Home's Prepare, Storage › Prepare again, a picked dump) while a build runs or waits: the packer runs one job,
      * so it goes into the build queue as a build of that .nup or dump folder (Prepare there does what upstream's card does: what fits is kept, the rest made
-     * again). Returns false when nothing builds: upstream's Prepare goes on as it was. dump: the game file the card names
+     * again). So does a game whose pack needs the runtime data the phone makes from its unsigned kit (runtimeBehind): upstream's Prepare knows nothing of it and
+     * would say that nothing needs building. Returns false otherwise: upstream's Prepare goes on as it was. dump: the game file the card names
      */
     public static boolean queuePrepare(Activity a, File dump) {
-        if (dump == null || !BuildPipeline.busy()) return false;
+        if (dump == null) return false;
+        boolean busy = BuildPipeline.busy();
+        if (!busy && !runtimeBehind(a, dump)) return false;
         String id = Upstream.titleIdOf(dump);
         String name = null;
         for (Upstream.Entry e : Upstream.games(a)) if (samePath(e.gameDir, dump.getPath())) { if (id == null || id.isEmpty()) id = e.titleId; name = e.name; break; }
@@ -1094,11 +1097,29 @@ public final class Library {
         });
         mine[0] = qid;
         if (qid == 0) return true;   // refused: the listener says why (a game file that is gone, no title ID)
+        if (!busy) {   // nothing was building: it starts now
+            if (l != null) l.followQueue();
+            return true;
+        }
         BuildQueue.Item qi = BuildPipeline.queued(r.titleId);
         String p = qi == null || BuildPipeline.queueNow() == null ? "" : BuildPipeline.queueNow().placeText(qi);
         Toasts.makeText(a, "Another game is building now, so " + r.name + " builds after it" + (p.isEmpty() ? "." : ", " + p + " in the build queue."), Toast.LENGTH_LONG).show();
         if (l != null) l.followQueue();
         return true;
+    }
+
+    /**
+     * Whether the pack of the listed game that plays from this dump needs the runtime data the phone makes from an unsigned kit's tables: that of another kit than
+     * the game has now, or of another form (KitRuntime.due, stale). Only a build of the library's (BuildService) makes it and keeps it with the pack
+     */
+    public static boolean runtimeBehind(Activity a, File dump) {
+        for (Upstream.Entry e : Upstream.games(a)) {
+            if (!samePath(e.gameDir, dump.getPath()) || e.packDir == null || e.packDir.isEmpty()) continue;
+            File pack = new File(e.packDir);
+            try { return pack.isDirectory() && (dev.peanuts.build.KitRuntime.stale(a, pack) || dev.peanuts.build.KitRuntime.due(a, e.titleId, pack)); }
+            catch (java.io.IOException x) { return false; }   // cannot judge: upstream's Prepare, as before
+        }
+        return false;
     }
 
     // ---- Build all that need it ----
@@ -1289,8 +1310,8 @@ public final class Library {
         int total = need.size() + stale.size();
         StringBuilder m = new StringBuilder();
         if (!n.isEmpty()) m.append(n.size() == 1 ? names(n) + " needs a build." : names(n) + " need a build.");
-        if (!s.isEmpty()) m.append(m.length() > 0 ? " " : "").append(names(s)).append(s.size() == 1 ? " is built, but by an earlier app version, so part of its build is made again."
-                : " are built, but by an earlier app version, so part of each build is made again.");
+        if (!s.isEmpty()) m.append(m.length() > 0 ? " " : "").append(names(s)).append(s.size() == 1 ? " is built, but by an earlier app version or with another build kit, so part of its build is made again."
+                : " are built, but by an earlier app version or with another build kit, so part of each build is made again.");
         m.append(total == 1 ? "" : " They build one after the other.").append(" Before each one the queue waits while the phone is hot, the battery is low or a game runs.").append(left);
         new Sheet(a).setTitle(total == 1 ? "Build 1 game?" : "Build " + total + " games?").setMessage(m)
                 .setPositiveButton("Build all", (d, w) -> {
@@ -3205,6 +3226,7 @@ public final class Library {
 
     /** Allow unsigned build kits turned on or off, an unsigned kit accepted or removed (KitsUi, KitImportUi): Home draws the covers' Unsigned kit mark again */
     static void kitsChanged() {
+        packFits.clear();   // another unsigned kit can leave a built pack behind (Prepare.upToDate, KitRuntime.due): Build all checks them again
         Library l = current;
         if (l != null && l.box != null) l.render();
     }

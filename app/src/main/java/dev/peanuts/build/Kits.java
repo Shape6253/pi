@@ -1353,14 +1353,15 @@ public final class Kits {
         if (kit == null || k == null && !uns) return;
         boolean own = !uns && isUnchecked(c, titleId);
         File d = new File(pack, PACK_KIT);
+        Map<String, byte[]> got = playFiles(kit, titleId);
+        // an unsigned kit without play files: the runtime data the packer made from its tables (KitRuntime). None made from this kit: the pack keeps what it plays with
+        File made = uns && !got.containsKey(PROFILE) ? KitRuntime.current(c, titleId) : null;
+        if (uns && !got.containsKey(PROFILE) && made == null && kept(pack, PROFILE) != null)
+            throw new IOException("no runtime data was made from this unsigned kit yet: the pack keeps the files it has");
         if (!d.isDirectory() && !d.mkdirs()) throw new IOException("cannot make " + d);
         try (FileInputStream in = new FileInputStream(kit)) { write(new File(d, PAIRS), ProfilePairs.fromZip(in.getChannel(), 0, kit.length(), titleId)); }
-        Map<String, byte[]> got = playFiles(kit, titleId);
         String madeHere = null;
-        if (uns && !got.containsKey(PROFILE)) {   // an unsigned kit without play files: the runtime data the packer made from its tables (KitRuntime)
-            File made = KitRuntime.current(c, titleId);
-            if (made != null) { got.put(PROFILE, Files.readAllBytes(made.toPath())); madeHere = sha256(got.get(PROFILE)); }
-        }
+        if (made != null) { got.put(PROFILE, Files.readAllBytes(made.toPath())); madeHere = sha256(got.get(PROFILE)); }
         for (String name : new String[] {PROFILE, SEED, PROGRAMS}) {
             File f = new File(d, name);
             if (got.containsKey(name)) write(f, got.get(name)); else f.delete();

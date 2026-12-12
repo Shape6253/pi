@@ -33,7 +33,7 @@ import java.util.zip.ZipInputStream;
 /**
  *  an unsigned build kit's tables checked with the app's own build tools before the player's yes counts (KitImportUi, Use this kit;
  * peanuts-docs/development/BUILD-KITS.md, "An unsigned kit without play files"). The packer unpacks the kit's games/&lt;title ID&gt;/ into its cache and runs
- * gen_runtime_profile.py validate-tables on it, the checks a build would stop on: game.tsv's keys and the generic host's layout, and the shader tables. It runs as
+ * gen_runtime_profile.py validate-tables on it, so a table a build cannot use is found before it: game.tsv's keys and the generic host's layout, and the shader tables. It runs as
  * the packer's short tool (one at a time; a build that starts meanwhile waits for it). The launcher waits at most TIMEOUT_MS and the player can cancel it; either
  * way MSG_STOP stops the tool, and the kit is not used. The packer also stops a check that outlives TIMEOUT_MS on its own (a launcher that went away).
  */
@@ -170,7 +170,7 @@ public final class KitCheck {
             for (String l : lines) if (l.startsWith("[RED] ")) why = l.substring(6).trim();
         } catch (IOException e) { /* no log: the sentence below */ }
         if (why == null || why.isEmpty()) return "the check ended with an error";
-        why = why.replace(game.getPath() + File.separator, "");
+        why = why.replace(game.getPath() + File.separator, "").replaceFirst("\\.$", "");   // the caller's sentence goes on after it
         return why.length() > 300 ? why.substring(0, 300) + "…" : why;
     }
 }

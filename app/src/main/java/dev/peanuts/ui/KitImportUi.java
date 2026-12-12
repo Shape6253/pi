@@ -105,8 +105,8 @@ public final class KitImportUi {
                         else try { Kits.acceptUnsigned(app, u.sha256); } catch (IOException e) { err = e.getMessage(); }
                         String said = err;
                         a.runOnUiThread(() -> {
+                            if (a.isFinishing() || a.isDestroyed()) { end(); return; }   // its dialogs went with it: a dismiss now would throw
                             if (checking.isShowing()) checking.dismiss();
-                            if (a.isFinishing() || a.isDestroyed()) { end(); return; }
                             if (said != null) { Feel.refused(a); new Sheet(a).setTitle("Kit file not used").setMessage(said).setPositiveButton("OK", null).setOnDismissListener(x -> end()).show(); return; }
                             Library.kitsChanged();   // the game's cover says Unsigned kit at once
                             Toasts.makeText(a, u.adds ? "Unsigned build kit used. Close and open the app to see " + game + "." : "Unsigned build kit used. Builds of " + game + " use it.", Toast.LENGTH_LONG).show();

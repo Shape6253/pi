@@ -718,15 +718,17 @@ public final class PackService extends Service {
             dropMissing(j, "before it goes on");
             j.state("running", null, null);
             save(j, true);
-            RewriteBeside.stopLeftover(besidePid(j));   // a rewrite an earlier packer process left running
+            RewriteBeside.stopLeftover(besidePid(j));   //  a rewrite an earlier packer process left running
+            String placed = null;   //  the unsigned kit the runtime data is made from
             if (dev.peanuts.build.Kits.remote()) {
                 // program n of a multi-program game (nextProgram, Ondevice.programDue) has a kit of its own, which the game's build gets with its own
                 // (BuildService.stepKit); one not on the phone yet (a build before that, a download that failed) is fetched here, else the job says why
                 if (j.program() > 0 && dev.peanuts.build.Kits.kit(this, j.titleId()) == null)
                     dev.peanuts.build.Kits.fetch(this, j.titleId(), j.name(), (done, total) -> { }, line -> stepLog(j, line));
-                dev.peanuts.build.Kits.place(this, PackNative.repo(), j.titleId());   // a remote APK's build kit, over the game's folder of the unpacked tools
+                placed = dev.peanuts.build.KitRuntime.kit(this, j.titleId());   //  read before its tables are placed (kitRuntime)
+                dev.peanuts.build.Kits.place(this, PackNative.repo(), j.titleId());   //  a remote APK's build kit, over the game's folder of the unpacked tools
             }
-            if (dev.peanuts.build.Kits.remote() && !kitRuntime(j)) return;   //  an unsigned kit without play files: its runtime data, from the tables just placed
+            if (dev.peanuts.build.Kits.remote() && !kitRuntime(j, placed)) return;   //  an unsigned kit without play files: its runtime data, from the tables just placed
             int i;
             while ((i = nextStep(j)) >= 0) {   // nextStep (the rewrite beside)
                 if (!waitWhileAuto(j)) break;
@@ -1131,19 +1133,39 @@ public final class PackService extends Service {
 
     //  an unsigned build kit without play files (dev.peanuts.build.KitRuntime): the game's runtime data, made by the app's own generator from the kit's
     // tables Kits.place just put in the game's folder, before any step reads it (GenericProfile). Made again only when the kit or the data's form changed
-    private boolean kitRuntime(Job j) throws IOException {
+    // placed: the kit whose tables are in the game's folder (its SHA-256). The player can use another one meanwhile: its tables are placed then, and the data is theirs
+    private boolean kitRuntime(Job j, String placed) throws IOException, InterruptedException {
         String id = j.titleId();
-        if (engine.simulated() || !dev.peanuts.build.KitRuntime.needed(this, id)) return true;
+        if (engine.simulated()) return true;
+        for (String kit; (kit = dev.peanuts.build.KitRuntime.kit(this, id)) != null; placed = kit) {
+            if (!kit.equals(placed)) dev.peanuts.build.Kits.place(this, PackNative.repo(), id);
+            if (!kitRuntimeOf(j, kit)) return false;
+            if (kit.equals(dev.peanuts.build.KitRuntime.kit(this, id))) return true;
+        }
+        return true;
+    }
+
+    private boolean kitRuntimeOf(Job j, String kit) throws IOException, InterruptedException {
+        String id = j.titleId();
         if (dev.peanuts.build.KitRuntime.current(this, id) != null) {
             stepLog(j, "build kit: the runtime data made on this phone from the unsigned kit's tables is current");
             return true;
         }
         File out = dev.peanuts.build.KitRuntime.staging(this, id), logs = new File(j.dir(), "logs"), log = new File(logs, "runtime.log");
         logs.mkdirs();
-        Files.deleteIfExists(out.toPath());
-        int code = engine.run(dev.peanuts.build.KitCheck.TOOL, new String[] {"profile", id, out.getPath()}, log.getPath());
+        int code;
+        do {   // a pause stops the tool: the job waits or stays paused, as at a step of work(), and the data is made when it goes on
+            if (!waitWhileAuto(j)) {
+                j.state("paused", stopReason, null);
+                stepLog(j, "paused: " + stopReason + " (" + Job.reasonText(stopReason) + ")");
+                save(j, true);
+                return false;
+            }
+            Files.deleteIfExists(out.toPath());
+            code = engine.run(dev.peanuts.build.KitCheck.TOOL, new String[] {"profile", id, out.getPath()}, log.getPath());
+        } while (code == PackEngine.INTERRUPTED);
         if (code == 0 && out.length() >= 8) {
-            String sha = dev.peanuts.build.KitRuntime.made(this, id, out);
+            String sha = dev.peanuts.build.KitRuntime.made(this, id, out, kit);
             stepLog(j, "build kit: runtime data made on this phone from the unsigned kit's tables (gen_runtime_profile.py profile): profile.bin SHA-256 " + sha);
             return true;
         }
@@ -1157,7 +1179,7 @@ public final class PackService extends Service {
 
     // An unsigned build kit's tables, checked with the app's own tools while the player is asked about the kit (dev.peanuts.build.KitCheck): one short tool, as the
     // shader upgrade; stopped by MSG_STOP, or here when it outlives the launcher's time (a launcher that went away)
-    private static volatile boolean kitChecking;
+    private static volatile boolean kitChecking, kitCheckStopped;   // stopped: also while the kit is unpacked, when no tool runs that an interrupt would reach
     private static int kitChecks;   // which check the time limit below is of (the main thread's)
 
     private void kitCheck(Message m) {
@@ -1170,6 +1192,7 @@ public final class PackService extends Service {
         if (engine.simulated()) { dev.peanuts.build.KitCheck.done(to, ""); return; }   // a simulated packer has no tools to check with
         if (worker != null || shortTool != null) { dev.peanuts.build.KitCheck.done(to, dev.peanuts.build.KitCheck.BUSY); return; }
         shortTool = "kit check";
+        kitCheckStopped = false;
         kitChecking = true;
         int which = ++kitChecks;
         Thread t = new Thread(() -> {
@@ -1180,7 +1203,7 @@ public final class PackService extends Service {
                 Job.deleteTree(work);
                 Files.deleteIfExists(log.toPath());
                 File game = dev.peanuts.build.KitCheck.unpack(kit, title, work);
-                int code = engine.run(dev.peanuts.build.KitCheck.TOOL, new String[] {"validate-tables", game.getPath()}, log.getPath());
+                int code = kitCheckStopped ? PackEngine.INTERRUPTED : engine.run(dev.peanuts.build.KitCheck.TOOL, new String[] {"validate-tables", game.getPath()}, log.getPath());
                 error = code == 0 ? "" : code == PackEngine.INTERRUPTED ? dev.peanuts.build.KitCheck.STOPPED
                         : "Its tables do not pass the app's build tools: " + dev.peanuts.build.KitCheck.reason(log, game) + ". The kit was not used.";
                 Log.i(TAG, "kit check: " + title + ": exit " + code + " after " + (SystemClock.elapsedRealtime() - t0) + " ms");
@@ -2025,7 +2048,7 @@ public final class PackService extends Service {
                 kitCheck(m);
                 return true;
             case dev.peanuts.build.KitCheck.MSG_STOP:   //  the player's Cancel, or the launcher's time ran out
-                if (kitChecking) engine.interrupt();
+                if (kitChecking) { kitCheckStopped = true; engine.interrupt(); }
                 return true;
             default:
                 return false;

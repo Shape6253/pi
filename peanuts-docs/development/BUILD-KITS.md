@@ -306,7 +306,7 @@ data from them, so such a kit needs no play files made on a computer.
 - **Its tables checked before the yes counts.** **Use this kit** first has the app's own build tools check the kit's tables (`KitCheck`: the packer unpacks
   the kit's game folder into its cache and runs `gen_runtime_profile.py validate-tables` on it, which checks `game.tsv` as `game.py` and the generic host's
   layout read it, and the shader tables as the build reads them: `shader_map.tsv` and `shader_pairs.tsv` must be there, with no rows for a game without NVN
-  shaders, except for a guest Vulkan game (`guest_spirv`, `guest_vulkan`), which needs none). A table the build would stop on refuses the kit with the tool's
+  shaders, except for a guest Vulkan game (`guest_spirv`, `guest_vulkan`), which needs none). A table that fails the check refuses the kit with the tool's
   sentence, and nothing changes. `tests/test_kit_runtime.py` runs it on the profiles of this repository. It runs as the packer's short tool, one at a
   time: while a build runs it is refused ("use the kit file again when it has ended"). The dialog has **Cancel**, B cancels too, and the check stops after 2
   minutes on its own (`KitCheck.TIMEOUT_MS`; the packer stops one that outlives the launcher as well). Either way the kit is not used. Every kit file the
@@ -316,9 +316,11 @@ data from them, so such a kit needs no play files made on a computer.
   `KitRuntime`, the step log `runtime.log`). Steps and Play read it as they would read a kit's own `profile.bin` (`GenericProfile`). A game with no runtime
   data made yet says to build it first. The game has no seed and no programs: its first start compiles its shaders cold.
 - **Made once per kit and form.** It is kept as `files/peanuts/kits/runtime-<title ID>.profile.bin`, stamped with the kit's SHA-256. A build makes it again
-  only when the kit changed or the data no longer has the form this app's host reads (its first eight bytes, magic and schema, as the `profile.bin` the APK
+  when the kit changed (another kit file, or the same one used again after **Remove unsigned kits**: that build runs the code step though the pack fits,
+  `KitRuntime.due`; Storage › Prepare again goes to the same build then, `Library.runtimeBehind`) or the data no longer has the form this app's host reads (its first eight bytes, magic and schema, as the `profile.bin` the APK
   carries for its own games), never because the app was updated. The pack keeps it in `<pack>/kit/` with a `runtime` row (its SHA-256) in the kit record,
-  and Play uses that one. After an app update that changes the form, Play says to build again, and that build is the code step alone (which keeps what did
+  and Play uses that one. After an app update that changes the form, Play of a game the APK lacks says to build again (one it has
+  plays with the app's own data until then), and that build is the code step alone (which keeps what did
   not change, `rewrite_reuse`); the shaders are kept (`Prepare`, `KitRuntime.stale`).
 - **Labelled.** The build log says the kit holds no play files and gives the SHA-256 of what was made. The run log's `[nxlaunch] build kit: UNSIGNED` line and
   the shared build log's `build kits` line add "its runtime data was made on this phone from the kit's tables" with that SHA-256.
