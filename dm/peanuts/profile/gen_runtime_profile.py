@@ -579,28 +579,36 @@ def shader_fact_valid(field, value, key):
 
 
 def validate_shader_tables(g, stages, group_for_source):
+    # A guest Vulkan game (guest_spirv, guest_vulkan) has no split and no shader library (PackService), so it needs no shader tables; those it has are checked.
+    # Every other build opens both files, also when they hold no rows (vk_android_build.py, dmsh_build.py load_pairs)
+    if not g.values('guest_spirv') and not g.values('guest_vulkan'):
+        for name in ('shader_map.tsv', 'shader_pairs.tsv'):
+            if not g.table(name).is_file(): sys.exit(f'{name} is required (it may be empty).')
+
+    key = re.compile(r'[0-9a-f]{16}')
     next_index = {}
-    with g.table('shader_map.tsv').open(encoding='utf-8') as table:
-        for n, line in enumerate(table, 1):
+    if g.table('shader_map.tsv').is_file():
+        for n, line in enumerate(g.table('shader_map.tsv').read_text(encoding='utf-8').split('\n'), 1):
             if not line.strip() or line.startswith(('#', 'package\t')): continue
-            cols = line.rstrip('\n').split('\t')
+            cols = line.split('\t')
             prefix, sep, group = cols[0].partition('_')
             if len(cols) < 5 or not sep or not group.endswith('.bin') or stages.get(prefix) != cols[2]:
                 sys.exit(f'shader_map.tsv:{n}: shader package and stage do not match')
             package = cols[0]
-            if package != f'{prefix}_{group_for_source(cols[4])}.bin':
+            # The phone compares the split's map with this one, group names included (PackService.splitMatchesProfile). Shaders captured at run time are not in the
+            # split of the game files, so their group is not held against the kit (The Binding of Isaac: Afterbirth+ names them other, its shader_groups runtime)
+            if not cols[4].startswith('/glslc_capture/') and package != f'{prefix}_{group_for_source(cols[4])}.bin':
                 sys.exit(f'shader_map.tsv:{n}: shader package does not match the source group')
+            if not key.fullmatch(cols[3]):
+                sys.exit(f'shader_map.tsv:{n}: expected a 16-digit shader key')
             index = next_index.get(package, 0)
             if cols[1] != str(index):
                 sys.exit(f'shader_map.tsv:{n}: expected record index {index} in {package}')
             next_index[package] = index + 1
 
-    key = re.compile(r'[0-9a-f]{16}')
     for name in ('shader_pairs.tsv', 'pso_pairs.tsv', 'shader_facts.tsv', 'shader_facts_manual.tsv', 'shader_optional.tsv'):
         path = g.table(name)
-        if not path.is_file():
-            if name == 'shader_pairs.tsv': sys.exit(f'{name} is required (it may be empty).')
-            continue
+        if not path.is_file(): continue
         with path.open(encoding='utf-8') as table:
             for n, row in enumerate(table, 1):
                 if name == 'shader_optional.tsv':
