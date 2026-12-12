@@ -156,6 +156,17 @@ class ValidateTables(unittest.TestCase):
         self.edit_first_row('shader_map.tsv', 3, 'zz')
         self.refused('expected a 16-digit shader key')
 
+    def test_a_map_the_phone_would_not_take_is_refused(self):
+        p = self.game / 'shader_map.tsv'
+        own = p.read_bytes()
+        p.write_bytes(own.replace(b'\n', b'\r\n'))
+        self.refused('shader_map.tsv has Windows line ends')
+        p.write_bytes(b'package\tindex\tstage\tdm_ctl_sha16\tsource\n')
+        self.refused('shader_map.tsv has no shaders')
+        (self.game / 'gl_capture.tsv').write_bytes(b'')   # a game that draws with OpenGL has none
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_a_guest_vulkan_game_needs_no_shader_tables(self):
         for name in ('shader_map.tsv', 'shader_pairs.tsv'):
             (self.game / name).unlink()
@@ -254,11 +265,37 @@ class Wiring(unittest.TestCase):
     def test_the_packer_makes_the_runtime_data_after_placing_the_kit(self):
         packer = src(PACKER)
         place = packer.index('dev.peanuts.build.Kits.place(this, PackNative.repo(), j.titleId());')
-        self.assertLess(place, packer.index('if (dev.peanuts.build.Kits.remote() && !kitRuntime(j)) return;'))
-        body = method(packer, 'private boolean kitRuntime(Job j)')
+        self.assertLess(place, packer.index('if (dev.peanuts.build.Kits.remote() && !kitRuntime(j, placed)) return;'))
+        body = method(packer, 'private boolean kitRuntimeOf(Job j, String kit)')
         self.assertIn('if (dev.peanuts.build.KitRuntime.current(this, id) != null)', body, 'made once per kit and form')
         self.assertIn('new String[] {"profile", id, out.getPath()}', body)
         self.assertIn('j.fail(PrepareText.toolStopped(', body)
+
+    def test_a_pause_is_no_failure(self):
+        body = method(src(PACKER), 'private boolean kitRuntimeOf(Job j, String kit)')
+        self.assertLess(body.index('if (!waitWhileAuto(j)) {'), body.index('engine.run('))
+        self.assertIn('} while (code == PackEngine.INTERRUPTED);', body)
+        self.assertLess(body.index('PackEngine.INTERRUPTED'), body.index('j.fail('))
+
+    def test_a_kit_used_while_the_data_is_made_gets_its_own(self):
+        packer = src(PACKER)
+        self.assertLess(packer.index('placed = dev.peanuts.build.KitRuntime.kit(this, j.titleId());'),
+                        packer.index('dev.peanuts.build.Kits.place(this, PackNative.repo(), j.titleId());'), 'read before its tables are placed')
+        body = method(packer, 'private boolean kitRuntime(Job j, String placed)')
+        self.assertIn('if (!kit.equals(placed)) dev.peanuts.build.Kits.place(this, PackNative.repo(), id);', body)
+        self.assertIn('if (kit.equals(dev.peanuts.build.KitRuntime.kit(this, id))) return true;', body)
+
+    def test_build_all_asks_again_after_another_kit(self):
+        self.assertIn('packFits.clear();', method(src(UI / 'Library.java'), 'static void kitsChanged()'))
+
+    def test_a_stop_while_the_kit_is_unpacked_counts(self):
+        packer = src(PACKER)
+        self.assertIn('int code = kitCheckStopped ? PackEngine.INTERRUPTED : engine.run(', method(packer, 'private void kitCheck(Message m)'))
+        self.assertIn('if (kitChecking) { kitCheckStopped = true; engine.interrupt(); }', packer)
+
+    def test_a_screen_that_went_away_dismisses_nothing(self):
+        ask = method(src(UI / 'KitImportUi.java'), 'private static void ask(')
+        self.assertLess(ask.index('a.isDestroyed()'), ask.index('checking.dismiss()'))
 
     def test_made_once_per_kit_and_form_not_per_app_install(self):
         runtime = src(BUILD / 'KitRuntime.java')
@@ -271,7 +308,7 @@ class Wiring(unittest.TestCase):
     def test_the_pack_keeps_it_and_the_logs_name_it(self):
         kits = src(BUILD / 'Kits.java')
         keep = method(kits, 'public static void keep(')
-        self.assertIn('File made = KitRuntime.current(c, titleId);', keep)
+        self.assertIn('File made = uns && !got.containsKey(PROFILE) ? KitRuntime.current(c, titleId) : null;', keep)
         self.assertIn('KitRuntime.ROW + "\\t" + madeHere', keep)
         self.assertIn('+ runtimeNote(pack)', method(kits, 'public static String runNote('))
         self.assertIn('runtimeNote(pack)', method(kits, 'public static String shareLine('))
@@ -280,11 +317,20 @@ class Wiring(unittest.TestCase):
 
     def test_a_stale_form_costs_the_code_step_and_keeps_the_shaders(self):
         prepare = src(BUILD / 'Prepare.java')
-        self.assertIn('boolean runtime = KitRuntime.stale(c, packDir);', prepare)
+        self.assertIn('boolean runtime = KitRuntime.stale(c, packDir) || KitRuntime.due(c, id, packDir);', prepare)
         self.assertIn('|| kitCode || runtime, sh = shaders != null || stale || needsShaderRepair(packDir, id) || kitShaders;', prepare)
-        self.assertIn('&& !KitRuntime.stale(c, packDir);', method(prepare, 'private boolean current('))
+        self.assertIn('&& !KitRuntime.stale(c, packDir)', method(prepare, 'private boolean current('))
+        self.assertIn('&& !KitRuntime.due(c, id, packDir);', method(prepare, 'private boolean current('), 'another kit: never "Already built"')
         plays = method(src(BUILD / 'GenericProfile.java'), 'private static boolean plays(')
         self.assertIn('if (KitRuntime.stale(c, packDir)) throw new IOException(KitRuntime.STALE);', plays)
+
+    def test_prepare_again_builds_the_data_of_another_kit(self):
+        """Storage › Prepare again is upstream's: it checks the code and the shaders only, and said "nothing needs building" with another kit in place"""
+        library = src(UI / 'Library.java')
+        self.assertIn('if (!busy && !runtimeBehind(a, dump)) return false;', method(library, 'public static boolean queuePrepare('))
+        behind = method(library, 'public static boolean runtimeBehind(')
+        self.assertIn('KitRuntime.stale(a, pack)', behind)
+        self.assertIn('KitRuntime.due(a, e.titleId, pack)', behind)
 
 
 if __name__ == '__main__':

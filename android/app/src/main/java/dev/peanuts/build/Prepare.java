@@ -230,9 +230,9 @@ final class Prepare {
                 // the new kit, and the step keeps what did not change (rewrite_reuse, shader_reuse); a kit that changes neither is only kept with the pack
                 String fix = Kits.fix(c, id, packDir);
                 boolean kitFix = Kits.asks(fix), kitCode = Kits.FIX_BUILD.equals(fix) || Kits.FIX_CODE.equals(fix), kitShaders = Kits.FIX_BUILD.equals(fix) || Kits.FIX_SHADERS.equals(fix);
-                // ...and the code step when the runtime data the phone made from an unsigned kit's tables no longer has this app's form (KitRuntime.stale): the
-                // job makes it again before its steps, and the step keeps what did not change; the shaders are kept
-                boolean runtime = KitRuntime.stale(c, packDir);
+                // ...and the code step when the runtime data the phone made from an unsigned kit's tables no longer has this app's form (KitRuntime.stale),
+                // or is not of the kit the game has now (KitRuntime.due): the job makes it again before its steps, and the step keeps what did not change; the shaders are kept
+                boolean runtime = KitRuntime.stale(c, packDir) || KitRuntime.due(c, id, packDir);
                 boolean code = blocking != null || noOrig(packDir) || Boolean.FALSE.equals(Upstream.packCode(c, pack, dumpR)) || kitCode || runtime, sh = shaders != null || stale || needsShaderRepair(packDir, id) || kitShaders;
                 job = Upstream.jobAdopt(r, packDir, code, sh);
                 if (program > 0) Upstream.jobProgram(job, program);
@@ -245,7 +245,7 @@ final class Prepare {
                     return packDir;
                 }
                 log("prepare: redoing " + (code ? "code " : "") + (sh ? "shaders " : "") + "of " + packDir + (blocking != null ? " (" + blocking + ")" : "") + (shaders != null ? " (" + shaders + ")" : "")
-                        + (stale ? " (the game file was imported again)" : "") + (kitFix ? " (a newer build kit: " + fix + ")" : "") + (runtime ? " (its runtime data, made on this phone, is of another form)" : ""));
+                        + (stale ? " (the game file was imported again)" : "") + (kitFix ? " (a newer build kit: " + fix + ")" : "") + (runtime ? " (its runtime data is made on this phone from its unsigned kit: none of this kit yet, or of another form)" : ""));
             }
         }
         if (job == null) {
@@ -445,7 +445,8 @@ final class Prepare {
             Object pack = Upstream.packRead(packDir);
             return pack != null && Upstream.packBlocking(c, pack, dump) == null && !Boolean.FALSE.equals(Upstream.packCode(c, pack, dump)) && Upstream.packShaders(packDir, id) == null && !needsShaderRepair(packDir, id)
                     && !Kits.asks(Kits.fix(c, id, packDir))   // a newer build kit that changes a step: not current
-                    && !KitRuntime.stale(c, packDir);   // nor runtime data the phone made that this app's host no longer reads
+                    && !KitRuntime.stale(c, packDir)   // nor runtime data the phone made that this app's host no longer reads
+                    && !KitRuntime.due(c, id, packDir);   // nor that of another unsigned kit than the game's
         } catch (ReflectiveOperationException | RuntimeException e) { return true; }   // cannot judge: as before
     }
 

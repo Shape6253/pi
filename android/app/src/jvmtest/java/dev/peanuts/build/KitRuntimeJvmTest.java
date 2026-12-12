@@ -57,7 +57,7 @@ public final class KitRuntimeJvmTest {
         check(Kits.isUnsigned(c, ID) && KitRuntime.needed(c, ID) && KitRuntime.current(c, ID) == null, "needed, not made yet");
         File out = KitRuntime.staging(c, ID);
         Files.write(out.toPath(), bytes("FORM-ONEthis game"));
-        String sha = KitRuntime.made(c, ID, out);
+        String sha = KitRuntime.made(c, ID, out, KitRuntime.kit(c, ID));
         check(KitRuntime.current(c, ID) != null, "made in the host's form: used");
 
         File pack = new File(t, "pack");
@@ -76,10 +76,62 @@ public final class KitRuntimeJvmTest {
         check(KitRuntime.current(c, ID) != null, "no profile.bin in the APK to compare with");
     }
 
+    /** Another kit file, and the same one used again: the pack keeps what it plays with until a build made the new kit's runtime data */
+    private static void another(File t) throws IOException {
+        Context c = new Context();
+        c.files = new File(t, "another");
+        Context.host = bytes("FORM-ONEthe app's own game");
+        Kits.allowUnsigned(c, true);
+        File pack = new File(t, "another-pack");
+        Files.createDirectories(pack.toPath());
+        String a = "title_id\t" + ID + "\n";
+        kit(Kits.unsigned(c, ID), "kit.tsv", "x", DIR + "game.tsv", a);
+        check(KitRuntime.due(c, ID, pack), "the first build makes it");
+        build(c, pack, "FORM-ONEkit A");
+        check(!KitRuntime.due(c, ID, pack) && play(pack).equals("FORM-ONEkit A"), "built: nothing to do");
+
+        kit(Kits.unsigned(c, ID), "kit.tsv", "x", DIR + "game.tsv", a + "env\tX=1\n");
+        check(KitRuntime.due(c, ID, pack) && !KitRuntime.stale(c, pack), "another kit: a build makes its data though the form is the same");
+        String record = Files.readString(new File(pack, "kit/" + Kits.RECORD).toPath());
+        boolean refused = false;
+        try { Kits.keep(c, ID, pack); } catch (IOException e) { refused = true; }
+        check(refused && play(pack).equals("FORM-ONEkit A") && Files.readString(new File(pack, "kit/" + Kits.RECORD).toPath()).equals(record), "until then the pack keeps its files");
+        build(c, pack, "FORM-ONEkit B");
+        check(!KitRuntime.due(c, ID, pack) && play(pack).equals("FORM-ONEkit B"), "the new kit's");
+
+        // another kit used while the packer made the data of the one before: stamped with the kit it is of, so it is not taken for the new one's
+        String before = KitRuntime.kit(c, ID);
+        kit(Kits.unsigned(c, ID), "kit.tsv", "x", DIR + "game.tsv", a + "env\tX=2\n");
+        File late = KitRuntime.staging(c, ID);
+        Files.write(late.toPath(), bytes("FORM-ONEkit B again"));
+        KitRuntime.made(c, ID, late, before);
+        check(KitRuntime.current(c, ID) == null && KitRuntime.due(c, ID, pack), "the data of the kit before is not the new kit's");
+        build(c, pack, "FORM-ONEkit B");
+
+        byte[] same = Files.readAllBytes(Kits.unsigned(c, ID).toPath());
+        Kits.removeUnsigned(c);
+        check(!KitRuntime.due(c, ID, pack), "no unsigned kit: nothing to make");
+        Files.write(Kits.unsigned(c, ID).toPath(), same);
+        check(KitRuntime.due(c, ID, pack) && play(pack).equals("FORM-ONEkit B"), "the same file used again");
+        kit(Kits.unsigned(c, ID), "kit.tsv", "x", DIR + "game.tsv", a, "profiles/" + ID + ".profile.bin", "FORM-ONEown");
+        check(!KitRuntime.due(c, ID, pack), "a kit with its own profile.bin needs none");
+    }
+
+    /** What a packer job and the launcher after it do: the generator's output taken (PackService.kitRuntime), then the pack's files kept (Kits.keep) */
+    private static void build(Context c, File pack, String data) throws IOException {
+        File out = KitRuntime.staging(c, ID);
+        Files.write(out.toPath(), bytes(data));
+        KitRuntime.made(c, ID, out, KitRuntime.kit(c, ID));
+        Kits.keep(c, ID, pack);
+    }
+
+    private static String play(File pack) throws IOException { return Files.readString(new File(pack, "kit/" + Kits.PROFILE).toPath()); }
+
     public static void main(String[] a) throws IOException {
         File t = new File(a[0]);
         unpacking(t);
         form(t);
+        another(t);
         System.out.println("ok");
     }
 }

@@ -584,6 +584,8 @@ def validate_shader_tables(g, stages, group_for_source):
     if not g.values('guest_spirv') and not g.values('guest_vulkan'):
         for name in ('shader_map.tsv', 'shader_pairs.tsv'):
             if not g.table(name).is_file(): sys.exit(f'{name} is required (it may be empty).')
+        if b'\r' in g.table('shader_map.tsv').read_bytes():   # the phone compares the split's rows with these byte for byte (PackService.tableRows)
+            sys.exit('shader_map.tsv has Windows line ends (CRLF): save it with LF.')
 
     key = re.compile(r'[0-9a-f]{16}')
     next_index = {}
@@ -605,6 +607,10 @@ def validate_shader_tables(g, stages, group_for_source):
             if cols[1] != str(index):
                 sys.exit(f'shader_map.tsv:{n}: expected record index {index} in {package}')
             next_index[package] = index + 1
+    # The phone refuses an empty split of a game that does not say it has no NVN shaders (PackService.emptySplit, ShaderLibs.noNvnShaders; pack_android.py no_nvn_shaders)
+    if not next_index and not g.values('guest_spirv') and not g.values('guest_vulkan') and 'no nvn shaders' not in g.get('shader_note', '').lower() \
+            and not any(g.table(n).is_file() for n in ('vk_capture.tsv', 'gl_capture.tsv')):
+        sys.exit('shader_map.tsv has no shaders, and game.tsv does not say the game has none (shader_note: no NVN shaders).')
 
     for name in ('shader_pairs.tsv', 'pso_pairs.tsv', 'shader_facts.tsv', 'shader_facts_manual.tsv', 'shader_optional.tsv'):
         path = g.table(name)

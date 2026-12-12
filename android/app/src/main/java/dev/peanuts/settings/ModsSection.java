@@ -194,6 +194,7 @@ public final class ModsSection {
     private static String variantProblem(android.content.Context c, String titleId, File normalPack, File variantPack) {
         String why = ModdedBuild.variantProblem(variantPack);
         if (why == null && staleProfile(c, titleId, variantPack)) why = "it was made by another version of the app";
+        if (why == null && dev.peanuts.build.KitRuntime.stale(c, variantPack)) why = "its runtime data is of another version of the app";   // made on this phone from an unsigned kit: building the game alone would not make the variant's
         // The shader library this app's host loads (Pack.libraryOf): the game's own pack has it and the variant, which copies the game's at its build, has not.
         // The launcher then starts its shader update for the pack it is about to play, a job of the game itself on the variant's folder
         String lib = "shaders/v-" + dev.nxnative.android.BuildConfig.NX_DMSH_VK_CHAIN + "/dmsh_vk.lib";
