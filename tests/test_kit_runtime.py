@@ -1,9 +1,13 @@
-"""An unsigned kit without play files (peanuts/docs/BUILD-KITS.md, "An unsigned kit without play files").
+"""An unsigned kit without play files (peanuts-docs/development/BUILD-KITS.md, "An unsigned kit without play files").
 
-The generator's table check (gen_runtime_profile.py validate-tables) runs here on copies of a real profile's tables, one passing and ones the build would
-stop on. The source checks say that the kit question checks the tables before the yes counts, with a time limit and a Cancel; that the packer makes the
-runtime data right after placing the kit and only when its kit or form changed; that a pack keeps it with a record row the logs name; and that a stale form
-costs the code step, never the shaders."""
+The generator's table check (gen_runtime_profile.py validate-tables) runs here on copies of a real profile's tables, one passing and ones the build
+would stop on, and on the tables of every profile in the repository, which must pass. Unpacking a kit for the check and the form of the runtime data
+run on the JVM (app/src/jvmtest/java/dev/peanuts/build/KitRuntimeJvmTest.java, skipped without a JDK). The source checks say that the kit
+question checks the tables before the yes counts, with a time limit and a Cancel; that the packer makes the runtime data right after placing the kit
+and only when its kit or form changed; that a pack keeps it with a record row the logs name; and that a stale form costs the code step, never the
+shaders."""
+import concurrent.futures
+import os
 import shutil
 import subprocess
 import sys
@@ -11,12 +15,61 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_kits import STUBS
+
 REPO = Path(__file__).resolve().parents[1]
 GEN = REPO / 'engine/peanuts/profile/gen_runtime_profile.py'
 BUILD = REPO / 'app/src/main/java/dev/peanuts/build'
 UI = REPO / 'app/src/main/java/dev/peanuts/ui'
 PACKER = REPO / 'app/src/ondevice/java/dev/peanuts/app/PackService.java'
+JVM = REPO / 'app/src/jvmtest/java/dev/peanuts/build/KitRuntimeJvmTest.java'
 GAME = '010003F003A34000'   # a tables-only profile (no patches.py) with a shader map and pairs
+KEY = '0123456789abcdef'
+NO_PAIRS = '0100217023F6C000'   # Well Dweller (not a release game): its profile lacks the shader_pairs.tsv the library build opens, so refusing it is right
+
+# What KitCheck.java needs of Android besides test_kits.py's stand-ins: only its unpacking runs here, so the messages to the packer do nothing
+ANDROID = {
+    'android/content/ComponentName.java': 'package android.content; public class ComponentName {}',
+    'android/content/Intent.java': 'package android.content; public class Intent { public Intent(Context c, Class<?> k) {} }',
+    'android/content/ServiceConnection.java': '''package android.content;
+public interface ServiceConnection {
+    void onServiceConnected(ComponentName n, android.os.IBinder b);
+    void onServiceDisconnected(ComponentName n);
+    default void onBindingDied(ComponentName n) {}
+    default void onNullBinding(ComponentName n) {}
+}''',
+    'android/os/Bundle.java': '''package android.os;
+public class Bundle {
+    public void putString(String k, String v) {}
+    public String getString(String k, String d) { return d; }
+}''',
+    'android/os/Looper.java': 'package android.os; public class Looper { public static Looper getMainLooper() { return null; } }',
+    'android/os/IBinder.java': 'package android.os; public interface IBinder {}',
+    'android/os/RemoteException.java': 'package android.os; public class RemoteException extends Exception {}',
+    'android/os/SystemClock.java': 'package android.os; public class SystemClock { public static long elapsedRealtime() { return 0; } }',
+    'android/os/Handler.java': '''package android.os;
+public class Handler {
+    public interface Callback { boolean handleMessage(Message m); }
+    public Handler(Looper l, Callback c) {}
+}''',
+    'android/os/Message.java': '''package android.os;
+public class Message {
+    public int what;
+    public Messenger replyTo;
+    public static Message obtain(Handler h, int what) { return new Message(); }
+    public void setData(Bundle b) {}
+    public Bundle getData() { return new Bundle(); }
+}''',
+    'android/os/Messenger.java': '''package android.os;
+public class Messenger {
+    public Messenger(Handler h) {}
+    public Messenger(IBinder b) {}
+    public void send(Message m) throws RemoteException {}
+}''',
+    'android/util/Log.java': 'package android.util; public class Log { public static int w(String t, String m) { return 0; } }',
+    'dev/peanuts/app/PackService.java': 'package dev.peanuts.app; public class PackService {}',
+}
 
 
 def src(p):
@@ -74,11 +127,103 @@ class ValidateTables(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('shader_pairs.tsv:', r.stderr)
 
-    def test_without_shader_pairs_it_is_refused(self):
-        (self.game / 'shader_pairs.tsv').unlink()
+    def refused(self, why):
         r = self.check()
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn('shader_pairs.tsv is required', r.stderr)
+        self.assertNotEqual(r.returncode, 0, why)
+        self.assertIn(why, r.stderr)
+        self.assertNotIn('Traceback', r.stderr, 'a sentence for the player')
+
+    def test_without_a_table_the_build_opens_it_is_refused(self):
+        for name in ('shader_pairs.tsv', 'shader_map.tsv'):
+            with self.subTest(name):
+                (self.game / name).unlink()
+                self.refused(f'{name} is required')
+
+    def test_a_stage_that_is_not_the_packages_is_refused(self):
+        stage = next(line.split('\t')[2] for line in src(self.game / 'shader_map.tsv').split('\n') if line and not line.startswith(('#', 'package\t')))
+        self.edit_first_row('shader_map.tsv', 2, 'pixel' if stage == 'vertex' else 'vertex')
+        self.refused('shader package and stage do not match')
+
+    def test_another_source_group_is_refused_but_for_a_capture(self):
+        # The phone compares the split's map with the kit's, group names included; shaders captured at run time are not in the split of the game files
+        (self.game / 'shader_map.tsv').write_text(f'vs_wrong.bin\t0\tvertex\t{KEY}\t/a.bin#BNSH@0x0\n', encoding='utf-8')
+        self.refused('shader_map.tsv:1: shader package does not match the source group')
+        (self.game / 'shader_map.tsv').write_text(f'vs_wrong.bin\t0\tvertex\t{KEY}\t/glslc_capture/a.glslc#GLSLC@0x0\n', encoding='utf-8')
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_map_row_without_a_shader_key_is_refused(self):
+        self.edit_first_row('shader_map.tsv', 3, 'zz')
+        self.refused('expected a 16-digit shader key')
+
+    def test_a_guest_vulkan_game_needs_no_shader_tables(self):
+        for name in ('shader_map.tsv', 'shader_pairs.tsv'):
+            (self.game / name).unlink()
+        tsv = self.game / 'game.tsv'
+        own = src(tsv)
+        for row in ('guest_vulkan\t' + '0' * 32, 'guest_spirv\t' + '0' * 32 + '\t0\t4\t' + '0' * 64):
+            with self.subTest(row.split('\t')[0]):
+                tsv.write_text(own + '\n' + row + '\n', encoding='utf-8')
+                r = self.check()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_shader_facts_the_translator_cannot_take_are_refused(self):
+        p = self.game / 'shader_facts.tsv'
+        for fact, why in (('{"local": [8, 8]}', "invalid shader fact 'local'"), ('{"shared": -1}', "invalid shader fact 'shared'"),
+                          ('{"attr": {"32": "float4"}}', "invalid shader fact 'attr'"), ('{"unknown": 1}', "invalid shader fact 'unknown'"),
+                          ('[]', 'expected a shader key and a JSON object'), ('{', 'shader_facts.tsv:1: ')):
+            with self.subTest(fact):
+                p.write_text(f'{KEY}\t{fact}\n', encoding='utf-8')
+                self.refused(why)
+        p.write_text(f'{KEY}\t{{"local": [8, 8, 1], "shared": 16, "attr": {{"31": "float4"}}}}\n', encoding='utf-8')
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_an_optional_shader_that_is_not_a_key_is_refused(self):
+        p = self.game / 'shader_optional.tsv'
+        p.write_text(f'# comment\n{KEY}\twhy\nzz\twhy\n', encoding='utf-8')
+        self.refused('shader_optional.tsv:3: expected a 16-digit shader key')
+        p.write_text(f'# comment\n{KEY}\twhy\n', encoding='utf-8')
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_every_profile_of_the_repository_passes(self):
+        # An unsigned kit made from any of them (kits.py build --unsigned --only) must pass "Use this kit"
+        games = sorted(p.parent for p in (REPO / 'games').glob('[0-9A-F]*/game.tsv'))
+        self.assertGreater(len(games), 200)
+        games = [g for g in games if g.name != NO_PAIRS or (g / 'shader_pairs.tsv').is_file()]
+
+        def run(g):
+            r = subprocess.run([sys.executable, str(GEN), 'validate-tables', str(g)], capture_output=True, text=True, cwd=REPO)
+            return f'{g.name}: {r.stderr.strip()[-300:]}' if r.returncode else None
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            self.assertEqual([e for e in pool.map(run, games) if e], [])
+
+
+@unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'no JDK')
+class KitRuntimeJvm(unittest.TestCase):
+    def test_unpacking_and_the_form(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            stubs = {**STUBS, **ANDROID}
+            # the app carries one game's profile.bin, whose form the host reads (KitRuntime.hostForm); the test sets its bytes
+            stubs['dev/peanuts/app/BuildConfig.java'] = STUBS['dev/peanuts/app/BuildConfig.java'].replace('NX_PROFILES = ""', 'NX_PROFILES = "0100000011D90000\\tGame"')
+            context = STUBS['android/content/Context.java']
+            stubs['android/content/Context.java'] = context.replace('public File files;', '''public static byte[] host;
+    public static final int BIND_AUTO_CREATE = 1;
+    public boolean bindService(Intent i, ServiceConnection s, int f) { return false; }
+    public void unbindService(ServiceConnection s) {}
+    public File files;''').replace('throw new FileNotFoundException(path);', '''if (path.equals("profiles/0100000011D90000.profile.bin") && host != null) return new ByteArrayInputStream(host);
+        throw new FileNotFoundException(path);''')
+            for name, code in stubs.items():
+                (d / 'src' / name).parent.mkdir(parents=True, exist_ok=True)
+                (d / 'src' / name).write_text(code)
+            files = [d / 'src' / n for n in stubs] + [BUILD / n for n in ('Kits.java', 'KitCheck.java', 'KitRuntime.java', 'ModKits.java', 'KitNotes.java', 'BuildListener.java',
+                                                                         'BuildLogBundle.java', 'BuildLog.java', 'ProfilePairs.java')]
+            files += [BUILD.parent / 'mods' / n for n in ('ModPort.java', 'PortInstall.java', 'ModStore.java', 'Bflan.java', 'Bflyt.java', 'Bntx.java', 'Msbt.java', 'Sarc.java')]
+            c = subprocess.run(['javac', '-encoding', 'UTF-8', '-d', str(d / 'classes')] + [str(s) for s in files + [JVM]], capture_output=True, text=True)
+            self.assertEqual(c.returncode, 0, c.stderr)
+            r = subprocess.run(['java', '-cp', str(d / 'classes'), 'dev.peanuts.build.KitRuntimeJvmTest', str(d / 'work')], capture_output=True, text=True, timeout=120, cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), 'ok')
 
 
 class Wiring(unittest.TestCase):

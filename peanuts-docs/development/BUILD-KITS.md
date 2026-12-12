@@ -305,12 +305,13 @@ data from them, so such a kit needs no play files made on a computer.
 
 - **Its tables checked before the yes counts.** **Use this kit** first has the app's own build tools check the kit's tables (`KitCheck`: the packer unpacks
   the kit's game folder into its cache and runs `gen_runtime_profile.py validate-tables` on it, which checks `game.tsv` as `game.py` and the generic host's
-  layout read it, and the shader tables as the splitter reads them). A table the build would stop on refuses the kit with the tool's sentence, and nothing
-  changes. It runs as the packer's short tool, one at a time: while a build runs it is refused ("use the kit file again when it has ended"). The dialog has
-  **Cancel**, B cancels too, and the check stops after 2 minutes on its own (`KitCheck.TIMEOUT_MS`; the packer stops one that outlives the launcher as
-  well). Either way the kit is not used. Every kit file the player says yes to gets this check. A file the player said yes to before this check existed is
-  taken again without the question (`Kits.importUnsigned`, by its SHA-256), so without the check; a table such a kit gets wrong stops its first build
-  instead, at the runtime data step below.
+  layout read it, and the shader tables as the build reads them: `shader_map.tsv` and `shader_pairs.tsv` must be there, with no rows for a game without NVN
+  shaders, except for a guest Vulkan game (`guest_spirv`, `guest_vulkan`), which needs none). A table the build would stop on refuses the kit with the tool's
+  sentence, and nothing changes. `tests/test_kit_runtime.py` runs it on the profiles of this repository. It runs as the packer's short tool, one at a
+  time: while a build runs it is refused ("use the kit file again when it has ended"). The dialog has **Cancel**, B cancels too, and the check stops after 2
+  minutes on its own (`KitCheck.TIMEOUT_MS`; the packer stops one that outlives the launcher as well). Either way the kit is not used. Every kit file the
+  player says yes to gets this check. A file the player said yes to before this check existed is taken again without the question (`Kits.importUnsigned`, by
+  its SHA-256), so without the check; a table such a kit gets wrong stops its first build instead, at the runtime data step below.
 - **Made at build time.** Right after `Kits.place` the packer runs the app's own generator on the placed tables (`gen_runtime_profile.py profile`;
   `KitRuntime`, the step log `runtime.log`). Steps and Play read it as they would read a kit's own `profile.bin` (`GenericProfile`). A game with no runtime
   data made yet says to build it first. The game has no seed and no programs: its first start compiles its shaders cold.

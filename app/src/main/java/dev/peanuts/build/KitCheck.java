@@ -32,7 +32,7 @@ import java.util.zip.ZipInputStream;
 
 /**
  *  an unsigned build kit's tables checked with the app's own build tools before the player's yes counts (KitImportUi, Use this kit;
- * peanuts/docs/BUILD-KITS.md, "An unsigned kit without play files"). The packer unpacks the kit's games/&lt;title ID&gt;/ into its cache and runs
+ * peanuts-docs/development/BUILD-KITS.md, "An unsigned kit without play files"). The packer unpacks the kit's games/&lt;title ID&gt;/ into its cache and runs
  * gen_runtime_profile.py validate-tables on it, the checks a build would stop on: game.tsv's keys and the generic host's layout, and the shader tables. It runs as
  * the packer's short tool (one at a time; a build that starts meanwhile waits for it). The launcher waits at most TIMEOUT_MS and the player can cancel it; either
  * way MSG_STOP stops the tool, and the kit is not used. The packer also stops a check that outlives TIMEOUT_MS on its own (a launcher that went away).

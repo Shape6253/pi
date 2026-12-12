@@ -15,7 +15,7 @@ import java.util.Arrays;
 import java.util.Map;
 
 /**
- *  the runtime data (profile.bin) of a game whose unsigned build kit holds no play files (peanuts/docs/BUILD-KITS.md, "An unsigned kit without play
+ *  the runtime data (profile.bin) of a game whose unsigned build kit holds no play files (peanuts-docs/development/BUILD-KITS.md, "An unsigned kit without play
  * files"). The packer makes it on this phone from the kit's own tables with the app's own generator (gen_runtime_profile.py profile, right after Kits.place),
  * so such a kit needs no play files made on a computer. It is kept per game with the SHA-256 of the kit it was made from, and used while it has the form this
  * app's host reads (profile_rt.h: magic and schema, its first eight bytes; the profile.bin every APK carries for its own games has it). An app update that keeps
