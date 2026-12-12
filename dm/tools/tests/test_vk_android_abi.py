@@ -1,5 +1,9 @@
 """The Android Vulkan shader library ABI (dm/gfx/nvn/dmsh_abi_vk.h): the C structs have the sizes the build packs, every binding kind the build may write has a number,
 the library version header is current, and the SPIR-V rewrites keep a module valid. No game files needed; the spirv-val check is skipped without SPIRV-Tools."""
+import ast
+import collections
+import json
+import os
 import re
 import shutil
 import struct
@@ -322,6 +326,39 @@ OpFunctionEnd
 '''
 
 
+# PEANUTS: a geometry shader whose ViewportIndex is a member of its output block
+GS_VIEWPORT_BLOCK = '''OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main "main" %out
+OpExecutionMode %main Triangles
+OpExecutionMode %main Invocations 1
+OpExecutionMode %main OutputTriangleStrip
+OpExecutionMode %main OutputVertices 3
+OpName %main "main"
+OpMemberDecorate %block 0 BuiltIn Position
+OpMemberDecorate %block 1 BuiltIn ViewportIndex
+OpDecorate %block Block
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%int = OpTypeInt 32 1
+%block = OpTypeStruct %v4 %int
+%pb = OpTypePointer Output %block
+%pi = OpTypePointer Output %int
+%out = OpVariable %pb Output
+%c0 = OpConstant %int 0
+%c1 = OpConstant %int 1
+%main = OpFunction %void None %fn
+%l = OpLabel
+%p = OpAccessChain %pi %out %c1
+OpStore %p %c0
+OpEmitVertex
+OpReturn
+OpFunctionEnd
+'''
+
+
 @unittest.skipUnless(shutil.which('spirv-as') and shutil.which('spirv-val'), 'SPIRV-Tools not installed')
 class Rewrites(unittest.TestCase):
     def module(self, text, env='spv1.3'):   # PEANUTS(upstream-candidate): env for the SPIR-V 1.4 case
@@ -474,6 +511,28 @@ class Rewrites(unittest.TestCase):
                 self.assertEqual(spvn.geometry_viewport_cap(native), added)
                 self.assertFalse(spvn.geometry_viewport_cap(native))
                 self.assertEqual(native.data(), expected)
+
+    def test_geometry_viewport_index_block_member(self):   # PEANUTS: the built-in on an interface block member
+        m = self.module(GS_VIEWPORT_BLOCK)
+        self.assertNotIn(57, m.caps)
+        self.assertTrue(spv.geometry_viewport_cap(m))
+        self.assertEqual(m.caps.count(57), 1)
+        self.valid(m)
+
+    def test_finish_declares_multiviewport(self):   # PEANUTS: the build calls the pass for a geometry shader
+        source = (TOOLS / 'vk_android_build.py').read_text()
+        fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'finish_with')
+        built = []
+        def validate(data, w, name): built.append(data); return 'stop'   # the module as the build validates it; the rest is the library's record
+        env = {'os': os, 'json': json, 'spv': spv, 'VK': collections.defaultdict(int), 'storage_slots': lambda *a: None, 'place': lambda *a: None, 'validate': validate}
+        exec(compile(ast.Module([fn], []), 'finish_with', 'exec'), env)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'k.res.json').write_text('{}')
+            r = env['finish_with'](spv, 'k', d, {'stage': 'gs'}, b'', self.module(GS_VIEWPORT_BLOCK).data())
+        self.assertEqual(r[0], 'spirv-val failed')
+        m = spv.Module(built[0])
+        self.assertEqual(m.caps.count(57), 1)
+        self.valid(m)
 
 
 class Dominance(unittest.TestCase):
