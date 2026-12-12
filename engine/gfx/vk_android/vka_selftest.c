@@ -182,25 +182,64 @@ static int draw_texture_regressions(uint8_t *cmd, uint8_t *mem, uint8_t *rb) {
         vka_tex_drop(im);
         if (ok) {   // Reading the scaled target back restores its native size, so check the first write above first.
             p_set_rt target = {.n = 1, .color = {&scaled}};
-            p_scissor first_column = {0, 0, 1, 16};
+            p_scissor first_column = {0, 0, 1, 16}, last_column = {128, 0, 1, 16}, whole = {0, 0, 129, 32};
             p_draw_tex adjacent = draw;
             adjacent.d.x0 = 1; adjacent.d.x1 = 2;
             p_copy_b2t pixel = {.tex = &scaled, .src = (uintptr_t)rb + 64, .r = {0, 0, 0, 1, 1, 1}};
             p = rec(cmd, OP_SET_RT, &target, sizeof target);
-            p = rec(p, OP_SCISSOR, &all, sizeof all);
+            p = rec(p, OP_SCISSOR, &whole, sizeof whole);
             p = rec_chmask(p, UINT32_MAX);
             p = rec(p, OP_CLEAR_COLOR, &blue, sizeof blue);
+            p = rec(p, OP_SCISSOR, &last_column, sizeof last_column);
+            p = rec(p, OP_CLEAR_COLOR, &green, sizeof green);   // rounded as a draw's scissor: below 1x this column has no pixel of its own
             p = rec(p, OP_SCISSOR, &first_column, sizeof first_column);
             p = rec(p, OP_DRAW_TEX, &adjacent, sizeof adjacent);   // mip 0 is red
+            p = rec(p, OP_COPY_T2B, &pixel, sizeof pixel);
+            pixel.src += 16; pixel.r.xoffset = 128;
             p = rec(p, OP_COPY_T2B, &pixel, sizeof pixel);
             rec(p, OP_END, NULL, 0);
             gpb_sub_begin(); gpb_exec(cmd);
             ok = gpb_wait(gpb_sub_commit(), 2000000000ull);
-            uint32_t value; memcpy(&value, rb + 64, sizeof value);
+            uint32_t value, edge; memcpy(&value, rb + 64, sizeof value); memcpy(&edge, rb + 80, sizeof edge);
             ok &= value == 0xffff0000u;
             VLOG("selftest: DrawTexture outside the guest scissor: %08x (want blue): %s", value, ok ? "passed" : "FAILED");
+            if (vka_rs_q < VKRS_ONE) {
+                int edge_ok = edge == 0xffff0000u;
+                VLOG("selftest: clear scissored to the last column of a scaled target: %08x (want blue): %s", edge, edge_ok ? "passed" : "FAILED");
+                ok &= edge_ok;
+            }
         }
         gpb_tex_release(&scaled);
+    }
+    // A DrawTexture over its whole target, dropped by a render condition: the target keeps its contents (DM_VK_RC_GPU=1: the GPU drops it inside the pass).
+    int cond_ok = 0;
+    if (ok) {
+        uint64_t pair[4] = {1, 0, 2, 0};
+        memcpy(rb + 128, pair, sizeof pair);
+        p_render_cond differ = {.addr = (uintptr_t)rb + 128, .mode = 0}, always = {.mode = 2};
+        p_copy_b2t pixel = read;
+        pixel.src = (uintptr_t)rb + 96;
+        p = rec(cmd, OP_SET_RT, &rt, sizeof rt);   // mip 1, sampled from the red mip 0
+        p = rec(p, OP_SCISSOR, &all, sizeof all);
+        p = rec_chmask(p, UINT32_MAX);
+        p = rec(p, OP_CLEAR_COLOR, &blue, sizeof blue);
+        p = rec(p, OP_COPY_T2B, &pixel, sizeof pixel);   // the clear is in the image before the dropped draw
+        p = rec(p, OP_RENDER_COND, &differ, sizeof differ);
+        p = rec(p, OP_DRAW_TEX, &draw, sizeof draw);
+        p = rec(p, OP_RENDER_COND, &always, sizeof always);
+        pixel.src += 16;
+        p = rec(p, OP_COPY_T2B, &pixel, sizeof pixel);
+        p = rec(p, OP_DRAW_TEX, &draw, sizeof draw);
+        pixel.src = (uintptr_t)rb + 160;
+        p = rec(p, OP_COPY_T2B, &pixel, sizeof pixel);
+        rec(p, OP_END, NULL, 0);
+        gpb_sub_begin(); gpb_exec(cmd);
+        ok = gpb_wait(gpb_sub_commit(), 2000000000ull);
+        uint32_t before, dropped, drawn;
+        memcpy(&before, rb + 96, 4); memcpy(&dropped, rb + 112, 4); memcpy(&drawn, rb + 160, 4);
+        cond_ok = ok && before == 0xffff0000u && dropped == before && drawn == 0xff0000ffu;
+        VLOG("selftest: DrawTexture under a false render condition (%s): %08x (want %08x), then drawn %08x (want ff0000ff): %s",
+             V.cond_render ? "the GPU decides" : "decided at record time", dropped, before, drawn, cond_ok ? "passed" : "FAILED");
     }
     uint32_t copied, preserved;
     uint64_t empty, masked;
@@ -217,7 +256,7 @@ static int draw_texture_regressions(uint8_t *cmd, uint8_t *mem, uint8_t *rb) {
     VLOG("selftest: DrawTexture zero-mask samples %llu (empty %llu): %s", (unsigned long long)masked, (unsigned long long)empty,
          !samples_ok ? "FAILED" : queries ? "passed" : "constant fallback passed");
     gpb_tex_release(&t);
-    return !ok || !mip_ok || !samples_ok;
+    return !ok || !mip_ok || !samples_ok || !cond_ok;
 }
 
 int nxhost_vk_selftest(ANativeWindow *w, int frames) {
