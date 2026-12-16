@@ -49,22 +49,25 @@ def tree(work, sha, gid):
     """<work>/trees/<sha12>: the revision's files its shaders step runs, from git"""
     d = Path(work) / 'trees' / sha[:12]
     marker = d / f'.profile-{gid}'
-    if not marker.is_file():
+    tools_ready = d / '.tools-ready'
+    need_tools = not tools_ready.is_file()
+    if need_tools or not marker.is_file():
         parts = [f'games/{gid}']
         if not git('ls-tree', '--name-only', sha, '--', *parts):
             raise RuntimeError(f'no profile for {gid} at {sha[:12]}')
-        if not (d / '.tools').is_file():
+        if need_tools:
             # Older revisions may predate the Rust passes.
             parts += git('ls-tree', '--name-only', sha, '--', 'scripts', 'packer', 'engine', 'third_party',
                          'crates/spv-passes/src', 'games/game.py', 'games/profile_guess.py').splitlines()
         p = subprocess.Popen(['git', 'archive', '--format=tar', sha, *parts], cwd=REPO, stdout=subprocess.PIPE)
         with tarfile.open(fileobj=p.stdout, mode='r|') as t: t.extractall(d, filter='data')
         if p.wait(): raise RuntimeError(f'git archive {sha}: exit code {p.returncode}')
-        (d / '.tools').touch()
+        if need_tools:
+            # Contributor PRs omit generated headers. Cache only a fully initialized tree.
+            for tool in ('dmsh_chain.py', 'vk_android_build.py'):
+                subprocess.run([sys.executable, f'packer/{tool}', '--header'], cwd=d, check=True)
+            tools_ready.touch()
         marker.touch()
-    # Contributor PRs leave generated headers out of Git. Refresh only the extracted copy.
-    for tool in ('dmsh_chain.py', 'vk_android_build.py'):
-        subprocess.run([sys.executable, f'packer/{tool}', '--header'], cwd=d, check=True)
     return d
 
 
