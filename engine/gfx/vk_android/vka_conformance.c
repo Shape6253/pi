@@ -312,6 +312,19 @@ static int rgba8_max_diff(uint32_t a, uint32_t b) {
     return md;
 }
 
+// Paired RGBA8 readbacks allow one LSB per channel.
+static int rgba8_pair_matches(uint32_t a, uint32_t b, uint32_t want_a, uint32_t want_b,
+                              int32_t *diff_a, int32_t *diff_b) {
+#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
+    return pn_gfx_clear_readback_check(a, b, want_a, want_b, 1, diff_a, diff_b);
+#else
+    int da = rgba8_max_diff(a, want_a), db = rgba8_max_diff(b, want_b);
+    if (diff_a) *diff_a = da;
+    if (diff_b) *diff_b = db;
+    return da <= 1 && db <= 1;
+#endif
+}
+
 static int conf_ensure_progs(prog_t *gp_out, prog_t *cp_out, char *err, size_t errn) {
     static uint8_t *limg;
     static size_t lsz;
@@ -851,9 +864,8 @@ static conf_status_t run_tex_rgba_bcn(ANativeWindow *w, conf_res_t *out) {
     memcpy(&px_bg, rb, 4);
     memcpy(&px_tri, rb + 16, 4);
     uint32_t want_bg = rgba8_of(cc.rgba), want_tri = rgba8_of(CONF_TINT);
-    int bg_diff = rgba8_max_diff(px_bg, want_bg);
-    int tri_diff = rgba8_max_diff(px_tri, want_tri);
-    int rgba8_ok = ok && bg_diff <= 1 && tri_diff <= 1;
+    int32_t bg_diff = 0, tri_diff = 0;
+    int rgba8_ok = ok && rgba8_pair_matches(px_bg, px_tri, want_bg, want_tri, &bg_diff, &tri_diff);
     out->rgba8_ok = rgba8_ok ? 1 : 0;
     out->metrics_mask |= CM_RGBA8_OK;
     if (!rgba8_ok) {
@@ -1307,7 +1319,7 @@ static conf_status_t run_gfx_clear_readback(ANativeWindow *w, conf_res_t *out) {
     memcpy(&px_scissor, rb + 16, 4);
     uint32_t want_full = rgba8_of(clear_rgba), want_scissor = rgba8_of(white_rgba);
     int32_t full_diff = 0, scissor_diff = 0;
-    int readback_ok = pn_gfx_clear_readback_check(px_full, px_scissor, want_full, want_scissor, 1, &full_diff, &scissor_diff) ? 1 : 0;
+    int readback_ok = rgba8_pair_matches(px_full, px_scissor, want_full, want_scissor, &full_diff, &scissor_diff);
     out->full_px_diff = (int)full_diff;
     out->scissor_px_diff = (int)scissor_diff;
     out->readback_ok = (ok && readback_ok) ? 1 : 0;
@@ -1407,7 +1419,7 @@ static conf_status_t run_tex_rt_linger(ANativeWindow *w, conf_res_t *out) {
             if (!mtl_wait(s->fence, 2000000000ull)) bad++;
             uint32_t g0 = 0, g1 = 0;
             memcpy(&g0, rb, 4); memcpy(&g1, rb + 16, 4);
-            if (rgba8_max_diff(g0, rgba8_of(col0)) > 1 || rgba8_max_diff(g1, rgba8_of(col1)) > 1) bad++;
+            if (!rgba8_pair_matches(g0, g1, rgba8_of(col0), rgba8_of(col1), NULL, NULL)) bad++;
             mtl_tex_release(&s->rt0);
             mtl_tex_release(&s->rt1);
             s->active = 0;

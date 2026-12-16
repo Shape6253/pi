@@ -138,7 +138,9 @@ class ConformanceApkTests(unittest.TestCase):
         self.assertIn("int nxhost_conformance_run(", vka_conf)
         self.assertIn("vka_hal_reapply_overrides(", vka_conf)
         self.assertIn('\\"simulation\\"', vka_conf)
-        self.assertIn("rgba8_max_diff(", vka_conf)
+        self.assertIn("pn_gfx_clear_readback_check(", vka_conf)
+        for first_pixel in ("px_bg", "px_full", "g0"):
+            self.assertIn(f"rgba8_pair_matches({first_pixel},", vka_conf)
         self.assertIn("slope_rss > 2.0", vka_conf)
         self.assertIn("vka_hal_vulkan_impl(driver_id)", vka_conf)   # the Vulkan implementation by driver ID is the HAL's (vka_hal.c)
         for sym in (
@@ -659,6 +661,7 @@ public class ConformanceDriver {
                 (["-DPN_HAS_RT_GPU_HAL=1"], ROOT / "engine/gfx/vk_android/vka_hal.c"),
                 (["-DPN_HAS_RT_GPU_HAL=1"], ROOT / "engine/gfx/vk_android/vka_tex.c"),
                 (["-DNX_LSFG", "-DPN_HAS_RT_FRAMEGEN=1", "-DPN_HAS_RT_GPU_HAL=1"], ROOT / "engine/gfx/vk_android/vka_conformance.c"),
+                (["-DPN_HAS_RT_GPU_HAL=0"], ROOT / "engine/gfx/vk_android/vka_conformance.c"),
                 ([], ROOT / "app/src/main/cpp/nxlaunch.c"),
             ]
             for extra_flags, path in checks:

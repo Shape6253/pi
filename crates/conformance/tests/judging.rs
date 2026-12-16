@@ -344,7 +344,10 @@ fn c_limits_match_scenarios_toml() {
             .get("gfx.clear.readback")
             .expect("gfx.clear.readback");
         let body = scenario_body(&c_source, "run_gfx_clear_readback");
-        assert!(body.contains("pn_gfx_clear_readback_check("));
+        assert!(body.contains("rgba8_pair_matches("));
+        let (_, helper) = c_source.split_once("static int rgba8_pair_matches(").unwrap();
+        let (helper, _) = helper.split_once("\n}\n").unwrap();
+        assert!(helper.contains("pn_gfx_clear_readback_check("));
         assert!(body.contains("if (!ok || !readback_ok || out->full_px_diff > "));
         assert_eq!(budget_rule(scenario, "readback_ok")["eq"], json!(1));
         assert_limit(
