@@ -26,6 +26,7 @@ def steps(S, data, stage):
     rec('private_viewport_mask', stage == 'gs' and S.private_viewport_mask(m))
     rec('strip_unused_caps', S.strip_unused_caps(m))
     rec('formatless_storage_caps', S.formatless_storage_caps(m))
+    if stage == 'gs': rec('geometry_viewport_cap', S.geometry_viewport_cap(m))
     rec('extended_format_caps', S.extended_format_caps(m))
     rec('workgroup_plain_arrays', S.workgroup_plain_arrays(m))
     rec('precise_minmax', S.precise_minmax(m))

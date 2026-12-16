@@ -12,10 +12,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -133,6 +136,26 @@ class RustSameAsC(unittest.TestCase):
         for f in files:
             with self.subTest(fixture=f.name):
                 self.assertIsNone(compare(spvn, self.R, f.read_bytes(), f.name.split('.')[1]))
+
+    @unittest.skipUnless(shutil.which('spirv-as'), 'needs spirv-as')
+    def test_geometry_viewport_cap(self):
+        from test_vk_android_abi import GS_INDEX, GS_MEMBER
+        for source in (GS_INDEX, GS_MEMBER):
+            data = subprocess.check_output(['spirv-as', '--target-env', 'spv1.3', '-o', '-', '-'], input=source.encode())
+            outcomes = {}
+            self.assertIsNone(compare(spvn, self.R, data, 'gs', outcomes))
+            self.assertEqual(outcomes, {'ok': 1})
+            m = self.R.Module(data)
+            with patch.object(self.R.Module, 'data', side_effect=AssertionError('unexpected serialization')):
+                self.assertEqual(self.R.geometry_viewport_cap(m), ['MultiViewport'])
+            fixed = m.data()
+            self.assertEqual(self.R.geometry_viewport_cap(m), [])
+            self.assertEqual(m.data(), fixed)
+            # Android uses C handles for the surrounding passes.
+            mixed = spvn.Module(data)
+            with patch.object(spvn, '_rust_passes', return_value=self.R.LIB), patch.object(spv, 'geometry_viewport_cap', side_effect=AssertionError):
+                self.assertEqual(spvn.geometry_viewport_cap(mixed), ['MultiViewport'])
+            self.assertEqual(mixed.data(), fixed)
 
     def test_synthetic(self):
         """The other spvn tests' modules: a descriptor array at a computed index, the fallback shapes (the raw helper, HMMA, an unreadable module)"""

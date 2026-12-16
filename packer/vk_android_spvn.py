@@ -1,5 +1,5 @@
-"""vk_android_spv.py's module and post-passes from libdmsh_spvn (vk_android_spv_native/spvn.c) through ctypes, for vk_android_build.py finish(): the module is parsed once
-into the library, every pass runs there, and its words come back once per module the library stores. The functions have vk_android_spv.py's names and results, so
+"""vk_android_spv.py's module and post-passes from libdmsh_spvn (vk_android_spv_native/spvn.c) through ctypes, for vk_android_build.py finish(): native passes share a module.
+The C backend hands geometry shaders to Rust for pass 40 on Android, or to Python when the Rust library is absent. The functions have vk_android_spv.py's names and results, so
 finish() runs the same code with either (vk_android_build.py spv_of). The library writes every module byte for byte as the Python does (android/SHADERS.md, Native
 post-passes); a pass it does not have, or a shape the Python would raise on, raises Fallback, and finish() then makes that shader again with vk_android_spv.py.
 
@@ -85,44 +85,45 @@ available = LIB is not None
  P_PROMOTE_LOCALS, P_LOOP_POOL_SEARCH, P_BUFFER_TEXTURES_SPLIT, P_NONUNIFORM_ARRAYS, P_RESOURCES, P_SET_BINDING, P_IMAGE_ATOMIC, P_IMAGE_WRITES, P_CACHE_RAW_LOADS,
  P_INIT_OUTPUTS, P_IO, P_PER_PRIMITIVE_INPUTS, P_GL_DEPTH, P_HAS_SPEC_ID, P_ALPHA_TEST, P_INT_OUTPUTS, P_CONST_WRITTEN_OUTPUTS, P_RETYPE_OUTPUTS, P_SHUFFLE_PRECHECK,
  P_INTEGER_ONLY_INPUTS, P_PRIVATE_VIEWPORT_MASK, P_CAPS, P_EXTS, P_INT_TYPE, P_SCALAR_OF, P_BLOCK_ROWS, P_FUNCTIONS_NAMED, P_SUBGROUP_USED, P_TESS_MODES_SET,
- P_INS_WORDS, P_NINS, P_IO_LOCATIONS) = range(1, 40)
+ P_INS_WORDS, P_NINS, P_IO_LOCATIONS, P_GEOMETRY_VIEWPORT_CAP) = range(1, 41)
 NONE = 0xFFFFFFFF
 
 
 class Module:
     """A module held by the library (vk_android_spv.Module's interface as finish() uses it)"""
-    __slots__ = ('h', 'why')
+    __slots__ = ('h', 'lib')
 
-    def __init__(self, data):
-        self.h = LIB.spvn_new(data, len(data)); self.why = ''
+    def __init__(self, data, lib=None):
+        self.lib = LIB if lib is None else lib
+        self.h = self.lib.spvn_new(data, len(data))
         if not self.h: raise Fallback('the library did not read the module')
 
     def __del__(self):
-        if getattr(self, 'h', None): LIB.spvn_free(self.h); self.h = None
+        if getattr(self, 'h', None): self.lib.spvn_free(self.h); self.h = None
 
     def _reload(self, data):   # the module becomes data (a pass of vk_android_spv.py ran on a fresh copy)
-        h = LIB.spvn_new(data, len(data))
+        h = self.lib.spvn_new(data, len(data))
         if not h: raise Fallback('the library did not read the module')
-        LIB.spvn_free(self.h); self.h = h
+        self.lib.spvn_free(self.h); self.h = h
 
     def call(self, p, *args):
         a = (ctypes.c_int64 * max(1, len(args)))(*args)
-        r = LIB.spvn_call(self.h, p, a, len(args))
+        r = self.lib.spvn_call(self.h, p, a, len(args))
         if r < 0:
-            line = ctypes.c_int(); fn = LIB.spvn_why(self.h, ctypes.byref(line)).decode()
+            line = ctypes.c_int(); fn = self.lib.spvn_why(self.h, ctypes.byref(line)).decode()
             raise Fallback(f'{fn}:{line.value}')
         return r
 
     def res(self):
-        n = ctypes.c_size_t(); p = LIB.spvn_res(self.h, ctypes.byref(n))
+        n = ctypes.c_size_t(); p = self.lib.spvn_res(self.h, ctypes.byref(n))
         return p[:n.value] if n.value else []
 
     def data(self):
-        n = ctypes.c_size_t(); p = LIB.spvn_data(self.h, ctypes.byref(n))
+        n = ctypes.c_size_t(); p = self.lib.spvn_data(self.h, ctypes.byref(n))
         if not p: raise Fallback('data')
         return ctypes.string_at(p, n.value)
 
-    def copy(self): return Module(self.data())
+    def copy(self): return Module(self.data(), self.lib)
 
     @property
     def caps(self): self.call(P_CAPS); return self.res()
@@ -232,6 +233,7 @@ def io_locations(m, sc):
 @functools.cache
 def _rust_passes():
     """Only pass 40 uses the Rust library. Keep its module handles separate from spvn.c."""
+    if LIB is not None and LIB.spvn_source() == b'spv-passes-rust-v1': return LIB
     if sys.platform != 'android': return None
     try:
         lib = ctypes.CDLL('libpeanuts_pack.so')
@@ -243,24 +245,14 @@ def _rust_passes():
 
 
 def geometry_viewport_cap(m):
-    data = m.data()
     lib = _rust_passes()
     if lib is not None:
-        h = lib.spvn_new(data, len(data))
-        if h:
-            try:
-                added = lib.spvn_call(h, 40, None, 0)
-                if added == 0: return []
-                if added == 1:
-                    size = ctypes.c_size_t()
-                    p = lib.spvn_data(h, ctypes.byref(size))
-                    if p:
-                        m._reload(ctypes.string_at(p, size.value))
-                        return ['MultiViewport']
-            finally:
-                lib.spvn_free(h)
-    # Older builds may lack libpeanuts_pack or report an unknown pass.
-    py = spv.Module(data)
+        # Never pass a C handle to Rust. A Rust-backed module can run the pass in place.
+        native = m if m.lib is lib else Module(m.data(), lib)
+        if not native.call(P_GEOMETRY_VIEWPORT_CAP): return []
+        if native is not m: m._reload(native.data())
+        return [spv.CAPS[c] for c in native.res()]
+    py = spv.Module(m.data())
     added = spv.geometry_viewport_cap(py)
     if added: m._reload(py.data())
     return added
