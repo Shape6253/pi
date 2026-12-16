@@ -6,9 +6,7 @@
 #include "vk_android.h"
 #include "vka_hal.h"
 #include "vka_selftest_spv.h"
-#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
-#include "../../include/pn_gpu_hal.h"
-#endif
+#include "vka_conformance_rgba8.h"
 #if defined(TESTLAB_INJECT_DEVLOST) && defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
 #include "../../include/pn_engine_config.h"   // (hal.watchdog's injected device loss keeps the host running: hang_exit)
 #endif
@@ -303,28 +301,6 @@ static uint32_t rgba8_of(const float c[4]) {
     for (int i = 0; i < 4; i++) v |= (uint32_t)(c[i] * 255.0f + 0.5f) << (8 * i);
     return v;
 }
-static int rgba8_max_diff(uint32_t a, uint32_t b) {
-    int md = 0;
-    for (int ch = 0; ch < 4; ch++) {
-        int d = abs((int)((a >> (8 * ch)) & 0xffu) - (int)((b >> (8 * ch)) & 0xffu));
-        if (d > md) md = d;
-    }
-    return md;
-}
-
-// Paired RGBA8 readbacks allow one LSB per channel.
-static int rgba8_pair_matches(uint32_t a, uint32_t b, uint32_t want_a, uint32_t want_b,
-                              int32_t *diff_a, int32_t *diff_b) {
-#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
-    return pn_gfx_clear_readback_check(a, b, want_a, want_b, 1, diff_a, diff_b);
-#else
-    int da = rgba8_max_diff(a, want_a), db = rgba8_max_diff(b, want_b);
-    if (diff_a) *diff_a = da;
-    if (diff_b) *diff_b = db;
-    return da <= 1 && db <= 1;
-#endif
-}
-
 static int conf_ensure_progs(prog_t *gp_out, prog_t *cp_out, char *err, size_t errn) {
     static uint8_t *limg;
     static size_t lsz;
@@ -1331,10 +1307,7 @@ static conf_status_t run_gfx_clear_readback(ANativeWindow *w, conf_res_t *out) {
              "clear/readback full=%08x(want %08x diff=%d) scissor=%08x(want %08x diff=%d) fence=%s",
              px_full, want_full, out->full_px_diff, px_scissor, want_scissor, out->scissor_px_diff,
              ok ? "done" : "timed out");
-    if (!ok || !readback_ok || out->full_px_diff > 1 || out->scissor_px_diff > 1) {
-        return CONF_FAIL;
-    }
-    return CONF_PASS;
+    return out->readback_ok ? CONF_PASS : CONF_FAIL;
 #endif
 }
 

@@ -138,7 +138,6 @@ class ConformanceApkTests(unittest.TestCase):
         self.assertIn("int nxhost_conformance_run(", vka_conf)
         self.assertIn("vka_hal_reapply_overrides(", vka_conf)
         self.assertIn('\\"simulation\\"', vka_conf)
-        self.assertIn("pn_gfx_clear_readback_check(", vka_conf)
         for first_pixel in ("px_bg", "px_full", "g0"):
             self.assertIn(f"rgba8_pair_matches({first_pixel},", vka_conf)
         self.assertIn("slope_rss > 2.0", vka_conf)
@@ -159,6 +158,24 @@ class ConformanceApkTests(unittest.TestCase):
 
         native_java = (ROOT / "app" / "src" / "main" / "java" / "dev" / "peanuts" / "app" / "Native.java").read_text(encoding="utf-8")
         self.assertIn("static native int conformanceRun(", native_java)
+
+    def test_rgba8_pair_matches(self) -> None:
+        if not shutil.which("cc") or not shutil.which("rustc") or os.name != "posix":
+            self.skipTest("requires a POSIX host with cc and rustc")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = pathlib.Path(tmp) / "rgba8"
+            cmd = ["cc", "-std=c11", "-Iengine/gfx/vk_android", "tests/conformance_rgba8.c", "-o", str(exe)]
+            subprocess.run(cmd + ["-DPN_HAS_RT_GPU_HAL=0"], cwd=ROOT, check=True)
+            subprocess.run([exe], check=True)
+            lib = pathlib.Path(tmp) / "librt_gpu_hal.a"
+            subprocess.run(
+                ["rustc", "--edition=2024", "--crate-type=staticlib", "crates/rt-gpu-hal/src/lib.rs", "-o", lib],
+                cwd=ROOT, check=True,
+            )
+            subprocess.run(
+                cmd + ["-DPN_HAS_RT_GPU_HAL=1", lib, "-lm", "-ldl", "-pthread"], cwd=ROOT, check=True,
+            )
+            subprocess.run([exe], check=True)
 
     def test_ls2_rust_ffi_and_afbc_layout_wiring(self) -> None:
         hdr = (ROOT / "engine" / "include" / "pn_framegen.h").read_text(encoding="utf-8")

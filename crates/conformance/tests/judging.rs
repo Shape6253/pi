@@ -345,23 +345,13 @@ fn c_limits_match_scenarios_toml() {
             .expect("gfx.clear.readback");
         let body = scenario_body(&c_source, "run_gfx_clear_readback");
         assert!(body.contains("rgba8_pair_matches("));
-        let (_, helper) = c_source.split_once("static int rgba8_pair_matches(").unwrap();
-        let (helper, _) = helper.split_once("\n}\n").unwrap();
-        assert!(helper.contains("pn_gfx_clear_readback_check("));
-        assert!(body.contains("if (!ok || !readback_ok || out->full_px_diff > "));
+        let rgba8 = fs::read_to_string(repo.join("engine/gfx/vk_android/vka_conformance_rgba8.h"))
+            .expect("RGBA8 comparison helper");
+        assert!(rgba8.contains("pn_gfx_clear_readback_check("));
+        let tolerance = number_after(&rgba8, "RGBA8_TOLERANCE = ");
         assert_eq!(budget_rule(scenario, "readback_ok")["eq"], json!(1));
-        assert_limit(
-            scenario,
-            "full_px_diff",
-            "max",
-            number_after(body, "out->full_px_diff > "),
-        );
-        assert_limit(
-            scenario,
-            "scissor_px_diff",
-            "max",
-            number_after(body, "out->scissor_px_diff > "),
-        );
+        assert_limit(scenario, "full_px_diff", "max", tolerance);
+        assert_limit(scenario, "scissor_px_diff", "max", tolerance);
         assert_eq!(scenario.budgets.len(), 3);
     }
 }
