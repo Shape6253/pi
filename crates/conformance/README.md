@@ -27,6 +27,7 @@ conformance-judge judge-run <report.json>... --combined <combined.json>
                           [--scenarios <scenarios.toml>] [--known-dir <known-dir>]
 conformance-judge report-info <report.json>
 conformance-judge scenario-list [--scenarios <scenarios.toml>]
+conformance-judge device-crash <reason>
 conformance-judge validate [--scenarios <scenarios.toml>] [--known-dir <known-dir>]
 ```
 
@@ -76,6 +77,9 @@ for a device run, and `report-info`, `scenario-list` and `validate` serve the
 runner's metadata and input checks.
 
 ## Library
+
+The device runner uses the formatted `lines` and `counts` returned by
+`judge-run` or, for a crash without a report, by `device-crash`.
 
 The library exposes the report model, scenario and known-failure loaders,
 state sidecar helpers, `judge_report`, `judge_repeated_reports`,
