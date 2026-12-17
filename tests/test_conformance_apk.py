@@ -659,6 +659,7 @@ public class ConformanceDriver {
                 (["-DPN_HAS_RT_GPU_HAL=1"], ROOT / "engine/gfx/vk_android/vka_hal.c"),
                 (["-DPN_HAS_RT_GPU_HAL=1"], ROOT / "engine/gfx/vk_android/vka_tex.c"),
                 (["-DNX_LSFG", "-DPN_HAS_RT_FRAMEGEN=1", "-DPN_HAS_RT_GPU_HAL=1"], ROOT / "engine/gfx/vk_android/vka_conformance.c"),
+                ([], ROOT / "engine/gfx/vk_android/vka_readiness.c"),
                 ([], ROOT / "app/src/main/cpp/nxlaunch.c"),
             ]
             for extra_flags, path in checks:

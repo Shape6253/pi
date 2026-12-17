@@ -154,8 +154,44 @@ done:
     return ok;
 }
 
+// Use the replay's first graphics+compute queue for both the memory probe and the sparse capability report.
+static const char *probe_capabilities(VkPhysicalDevice pd, PFN_vkEnumerateDeviceExtensionProperties extensions,
+                                      PFN_vkGetPhysicalDeviceQueueFamilyProperties queues, VkExtensionProperties **de,
+                                      uint32_t *nde, uint32_t *qf, int *qsparse) {
+    if (!extensions || !queues) return "missing device entry points";
+    *qf = UINT32_MAX;
+    *qsparse = 0;
+    uint32_t n = 0;
+    queues(pd, &n, NULL);
+    if (n) {
+        VkQueueFamilyProperties *qp = calloc(n, sizeof *qp);
+        if (!qp) return "oom";
+        queues(pd, &n, qp);
+        const VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        for (uint32_t i = 0; i < n; i++) {
+            if (qp[i].queueCount && (qp[i].queueFlags & required) == required) {
+                *qf = i;
+                *qsparse = (qp[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
+                break;
+            }
+        }
+        free(qp);
+    }
+    *de = NULL;
+    *nde = 0;
+    if (extensions(pd, NULL, nde, NULL) != VK_SUCCESS) return "extension count failed";
+    if (!*nde) return NULL;
+    *de = calloc(*nde, sizeof **de);
+    if (!*de) return "oom";
+    if (extensions(pd, NULL, nde, *de) != VK_SUCCESS) {
+        free(*de);
+        return "extension enumeration failed";
+    }
+    return NULL;
+}
+
 static void probe_memory_impl(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd,
-                              int v12, int bda_ext, int map2_ext, int fd_ext, int ahb_ext, int advertised, int always_probe_fd, mem_probe_res *res) {
+                              uint32_t qf, int v12, int bda_ext, int map2_ext, int fd_ext, int ahb_ext, int advertised, int always_probe_fd, mem_probe_res *res) {
     memset(res, 0, sizeof *res);
     snprintf(res->why_placed, sizeof res->why_placed, "placed probe not run");
     snprintf(res->why_fd, sizeof res->why_fd, "fd alias probe not run"); snprintf(res->why_ahb, sizeof res->why_ahb, ahb_ext ? "AHardwareBuffer alias probe not run" : "no AHardwareBuffer import");
@@ -169,12 +205,11 @@ static void probe_memory_impl(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, V
         snprintf(res->why_placed, sizeof res->why_placed, "missing device entry points");
         return;
     }
-    uint32_t nq = 0;
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties qfp_fn = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
-    uint32_t qf = 0; const VkQueueFlags gc = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;   // the first graphics + compute family
-    if (qfp_fn) qfp_fn(pd, &nq, NULL);
-    VkQueueFamilyProperties *qp = nq ? calloc(nq, sizeof *qp) : NULL;
-    if (qp) { qfp_fn(pd, &nq, qp); for (uint32_t i = 0; i < nq; i++) if ((qp[i].queueFlags & gc) == gc) { qf = i; break; } free(qp); }
+    if (qf == UINT32_MAX) {
+        res->dev_err = 1;
+        snprintf(res->why_placed, sizeof res->why_placed, "no graphics and compute queue");
+        return;
+    }
     float prio = 1; VkDeviceQueueCreateInfo q = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qf, .queueCount = 1, .pQueuePriorities = &prio};
     const char *exts[6]; uint32_t next = 0;   // PEANUTS: enable placed maps when advertised
     if (ahb_ext) { exts[next++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME; exts[next++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME; }   // as vka_dev.c for DM_VK_AHB_ALIAS
@@ -252,9 +287,9 @@ static int has_dev_ext(const VkExtensionProperties *de, uint32_t nde, const char
 
 // PEANUTS: a temporary device probes guest-buffer remaps, including advertised support (#47), and the exported-alias fallback.
 // Unadvertised placed maps remain supported (vka_dev.c vka_placed_probe: Qualcomm 512.863).
-static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, int v12, int bda_ext, int map2_ext, int fd_ext, int ahb_ext, int advertised, outbuf *o, int *fd_alias) {
+static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, uint32_t qf, int v12, int bda_ext, int map2_ext, int fd_ext, int ahb_ext, int advertised, outbuf *o, int *fd_alias) {
     mem_probe_res res;
-    probe_memory_impl(gipa, inst, pd, v12, bda_ext, map2_ext, fd_ext, ahb_ext, advertised, 1, &res);
+    probe_memory_impl(gipa, inst, pd, qf, v12, bda_ext, map2_ext, fd_ext, ahb_ext, advertised, 1, &res);
     if (res.dev_err) { put(o, "memory.placedUsable=0\nmemory.placedProbe=%s\n", res.why_placed); return 0; }
     put(o, "placed.probe.map2Available=%d\n", res.map2_avail);
     put(o, "memory.placedUsable=%d\nmemory.placedProbe=%s\n", res.placed_ok, res.why_placed);
@@ -290,27 +325,33 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
     if (r) { put(&o, "error=vkCreateInstance returned %d\n", r); return 1; }
 #define I(f) PFN_##f f = (PFN_##f)gipa(inst, #f);
     I(vkDestroyInstance) I(vkEnumeratePhysicalDevices) I(vkGetPhysicalDeviceProperties) I(vkGetPhysicalDeviceProperties2) I(vkGetPhysicalDeviceFeatures2)
-    I(vkGetPhysicalDeviceMemoryProperties) I(vkGetPhysicalDeviceQueueFamilyProperties) I(vkEnumerateDeviceExtensionProperties)
+    I(vkGetPhysicalDeviceFeatures) I(vkGetPhysicalDeviceMemoryProperties) I(vkGetPhysicalDeviceQueueFamilyProperties) I(vkEnumerateDeviceExtensionProperties)
     I(vkGetPhysicalDeviceImageFormatProperties) I(vkGetPhysicalDeviceSparseImageFormatProperties) I(vkGetPhysicalDeviceFormatProperties)
 #undef I
     uint32_t npd = 1; VkPhysicalDevice pd = VK_NULL_HANDLE;
-    if (!vkEnumeratePhysicalDevices || vkEnumeratePhysicalDevices(inst, &npd, &pd) < 0 || !npd || !pd) {
-        put(&o, "error=no Vulkan physical device\n"); if (vkDestroyInstance) vkDestroyInstance(inst, NULL); return 1; }
+    int missing = !vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceProperties || !vkGetPhysicalDeviceMemoryProperties ||
+                  (!vkGetPhysicalDeviceFeatures2 && !vkGetPhysicalDeviceFeatures);
+    if (missing || vkEnumeratePhysicalDevices(inst, &npd, &pd) < 0 || !npd || !pd) {
+        put(&o, "error=%s\n", missing ? "missing device entry points" : "no Vulkan physical device");
+        if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
+        return o.truncated ? -1 : 1;
+    }
     VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pd, &p);
     put_str(&o, "gpu.name", p.deviceName);
     put(&o, "gpu.vendor=%#x\ngpu.device=%#x\ndriver.version=%#x\n", p.vendorID, p.deviceID, p.driverVersion);
     put_ver(&o, "vk.api", p.apiVersion);
     const int v12 = p.apiVersion >= VK_API_VERSION_1_2, v13 = p.apiVersion >= VK_API_VERSION_1_3;
 
-    // Extensions
-    uint32_t nde = 0; vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, NULL);
-    VkExtensionProperties *de = nde ? calloc(nde, sizeof *de) : NULL;
-    if (nde && !de) {
-        put(&o, "error=oom\n");
+    uint32_t nde, qf;
+    int qsparse;
+    VkExtensionProperties *de;
+    const char *error = probe_capabilities(pd, vkEnumerateDeviceExtensionProperties, vkGetPhysicalDeviceQueueFamilyProperties,
+                                           &de, &nde, &qf, &qsparse);
+    if (error) {
+        put(&o, "error=%s\n", error);
         if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
         return o.truncated ? -1 : 1;
     }
-    if (de && nde) vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, de);
     int mesh = 0, placed = 0, map2_ext = 0, fd_ext = 0;
     int bda_ext = de ? has_dev_ext(de, nde, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) : 0;
     int ahb_ext = has_dev_ext(de, nde, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) && has_dev_ext(de, nde, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
@@ -326,7 +367,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
     put(&o, "ext.count=%u\n", nde);
     free(de);
     // Placed maps the driver has but does not advertise count as present (the replay uses them the same way: vka_dev.c)
-    int fd_alias = 0, placed_ok = placed_memory_probe(gipa, inst, pd, v12, bda_ext, map2_ext, fd_ext, ahb_ext, placed, &o, &fd_alias);   // PEANUTS: probe advertised drivers too
+    int fd_alias = 0, placed_ok = placed_memory_probe(gipa, inst, pd, qf, v12, bda_ext, map2_ext, fd_ext, ahb_ext, placed, &o, &fd_alias);   // PEANUTS: probe advertised drivers too
     int placed_hidden = !placed && placed_ok;   // PEANUTS
     if (placed_hidden) put(&o, "ext.%s=1\next.%s=1\nplaced.unadvertised=1\n", VK_KHR_MAP_MEMORY_2_EXTENSION_NAME, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
 
@@ -365,6 +406,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
 #undef LINK
     f2.pNext = chain;
     if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(pd, &f2);
+    else if (vkGetPhysicalDeviceFeatures) vkGetPhysicalDeviceFeatures(pd, &f2.features);
     const VkPhysicalDeviceFeatures *F = &f2.features;
 #define B(name, v) put(&o, "feature." name "=%d\n", (v) ? 1 : 0);
     B("geometryShader", F->geometryShader) B("tessellationShader", F->tessellationShader) B("textureCompressionBC", F->textureCompressionBC)
@@ -389,20 +431,7 @@ __attribute__((visibility("default"))) int nxhost_vk_readiness(char *buf, int n)
 #undef B
 
     // Queues: the replay's one queue is the first family with graphics and compute (vka_dev.c); sparse binds go to the same queue
-    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, NULL);
-    VkQueueFamilyProperties *qp = nq ? calloc(nq, sizeof *qp) : NULL;
-    if (nq && !qp) {
-        put(&o, "error=oom\n");
-        if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
-        return o.truncated ? -1 : 1;
-    }
-    if (qp && nq) vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
-    uint32_t qf = UINT32_MAX;
-    for (uint32_t i = 0; qp && i < nq && qf == UINT32_MAX; i++)
-        if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) qf = i;
-    int qsparse = qp && qf < nq && (qp[qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
     put(&o, "queue.graphicsCompute=%d\nqueue.sparseBinding=%d\n", qf != UINT32_MAX, qsparse);
-    free(qp);
     // Sparse residency images as the replay takes them (vka_dev.c V.sparse_res): binding, 2D residency, the standard block shape, strict non-resident reads, on the queue
     const VkPhysicalDeviceSparseProperties *sp = &p.sparseProperties;
     put(&o, "sparse.standard2DBlockShape=%d\nsparse.nonResidentStrict=%d\n", sp->residencyStandard2DBlockShape ? 1 : 0, sp->residencyNonResidentStrict ? 1 : 0);
@@ -552,9 +581,12 @@ __attribute__((visibility("default"))) int nxhost_vk_hal_probe(char *json_buf, i
     I(vkGetPhysicalDeviceFormatProperties)
 #undef I
     uint32_t npd = 1; VkPhysicalDevice pd = VK_NULL_HANDLE;
-    if (!vkEnumeratePhysicalDevices || vkEnumeratePhysicalDevices(inst, &npd, &pd) < 0 || !npd || !pd) {
-        put(&o, "{\"format\": \"peanuts-hal-probe/1\", \"vk_instance\": \"%u.%u.%u\", \"error\": \"no Vulkan physical device\"}\n",
-            VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), VK_API_VERSION_PATCH(api));
+    int missing = !vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceProperties || !vkGetPhysicalDeviceMemoryProperties ||
+                  (!vkGetPhysicalDeviceFeatures2 && !vkGetPhysicalDeviceFeatures);
+    if (missing || vkEnumeratePhysicalDevices(inst, &npd, &pd) < 0 || !npd || !pd) {
+        put(&o, "{\"format\": \"peanuts-hal-probe/1\", \"vk_instance\": \"%u.%u.%u\", \"error\": \"%s\"}\n",
+            VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), VK_API_VERSION_PATCH(api),
+            missing ? "missing device entry points" : "no Vulkan physical device");
         if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
         if (o.truncated) { snprintf(json_buf, (size_t)cap, "{\"format\":\"peanuts-hal-probe/1\",\"error\":\"truncated\"}\n"); return -1; }
         return 1;
@@ -565,15 +597,16 @@ __attribute__((visibility("default"))) int nxhost_vk_hal_probe(char *json_buf, i
     const int v12 = p.apiVersion >= VK_API_VERSION_1_2;
     const int v13 = p.apiVersion >= VK_API_VERSION_1_3;
 
-    uint32_t nde = 0;
-    vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, NULL);
-    VkExtensionProperties *de = nde ? calloc(nde, sizeof *de) : NULL;
-    if (nde && !de) {
-        put(&o, "{\"format\": \"peanuts-hal-probe/1\", \"error\": \"oom\"}\n");
+    uint32_t nde, qf;
+    int qsparse;
+    VkExtensionProperties *de;
+    const char *error = probe_capabilities(pd, vkEnumerateDeviceExtensionProperties, vkGetPhysicalDeviceQueueFamilyProperties,
+                                           &de, &nde, &qf, &qsparse);
+    if (error) {
+        put(&o, "{\"format\": \"peanuts-hal-probe/1\", \"error\": \"%s\"}\n", error);
         if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
         return o.truncated ? -1 : 1;
     }
-    if (de && nde) vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, de);
     int mesh_ext = de ? has_dev_ext(de, nde, VK_EXT_MESH_SHADER_EXTENSION_NAME) : 0;
     int placed_ext = de ? has_dev_ext(de, nde, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) : 0;
     int map2_ext = de ? has_dev_ext(de, nde, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME) : 0;
@@ -590,7 +623,7 @@ __attribute__((visibility("default"))) int nxhost_vk_hal_probe(char *json_buf, i
 
     // Memory strategy probe (placed map + exported fd alias), without calling vka_init()
     mem_probe_res mres;
-    probe_memory_impl(gipa, inst, pd, v12, bda_ext, map2_ext, fd_ext, 0, placed_ext, 1, &mres);
+    probe_memory_impl(gipa, inst, pd, qf, v12, bda_ext, map2_ext, fd_ext, 0, placed_ext, 1, &mres);
     int placed_hidden = !placed_ext && mres.placed_ok;
 
     // Driver, subgroup, and maintenance3 properties (works on Vulkan 1.1+ via SubgroupProperties + KHR_driver_properties)
@@ -636,21 +669,6 @@ __attribute__((visibility("default"))) int nxhost_vk_hal_probe(char *json_buf, i
     else if (vkGetPhysicalDeviceFeatures) vkGetPhysicalDeviceFeatures(pd, &f2.features);
     const VkPhysicalDeviceFeatures *F = &f2.features;
 
-    // Queues & Memory properties
-    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, NULL);
-    VkQueueFamilyProperties *qp = nq ? calloc(nq, sizeof *qp) : NULL;
-    if (nq && !qp) {
-        free(de);
-        put(&o, "{\"format\": \"peanuts-hal-probe/1\", \"error\": \"oom\"}\n");
-        if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
-        return o.truncated ? -1 : 1;
-    }
-    if (qp && nq) vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
-    uint32_t qf = UINT32_MAX;
-    for (uint32_t i = 0; qp && i < nq && qf == UINT32_MAX; i++)
-        if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) qf = i;
-    int qsparse = qp && qf < nq && (qp[qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
-    free(qp);
     const VkPhysicalDeviceSparseProperties *sp = &p.sparseProperties;
     int sres = F->sparseBinding && F->sparseResidencyImage2D && sp->residencyStandard2DBlockShape && sp->residencyNonResidentStrict && qsparse;
 

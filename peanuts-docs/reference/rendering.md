@@ -2394,3 +2394,10 @@ On the Retroid Pocket Flip 2, PurpleVK T30 (`git-62ac221a33`) reports a 33.11 ns
 ## Graphics HAL and Lossless Scaling frame generation
 
 Peanuts Native consolidates Vulkan backend detection, `ShadowBufferPool` non-UMA fallbacks, Rust BC1 to BC7 software texture decoding (`crates/rt-gpu-hal`), Vulkan 1.2 fallback support, and Lossless Scaling frame generation (`crates/rt-framegen`, 1x1 dummy descriptor fallback when `nullDescriptor` is absent, `lslab` memory pooling, and AFBC-friendly shader-read layouts). See [gpu-hal.md](../development/core/gpu-hal.md), [frame-generation.md](../development/core/frame-generation.md), and [conformance.md](../development/core/conformance.md).
+
+### Vulkan readiness reports memory support without a graphics and compute queue
+
+- **Symptom:** The memory probe can succeed even when the readiness report says no queue supports both graphics and compute.
+- **Cause:** The probe enumerated queues separately and used family zero when it found no match. Both reports also treated incomplete extension lists as complete.
+- **Fix:** Select the first usable graphics and compute family once per report. Use it for the memory probe and sparse binding check. Skip device creation without a match and report extension query failures explicitly.
+- **Found on:** Host tests with simulated Vulkan queue families and extension queries. No device or game run.
