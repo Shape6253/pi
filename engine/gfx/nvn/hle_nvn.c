@@ -1928,23 +1928,25 @@ NVN(nvnCommandBufferBindStorageBuffer, void, NVNcommandBuffer *c, NVNshaderStage
 NVN(nvnCommandBufferBindStorageBuffers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) {
     for (int i = 0; i < n; i++) { ssbo_slot_check(st, first + i); shp_bind(SHK_SSBO, rg[i].address, rg[i].size); *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size}; }
 }
+// Only the low word reaches the GPU's c2 table. Vulkan resolves pool-local IDs at replay.
+static uint64_t pool_handle(NVNcommandBuffer *c, int op, uint32_t h) {
+#ifdef __ANDROID__
+    return h;
+#else
+    int tb = CB(c)->tex_base, sb = CB(c)->samp_base;
+    if (!tb && !sb) return h;
+    uint64_t tid = h & 0xfffff, sid = h >> 20;
+    if (op == OP_BIND_SAMP) return sid ? (sid + (uint64_t)sb) << 20 : h;
+    if (tid) tid += (uint64_t)tb;
+    if (sid && op == OP_BIND_TEX) sid += (uint64_t)sb;
+    if (tid >= (1u << 20) && texpool_range()) { static _Atomic int nb; if (atomic_fetch_add(&nb, 1) < 4) LOG("[RED] bound texture ID %llu (pool base %d) is past the host table's 20-bit IDs: it reads another ID (DM_NVN_TEXPOOL_RANGE too large)", (unsigned long long)tid, tb); }
+    return tid | sid << 20;
+#endif
+}
 static p_bind_handles *bind_handles(NVNcommandBuffer *c, int op, int st, int first, int n, const uint64_t *h) {
     if (n < 0 || n > 32) { LOG("[RED] bind handle count %d", n); return NULL; }
     p_bind_handles *r = RECN(c, op, p_bind_handles, h, n); r->stage = st; r->first = first; r->n = n; r->defer = 0; r->src = 0;
-    // The driver writes each handle into the c2 table as a 32-bit word (texture ID in bits 0-19, sampler ID in bits 20-31), so the GPU never sees the upper half of the 64-bit handle.
-    // EA SPORTS FC 27 binds separate textures with bit 32 set (0x1000001d1): read whole, its sampler ID was 4096, beyond any pool, where the GPU reads sampler 0
-    for (int i = 0; i < n; i++) r->h[i] = (uint32_t)h[i];
-#ifndef __ANDROID__   // PEANUTS(upstream-candidate)
-    {   // this command buffer may have bound a pool other than the first: move its IDs to that pool's part of the table (handle: texture ID in bits 0-19, sampler ID from bit 20)
-        int tb = CB(c)->tex_base, sb = CB(c)->samp_base;
-        for (int i = 0; i < n && (tb || sb); i++) {
-            uint64_t v = r->h[i], tid = v & 0xfffff, sid = v >> 20;
-            if (op == OP_BIND_SAMP) { if (sid) r->h[i] = (sid + (uint64_t)sb) << 20; }
-            else { if (tid) tid += (uint64_t)tb; if (sid && op == OP_BIND_TEX) sid += (uint64_t)sb; r->h[i] = tid | sid << 20;
-                   if (tid >= (1u << 20) && texpool_range()) { static _Atomic int nb; if (atomic_fetch_add(&nb, 1) < 4) LOG("[RED] bound texture ID %llu (pool base %d) is past the host table's 20-bit IDs: it reads another ID (DM_NVN_TEXPOOL_RANGE too large)", (unsigned long long)tid, tb); } }   // PEANUTS: with DM_NVN_TEXPOOL_RANGE only
-        }
-    }
-#endif   // PEANUTS(upstream-candidate): Vulkan resolves the original handles against the queue's pools at replay.
+    for (int i = 0; i < n; i++) r->h[i] = pool_handle(c, op, (uint32_t)h[i]);
     return r;
 }
 // Image (writable texture): handle = texture pool index (GetImageHandle returns it as-is; RegisterImage writes the same table as RegisterTexture)
@@ -2035,13 +2037,8 @@ NVN(nvnCommandBufferCopyTextureToTexture, void, NVNcommandBuffer *c, const NVNte
     p_copy_t2t *o = REC_SNAP(c, OP_COPY_T2T, p_copy_t2t, 2); o->src = tex_snap(o, SNAP_OFF(p_copy_t2t), 0, s, (uint64_t)__builtin_return_address(0)); o->dst = tex_snap(o, SNAP_OFF(p_copy_t2t), 1, d, (uint64_t)__builtin_return_address(0));
     copy_view(&o->sv, &o->has_sv, sv); copy_view(&o->dv, &o->has_dv, dv); o->sr = *sr; o->dr = *dr; o->flags = flags;
 }
-// A textured rectangle into the bound colour targets, replayed as draw_tex (nvn_mtl.m). The handle's IDs are moved to the pools this command buffer bound, as bind_handles does:
-// Streets of Rage 4 draws its movie frames into its scene target this way, from a second texture pool. Only the handle's lower 32 bits reach the GPU (bind_handles)
 NVN(nvnCommandBufferDrawTexture, void, NVNcommandBuffer *c, NVNtextureHandle h, const NVNdrawTextureRegion *d, const NVNdrawTextureRegion *s) {
-    uint64_t tid = (uint32_t)h & 0xfffff, sid = (uint32_t)h >> 20;
-    if (tid) tid += (uint64_t)CB(c)->tex_base;
-    if (sid) sid += (uint64_t)CB(c)->samp_base;
-    *REC(c, OP_DRAW_TEX, p_draw_tex) = (p_draw_tex){tid | sid << 20, *d, *s};
+    *REC(c, OP_DRAW_TEX, p_draw_tex) = (p_draw_tex){pool_handle(c, OP_BIND_TEX, (uint32_t)h), *d, *s};
 }
 NVN(nvnCommandBufferSetCopyRowStride, void, NVNcommandBuffer *c, ptrdiff_t st) { p_copy_stride *o = REC(c, OP_COPY_STRIDE, p_copy_stride); o->stride = st; o->image = 0; CB(c)->copy_row = st; }   // PEANUTS: copy_row
 NVN(nvnCommandBufferSetCopyImageStride, void, NVNcommandBuffer *c, ptrdiff_t st) { p_copy_stride *o = REC(c, OP_COPY_STRIDE, p_copy_stride); o->stride = st; o->image = 1; CB(c)->copy_img = st; }   // Link's Awakening; PEANUTS: copy_img   // Link's Awakening
