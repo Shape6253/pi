@@ -15,7 +15,7 @@ import java.util.zip.ZipOutputStream;
 public final class KitRuntimeJvmTest {
     private static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
 
-    static final String ID = "0100000000010000", DIR = "games/" + ID + "/";
+    static final String ID = "0100000000010000", DIR = "dm/games/" + ID + "/";
 
     private static File kit(File to, String... nameThenText) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();

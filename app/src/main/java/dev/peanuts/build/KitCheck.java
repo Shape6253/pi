@@ -32,7 +32,7 @@ import java.util.zip.ZipInputStream;
 
 /**
  *  an unsigned build kit's tables checked with the app's own build tools before the player's yes counts (KitImportUi, Use this kit;
- * peanuts-docs/development/BUILD-KITS.md, "An unsigned kit without play files"). The packer unpacks the kit's games/&lt;title ID&gt;/ into its cache and runs
+ * peanuts-docs/development/BUILD-KITS.md, "An unsigned kit without play files"). The packer unpacks the kit's dm/games/&lt;title ID&gt;/ into its cache and runs
  * gen_runtime_profile.py validate-tables on it, so a table a build cannot use is found before it: game.tsv's keys and the generic host's layout, and the shader tables. It runs as
  * the packer's short tool (one at a time; a build that starts meanwhile waits for it). The launcher waits at most TIMEOUT_MS and the player can cancel it; either
  * way MSG_STOP stops the tool, and the kit is not used. The packer also stops a check that outlives TIMEOUT_MS on its own (a launcher that went away).
@@ -141,9 +141,9 @@ public final class KitCheck {
         }
     }
 
-    /** The packer: the kit's games/&lt;title ID&gt;/ unpacked into dest/&lt;title ID&gt;/ (dest is made anew); that folder */
+    /** The packer: the kit's dm/games/&lt;title ID&gt;/ unpacked into dest/&lt;title ID&gt;/ (dest is made anew); that folder */
     public static File unpack(File kit, String titleId, File dest) throws IOException {
-        String prefix = "games/" + titleId + "/";
+        String prefix = Kits.KIT_GAMES + titleId + "/";
         File game = new File(dest, titleId);
         if (!game.mkdirs() && !game.isDirectory()) throw new IOException("cannot make " + game);
         String top = game.getCanonicalPath() + File.separator;

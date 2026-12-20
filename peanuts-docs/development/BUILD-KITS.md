@@ -300,7 +300,7 @@ one kit file at a time, and data only.
 
 ### An unsigned kit without play files
 
-An unsigned kit may hold only the game's tables (`games/<title ID>/`) and no `profiles/<title ID>.profile.bin`: the phone then makes the game's runtime
+An unsigned kit may hold only the game's tables (`dm/games/<title ID>/`) and no `profiles/<title ID>.profile.bin`: the phone then makes the game's runtime
 data from them, so such a kit needs no play files made on a computer.
 
 - **Its tables checked before the yes counts.** **Use this kit** first has the app's own build tools check the kit's tables (`KitCheck`: the packer unpacks
