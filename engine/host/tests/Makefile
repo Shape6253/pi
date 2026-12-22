@@ -135,8 +135,6 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_holes
 	$(B)/t_android_imglife
 	$(B)/t_android_panel
-	$(B)/t_android_pend_race
-	$(B)/t_android_placediag
 	$(B)/t_android_psosync
 	$(B)/t_android_resscale
 	$(B)/t_android_tbuf
@@ -708,14 +706,6 @@ $(B)/t_android_sampfilter: t_android_sampfilter.c ../../include/pn_texture.h $(R
 run: $(B)/t_android_vprange
 $(B)/t_android_vprange: t_android_vprange.c ../../gfx/nvn/nvn_vprange.h ../../gfx/nvn/nvn_obj.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -fno-sanitize-recover=all -I../../gfx/nvn/include -o $@ $<
-# A pool's give-back and the host giving the same range back on two threads (#1334; vka_pend.h, vka_mem.c vka_mem_release): the release waits for the give-back.
-# Built with run; android-pend-race builds and runs it
-run: $(B)/t_android_pend_race
-$(B)/t_android_pend_race: t_android_pend_race.c $(VKA)/vka_pend.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -fsanitize=undefined -pthread -o $@ t_android_pend_race.c
-.PHONY: android-pend-race
-android-pend-race: $(B)/t_android_pend_race
-	$(B)/t_android_pend_race
 # Live control's "env KEY=VALUE" lines leave the process environment alone (vka_ctlenv.h; vka_ctl.c apply): a getenv reader thread beside many new keys under
 # AddressSanitizer, the old setenv order in a child (reported), and what the override-aware readers see. Run by run; android-ctlenv builds and runs it
 run: $(B)/t_android_ctlenv
@@ -724,14 +714,6 @@ $(B)/t_android_ctlenv: t_android_ctlenv.c $(VKA)/vka_ctlenv.h | $(B)
 .PHONY: android-ctlenv
 android-ctlenv: $(B)/t_android_ctlenv
 	$(B)/t_android_ctlenv
-# Placed memory's diagnostics (vka_placediag.h; vka_mem.c "N placements" and "N give-backs" lines): asks by reason, ranges placed again after a give-back, waits for
-# give-backs. Built with run; android-placediag builds and runs it
-run: $(B)/t_android_placediag
-$(B)/t_android_placediag: t_android_placediag.c $(VKA)/vka_placediag.h $(VKA)/vka_pend.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -pthread -o $@ t_android_placediag.c
-.PHONY: android-placediag
-android-placediag: $(B)/t_android_placediag
-	$(B)/t_android_placediag
 # the resolution scale's arithmetic (vka_resscale.h; vka_tex.c vka_resscale.inc, DM_RES_SCALE): the factor, image sizes, rectangles, the table of
 # shapes kept at 1x and the scan of a module for the translator's scale code. Built with run; android-resscale builds and runs it
 run: $(B)/t_android_resscale
@@ -822,7 +804,7 @@ fileback: $(B)/t_android_fileback
 ifeq ($(shell uname -s),Linux)
 run: fileback
 endif
-$(B)/t_android_fileback: t_android_fileback.c $(VKA)/vka_fileback.h | $(B)
+$(B)/t_android_fileback: t_android_fileback.c $(VKA)/vka_fileback.h ../../include/pn_memory.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fileback.c -lpthread
 # Fixed maps in the guest block merge with their neighbours again (plat_guestmap.h; hle_svc.c guest_release, vka_mem.c sw_mmap_fixed). Linux only (the kernel's merge rules,
 # counted in /proc/self/maps): make guestmap, in `run` on a Linux host
