@@ -62,6 +62,9 @@ static int vka_shaders_by_keys(const uint8_t md[6][8], unsigned n, vka_shader *s
     sh[0] = &dummy;
     return 1;
 }
+static int g_pinned = 0, g_pins = 0;   // the preparing step holds a program's shaders while it makes their parts
+static void vka_shader_pp_pin(vka_shader *s) { (void)s; g_pinned++; g_pins++; }
+static void vka_shader_pp_unpin(vka_shader *s) { (void)s; g_pinned--; }
 static int vka_layout_of(vka_shader *const sh[VKA_NSTAGE], int compute, vka_layout *lay) {
     (void)sh; (void)compute; lay->dummy = 1; return 1;
 }
@@ -184,10 +187,11 @@ int main(void) {
     assert(g_pushed_count == 1);
     assert(g_last_pushed.p.pad == 4);
     assert(g_last_pushed.tex_u[1] == 0xaa && g_last_pushed.tex_s[3] == 0xbb);
-    assert(prog_parts(&g_last_pushed) == 1);
-    assert(g_pstate_calls == 1);
+    assert(prog_parts(&g_last_pushed, 0) == 1);
+    assert(g_pstate_calls == 1 && g_pins == 0);
     assert(g_last_gkey.patch_cp == 4);
     assert(g_last_gkey.tex_u[1] == 0xaa && g_last_gkey.tex_s[3] == 0xbb);
+    assert(prog_parts(&g_last_pushed, 1) == 1 && g_pins == 1 && g_pinned == 0);
 
     return 0;
 }
