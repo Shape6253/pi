@@ -72,3 +72,4 @@ function	vin_format			moved	crates/rt-vk-backend/src/vin_format.rs::vin_format	c
 function	rp_keeps_color_store			gone			replaced by a direct call of pn_rg_keeps_color_store, which it only passed on
 function	rt_range			gone			replaced by vka_img_rt_range, which it only passed on
 function	vka_rp_on			gone			replaced by vka_rp_is_open, the same test
+branch	if (vka_tbuf_sb_tb(r[i].size, DRAW_LIVE_BOOL(sb_gw, 1)))	stage_writes		gone			replaced by if (DRAW_LIVE_BOOL(sb_gw, 1) && r[i].size) in vka_draw.c stage_writes, tested by tests/test_sb_gw.py StageWrites
