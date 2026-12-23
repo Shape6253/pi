@@ -1,13 +1,13 @@
 # rt-memory
 
-Guest memory and resource lifetime for the Vulkan replay: the placed guest segments and the holes in them, images and views reached only through generation-checked handles and destroyed after the last submission that used them, and the memory strategy (placed maps, exported alias, AHardwareBuffer alias, shadow buffers) from the startup probes.
+Guest memory and resource lifetime for the Vulkan replay: the placed guest segments and the holes in them, images and views reached only through generation-checked handles and destroyed after the last submission that used them, and the memory strategy (placed maps, exported alias, AHardwareBuffer alias, shadow buffers) from the startup probes. Also the SDK audio renderer's memory: its work buffer's size and its command lists.
 
 | | |
 |---|---|
 | Layer | `runtime` ([`scripts/check_crate_layers.py`](../../scripts/check_crate_layers.py)) |
 | Builds as | rlib |
 | C header | `engine/include/pn_memory.h` (cbindgen) |
-| Takes the place of | the lifetime rules of the texture cache in `engine/gfx/vk_android/vka_tex.c`, the guest range lookup of `vka_mem.c` (`lookup` asks the guest map, `pn_mem_gs_lookup`; the segment table and its edits stay in C), and the table of windows over a virtual pool of `vka_mem.c` (`vwin.rs`: which window, sparse binds or mirror copies; the buffers, binds and copies stay in C), and `engine/host/hle_fdstat.c`, and the live pools (`live_pools.rs`) and flushed ranges (`flushed.rs`) of `engine/gfx/nvn/nvn_pool.c`, and the virtual pools with their page tables of `engine/gfx/nvn/nvn_vpool.c` (`virtual_pools.rs`), and the dirty-page tracker `engine/gfx/nvn/nvn_dirty.c` (`dirty/`; its switches and the registration of its hooks stay in C), and of `vka_mem.c` the list of give-backs under way (`pending_givebacks.rs`), the placement diagnostics (`place_diag.rs`) and the pieces of file-backed pools (`file_pieces.rs`; the system calls stay in `vka_fileback.h`) |
+| Takes the place of | the lifetime rules of the texture cache in `engine/gfx/vk_android/vka_tex.c`, the guest range lookup of `vka_mem.c` (`lookup` asks the guest map, `pn_mem_gs_lookup`; the segment table and its edits stay in C), and the table of windows over a virtual pool of `vka_mem.c` (`vwin.rs`: which window, sparse binds or mirror copies; the buffers, binds and copies stay in C), and `engine/host/hle_fdstat.c`, and the live pools (`live_pools.rs`) and flushed ranges (`flushed.rs`) of `engine/gfx/nvn/nvn_pool.c`, and the virtual pools with their page tables of `engine/gfx/nvn/nvn_vpool.c` (`virtual_pools.rs`), and the dirty-page tracker `engine/gfx/nvn/nvn_dirty.c` (`dirty/`; its switches and the registration of its hooks stay in C), and the audio renderer's work buffer size, effect count and command lists of `engine/host/hle_audren.c` (`audren.rs`; the mix, the render thread and the log stay in C), and of `vka_mem.c` the list of give-backs under way (`pending_givebacks.rs`), the placement diagnostics (`place_diag.rs`) and the pieces of file-backed pools (`file_pieces.rs`; the system calls stay in `vka_fileback.h`) |
 | Switches | `DM_VK_MEM_SHADOW` (follow the C cache and count differences), `DM_VK_MEM_LIFETIME` (decide; on by default on Mali's system driver), `DM_VK_VMIRROR` (mirror windows where no sparse window can be made; tri-state `-1`/`0`/`1`, auto resolves to off by default), `DM_FD_LOG` (`fd_log.rs`) |
 | More | [validation/runtime-parts.md](../../peanuts-docs/development/core/validation/runtime-parts.md) |
 
@@ -15,6 +15,7 @@ Guest memory and resource lifetime for the Vulkan replay: the placed guest segme
 
 ```sh
 cargo test --manifest-path crates/Cargo.toml -p rt-memory --locked
+python3 -m unittest tests/test_audren_old_c.py   # the audio renderer rules against the C they replaced
 ```
 
 Every crate also passes `python3 scripts/rust_core_gate.py` (fmt, clippy with `-D warnings`, the whole workspace's tests, the layer and header checks).

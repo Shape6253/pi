@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-//! Guest memory and resource lifetime for the Vulkan replay.
+//! Guest memory and resource lifetime for the Vulkan replay, and the SDK audio renderer's memory.
 //!
 //! - [`guest`]: the placed guest segments and the holes in them, and where a guest range is for
 //!   the GPU (`vka_mem.c` lookup, `vka_addr`).
@@ -41,6 +41,7 @@
 //!   (`vka_tex.c`, `vka_imgmem.c`).
 //! - [`zshare`]: zero-shared image memory bookkeeping (`vka_imgmem.c`, `vka_tex.c`).
 //! - [`app_pool`]: the application pool the map limit counts against, and the total GetInfo reports.
+//! - [`audren`]: the SDK audio renderer's work buffer size and command lists (`hle_audren.c`).
 //! - [`sa_align`]: 64 KB alignment of the SDK allocator's large blocks, and its counters.
 //! - [`live_pools`]: the game's live memory pools, for threads that read a texture's pool later (`nvn_pool.c`, `vka_tex.c`).
 //! - [`flushed`]: what the CPU published with `nvnMemoryPoolFlushMappedRange` (`nvn_pool.c`, `vka_tex.c`).
@@ -51,6 +52,7 @@
 //!   prune and once at device setup.
 
 pub mod app_pool;
+pub mod audren;
 pub mod bounds;
 pub mod bss_fileback;
 #[cfg(unix)]
@@ -94,6 +96,7 @@ pub use app_pool::{
     PN_MEM_SWITCH_APP_POOL, PnMapLimit, PnMapLimitFrom, PnMapLimitMode, pn_mem_map_limit,
     pn_mem_map_limit_lift,
 };
+pub use audren::*;
 pub use bounds::{BoundsTable, PN_MEM_BIG_POOL_MIN, PN_MEM_BOUNDS_DEFAULT_CAP, PnBoundHit};
 pub use bss_fileback::{
     HolePunchSweep, PN_MEM_BSS_DISK_RESERVE, PN_MEM_BSS_MIN_BYTES, PN_MEM_BSS_PAGE,
