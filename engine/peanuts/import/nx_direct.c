@@ -243,6 +243,22 @@ static int set_aside(const char *out_dir, const char *stage, int back) {
     return rc;
 }
 
+// The earlier version comes back out of the staging folder. `swapped`, a folder in there, says that all of it is aside: what is in its place is the new version's
+static int bring_back(const char *out_dir, const char *stage, const char *swapped) {
+    static const char *const names[] = { "base", "updates" };
+    struct stat st;
+    if (!stat(swapped, &st)) {
+        for (int i = 0; i < 2; i++) {
+            char placed[1400];
+            if (snprintf(placed, sizeof placed, "%s/%s", out_dir, names[i]) >= (int)sizeof placed) { nx_err("output path too long"); return -1; }
+            rm_tree_best_effort(placed);
+            if (!stat(placed, &st)) { nx_err("cannot delete %s", placed); return -1; }
+        }
+        if (rmdir(swapped)) { nx_err("cannot delete %s: %s", swapped, strerror(errno)); return -1; }
+    }
+    return set_aside(out_dir, stage, 1);
+}
+
 static int write_node_file(const NxNode *f, const char *dst, long long *done, long long total,
                            void (*progress)(void *, const char *, long long, long long), void *user) {
     char tmp[1400];
@@ -506,7 +522,15 @@ int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_input
 
     if (mkdirs_p(out_dir)) goto fail;
     if (snprintf(stage, sizeof stage, "%s/.staging", out_dir) >= (int)sizeof stage) { stage[0] = 0; NX_FAIL("output path too long"); }
-    rm_tree_best_effort(stage);   // one a crash left
+    char mtmp[1400], mdst[1400], swapped[1400];
+    if (snprintf(mtmp, sizeof mtmp, "%s/nsp-direct.tsv.partial", out_dir) >= (int)sizeof mtmp ||
+        snprintf(mdst, sizeof mdst, "%s/nsp-direct.tsv", out_dir) >= (int)sizeof mdst ||
+        snprintf(swapped, sizeof swapped, "%s/swapped", stage) >= (int)sizeof swapped) { stage[0] = 0; NX_FAIL("output path too long"); }
+    // One a crash left. With a manifest that did not get its name the crash was before the swap's end, and the earlier version may be in there
+    struct stat mst;
+    if (!stat(mtmp, &mst) && bring_back(out_dir, stage, swapped)) { stage[0] = 0; goto fail; }
+    rm_tree_best_effort(stage);
+    unlink(mtmp);
 
     char ver_dir[1300], final_dir[1300], exefs_dir[1400];
     if (ver > 0) {
@@ -525,10 +549,6 @@ int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_input
 
     // Write nsp-direct.tsv atomically
     {
-        char mtmp[1400], mdst[1400];
-        if (snprintf(mtmp, sizeof mtmp, "%s/nsp-direct.tsv.partial", out_dir) >= (int)sizeof mtmp ||
-            snprintf(mdst, sizeof mdst, "%s/nsp-direct.tsv", out_dir) >= (int)sizeof mdst)
-            NX_FAIL("output path too long");
         FILE *mf = fopen(mtmp, "wb");
         if (!mf) NX_FAIL("cannot create %s: %s", mtmp, strerror(errno));
         fprintf(mf, "format\t1\n");
@@ -547,17 +567,15 @@ int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_input
         // the last step: whatever fails before it brings the earlier version back
         char updates[1400];
         if (snprintf(updates, sizeof updates, "%s/updates", out_dir) >= (int)sizeof updates) { unlink(mtmp); NX_FAIL("output path too long"); }
-        int aside = !set_aside(out_dir, stage, 0);
-        int placed = aside && !(ver > 0 && mkdirs_p(updates));
+        int placed = !set_aside(out_dir, stage, 0) && !mkdirs_p(swapped) && !(ver > 0 && mkdirs_p(updates));
         if (placed) placed = !nx_move_tree(ver_dir, final_dir, NX_MOVE_ANY);   // file by file where the folder will not move (#2524)
 #ifdef _WIN32
         if (placed) unlink(mdst);   // Windows does not rename over a file
 #endif
         if (placed && rename(mtmp, mdst)) { nx_err("rename %s -> %s failed: %s", mtmp, mdst, strerror(errno)); placed = 0; }
         if (!placed) {
-            unlink(mtmp);
-            if (aside) { rm_tree_best_effort(final_dir); rmdir(updates); }
-            set_aside(out_dir, stage, 1);
+            if (bring_back(out_dir, stage, swapped)) stage[0] = 0;   // it stays in there, and the manifest beside it, for the next import to bring back
+            else unlink(mtmp);
             goto fail;
         }
     }
