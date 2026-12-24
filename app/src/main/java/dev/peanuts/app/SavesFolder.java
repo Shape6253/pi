@@ -6,6 +6,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -158,6 +159,24 @@ final class SavesFolder {
         if (d.isDirectory()) return null;
         return "The folder " + d.getName() + " in the saves folder " + root + " is gone, and " + name.get() + " played its save from there. "
                 + "Was it moved, deleted, or removed by a sync app? Put it back.";
+    }
+
+    /**
+     * A game's whole save into another folder: each other user's save, the device save, and the main save last, as its appearing makes this the game's save. Under both
+     * saves' locks; what a stop left of a commit or restore of from is finished first (SaveStore's journal), or the copy would be a mix of two saves with no
+     * journal beside it. A journal that cannot be finished stops the copy, and so does one beside to, which would undo the copy at the next start
+     */
+    static void copySave(File from, File to) throws IOException {
+        try (SaveStore.Lock lf = SaveStore.lock(from); SaveStore.Lock lt = SaveStore.lock(to)) {
+            if (SaveStore.pending(to)) throw new IOException("an unfinished restore is beside " + to);
+            SaveStore.recoverLocked(from);
+            for (Map.Entry<String, File> u : UserSaveDirs.others(from).entrySet()) {
+                SaveStore.recoverLocked(u.getValue());
+                copyPart(u.getValue(), new File(to.getPath() + SaveStore.USER_SUFFIX + u.getKey()));
+            }
+            copyPart(SaveStore.device(from), SaveStore.device(to));
+            copyPart(from, to);
+        }
     }
 
     /** One part into place through a staging folder beside it; a part with no file is skipped, and so is a target part that holds a file already */

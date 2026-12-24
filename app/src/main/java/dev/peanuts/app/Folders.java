@@ -8,7 +8,6 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.util.List;
 
 /**
@@ -327,12 +326,15 @@ public final class Folders {
                 && SavesFolder.gameOverlap(old, gameFile) == null
                 && SavesFolder.gameOverlap(old, packFile) == null;
         if (isEmpty(dir) && oldSafe && !isEmpty(old)) {
+            // parts of another save beside the empty folder (a copy that stopped, say) would be played with this one; a folder in the save would be copied into itself
+            String bad = SavesFolder.holds(dir) ? "Beside this folder are parts of another save, named after it." : SaveStore.inside(dir, old) ? "This folder is inside your current save." : null;
+            if (bad != null) { Ui.explain(a, "Pick another folder", bad + " Pick a new folder for " + g.name + "'s save.", dir.getPath()).setPositiveButton("OK", (x, w) -> dialog(a, g)).show(); return; }
             new dev.peanuts.ui.Sheet(a).setTitle("Copy the save?")
                     .setMessage("The folder you picked is empty. Your current save is in " + old + ".\n\nCopy it into " + dir + "? The current folder stays as it is: nothing is deleted.")
                     .setPositiveButton("Copy and use", (x, w) -> new Thread(() -> {
                         String err = null;
                         try {
-                            copyTree(old, dir);
+                            SavesFolder.copySave(old, dir);   // with the device save and the other users'
                         } catch (IOException | RuntimeException e) {
                             err = e.getMessage();
                         }
@@ -352,13 +354,4 @@ public final class Folders {
     }
 
     private static boolean isEmpty(File d) { String[] l = d.list(); return l == null || l.length == 0; }
-
-    /** Copies, never overwrites: a file already in the target stays */
-    private static void copyTree(File from, File to) throws IOException {
-        if (from.isDirectory()) {
-            if (!to.isDirectory() && !to.mkdirs()) throw new IOException("cannot create " + to);
-            File[] l = from.listFiles();
-            if (l != null) for (File f : l) copyTree(f, new File(to, f.getName()));
-        } else if (!to.exists()) Files.copy(from.toPath(), to.toPath());   // no attributes: FUSE /sdcard has no xattrs
-    }
 }
