@@ -319,8 +319,8 @@ $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_H) $(f
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c $(PLAT_LIB)
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) $(filter %.a,$(PLAT_LIB)) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c $(PLAT_LIB)
-$(B)/t_sf: t_sf.c ../hle_sf.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(ASIF) -I.. $(GINC) -o $@ t_sf.c -lpthread -lm
+$(B)/t_sf: t_sf.c ../hle_sf.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(ASIF) -I.. $(GINC) -o $@ t_sf.c $(call RT_LINK,horizon)
 $(B)/t_shared_font: t_shared_font.c ../hle_sdk16.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) $(filter %.a,$(PLAT_LIB)) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c $(call RT_LINK,horizon) $(PLAT_LIB)
 run: $(B)/t_nv
@@ -925,13 +925,13 @@ peanuts-cheats-alias: $(B)/t_cheats_alias
 peanuts-host: peanuts-cheats-alias
 $(B)/t_cheats_alias: t_cheats.c t_peanuts_cheats_plat.c ../hle_cheats.c ../../peanuts/peanuts_cheats.h ../../peanuts/peanuts_cheats.inc ../dm.h ../dm_input.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function $(PN_ASIF) -DPN_CODE=0 -DPN_TEST_ALIAS=1 -I.. $(GINC) -o $@ t_cheats.c t_peanuts_cheats_plat.c $(call RT_LINK,horizon)
-# t_peanuts_audren_svc: the audio renderer service of an SDK with no renderer of its own (hle_audren_svc.c with hle_sf.c, included): a renderer on the
+# t_peanuts_audren_svc: the audio renderer service of an SDK with no renderer of its own (crates/rt-horizon/src/audren_service.rs with hle_sf.c, included): a renderer on the
 # session it moves to the client, an update there and its close
 .PHONY: peanuts-audren-svc
 peanuts-audren-svc: $(B)/t_peanuts_audren_svc
 	$(B)/t_peanuts_audren_svc
 peanuts-host: peanuts-audren-svc
-$(B)/t_peanuts_audren_svc: t_peanuts_audren_svc.c ../hle_audren_svc.c ../hle_sf.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+$(B)/t_peanuts_audren_svc: t_peanuts_audren_svc.c ../hle_sf.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -fsanitize=address,undefined $(PN_ASIF) -D_GNU_SOURCE -I.. $(GINC) -o $@ t_peanuts_audren_svc.c $(call RT_LINK,horizon)
 # SetThreadActivity / GetThreadContext3 against a guest thread blocked in a native wait (h_oe_PopMsg / dm_host_lock)
 .PHONY: pause-native-wait

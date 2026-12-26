@@ -7,7 +7,8 @@
 //! - [`app_error`]: what a game's own error screen says, for the log (`hle_offline.c`).
 //! - [`audren`]: the SDK audio renderer's work buffer size and command lists (`hle_audren.c`).
 //! - [`audren_mix`]: its output, from the mix buffers to 48 kHz stereo (`hle_audren.c`).
-//! - [`audren_svc`]: the audio renderer for an SDK with none of its own, its updates and mix (`hle_audren_svc.c`).
+//! - [`audren_service`]: the `audren:u` service for an SDK with no renderer of its own (`hle_sf.c`).
+//! - [`audren_svc`]: that service's renderer, its updates and mix ([`audren_service`]).
 //! - [`cheat_file`]: the cheat files and their meta files, read into the list of cheats (`hle_cheats.c`).
 //! - [`cheat_vm`]: Atmosphère's cheat codes, decoded and run (`hle_cheats.c`).
 //! - [`console_six_axis`]: the handle of the console's own six-axis sensor on SDK 4 (`hle_hid.c`).
@@ -25,6 +26,7 @@
 //!   `hle_movie_av1.c`).
 //! - [`pads`]: which player sits on which npad, and what a controller read adds up to (`hle_hid.c`).
 //! - [`save_notice`]: the player told that the game could not save (`hle_fs.c`).
+//! - [`sf`]: one request to a service the host answers itself (`hle.h`, `hle_sf.c`).
 //! - [`swkbd`]: what the software keyboard reads of a game and writes back (`hle_swkbd.c`).
 //! - [`ue_malloc`]: where Unreal Engine's allocator is in a main, and the vtable the host puts there (`hle_uemalloc.c`).
 //! - [`udp_local`]: the game's own UDP sockets inside the process while the host is offline (`hle_net.c`, `hle_offline.c`).
@@ -35,6 +37,7 @@ pub mod account;
 pub mod app_error;
 pub mod audren;
 pub mod audren_mix;
+pub mod audren_service;
 pub mod audren_svc;
 pub mod cheat_file;
 pub mod cheat_vm;
@@ -52,6 +55,7 @@ pub mod movie_stream;
 pub mod pads;
 mod rows;
 pub mod save_notice;
+pub mod sf;
 pub mod swkbd;
 pub mod udp_local;
 pub mod ue_malloc;
