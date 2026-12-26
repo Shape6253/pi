@@ -283,7 +283,7 @@
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/host/dm.h": {
-      "ceiling": 249,
+      "ceiling": 250,
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/host/dm_input.h": 63,
@@ -330,6 +330,7 @@
     "engine/host/hle_haptics.c": 95,
     "engine/host/hle_haptics.h": 23,
     "engine/host/hle_hid.c": 1140,
+    "engine/host/hle_hooks.c": 74,
     "engine/host/hle_lifecycle.c": 25,
     "engine/host/hle_mii.c": 123,
     "engine/host/hle_misc.c": 367,
@@ -638,7 +639,7 @@
     "engine/host/tests/t_save_sync_metadata.c": 103,
     "engine/host/tests/t_sf.c": 47,
     "engine/host/tests/t_shared_font.c": 202,
-    "engine/host/tests/t_svc_memory.c": 697,
+    "engine/host/tests/t_svc_memory.c": 698,
     "engine/host/tests/t_swkbd.c": 254,
     "engine/host/tests/t_symbols.c": 108,
     "engine/host/tests/t_system_event.c": 197,
