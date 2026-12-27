@@ -30,6 +30,8 @@
 //!   in it (`hle_fs.c`).
 //! - [`haptics`]: controller motor state and the phone rumble mix.
 //! - [`hipc`]: the requests of a game's own service clients, and the answers they read (`hle_sf.c`).
+//! - `host_os`: the clocks, the suspended application, the entropy, the environment and the guest object table, in the
+//!   Android host only.
 //! - [`hook_guard`]: what an exlaunch-style hook module writes into main, against what the rewriter changed there
 //!   (`hle_hooks.c`).
 //! - [`inline_keyboard`]: what the calls of an inline keyboard leave for its `Calc`, and what that does (`hle_swkbd.c`).
@@ -90,6 +92,8 @@ pub mod fs_paths;
 pub mod haptics;
 pub mod hipc;
 pub mod hook_guard;
+#[cfg(any(target_os = "android", feature = "c-host"))]
+mod host_os;
 pub mod inline_keyboard;
 pub mod keys;
 pub mod language;
