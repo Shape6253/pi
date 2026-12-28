@@ -132,6 +132,10 @@ pub mod movie_stream;
 ))]
 mod nsp;
 pub mod nsp_toc;
+#[cfg(all(test, unix, not(target_os = "android")))]
+/// cbindgen:ignore
+#[path = "host_os/nvdrv.rs"]
+mod nvdrv;
 pub mod oe;
 pub mod pack_modules;
 pub mod pad_gyro;
