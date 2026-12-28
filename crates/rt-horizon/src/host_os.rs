@@ -10,6 +10,9 @@ mod entropy;
 mod game_env;
 mod guest_clock;
 mod objmap;
+/// cbindgen:ignore
+#[cfg(target_os = "android")]
+mod sdkinit;
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, MutexGuard, PoisonError};
