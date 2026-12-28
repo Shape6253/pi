@@ -17,7 +17,10 @@ style = "both"
 usize_is_size_t = true
 
 [export]
-exclude = ["vka_fg_lsfg4"]   # declared by vka_framegen.c as the vka_fg_backend it is
+exclude = [
+    "vka_fg_lsfg4",   # declared by vka_framegen.c as the vka_fg_backend it is
+    "vka_rcg_ready", "vka_rcg_pred", "vka_rcg_per", "vka_rcg_cmd",   # declared by vka.h
+]
 
 [export.rename]
 # as in pn_texture.h
