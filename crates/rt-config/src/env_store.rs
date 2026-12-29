@@ -386,6 +386,11 @@ pub fn alloc_big_align() -> Option<&'static CStr> {
     pn_env_get("DM_ALLOC_BIG_ALIGN")
 }
 
+/// `DM_MII_DB`: the file with the player's own Miis (`rt-horizon` `host_os/mii.rs`).
+pub fn mii_db() -> Option<&'static CStr> {
+    pn_env_get("DM_MII_DB")
+}
+
 /// `DM_FPS_AUTO_RATES`, read once: the rates below 60 at which the game runs right, as the profile has them ("30,40" or
 /// "30-60"), each from and to. Empty: none is known, and the frame rate "Auto" leaves 60 alone.
 pub fn auto_rates() -> &'static [(u32, u32)] {
