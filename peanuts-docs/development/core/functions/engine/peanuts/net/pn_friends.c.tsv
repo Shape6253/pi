@@ -1,0 +1,15 @@
+kind	name	function	commit	fate	where	test	why
+function	PN_FORCE_BIG(KEY)			moved	crates/rt-horizon/src/host_os/online_friends.rs::key	crates/rt-horizon/src/online_friends.rs::history_key	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE)			moved	crates/rt-horizon/src/online_friends.rs::initialize	crates/rt-horizon/src/online_friends.rs::online_replies	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends12UserPresence14SetDescriptionEPKc)			moved	crates/rt-horizon/src/online_friends.rs::describe	crates/rt-horizon/src/online_friends.rs::online_replies	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends12UserPresence6CommitEv)			moved	crates/rt-horizon/src/online_friends.rs::commit	crates/rt-horizon/src/online_friends.rs::online_replies	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE)			moved	crates/rt-horizon/src/online_friends.rs::list_user	crates/rt-horizon/src/online_friends.rs::online_replies	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE)			moved	crates/rt-horizon/src/online_friends.rs::list	crates/rt-horizon/src/online_friends.rs::online_replies	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_)			moved	crates/rt-horizon/src/online_friends.rs::pn_hz_online_add	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends14AddPlayHistoryERKNS_7account3UidERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameESA_)			moved	crates/rt-horizon/src/online_friends.rs::pn_hz_online_add_user	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends28DeclareOpenOnlinePlaySessionERKNS_7account3UidE)			moved	crates/rt-horizon/src/online_friends.rs::pn_hz_online_open	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	PN_FORCE_BIG(_ZN2nn7friends29DeclareCloseOnlinePlaySessionERKNS_7account3UidE)			moved	crates/rt-horizon/src/online_friends.rs::pn_hz_online_close	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	clean_name			moved	crates/rt-horizon/src/online_friends.rs::clean_name	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	met			moved	crates/rt-horizon/src/online_friends.rs::met	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	pn_online_players			moved	crates/rt-horizon/src/online_friends.rs::pn_online_players	crates/rt-horizon/src/online_friends.rs::session_players	Online friends
+function	pn_online_session			moved	crates/rt-horizon/src/online_friends.rs::pn_online_session	crates/rt-horizon/src/online_friends.rs::session_players	Online friends

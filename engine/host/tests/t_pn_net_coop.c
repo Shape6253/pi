@@ -12,8 +12,7 @@ int accept4(int, struct sockaddr *, socklen_t *, int);
 #define PN_FORCE(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)   // the online hooks as plain functions of this test
 #define PN_FORCE_BIG(mangled, why, ret, cname, ...) static ret cname(__VA_ARGS__)
 #include "../../peanuts/net/pn_net.c"
-#undef WHY
-#include "../../peanuts/net/pn_friends.c"
+typedef struct { char name[64]; char lang[8]; } screen_name_t;
 #include <stdio.h>
 
 module_t *g_mod;
@@ -29,7 +28,7 @@ int hle_signal_system_event_binding(uint64_t binding) { (void)binding; return 1;
 int pn_ssl_pending(int g) { (void)g; return 0; }
 Result t_upstream_key(void *k, const void *u, int local);   // t_pn_net_coop_hle.c: upstream's GetPlayHistoryRegistrationKey
 const void *plat_table(const char *name, unsigned long *size) {   // upstream's swforce table, as pn_upstream reads it: the key alone
-    static const hle_force_ent t[] = {{KEY, (void *)t_upstream_key, "play history key"}};
+    static const hle_force_ent t[] = {{"_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", (void *)t_upstream_key, "play history key"}};
     if (strcmp(name, "swforce")) { *size = 0; return NULL; }
     *size = sizeof t; return t;
 }
@@ -114,20 +113,20 @@ int main(int argc, char **argv) {
         screen_name_t me = {"David"}, other[] = {{"Mario"}, {"Lu\x01igi\xe2\x80\xae"}, {"Pe\xf0\x9f\x98\x80" "ach"}, {"\xff\xfe"}, {"David"}, {"Mario"}, {"  Toad  "}};
         char out[1024];
         CHECK(pn_online_session() == 0 && pn_online_players(out, sizeof out) == 0 && !out[0], "no online play declared, nobody met");
-        for (unsigned i = 0; i < sizeof other / sizeof other[0]; i++) pn_fr_Add(NULL, &other[i], &me);
+        for (unsigned i = 0; i < sizeof other / sizeof other[0]; i++) pn_hz_online_add(NULL, &other[i], &me);
         pn_online_players(out, sizeof out);
         CHECK(!strcmp(out, "Mario\nLuigi\nPeach\nDavid\nToad"), "the names met, each once, one that equals the player's own too, without controls, direction marks, 4-byte forms, invalid bytes or outer spaces");
-        CHECK(pn_fr_Open(NULL) == RES_OK && pn_online_session() == 1, "DeclareOpenOnlinePlaySession: the game plays online");
+        CHECK(pn_hz_online_open(NULL) == RES_OK && pn_online_session() == 1, "DeclareOpenOnlinePlaySession: the game plays online");
         char small[12]; pn_online_players(small, sizeof small);
         CHECK(!strcmp(small, "Mario\nLuigi"), "a name that does not fit whole is left out");
-        for (int i = 0; i < 14; i++) { screen_name_t n = {{0}}; snprintf(n.name, sizeof n.name, "P%d", i); pn_fr_AddU(NULL, NULL, &n, &me); }
+        for (int i = 0; i < 14; i++) { screen_name_t n = {{0}}; snprintf(n.name, sizeof n.name, "P%d", i); pn_hz_online_add_user(NULL, NULL, &n, &me); }
         pn_online_players(out, sizeof out);
         CHECK(!strncmp(out, "P2\nP3", 5) && strstr(out, "\nP13") && !strstr(out, "Mario"), "at most 12 names, the oldest go first");
-        CHECK(pn_fr_Close(NULL) == RES_OK && pn_online_session() == 0 && pn_online_players(out, sizeof out) == 0, "DeclareCloseOnlinePlaySession: online play ends, the list starts anew");
+        CHECK(pn_hz_online_close(NULL) == RES_OK && pn_online_session() == 0 && pn_online_players(out, sizeof out) == 0, "DeclareCloseOnlinePlaySession: online play ends, the list starts anew");
     }
     if (!coop) {
         uint8_t key[0x40] = {0}, uid[16] = {1}, zero[0x40] = {0};
-        CHECK(pn_fr_Key(key, uid, 1) == RES_OK && !memcmp(key, zero, sizeof key), "online alone: the play history key is left as the game passed it");
+        CHECK(pn_hz_online_key(key, uid, 1, dm_coop_node() != NULL, pn_upstream) == RES_OK && !memcmp(key, zero, sizeof key), "online alone: the play history key is left as the game passed it");
         printf("online and local wireless (%s): %d checks, %d failed\n", mode, checks, failures);
         return failures != 0;
     }
@@ -178,7 +177,7 @@ int main(int argc, char **argv) {
     CHECK(pn_sk_Close(v) == -1 && pn_sk_Errno() == EBADF, "a closed virtual descriptor is EBADF");
 
     uint8_t key[0x40] = {0}, uid[16] = {0x11, 0x22};
-    CHECK(pn_fr_Key(key, uid, 1) == RES_OK && key[0] == 1 && key[1] == 1 && key[4] == 1, "with local wireless the play history key is local wireless's (upstream's)");
+    CHECK(pn_hz_online_key(key, uid, 1, dm_coop_node() != NULL, pn_upstream) == RES_OK && key[0] == 1 && key[1] == 1 && key[4] == 1, "with local wireless the play history key is local wireless's (upstream's)");
     coop_ldn_finalize(n);
     printf("online and local wireless (%s): %d checks, %d failed\n", mode, checks, failures);
     return failures != 0;

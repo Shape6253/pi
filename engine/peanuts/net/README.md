@@ -21,7 +21,7 @@ code is left as the rewriter leaves it; what changes is the system it calls.
 | `crates/rt-horizon/src/npns.rs` | `npns:u`, push notifications, as a console whose push channel never delivers anything (a host session of upstream's `hle_sf.c`: `sf_new_session`) |
 | `pn_trust.c`, `pn_nextendo_ca.h` | Mbed TLS certificate verification wiring; delegates pin decoding, host pin table, provider selection, and redirected-certificate pin-forgiveness policy to `crates/rt-horizon/src/trust.rs`; `pn_nextendo_ca.h` applies only in legacy Nextendo mode |
 | `pn_account.c` | the network service account (PID, prefers direct provider `PN_ONLINE_ID_TOKEN`, else local RS256 token using `OnlineProviderKind` `kid` and claim from `crates/rt-config/src/online.rs`, with the game's installed version in `tv`); the error applet on the host stack |
-| `pn_friends.c` | thin `PN_FORCE_BIG` trampolines for the friends calls a game makes around online play; records `AddPlayHistory` names without filtering against the local display name |
+| `crates/rt-horizon/src/online_friends.rs` | online session state and the friends calls a game makes around online play; records `AddPlayHistory` names without filtering against the local display name |
 | `pn_mbedtls_config.h` | Mbed TLS's threading, for the library and this folder alike |
 | `crates/rt-config/src/online.rs` | neutral env fallback (`pn_rt_online_env`), account check, JWT shape validation, redirect suffix/exact host list matching, SPKI pin decoder, and `OnlineProviderKind` token `kid`/`claim` policy |
 | `crates/rt-horizon/src/trust.rs` | host SPKI pin table, provider CA vs legacy Nextendo CA selection, and redirected-certificate pin-forgiveness rules (`pn_hz_trust_*`) |
@@ -148,10 +148,10 @@ The quick menu's Online card asks the host two things (`engine/peanuts/peanuts_s
 - `Bridge.onlineState`: `tls_ok N tls_failed N connect_failed N tls_open N session 0|1`. The run's finished and failed TLS
   handshakes, the game's failed connects, the TLS connections open now (Mario Kart 8 Deluxe keeps one to Nextendo through its online
   menus and closes it when the player leaves them), and whether the game has declared its online play open
-  (`DeclareOpenOnlinePlaySession` until `DeclareCloseOnlinePlaySession`, `pn_friends.c`).
+  (`DeclareOpenOnlinePlaySession` until `DeclareCloseOnlinePlaySession`, `online_friends.rs`).
 - `Bridge.onlinePlayers`: the in-game names of the players the game registered (`AddPlayHistory`), one a line, at most the last 12,
   until the game closes its session. They come from other players: kept as printable text of the Basic Multilingual Plane only (no
-  controls, line breaks, zero-width or direction marks, no 4-byte forms), without repeats, and never logged. `pn_friends.c` does not
+  controls, line breaks, zero-width or direction marks, no 4-byte forms), without repeats, and never logged. The host does not
   filter these names against the local user's display name, so opponents sharing the same profile name are kept.
 
 ## Status
@@ -209,5 +209,5 @@ The quick menu's Online card asks the host two things (`engine/peanuts/peanuts_s
   a connection after its Destroy fail (`cn_id`), which Mario Kart only does while tearing down.
 - Open: friends in the game. `GetFriendList` currently answers an empty list, so Mario Kart 8 Deluxe's Friends menu shows
   nobody and rooms with friends don't work yet. The in-game friends and `UserPresence::SetAppField` bridge is planned in Rust
-  behind a dedicated capability (`IN_GAME_FRIENDS`), keeping `pn_friends.c` strictly as thin `PN_FORCE_BIG` trampolines.
+  behind a dedicated capability (`IN_GAME_FRIENDS`).
 - Open, not tested on a device: standby and quitting in the middle of an online race.

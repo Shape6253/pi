@@ -150,6 +150,7 @@ mod nup_image;
 #[path = "host_os/nvdrv.rs"]
 mod nvdrv;
 pub mod oe;
+pub mod online_friends;
 pub mod pack_modules;
 pub mod pad_gyro;
 pub mod pad_join;

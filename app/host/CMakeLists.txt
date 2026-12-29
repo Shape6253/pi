@@ -82,6 +82,7 @@ function(pn_rt_link tgt)
   foreach(rt ${PN_RT_PARTS})
     target_compile_definitions(${tgt} PRIVATE PN_HAS_RT_${rt}=1)
   endforeach()
+  target_link_options(${tgt} PRIVATE -Wl,-u,pn_online_friends_force) # pnforce table
   target_link_libraries(${tgt} PRIVATE "${PN_RT_HOST_LIB}")
   target_link_options(${tgt} PRIVATE -Wl,-u,pn_nvdrv_force) # swforce table
   target_link_options(${tgt} PRIVATE -Wl,-u,pn_npns_force) # pnforce table

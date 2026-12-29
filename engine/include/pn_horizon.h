@@ -5123,6 +5123,44 @@ struct PnOeStateTransition pn_hz_oe_state_transition(int32_t cur_opmode,
  */
 struct PnOeScriptEntry pn_hz_oe_script_parse_entry(const char *entry);
 
+int32_t pn_online_session(void);
+
+/**
+ * # Safety
+ * For nonzero capacity, out must be writable for cap bytes, including the terminator.
+ */
+size_t pn_online_players(char *out, size_t cap);
+
+uint32_t pn_hz_online_open(const void *_user);
+
+uint32_t pn_hz_online_close(const void *_user);
+
+/**
+ * # Safety
+ * A non-null other supplies name bytes through the first NUL or all 64 bytes.
+ */
+uint32_t pn_hz_online_add(const void *_key, const void *other, const void *_mine);
+
+/**
+ * # Safety
+ * Same screen name contract as pn_hz_online_add, with a leading user ID.
+ */
+uint32_t pn_hz_online_add_user(const void *_user,
+                               const void *_key,
+                               const void *other,
+                               const void *_mine);
+
+/**
+ * # Safety
+ * With local wireless, lookup returns the SDK-compatible history hook or null.
+ * The hook takes a writable 64-byte key and a readable 16-byte user ID.
+ */
+uint32_t pn_hz_online_key(void *key,
+                          const void *uid,
+                          uint32_t local,
+                          bool has_node,
+                          void *(*lookup)(const char*));
+
 /**
  * Fills `names` (at most `max` pointers into `buf`) from `<dir>/pack.tsv` and returns how many. 0 when the row cannot be
  * trusted, or is not there: the caller then takes the profile's list.
