@@ -98,6 +98,22 @@ class Mapped(unittest.TestCase):
         for rec, _ in (shader(b'SV', 1), shader(b'SP', 2, 0x31), shader(b'SC', 3), shader(b'SP', 4), shader(b'SP', 5)):
             _, ctl, code = ss.uepak.lslg(rec); self.assertIn(code + ctl, pkg)
 
+    def test_empty_or_virtual_archive_does_not_mmap(self):
+        empty = self.tmp / 'empty.ushaderbytecode'; empty.write_bytes(b'')
+        with mock.patch.object(ss.uepak, 'archive', side_effect=RuntimeError('damaged archive')) as arch:
+            with self.assertRaisesRegex(RuntimeError, 'damaged archive'):
+                ss.ue_entries(str(empty), '/ue_shaders/empty')
+            self.assertEqual(bytes(arch.call_args[0][0]), b'')
+        with mock.patch('builtins.open', return_value=io.BytesIO(self.data)):
+            got = ss.ue_entries('virtual://ShaderArchive-Game.ushaderbytecode', '/ue_shaders/a')
+        self.assertEqual(got, self.whole())
+
+    def test_second_split_releases_first_outputs(self):
+        src = (REPO / 'packer/shader_split.py').read_text(encoding='utf-8')
+        body = src[src.index('def run_split():'):src.index('def ooz_check(')]
+        self.assertIn('out = None', body)
+        self.assertLess(body.index('out = None'), body.rindex('save(*split_once())'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -4693,7 +4693,8 @@ def ue_entries(path, label):
     took twice its size (DRAGON QUEST I & II: 69,924 shaders, on a phone of 8 GB). The views keep the map alive; the file must not be cut or written over meanwhile (ue_ondevice.decode makes a new one)"""
     from romfs import mmap
     out = {}
-    with open(path, 'rb') as f: m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    with open(path, 'rb') as f:
+        m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if isinstance(getattr(f, 'raw', None), io.FileIO) and os.path.getsize(path) else f.read()
     d = memoryview(m)
     for where, st, ctl, code, at, s in ue_records(d, label):
         key = skey(ctl, code); e = entry(where, st, ctl, code, key)
@@ -5584,6 +5585,7 @@ def run_split():
             if isinstance(e, MemoryError) or not ooz_split.fallback(): raise
             why = str(e) if isinstance(e, OozDiffers) else 'the split stopped: ' + (str(e).removeprefix('[RED] ') if isinstance(e, SystemExit) else f'{type(e).__name__}: {e}')[:500]
         if why is None: return save(out, paths)
+        out = None   # before the second split: not two splits' shaders at once, and no map of a decoded archive that ue_ondevice.decode is to replace
         oodle_close()
         ooz_split.off(why, prof, mains)
         save(*split_once())
