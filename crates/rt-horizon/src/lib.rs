@@ -162,11 +162,6 @@ mod movie_vorbis;
 #[cfg(any(target_os = "android", all(test, unix)))]
 /// cbindgen:ignore
 mod npns;
-/// cbindgen:ignore
-#[cfg(any(target_os = "android", feature = "c-media"))]
-mod vpx;
-// The host links the importer section reader on Android. Standalone tests
-// include the same module from engine/host/tests/nsp_host.rs.
 pub mod nro;
 /// cbindgen:ignore
 #[cfg(any(
@@ -227,3 +222,6 @@ pub mod ue_malloc;
 #[allow(dead_code)] // the table that has them all is Android's
 mod vi;
 pub mod video_layout;
+/// cbindgen:ignore
+#[cfg(any(target_os = "android", feature = "c-media"))]
+mod vpx;

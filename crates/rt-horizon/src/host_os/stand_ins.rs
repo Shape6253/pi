@@ -28,9 +28,7 @@ not_here! {
     "guest_clock_read_wait" "guest_ns" "guest_sym_next" "hle_bind_system_event" "hle_dup_readable_handle"
     "hle_hid_connected_npad" "hle_new_event" "hle_signal_event_handle" "hle_signal_system_event" "hle_signal_system_event_binding"
     "hle_system_event_binding" "module_of" "module_sym" "now_ns" "nro_find" "nro_import_stub" "nro_load" "nro_refused"
-    "nro_unload" "nx_container_close" "nx_container_find" "nx_container_open_rt" "nx_dump_titles" "nx_nca_close"
-    "nx_nca_find_section" "nx_nca_open" "nx_nca_set_update_base" "nx_node_find" "nx_node_free" "nx_node_read"
-    "nx_pfs0_tree" "nx_sec_read_tc" "nx_sec_share" "nximport_keys" "nximport_last_error" "plat_after_ns"
+    "nro_unload" "plat_after_ns"
     "plat_clock_ns" "plat_clone_changed" "plat_clone_tree" "plat_device_model" "plat_getxattr"
     "plat_icache_invalidate" "plat_mem_read" "plat_mem_region" "plat_mem_write" "plat_on_signal" "plat_queue_async"
     "plat_queue_create" "plat_queue_drain" "plat_removexattr" "plat_rename_swap" "plat_setxattr" "plat_sha256"
@@ -53,8 +51,6 @@ std::arch::global_asm!(
     ".p2align 3",
     ".weak g_t0_ns",
     "g_t0_ns: .quad 0",
-    ".weak nx_keys",
-    "nx_keys: .quad 0",
     ".weak vka_vertex_hook",
     "vka_vertex_hook: .quad 0",
     ".text",
