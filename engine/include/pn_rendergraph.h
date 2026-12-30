@@ -9,7 +9,7 @@
 
 #define PN_RG_ABI_MAJOR 1
 
-#define PN_RG_ABI_MINOR 8
+#define PN_RG_ABI_MINOR 9
 
 /**
  * Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code for load and store ops
@@ -87,10 +87,16 @@
 #define PN_RG_RULE_B3_BUFFERS (1 << 13)
 
 /**
- * ABI 1.5: the rules every GPU applies while `DM_VK_RG_RULES` is -1, its default (`pn_rg_rules`):
- * B1, B2 and B3, measured neutral on Adreno and faster on Mali against none.
+ * ABI 1.9: identify render-target textures by their initialization serial (when both serials
+ * are non-zero) rather than raw object pointer, keeping passes open across value-copied handles.
  */
-#define PN_RG_RULES_DEFAULT ((PN_RG_RULE_B1_UB_BARRIER | PN_RG_RULE_B2_UB_KEEP) | PN_RG_RULE_B3_END_NARROW)
+#define PN_RG_RULE_RT_SERIAL_KEEP (1 << 14)
+
+/**
+ * The rules every GPU applies while `DM_VK_RG_RULES` is -1, its default (`pn_rg_rules`):
+ * B1, B2, B3, L7 (`STORE_OP_NONE`), B3-early and B3-buffers.
+ */
+#define PN_RG_RULES_DEFAULT 12160
 
 /**
  * What a shader's bindings use (`pn_rg_shader_use`): it writes memory (the replay's
@@ -331,6 +337,11 @@
 #define PN_RG_GBAR_H_SINCE_NONE 2
 
 /**
+ * `NVN_SHADER_STAGE_COMPUTE_BIT`: its own binding, never a graphics stage.
+ */
+#define PN_RG_BINDPROG_COMPUTE 32
+
+/**
  * Cause codes are below this (`PN_RG_END_*`); larger ones count as `other`.
  */
 #define PN_RG_CAUSES 32
@@ -339,6 +350,14 @@
  * Causes at or above this are decided per draw at replay time; the planner does not predict them.
  */
 #define PN_RG_END_RUNTIME_FIRST 16
+
+#define PN_RG_UB_MAX 256
+
+#define PN_RG_UBM_N 512
+
+#define PN_RG_UBM_SCAN 8
+
+#define PN_RG_UBL_N 128
 
 #define PN_RG_STAGE_DRAW_INDIRECT 2
 
@@ -426,6 +445,26 @@
  * Write access bits.
  */
 #define PN_RG_ACC_ALL_WRITES (((((PN_RG_ACC_SHADER_WRITE | PN_RG_ACC_COLOR_WRITE) | PN_RG_ACC_DS_WRITE) | PN_RG_ACC_TRANSFER_WRITE) | PN_RG_ACC_HOST_WRITE) | PN_RG_ACC_MEM_WRITE)
+
+/**
+ * Action for a draw that samples the open pass's depth attachment (`vka_dloop.h`).
+ */
+enum PnRgDreadAct
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    PnRgDreadAct_None = 0,
+    PnRgDreadAct_Mark = 1,
+    PnRgDreadAct_Keep = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnRgDreadAct PnRgDreadAct;
+#else
+typedef int32_t PnRgDreadAct;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
 
 enum PnRgResKind
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -711,6 +750,18 @@ typedef struct PnRgProgramFacts {
     bool pre_frag_quiet;
 } PnRgProgramFacts;
 
+typedef struct PnDrawAxis {
+    int32_t start;
+    uint32_t len;
+    float scale;
+    float bias;
+} PnDrawAxis;
+
+typedef struct PnDrawTopology {
+    int32_t topology;
+    int32_t expand;
+} PnDrawTopology;
+
 /**
  * `GameBarrierStats` as the replay keeps them.
  */
@@ -750,6 +801,13 @@ typedef struct PnRgGbar {
     struct PnRgBarrier out;
     struct PnRgGbarStats stats;
 } PnRgGbar;
+
+typedef struct PnReplayStats {
+    uint64_t stops[10];
+    uint64_t discard[9];
+    uint64_t in_pass;
+    uint64_t tiled[7];
+} PnReplayStats;
 
 /**
  * One attachment as the replay resolves it (`present` false: no attachment in this slot).
@@ -916,6 +974,44 @@ typedef struct PnRgUbRange {
 } PnRgUbRange;
 
 /**
+ * One shadow memo slot tracking a reconstructed uniform buffer range `[addr, addr + size)`.
+ */
+typedef struct PnRgUbMemoSlot {
+    uint64_t addr;
+    uint64_t size;
+    uint64_t seq;
+    uint64_t other;
+    uint64_t valid;
+    int32_t clean;
+} PnRgUbMemoSlot;
+
+/**
+ * One deferred update as the replay queues it (`vka_ub_ent` in vka_ub_defer.h).
+ */
+typedef struct PnRgUbEntry {
+    uint64_t dst;
+    uint64_t n;
+    uint64_t cap;
+    uint8_t *data;
+} PnRgUbEntry;
+
+/**
+ * Queue of coalesced inline uniform buffer updates and its shadow memo table.
+ */
+typedef struct PnRgUbQueue {
+    int32_t n;
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t seq;
+    struct PnRgUbRange log[PN_RG_UBL_N];
+    struct PnRgUbMemoSlot m[PN_RG_UBM_N];
+    int32_t m_next;
+    int32_t m_hash;
+    uint64_t m_epoch;
+    struct PnRgUbEntry e[PN_RG_UB_MAX];
+} PnRgUbQueue;
+
+/**
  * The replay's tracker for the command buffer it records (zeroed is a tracker of mode 0 that
  * tracks nothing; `pn_rg_ubtrk_set_mode` and `pn_rg_ubtrk_reset` start a submission).
  */
@@ -938,15 +1034,17 @@ typedef struct PnRgUbTracker {
     uint32_t backoff;
 } PnRgUbTracker;
 
-/**
- * One deferred update as the replay queues it (`vka_ub_ent` in vka_ub_defer.h).
- */
-typedef struct PnRgUbEntry {
-    uint64_t dst;
-    uint64_t n;
-    uint64_t cap;
-    uint8_t *data;
-} PnRgUbEntry;
+typedef struct PnTestFrame {
+    uint64_t target;
+    uint64_t graphics;
+    uint64_t compute;
+    uint64_t vertices;
+    uint64_t uniform;
+    uint64_t storage;
+    uint64_t event;
+    uint64_t readback;
+    uint32_t frame;
+} PnTestFrame;
 
 /**
  * A barrier that orders everything before it against everything after it.
@@ -1216,12 +1314,45 @@ uint32_t pn_rg_shader_use(const uint8_t *binds,
 bool pn_rg_use_loud(uint32_t use_, uint32_t rules);
 
 /**
+ * Compare two render-target texture handles: by initialization serial when `use_serial` is set
+ * and both serials are non-zero, otherwise by raw pointer value.
+ */
+bool pn_rg_tex_same(uint64_t ptr_a,
+                    uint64_t serial_a,
+                    uint64_t ptr_b,
+                    uint64_t serial_b,
+                    bool use_serial);
+
+/**
  * Returns `true` if the plan for `sub` schedules a command buffer part split before `op_seq`.
  *
  * # Safety
  * `rg` from `pn_rg_create` or null.
  */
 bool pn_rg_plan_is_split(struct PnRenderGraph *rg, uint64_t sub, uint32_t op_seq);
+
+/**
+ * Integer edges follow scaled scissor coverage. Fractional edges preserve the
+ * physical-to-guest ratio. A zero quarter-scale means an unscaled destination.
+ */
+struct PnDrawAxis pn_rg_draw_axis(double a,
+                                  double b,
+                                  double u,
+                                  double v,
+                                  uint32_t guest,
+                                  uint32_t physical,
+                                  uint32_t source,
+                                  uint32_t q,
+                                  int32_t clip,
+                                  uint32_t extent);
+
+/**
+ * NVN primitive to VkPrimitiveTopology. Quads need triangle indices,
+ * line loops need a closing index, and invalid values reject the draw.
+ */
+struct PnDrawTopology pn_rg_topology(int32_t primitive);
+
+int32_t pn_rg_topology_class(int32_t topology);
 
 /**
  * A new command buffer: what came before it is not known (the counters stay).
@@ -1292,6 +1423,52 @@ uint32_t pn_rg_gbar_host(uint32_t src,
                          uint32_t dst_acc,
                          bool others,
                          bool scoped);
+
+/**
+ * Decide whether a depth-sampling draw marks `R.dread` or keeps the pass open in a feedback loop.
+ */
+PnRgDreadAct pn_rg_dloop_action(bool ds, bool dw_d, bool fb_loop, bool dloop_keep);
+
+/**
+ * Decide whether a draw sampling the open pass's depth/stencil attachment after the pass wrote it
+ * must end the pass first (`DM_VK_DEPTH_FEEDBACK_SPLIT`).
+ */
+bool pn_rg_dfeed_split(bool ds, bool dwrote, PnRgDreadAct act, bool on);
+
+/**
+ * Byte span of an index buffer binding (`vka_draw_range.h`).
+ * Direct draws need all `count * width` bytes; indirect draws bind every complete mapped index.
+ */
+uint64_t pn_rg_index_span(uint64_t mapped, uint32_t width, uint32_t count, bool indirect);
+
+/**
+ * Byte span covered by `n` indirect draw argument records separated by `stride` bytes.
+ */
+uint64_t pn_rg_arg_span(uint32_t n, uint32_t stride, uint32_t record_bytes);
+
+/**
+ * Index count produced by host-side expansion (`expand == 1`: quads as triangles; else line loop).
+ * Returns 0 if empty or the result does not fit in `u32`.
+ */
+uint32_t pn_rg_expanded_count(int32_t expand, uint32_t count);
+
+/**
+ * Check whether an open render pass can keep its colour storeOps across a draw (`vka_imgstore.h`).
+ */
+bool pn_rg_keeps_color_store(uint8_t c_load, uint8_t c_dc, uint8_t rmask, uint8_t img_mask);
+
+/**
+ * Return the graphics stage bits whose binding a `BindProgram` record replaces (`vka_bindprog.h`).
+ */
+uint32_t pn_rg_bindprog_mask(uint32_t stages, bool prog, bool known, bool has_vs, bool has_mesh);
+
+int32_t pn_rg_mesh_stop(uint32_t op);
+
+/**
+ * # Safety
+ * The replay thread exclusively owns stats and the n writable output bytes.
+ */
+void pn_rg_replay_stats(struct PnReplayStats *stats, char *b, size_t n, double frames);
 
 /**
  * Lowers and plans submission `sub` (a key unique while it is open, such as its fence) for `queue`
@@ -1384,6 +1561,112 @@ void pn_rg_shadow_stats(struct PnRenderGraph *rg, struct PnRgShadowStats *out);
 size_t pn_rg_shadow_summary(struct PnRenderGraph *rg, char *buf, size_t len);
 
 /**
+ * Invalidate all shadow memo slots by advancing the epoch.
+ *
+ * # Safety
+ * `q` must be null or a valid, exclusively borrowed `PnRgUbQueue`.
+ */
+void pn_rg_ub_memo_clear(struct PnRgUbQueue *q);
+
+/**
+ * Compute the hash-mode memo slot index for `(addr, size, other)`.
+ */
+int32_t pn_rg_ub_memo_slot(uint64_t addr, uint64_t size, uint64_t other);
+
+/**
+ * Reset the pending queue and invalidate all memo slots (preserving the update log clock `seq`).
+ *
+ * # Safety
+ * `q` must be null or a valid, exclusively borrowed `PnRgUbQueue`.
+ */
+void pn_rg_ub_reset(struct PnRgUbQueue *q);
+
+/**
+ * Return true if any changed update after sequence `since` touched `[addr, addr + size)`.
+ * Returns true if more than `PN_RG_UBL_N` updates occurred since `since`.
+ *
+ * # Safety
+ * `q` must be null or a valid `PnRgUbQueue`.
+ */
+bool pn_rg_ub_touched_since(const struct PnRgUbQueue *q,
+                            uint64_t since,
+                            uint64_t addr,
+                            uint64_t size);
+
+/**
+ * Return the memo slot holding a current shadow of `[addr, addr + size)` for `other`, or -1.
+ *
+ * # Safety
+ * `q` must be null or a valid `PnRgUbQueue`.
+ */
+int32_t pn_rg_ub_memo_find(const struct PnRgUbQueue *q,
+                           uint64_t addr,
+                           uint64_t size,
+                           uint64_t other);
+
+/**
+ * Allocate and mark current a memo slot for `(addr, size, other)`, returning its index.
+ *
+ * # Safety
+ * `q` must be null or a valid, exclusively borrowed `PnRgUbQueue`.
+ */
+int32_t pn_rg_ub_memo_put(struct PnRgUbQueue *q, uint64_t addr, uint64_t size, uint64_t other);
+
+/**
+ * Return the newest clean memo slot for `[addr, addr + size)` with matching `other`, or -1.
+ *
+ * # Safety
+ * `q` must be null or a valid `PnRgUbQueue`.
+ */
+int32_t pn_rg_ub_memo_prev(const struct PnRgUbQueue *q,
+                           uint64_t addr,
+                           uint64_t size,
+                           uint64_t other);
+
+/**
+ * Release all heap buffers owned by `q` and zero `q`.
+ *
+ * # Safety
+ * `q` must be null or a valid, exclusively borrowed `PnRgUbQueue` whose entries were populated
+ * by `pn_rg_ub_defer`.
+ */
+void pn_rg_ub_free(struct PnRgUbQueue *q);
+
+/**
+ * Return true if any queued update overlaps `[addr, addr + size)`.
+ *
+ * # Safety
+ * `q` must be null or a valid `PnRgUbQueue`.
+ */
+bool pn_rg_ub_overlaps(const struct PnRgUbQueue *q, uint64_t addr, uint64_t size);
+
+/**
+ * Overlay all queued updates intersecting `[addr, addr + size)` onto `out`.
+ *
+ * # Safety
+ * `q` must be null or a valid `PnRgUbQueue`; `out` must be writable for `size` bytes when `size > 0`.
+ */
+void pn_rg_ub_apply(const struct PnRgUbQueue *q,
+                    uint64_t addr,
+                    uint8_t *out,
+                    size_t size);
+
+/**
+ * Coalesce an inline update `[dst, dst + n)` into `q`, preserving write order.
+ * Returns true if kept (setting `*changed` to true if bytes or bounds changed, false if an
+ * identical repeat was skipped), or false if `q` is full, inputs are invalid, or allocation failed.
+ *
+ * # Safety
+ * `q` must be null or a valid, exclusively borrowed `PnRgUbQueue`; `data` must be readable for
+ * `n` bytes when `n > 0`; `changed` must be null or writable.
+ */
+bool pn_rg_ub_defer(struct PnRgUbQueue *q,
+                    uint64_t dst,
+                    uint64_t n,
+                    const uint8_t *data,
+                    bool *changed);
+
+/**
  * After a full barrier of the command buffer the tracker follows.
  *
  * # Safety
@@ -1453,6 +1736,30 @@ uint32_t pn_rg_ubtrk_prebar(struct PnRgUbTracker *t,
  * `q` null or valid for `n` entries.
  */
 uint64_t pn_rg_ub_reach(const struct PnRgUbEntry *q, uint32_t n, uint64_t from);
+
+/**
+ * Maxwell sizes constant buffers in 256-byte units. Keep the zero-size fallback.
+ */
+uint64_t pn_rg_ub_bind_size(uint64_t size, uint64_t limit, bool round);
+
+/**
+ * # Safety
+ * cmd points to 8192 writable bytes reserved for one self-test submission.
+ */
+bool pn_rg_test_commands(uint8_t *cmd, uint32_t phase, struct PnTestFrame f, uint64_t scaled);
+
+/**
+ * Returns a mask of failed readbacks: window, checker, filter, scissor,
+ * mip, samples, scaled edge and conditional rendering respectively.
+ * # Safety
+ * rb is the completed self-test readback, 112 bytes for frame zero or
+ * 176 bytes for the texture tests. Only bytes written by the GPU are read.
+ */
+uint32_t pn_rg_test_failures(const uint8_t *rb,
+                             bool texture,
+                             uint32_t scale,
+                             bool queries,
+                             bool precise);
 
 #ifdef __cplusplus
 }  // extern "C"

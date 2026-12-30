@@ -2,7 +2,7 @@
 // and each draw resolves its program to shaders (vka_shader.c), opens the dynamic-rendering pass of the bound targets if none is open, takes a pipeline keyed on the state
 // Vulkan cannot set dynamically here (vka_pso.c), writes set 0 from the binding records (vka_bind.c's walker: push descriptors when they fit, else a set from the submission
 // slot's pool), sets the dynamic state and draws. The pass stays open across draws and closes at anything else (vka_rp_end), followed by a full barrier.
-// What is not here yet, each logged once: SINT attachments and integer vertex formats (no variants), DrawTexture, line loops and quads through indirect draws,
+// What is not here yet, each logged once: SINT attachments and integer vertex formats (no variants), line loops and quads through indirect draws,
 // tessellation's patch size, texel buffers, viewport swizzles other than a y flip
 // PEANUTS: transform feedback from the vertex stage is captured (vka_tf.c); from a geometry stage, or of an indirect draw, it is not (logged once)
 #if defined(__ANDROID__)
@@ -91,12 +91,10 @@ static inline int dispatch_skip_key_hit(uint64_t key) {
     return 0;
 #endif
 }
-#include "vka_draw_range.h"   // PEANUTS: bounded draw ranges
-#include "vka_ub_defer.h"     // PEANUTS: coalesced inline uniform buffer updates
 static void fbl_pass_begin(void);   // PEANUTS: feedback loops (below, beside DY)
 #include "vka_skipwarn.h"
 #include "vka_gmem.h"
-#include "../nvn/nvn_mtl.h"
+#include "../nvn/nvn_gpu.h"
 #include "../../host/plat/plat.h"
 #include "vka_gml.h"
 #include "game_profile.h"
@@ -104,13 +102,11 @@ static void fbl_pass_begin(void);   // PEANUTS: feedback loops (below, beside DY
 #include "vka_prepass.h"
 #include "vka_psosync.h"   // PEANUTS: which draws are not skipped while their pipeline is made in the background (draw_body)
 #include "vka_tbuf.h"   // PEANUTS: how a texel buffer is read: in place, through the CPU's copy or through a copy the GPU makes (tbuf_view)
-#include "../nvn/nvn_dirty.h"   // PEANUTS: static texel buffers (tbuf_static): the CPU's writes as the dirty tracker sees them
+#include "../nvn/nvn_dirty.h"
+#include "../nvn/nvn_vprange.h"   // PEANUTS: static texel buffers (tbuf_static): the CPU's writes as the dirty tracker sees them
 #include "vka_wbfollow.h"
-#include "vka_bindprog.h"   // PEANUTS: the stages a BindProgram record replaces (vka_state_op)
 #include "vka_csalias.h"   // PEANUTS: cross-format compute storage image aliasing
-#include "vka_dloop.h"   // PEANUTS: depth feedback loop keep-pass decision
 #include "vka_oqsys.h"   // PEANUTS: DM_VK_OQ_SYSMEM
-#include "vka_imgstore.h"   // PEANUTS(upstream-candidate): image-store-only pass storeOp check
 #include "vka_spvpatch.h"   // PEANUTS: VKA_VIN_CVT (vin_build)
 #include "../../host/dm_mod.h"   // the vertex hook and the viewport request a mod library may set (vka_vertex_hook, vka_vp_adjust)
 #include <math.h>
@@ -160,6 +156,9 @@ static int draws_on(void) {
     if (!on) VRED_ONCE("draws and dispatches are off (%s): their records are skipped; events, counters and fences still signal", env == 0 ? "DM_VK_DRAW=0" : "no placed guest memory, so the GPU would see no pool; DM_VK_DRAW=1 turns them on");
     return on;
 }
+int vka_draw_texture_on(void) {
+    return g_force_draws || (DRAW_LIVE_BOOL(draw_texture, 0) && draws_on());
+}
 
 // ---------- State ----------
 void vka_dstate_reset(vka_dstate *d) {   // NVN's defaults (nvn_mtl.m state_reset)
@@ -203,7 +202,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
         unsigned m = (unsigned)b->stages;
         // PEANUTS: a program with no vertex shader leaves the vertex stage bound (vka_bindprog.h: Maxwell cannot disable it; nn::gfx binds one-stage programs with 0x1f)
         if (bp && (m & 1)) { vka_progsh ps; int known = prog_ps(bp, &ps) && !(ps.bad & VKA_BAD_MISSING);
-            m = vka_bindprog_mask(m, 1, known, known && (ps.sh[0] || (ps.bad & 1)), known && (ps.sh[6] || ps.sh[7] || (ps.bad & 0xc0))); }
+            m = pn_rg_bindprog_mask(m, 1, known, known && (ps.sh[0] || (ps.bad & 1)), known && (ps.sh[6] || ps.sh[7] || (ps.bad & 0xc0))); }
         for (int st = 0; st < VKA_NSTAGE; st++) if (st != 5 && (m >> st & 1)) d->bst[st] = bp;   // NVN binds per stage (nvn_mtl.m bind_stages); 6 / 7: NVN2's task and mesh
         break; }
     case OP_BIND_STATE: {
@@ -246,10 +245,17 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
         for (int f = 0; f < 2; f++) if (b->face & (1 << f)) { if (b->which == 0) d->st_vmask[f] = (uint32_t)b->value_mask; else if (b->which == 1) d->st_wmask[f] = (uint32_t)b->mask; else d->st_ref[f] = (uint32_t)b->ref; }
         break; }
     case OP_POLY_OFFSET: d->po = *(const p_poly_offset *)a; break;
-    case OP_VIEWPORTS: { const p_viewports *b = a; for (int i = 0; i < b->n && b->first + i < 16; i++) memcpy(d->vp[b->first + i], b->v[i], 16); d->has_vp = 1; break; }
+    case OP_VIEWPORTS: {
+        const p_viewports *b = a;
+        if (nvn_vp_range_ok(b->first, b->n)) {
+            for (int i = 0; i < b->n; i++) memcpy(d->vp[b->first + i], b->v[i], 16);
+            d->has_vp = 1;
+        }
+        break;
+    }
     case OP_DEPTH_RANGE: { const p_depth_range *b = a; d->dr[0] = b->n; d->dr[1] = b->f; break; }
     case OP_DEPTH_CLAMP: d->depth_clamp = ((const p_depth_clamp *)a)->on; break;
-    case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first >= 0 && b->first + b->n <= 16) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
+    case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (nvn_vp_range_ok(b->first, b->n)) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
     case OP_BLEND_COLOR: memcpy(d->blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_ALPHA_REF: d->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
     case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); d->s_push = vka_stamp(); } break; }
@@ -289,7 +295,6 @@ static int g_tbs_on; static uint64_t g_tbs_sub = 1;   // PEANUTS: static texel b
 // PEANUTS: track placed guest memory ranges read/written by GPU work since the last full barrier so ub_flush() can elide its pre-copy WAR barrier when untouched.
 static PnRgUbTracker g_ub_trk;   // (crates/rt-rendergraph ubtrk.rs; its mode is DM_VK_UB_PREBAR_ELIDE, set at each submission's begin)
 static _Atomic(VkCommandBuffer) g_ub_trk_cb;
-_Static_assert(sizeof(vka_ub_ent) == sizeof(PnRgUbEntry) && offsetof(vka_ub_ent, n) == offsetof(PnRgUbEntry, n), "the tracker reads the deferred updates' queue");
 static void ub_trk_reset_local(void) { pn_rg_ubtrk_reset(&g_ub_trk); }
 void vka_ub_trk_clear(VkCommandBuffer cb) {
     if (cb && cb == atomic_load_explicit(&g_ub_trk_cb, memory_order_acquire)) ub_trk_reset_local();
@@ -311,7 +316,7 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_pass_keep = DRAW_LIVE_BOOL(pass_keep, 1); g_vb_filter = DRAW_LIVE_BOOL(vb_filter, 1); g_inst_on = DRAW_LIVE_BOOL(instance_draws, 0);   // live: from this submission; PEANUTS(upstream-candidate): the HAL's dyn_filter
     g_vin_skip = DRAW_LIVE_BOOL(vin_skip, 1);
     g_vattr_clear = DRAW_LIVE_BOOL(vattr_clear, 1);
-    for (int i = 0; i < g_ndp[g_slot]; i++) vk.vkResetDescriptorPool(V.dev, g_dp[g_slot][i], 0);   // the slot's last submission is done (mtl_sub_begin waited for it)
+    for (int i = 0; i < g_ndp[g_slot]; i++) vk.vkResetDescriptorPool(V.dev, g_dp[g_slot][i], 0);   // the slot's last submission is done (gpb_sub_begin waited for it)
     g_cur_dp[g_slot] = 0;
     vka_pso_save(0);
     static int ph; VkImageView placeholder(uint8_t dim, int storage);
@@ -362,19 +367,19 @@ static struct {
 // recorded in g_gw at once (vka_tex_gw_update) and coalesced here: draws in the pass whose uniform buffers overlap UB bind a scratch shadow reconstructed by vka_tex_gw_read, a
 // draw whose non-UBO buffers overlap UB (or whose UBO has an uncompleted opaque GPU write) ends the pass first (ub_hazard), and vka_rp_end flushes UB to placed guest RAM
 static struct {
-    vka_span m_span[VKA_UBM_N];   // PEANUTS: the scratch shadow of each memo slot of q.m (vka_ub_defer.h)
-    vka_ub_q q;   // PEANUTS: coalesced inline uniform buffer updates (vka_ub_defer.h)
+    vka_span m_span[PN_RG_UBM_N];   // PEANUTS: the scratch shadow of each memo slot of q.m (rt-rendergraph ub_defer.rs)
+    PnRgUbQueue q;   // PEANUTS: coalesced inline uniform buffer updates (rt-rendergraph ub_defer.rs)
 } UB;
-static int ub_overlaps(uint64_t addr, uint64_t size) { return vka_ub_overlaps(&UB.q, addr, size); }   // PEANUTS
-static void ub_apply(uint64_t addr, void *out, size_t size) { vka_ub_apply(&UB.q, addr, out, size); }   // PEANUTS
+static int ub_overlaps(uint64_t addr, uint64_t size) { return pn_rg_ub_overlaps(&UB.q, addr, size); }   // PEANUTS
+static void ub_apply(uint64_t addr, void *out, size_t size) { pn_rg_ub_apply(&UB.q, addr, (uint8_t *)out, size); }   // PEANUTS
 static void ub_flush(void) {
     if (!UB.q.n) return;
-    // PEANUTS: deferred uniform updates keep several shadows (vka_ub_defer.h)
-    uint32_t pre = pn_rg_ubtrk_prebar(&g_ub_trk, vka_bar_scoped(), (const PnRgUbEntry *)UB.q.e, (uint32_t)UB.q.n, UB.q.lo, UB.q.hi);   // (ubtrk.rs) bit 0: a barrier first
+    // PEANUTS: deferred uniform updates keep several shadows (rt-rendergraph ub_defer.rs)
+    uint32_t pre = pn_rg_ubtrk_prebar(&g_ub_trk, vka_bar_scoped(), UB.q.e, (uint32_t)UB.q.n, UB.q.lo, UB.q.hi);   // (ubtrk.rs) bit 0: a barrier first
     static _Atomic int nbo;
     if ((pre & 2) && !atomic_exchange(&nbo, 1)) VLOG("ub_flush: auto-backoff enabled (under a tenth of 256 copies could skip their barrier; re-probing every 4096 copies)");
     int need_pre = pre & 1;
-    int n = UB.q.n; vka_ub_reset(&UB.q);
+    int n = UB.q.n; pn_rg_ub_reset(&UB.q);
     uint64_t last_d = 0, last_n = 0;
     // PEANUTS begin: stage-scoped barriers and batched staging for inline uniform buffer copies; elide pre-copy WAR barrier when untouched since last full barrier
     if (need_pre) {
@@ -431,8 +436,8 @@ int vka_rp_ub_defer(uint64_t dst, uint64_t n, const void *data) {
         if (!k) return 0;
         done += k;
     }
-    int changed = 0;
-    if (!vka_ub_defer(&UB.q, dst, n, data, &changed)) return 0;   // PEANUTS: coalesced inline uniform buffer updates
+    bool changed = false;
+    if (!pn_rg_ub_defer(&UB.q, dst, n, (const uint8_t *)data, &changed)) return 0;   // PEANUTS: coalesced inline uniform buffer updates
     if (!changed) return 1;
     // PEANUTS: the update log in vka_ub_defer.h replaces UB.seq and UB.m_valid here
     vka_tex_gw_update(dst, n, data);
@@ -449,11 +454,17 @@ static int view_same(const view_t *a, const view_t *b) {
     return a->set_levels == b->set_levels && a->set_layers == b->set_layers && a->set_format == b->set_format && (!a->set_levels || (a->base_level == b->base_level && a->nlevels == b->nlevels)) &&
            (!a->set_layers || (a->min_layer == b->min_layer && a->nlayers == b->nlayers)) && (!a->set_format || a->format == b->format);
 }
+static int tex_same(const tex_t *a, const tex_t *b, bool ser) {
+    uint64_t sa = ser && a && a->magic == MAGIC('T', 'E', 'X', 0) ? a->serial : 0;
+    uint64_t sb = ser && b && b->magic == MAGIC('T', 'E', 'X', 0) ? b->serial : 0;
+    return pn_rg_tex_same((uint64_t)(uintptr_t)a, sa, (uint64_t)(uintptr_t)b, sb, ser);
+}
 static int rt_same(const p_set_rt *a, int ha, const p_set_rt *b, int hb) {
     if (!ha || !hb) return !ha && !hb;
-    if (a->n != b->n || a->depth != b->depth || !!a->has_dview != !!b->has_dview || (a->has_dview && !view_same(&a->dview, &b->dview))) return 0;
+    bool ser = pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_RT_SERIAL_KEEP);
+    if (a->n != b->n || !tex_same(a->depth, b->depth, ser) || !!a->has_dview != !!b->has_dview || (a->has_dview && !view_same(&a->dview, &b->dview))) return 0;
     for (int i = 0; i < a->n && i < 8; i++) {
-        if (a->color[i] != b->color[i] || !!a->has_cview[i] != !!b->has_cview[i]) return 0;
+        if (!tex_same(a->color[i], b->color[i], ser) || !!a->has_cview[i] != !!b->has_cview[i]) return 0;
         if (a->color[i] && a->has_cview[i] && !view_same(&a->cview[i], &b->cview[i])) return 0;
     }
     return 1;
@@ -956,7 +967,7 @@ static uint8_t draw_rast_colors(vka_shader *const sh[VKA_NSTAGE], const vka_dsta
 static uint8_t draw_img_alias_colors(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d, vka_img *const catt[8], int n);   // (below, after g_wk)
 static int walk_has_rw_img(void);   // (below, after g_wk)
 static int rp_keeps_color_store(uint8_t rmask, uint8_t img_mask) {
-    return vka_rp_keeps_color_store(R.c_load, R.c_dc, rmask, img_mask);
+    return pn_rg_keeps_color_store(R.c_load, R.c_dc, rmask, img_mask);
 }
 // PEANUTS(upstream-candidate) end
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
@@ -1348,31 +1359,9 @@ static blend_st adv_blend(blend_st b) {
 }
 // NVN primitive → Vulkan topology; *expand: 1 quads, 2 line loop (indices made on the CPU), 0 none; -1 = not drawable
 static VkPrimitiveTopology topology(int prim, int *expand) {
-    *expand = 0;
-    switch (prim) {
-    case NVN_DRAW_PRIMITIVE_POINTS: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-    case NVN_DRAW_PRIMITIVE_LINES: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-    case NVN_DRAW_PRIMITIVE_LINE_LOOP: *expand = 2; return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
-    case NVN_DRAW_PRIMITIVE_LINE_STRIP: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
-    case NVN_DRAW_PRIMITIVE_TRIANGLES: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    case NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP: case NVN_DRAW_PRIMITIVE_QUAD_STRIP: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;   // a quad strip rasterizes as the triangle strip of its vertices
-    case NVN_DRAW_PRIMITIVE_TRIANGLE_FAN: case NVN_DRAW_PRIMITIVE_POLYGON: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
-    case NVN_DRAW_PRIMITIVE_QUADS: *expand = 1; return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    case NVN_DRAW_PRIMITIVE_LINES_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
-    case NVN_DRAW_PRIMITIVE_LINE_STRIP_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
-    case NVN_DRAW_PRIMITIVE_TRIANGLES_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
-    case NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
-    case NVN_DRAW_PRIMITIVE_PATCHES: return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
-    }
-    *expand = -1; return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-}
-static VkPrimitiveTopology topo_class(VkPrimitiveTopology t) {   // the pipeline's topology: one of each class, the draw sets its own dynamically
-    switch (t) {
-    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return t;
-    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-    case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return t;
-    default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    }
+    PnDrawTopology mode = pn_rg_topology(prim);
+    *expand = mode.expand;
+    return mode.topology;
 }
 
 // ---------- Guest memory as descriptors ----------
@@ -1493,9 +1482,13 @@ static void ubs_tick(void) {
          g_ubs_ov_calls / nf, g_ubs_ov_scan / nf);
     g_ubs_n = g_ubs_bytes = g_ubs_memo = g_ubs_place = g_ubs_copy = g_ubs_ov_calls = g_ubs_ov_scan = g_ubs_inc = g_ubs_hz_skip = 0; memset(g_ubs_b, 0, sizeof g_ubs_b); t0 = now; f0 = f;
 }
-// A uniform buffer: bound in place when Vulkan's offset alignment allows (and no inline update is deferred over it in the open pass), else a scratch copy
+// Descriptors and inline-update hazards must cover the same Maxwell constant buffer range.
+static uint64_t ub_bind_size(uint64_t size) {
+    return pn_rg_ub_bind_size(size, V.ub_range, DRAW_LIVE_BOOL(ub_round, 0));
+}
 static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
-    if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
+    uint64_t asked = size;
+    size = ub_bind_size(size);
     VkBuffer b; VkDeviceSize o;
     uint64_t run = vka_gpu_addr_run(addr, size, &b, &o);   // PEANUTS: resolve virtual pool UBOs
     if (UB.q.n && ub_overlaps(addr, run ? run : size)) {   // PEANUTS
@@ -1503,23 +1496,35 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         // PEANUTS: a shadow made earlier in this pass is reused while no update since touched its range and no other write was recorded (vka_ub_defer.h memo)
         uint64_t oth = vka_tex_gw_other();
         UB.q.m_hash = DRAW_LIVE_BOOL(ubm_hash, 1);   // (live: a slot made either way is checked whole by its key)
-        int mi = vka_ub_memo_find(&UB.q, addr, sz, oth);
+        int mi = pn_rg_ub_memo_find(&UB.q, addr, sz, oth);
         if (mi >= 0) { g_ubs_memo++; *bi = (VkDescriptorBufferInfo){UB.m_span[mi].buf, UB.m_span[mi].off, sz}; return 1; }
         ubs_note(sz);   // PEANUTS: DM_VK_UB_STATS
         vka_span s; if (!vka_scratch(sz, V.ub_align, &s)) return 0;
         // PEANUTS: DM_VK_UB_INC (live, default 1): from the newest clean shadow of the same range in this pass, with the queue's updates over it (vka_ub_memo_prev), instead of
         // guest memory with every pending write over it applied in order (vka_tex_gw_read walks the whole pending list: Batman: Arkham Asylum, 2,500 shadows a frame over
         // a list of 130-300 entries, about a third of the replay's frame on the Retroid, 2026-12-03)
-        int pi = ub_inc_on() ? vka_ub_memo_prev(&UB.q, addr, sz, oth) : -1, clean;
+        int pi = ub_inc_on() ? pn_rg_ub_memo_prev(&UB.q, addr, sz, oth) : -1, clean;
         if (pi >= 0) { memcpy(s.ptr, UB.m_span[pi].ptr, (size_t)sz); ub_apply(addr, s.ptr, (size_t)sz); clean = 1; g_ubs_inc++; }
-        else { clean = vka_tex_gw_read(addr, sz, s.ptr); if (!clean && !cpu_read(addr, s.ptr, (size_t)sz)) memset(s.ptr, 0, (size_t)sz); }
-        mi = vka_ub_memo_put(&UB.q, addr, sz, oth); UB.m_span[mi] = s; UB.q.m[mi].clean = clean;
+        else {
+            clean = vka_tex_gw_read(addr, sz, s.ptr);
+            if (!clean && !cpu_read(addr, s.ptr, (size_t)sz)) {
+                memset(s.ptr, 0, (size_t)sz);
+                if (asked && sz > asked && !vka_tex_gw_read(addr, asked, s.ptr) && !cpu_read(addr, s.ptr, (size_t)asked))
+                    memset(s.ptr, 0, (size_t)sz);
+                // A partial read depends on the unrounded size, which is not part of the memo key.
+                *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz};
+                return 1;
+            }
+        }
+        mi = pn_rg_ub_memo_put(&UB.q, addr, sz, oth); UB.m_span[mi] = s; UB.q.m[mi].clean = clean;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; return 1;
     }
     if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { g_ubs_place++; ub_trk_add(addr, run); *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
     g_ubs_copy++;   // PEANUTS: DM_VK_UB_STATS
     vka_span s; if (!vka_scratch(size, V.ub_align, &s)) return 0;
-    if (!cpu_read(addr, s.ptr, size)) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
+    int rd = cpu_read(addr, s.ptr, size);
+    if (!rd && asked && size > asked) { memset(s.ptr, 0, size); rd = cpu_read(addr, s.ptr, asked); }   // the rounded range unreadable: the game's bytes, zeros after
+    if (!rd) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
     else if (run) VRED_ONCE("uniform buffer at %#llx is not %llu-byte aligned: bound as a copy of the CPU's bytes", (unsigned long long)addr, (unsigned long long)V.ub_align);
     else { UNPLACED(UNP_UNIFORM, addr); VRED_ONCE("uniform buffer at %#llx is not in placed guest RAM: bound as a copy of the CPU's bytes", (unsigned long long)addr); }   // PEANUTS: counted
     *bi = (VkDescriptorBufferInfo){s.buf, s.off, size}; return 1;
@@ -2897,10 +2902,10 @@ static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int 
             if (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                 if (ub_overlaps(r[i].addr, r[i].size ? r[i].size : V.sb_range)) return 1;
             } else if (r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                uint64_t sz = !r[i].size || r[i].size > V.ub_range ? (r[i].size ? V.ub_range : (65536 < V.ub_range ? 65536 : V.ub_range)) : r[i].size;
+                uint64_t sz = ub_bind_size(r[i].size);   // the size ubo_desc binds
                 if (ub_overlaps(r[i].addr, sz)) {
                     // PEANUTS: DM_VK_UB_INC: a clean shadow of this range made in the pass with no other write since says no pending opaque write or copy is over it
-                    if (ub_inc_on() && vka_ub_memo_prev(&UB.q, r[i].addr, sz, vka_tex_gw_other()) >= 0) { g_ubs_hz_skip++; continue; }
+                    if (ub_inc_on() && pn_rg_ub_memo_prev(&UB.q, r[i].addr, sz, vka_tex_gw_other()) >= 0) { g_ubs_hz_skip++; continue; }
                     if (!vka_tex_gw_read(r[i].addr, sz, NULL)) return 1;
                 }
             }
@@ -2927,7 +2932,7 @@ static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int 
     uint64_t ind = dw ? dw->ind : di ? di->ind : 0;
     uint32_t rec = di ? 20 : mesh ? 12 : 16;   // PEANUTS: bounded draw ranges
     if (mdi_n && ub_overlaps(dw ? dw->mdi_cnt : di->mdi_cnt, 4)) return 1;
-    return ind && ub_overlaps(ind, mdi_n ? vkdi_arg_span(mdi_n, mdi_st, rec) : rec);
+    return ind && ub_overlaps(ind, mdi_n ? pn_rg_arg_span(mdi_n, mdi_st, rec) : rec);
 }
 
 // ---------- Draws ----------
@@ -3358,6 +3363,16 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
     g_pt_tot += cntvct() - t0; g_pt_n++; g_prof = g_prof_all;
 }
 // Lower vegetation detail removes only the profile's reviewed mesh draws.
+// The profile's d16_pass_end keys: Turnip can corrupt D16 tiles when such a draw and the depth-tested draws after it share a pass.
+static int d16_pass_end(uint64_t key) {
+#ifdef DM_RUNTIME_PROFILE
+    const uint64_t *keys = g_profile.d16_pass_end;
+#else
+    static const uint64_t keys[] = DM_GAME_D16_PASS_END;
+#endif
+    for (int i = 0; i < (int)DM_GAME_ND16_PASS_END; i++) if (keys[i] == key) return 1;
+    return 0;
+}
 static int vegetation_cut(const vka_dstate *d, vka_shader *const *sh) {
     if (!DM_GAME_NMESH_VEGETATION_CUT || DRAW_LIVE_BOOL(vegetation, 1) || d->tf_on) return 0;
 #ifdef DM_RUNTIME_PROFILE   // PEANUTS: the generic host reads the profile's own key list instead of a static const initialized from the macro
@@ -3565,7 +3580,7 @@ int vka_mdi_gpu(int indexed, int prim, uint32_t n, uint32_t stride) {   // PEANU
 }
 // The multi-draw's records and its count, each in one buffer range: the GPU reads the count and at most n records from them
 static int mdi_ranges(uint64_t ind, uint64_t cnt, uint32_t n, uint32_t st, uint32_t rec, VkBuffer *b, VkDeviceSize *o, VkBuffer *cb, VkDeviceSize *co) {
-    return vka_gpu_addr(ind, vkdi_arg_span(n, st, rec), b, o) && !(*o & 3) && vka_gpu_addr(cnt, 4, cb, co) && !(*co & 3);   // PEANUTS: bounded draw ranges + virtual pools
+    return vka_gpu_addr(ind, pn_rg_arg_span(n, st, rec), b, o) && !(*o & 3) && vka_gpu_addr(cnt, 4, cb, co) && !(*co & 3);   // PEANUTS: bounded draw ranges + virtual pools
 }
 // They are not: the count as the CPU reads it now (as before), a draw per record below it
 static void mdi_cpu(int indexed, uint64_t ind, uint64_t cnt, uint32_t n, uint32_t st) {
@@ -3791,13 +3806,13 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         // PEANUTS begin: depth feedback loops kept in the pass (R.dloop / DM_VK_DLOOP_KEEP)
         int dw_d = depth_writes_d(d);
         int dw_ = depth_writes(d);
-        vka_dread_act act = vka_dloop_action(ds, dw_d, V.fb_loop, DRAW_LIVE_BOOL(dloop_keep, 0));
-        int dfs = !(ds && R.rt_cont) && !(dw_ && R.dread) && vka_dfeed_split(ds, R.dwrote, act, DRAW_LIVE_BOOL(depth_feedback_split, 1));   // PEANUTS: the depth it samples was written in this pass
+        PnRgDreadAct act = pn_rg_dloop_action(ds, dw_d, V.fb_loop, DRAW_LIVE_BOOL(dloop_keep, 0));
+        int dfs = !(ds && R.rt_cont) && !(dw_ && R.dread) && pn_rg_dfeed_split(ds, R.dwrote, act, DRAW_LIVE_BOOL(depth_feedback_split, 1));   // PEANUTS: the depth it samples was written in this pass
         if (dfs) dfeed_note(sh[1]);
         if ((ds && R.rt_cont) || (dw_ && R.dread) || dfs) { vka_rp_end_why(PN_RG_END_DEPTH); if (!g_cb) { g_skipped++; return; } }
         else {
-            if (act == VKA_DREAD_MARK) R.dread = 1;
-            else if (act == VKA_DREAD_KEEP) { if (V.fb_loop) R.dloop = 1; dloop_keep_note(sh[1]); }
+            if (act == PnRgDreadAct_Mark) R.dread = 1;
+            else if (act == PnRgDreadAct_Keep) { if (V.fb_loop) R.dloop = 1; dloop_keep_note(sh[1]); }
         }
         // PEANUTS end
     }
@@ -3818,14 +3833,14 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     if (!rp_begin(rt, has_rt, sc, has_sc, d, sh, same_targets)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison & colour store-op check
     if ((R.df || R.sf) && !R.dread && depth_checked_pass != vka_n_rp && depth_sampled(sh, d)) {   // PEANUTS(upstream-candidate): a new pass needs its own scan
-        vka_dread_act act = vka_dloop_action(1, depth_writes_d(d), V.fb_loop, DRAW_LIVE_BOOL(dloop_keep, 0));   // PEANUTS: R.dloop / DM_VK_DLOOP_KEEP
+        PnRgDreadAct act = pn_rg_dloop_action(1, depth_writes_d(d), V.fb_loop, DRAW_LIVE_BOOL(dloop_keep, 0));   // PEANUTS: R.dloop / DM_VK_DLOOP_KEEP
         // PEANUTS begin: a pass just begun with a depth / stencil clear (its load op or a late clear) whose first draw samples that depth: the clear is ended first (vka_dfeed_split)
-        if (vka_dfeed_split(1, R.dwrote, act, DRAW_LIVE_BOOL(depth_feedback_split, 1))) {
+        if (pn_rg_dfeed_split(1, R.dwrote, act, DRAW_LIVE_BOOL(depth_feedback_split, 1))) {
             dfeed_note(sh[1]); vka_rp_end_why(PN_RG_END_DEPTH);
             if (!rp_begin(rt, has_rt, sc, has_sc, d, sh, 0)) { g_skipped++; return; }
         }
         // PEANUTS end
-        if (act == VKA_DREAD_KEEP) { if (V.fb_loop) R.dloop = 1; dloop_keep_note(sh[1]); }
+        if (act == PnRgDreadAct_Keep) { if (V.fb_loop) R.dloop = 1; dloop_keep_note(sh[1]); }
         else R.dread = 1;
     }
     if (depth_writes(d)) R.dwrote = 1;   // PEANUTS: (vka_dfeed_split)
@@ -3834,7 +3849,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     k.ncolor = (uint8_t)R.ncolor; k.samples = (uint8_t)R.samples; k.dfmt = R.df; k.sfmt = R.sf;   // PEANUTS: buffer-texture classes resolved before make_images (k and tex_masks moved above)
     if (g_fs_sub) { int rg = vka_shader_tex_range(g_fs_sub);   // a texture retype starts from the library's module, not the moved inputs: not drawn (the colour draw then tests LEQUAL)
                     if (rg >= 0 && rg < 5 && (k.tex_u[rg] | k.tex_s[rg])) { VRED_ONCE("mesh_prepass_cut: the prepass's pixel shader %016llx reads integer textures: its depth not drawn", (unsigned long long)g_fs_sub->key); return; } }
-    k.topo = mesh ? 0 : (uint8_t)topo_class(topo);
+    k.topo = mesh ? 0 : (uint8_t)pn_rg_topology_class(topo);
     k.patch_cp = topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint8_t)d->patch : 0;   // PEANUTS(upstream-candidate): the pipeline's patchControlPoints
     k.poly_mode = (uint8_t)(d->poly.mode == NVN_POLYGON_MODE_LINE && V.fill_lines ? VK_POLYGON_MODE_LINE : d->poly.mode == NVN_POLYGON_MODE_POINT && V.fill_lines ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_FILL);
     k.depth_clamp = d->depth_clamp && V.depth_clamp; k.a2c = d->ms.a2c != 0;
@@ -4212,7 +4227,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         }
     } else if (expand) {   // quads or a line loop: the indices made here, 32-bit, in scratch memory
         uint32_t count = (uint32_t)(dw ? dw->count : di->count), *src = NULL;
-        uint32_t nout = vkdi_expanded_count(expand, count);   // PEANUTS: bounded draw ranges
+        uint32_t nout = pn_rg_expanded_count(expand, count);   // PEANUTS: bounded draw ranges
         if (!nout) { if (expand == 1 && count < 4) return; SKIP("expanded draw of %u elements exceeds the Vulkan index count", count); }
         if (di && !(src = read_indices(di->ibuf, di->itype, count))) SKIP("indices at %#llx are not readable: the draw is skipped", (unsigned long long)di->ibuf);
         vka_span s;   // PEANUTS: bounded draw ranges
@@ -4253,7 +4268,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         } else if (icand) { ib = i_ib; io = i_io; it = i_it; }   // inst_ib checked the direct draw's entire range
         else {
             uint64_t run = vka_gpu_addr_run(di->ibuf, ind ? UINT64_MAX : ibytes, &ib, &io);   // PEANUTS: bounded index range
-            ibytes = vkdi_index_span(run, (unsigned)isz, (uint32_t)di->count, ind != 0);
+            ibytes = pn_rg_index_span(run, (unsigned)isz, (uint32_t)di->count, ind != 0);
             if (!ibytes || io % isz) SKIPU(UNP_INDEX, di->ibuf, "index buffer at %#llx has no aligned, fully placed index range: skipped", (unsigned long long)di->ibuf);
         }
         ib_bind(ib, io, ibytes, it);
@@ -4274,8 +4289,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (vka_nan_on() >= 2 && vka_nan_split(R.cim, R.nci)) vka_rp_end_why(PN_RG_END_DEBUG);   // DM_VK_NANSCAN=2: a scan inside the game's pass
     // PEANUTS: a depth-only D16 pass ends after a draw with the profile's depth_split_after pixel shader, on drivers whose HAL default asks for it (Turnip can
     // corrupt D16 tiles when a shadow-depth stitch and the casters tested against it share a pass; games/README.md depth_split_after)
-    if (sh[1] && vka_hal_defaults()->d16_depth_split && R.df == VK_FORMAT_D16_UNORM && !R.nci && (uint64_t)DM_GAME_DEPTH_SPLIT_AFTER != 0 &&
-        sh[1]->key == (uint64_t)DM_GAME_DEPTH_SPLIT_AFTER) vka_rp_end_why(PN_RG_END_TITLE_QUIRK);
+    if (sh[1] && vka_hal_defaults()->d16_depth_split && R.df == VK_FORMAT_D16_UNORM && !R.nci &&
+        (((uint64_t)DM_GAME_DEPTH_SPLIT_AFTER != 0 && sh[1]->key == (uint64_t)DM_GAME_DEPTH_SPLIT_AFTER) || d16_pass_end(sh[1]->key)))
+        vka_rp_end_why(PN_RG_END_TITLE_QUIRK);
 }
 
 int dm_sdk_ounce(void);
@@ -4388,7 +4404,7 @@ static VkPipeline nf_pipe(int which, int sq, int kernel) {   // made at first us
 }
 static int nf_mid(uint32_t w, uint32_t h) {   // the intermediate image for RCAS (RGBA16F, storage and sampled, kept in GENERAL); the old one goes once the GPU is past it
     if (g_nf.mid && g_nf.mw == w && g_nf.mh == h) return 1;
-    if (g_nf.mid) { VkImage *a = malloc(3 * sizeof *a); if (a) { a[0] = g_nf.mid; a[1] = (VkImage)(uintptr_t)g_nf.mv; a[2] = (VkImage)(uintptr_t)g_nf.mem; vka_after(vka_fence_last(), nf_mid_free, a); } }
+    if (g_nf.mid) { VkImage *a = malloc(3 * sizeof *a); if (a) { a[0] = g_nf.mid; a[1] = (VkImage)(uintptr_t)g_nf.mv; a[2] = (VkImage)(uintptr_t)g_nf.mem; vka_after(vka_retire_fence(), nf_mid_free, a); } }
     g_nf.mid = VK_NULL_HANDLE; g_nf.mv = VK_NULL_HANDLE; g_nf.mem = VK_NULL_HANDLE; g_nf.mw = g_nf.mh = 0;
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
@@ -4865,7 +4881,7 @@ void vka_rp_stats(uint64_t *rp, uint64_t *bar_full, uint64_t *bar_scoped, uint64
     if (bar_scoped) *bar_scoped = vka_n_sbar;
     if (bar_kept) *bar_kept = g_bar_kept;
 }
-// PEANUTS begin: the uses of memory that is not placed since the last line and in all, for the replay statistics (vka_exec.c mtl_set_frame); "" while none is new
+// PEANUTS begin: the uses of memory that is not placed since the last line and in all, for the replay statistics (vka_exec.c gpb_set_frame); "" while none is new
 void vka_draw_unplaced(char *b, size_t n) {
     static uint64_t last[UNP_N]; uint64_t d[UNP_N], dt = 0;
     for (int i = 0; i < UNP_N; i++) { d[i] = g_unp[i] - last[i]; dt += d[i]; }
@@ -4878,7 +4894,7 @@ void vka_draw_unplaced(char *b, size_t n) {
     memcpy(last, g_unp, sizeof last);
 }
 // PEANUTS end
-// The device-caused skips by cause, the draws and dispatches that ran and every other skip (vka_skipwarn.h), for the skipped-work warning (vka_exec.c mtl_set_frame)
+// The device-caused skips by cause, the draws and dispatches that ran and every other skip (vka_skipwarn.h), for the skipped-work warning (vka_exec.c gpb_set_frame)
 uint64_t vka_draw_warm_skips(void) { return g_skip_warm; }   // PEANUTS: for the "Preparing graphics" notice (vka_exec.c, vka_warmnote.h)
 void vka_draw_skips(uint64_t dev[VKS_N], uint64_t *work, uint64_t *other) {
     uint64_t t = 0; for (int i = 0; i < VKS_N; i++) { dev[i] = g_skip_dev[i]; t += dev[i]; }

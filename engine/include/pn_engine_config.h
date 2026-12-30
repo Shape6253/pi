@@ -1853,6 +1853,14 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) vmirror;
     /**
+     * Opt-in Maxwell constant buffer rounding.
+     */
+    PN_ATOMIC(bool) ub_round;
+    /**
+     * Opt-in Vulkan DrawTexture replay.
+     */
+    PN_ATOMIC(bool) draw_texture;
+    /**
      * `DM_VK_MEM_LIFETIME`: `crates/rt-memory`'s lifetime table decides with the texture cache: an image is destroyed no earlier than the table's retire fence, and a view of an image the table released is not handed out: `-1` = HAL default (`mem_lifetime`), `0` = off, `1` = on.
      */
     PN_ATOMIC(int32_t) mem_lifetime;
@@ -2662,11 +2670,6 @@ typedef struct PnShaderConfig {
      * `DM_VK_GS_CLAIM`: wrap geometry shader memory writes in per-primitive claim (default `true`).
      */
     bool gs_claim;
-    /**
-     * `DM_VK_SPV_RT`: vertex input conversion, precise depth and pool feedback: `0` = C (default), `1` = C, with the Rust
-     * twin made too and compared (shadow), `2` = Rust.
-     */
-    int32_t spv_rt;
     /**
      * `DM_VK_POOL_RELAY`: on a device without vertex-pipeline stores, a vertex module's texture pool reads are passed
      * to the pixel stage, which reports them (`crates/rt-pso` relay): `0` = off (default), `1` = on.

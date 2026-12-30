@@ -369,7 +369,6 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_CS_IMG_UBO",
         "DM_VK_FOUT_COMPS",
         "DM_VK_GS_CLAIM",
-        "DM_VK_SPV_RT",
         "DM_VK_POOL_RELAY",
         "DM_VK_ALPHA_FREEZE",
         "DM_VK_SPEC_FOLD",
@@ -591,7 +590,6 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert!(cfg.shader.cs_img_ubo);
     assert!(cfg.shader.fout_comps);
     assert!(cfg.shader.gs_claim);
-    assert_eq!(cfg.shader.spv_rt, 0);
     assert_eq!(cfg.shader.pool_relay, 0);
     assert!(cfg.shader.alpha_freeze, "on by default");
     assert!(!cfg.shader.spec_fold, "off until measured");
@@ -736,7 +734,6 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_ONE_LANE".into(), "1,0xaaaa,0xbbbb".into());
     env.insert("DM_VK_FOUT_COMPS".into(), "0".into());
     env.insert("DM_VK_GS_CLAIM".into(), "0".into());
-    env.insert("DM_VK_SPV_RT".into(), "7".into());
     env.insert("DM_VK_POOL_RELAY".into(), "3".into());
     env.insert("DM_VK_ALPHA_FREEZE".into(), "0".into());
     env.insert("DM_VK_SPEC_FOLD".into(), "1".into());
@@ -935,7 +932,6 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(&cfg.shader.one_lane_keys[..2], &[0xaaaa, 0xbbbb]);
     assert!(!cfg.shader.fout_comps);
     assert!(!cfg.shader.gs_claim);
-    assert_eq!(cfg.shader.spv_rt, 2, "clamped to 0..=2");
     assert_eq!(cfg.shader.pool_relay, 1, "clamped to 0..=1");
     assert!(!cfg.shader.alpha_freeze);
     assert!(cfg.shader.spec_fold);
@@ -1105,7 +1101,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.debug_flags.load(Ordering::Acquire), 0);
     assert!(live.overlay_visible.load(Ordering::Acquire));
 
-    let overrides: [(&str, &str); 231] = [
+    let overrides = [
         ("DM_FPS_LIMIT", "45"),
         ("DM_FPS_TARGET", "60"),
         ("DM_FPS_HOLD", "0"),
@@ -1325,6 +1321,8 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_UB_STATS", "1000"),
         ("DM_VK_UBM_HASH", "0"),
         ("DM_VK_UB_INC", "0"),
+        ("DM_VK_UB_ROUND", "1"),
+        ("DM_VK_DRAW_TEXTURE", "1"),
         ("DM_VK_REUP_SAME", "0"),
         ("DM_VK_REUP_LOG", "500"),
         ("DM_VK_PSO_MISS_BUDGET_MS", "8"),
@@ -1473,6 +1471,8 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.ub_stats_ms.load(Ordering::Acquire), 1000);
     assert!(!live.ubm_hash.load(Ordering::Acquire));
     assert_eq!(live.ub_inc.load(Ordering::Acquire), 0);
+    assert!(live.ub_round.load(Ordering::Acquire));
+    assert!(live.draw_texture.load(Ordering::Acquire));
     assert_eq!(live.reup_same.load(Ordering::Acquire), 0);
     assert_eq!(live.reup_log_ms.load(Ordering::Acquire), 500);
     assert_eq!(live.pso_miss_budget_ms.load(Ordering::Acquire), 8);
@@ -1516,6 +1516,8 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.tex_stats_count.load(Ordering::Acquire), 0);
     assert!(f32::from_bits(live.gsr2_ovr_vrej_bits.load(Ordering::Acquire)).is_nan());
     assert_eq!(live.ub_inc.load(Ordering::Acquire), -1);
+    assert!(!live.ub_round.load(Ordering::Acquire));
+    assert!(!live.draw_texture.load(Ordering::Acquire));
     assert_eq!(live.reup_same.load(Ordering::Acquire), -1);
     assert!(live.ubm_hash.load(Ordering::Acquire));
     assert!(live.gar_memo.load(Ordering::Acquire));

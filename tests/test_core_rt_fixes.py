@@ -11,15 +11,19 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-NDK_CLANG = Path(
-    r"D:\David\Development\OpenSource\devenv\android-sdk\ndk\28.2.13676358"
-    r"\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android33-clang.cmd"
-)
+if __package__:
+    from .native_tools import NDK_CLANG
+else:
+    from native_tools import NDK_CLANG
 
+ROOT = Path(__file__).resolve().parents[1]
 OWNED_C_FILES = (
     "engine/gfx/vk_android/vka_rt_config.c",
-    "engine/gfx/nvn/hle_nvn.c",
+    "engine/gfx/nvn/nvn_pool.c",
+    "engine/gfx/nvn/nvn_texture.c",
+    "engine/gfx/nvn/nvn_program.c",
+    "engine/gfx/nvn/nvn_record.c",
+    "engine/gfx/nvn/nvn_cmdmem.c",
     "engine/gfx/vk_android/vka_present.c",
     "engine/gfx/vk_android/vka_conformance.c",
     "engine/host/hle_coop.c",
@@ -27,7 +31,7 @@ OWNED_C_FILES = (
 
 
 class CoreRtSyntaxCompileTests(unittest.TestCase):
-    @unittest.skipUnless(NDK_CLANG.is_file(), "Android NDK clang required")
+    @unittest.skipUnless(NDK_CLANG is not None, "Android NDK clang required")
     def test_ndk_syntax_compile_with_and_without_rt_config(self) -> None:
         with tempfile.TemporaryDirectory(prefix="core-rt-inc-") as td:
             gen_inc = Path(td)
@@ -122,11 +126,12 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertEqual(lint_res.returncode, 0, lint_res.stdout + lint_res.stderr)
 
     def test_hle_nvn_ft_del_range_cleanup(self) -> None:
-        src = (ROOT / "engine/gfx/nvn/hle_nvn.c").read_text(encoding="utf-8")
+        tex_src = (ROOT / "engine/gfx/nvn/nvn_texture.c").read_text(encoding="utf-8")
+        pool_src = (ROOT / "engine/gfx/nvn/nvn_pool.c").read_text(encoding="utf-8")
 
         m_fn = re.search(
-            r"static void ft_del_range\(const void \*base, size_t size\)\s*\{.*?\n\}",
-            src,
+            r"(?:static )?void ft_del_range\(const void \*base, size_t size\)\s*\{.*?\n\}",
+            tex_src,
             re.DOTALL,
         )
         self.assertIsNotNone(m_fn, "ft_del_range() definition missing")
@@ -135,12 +140,12 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertIn("uintptr_t", fn_body)
         self.assertIn("pthread_mutex_lock(&g_ft_mu);", fn_body)
         self.assertIn("pthread_mutex_unlock(&g_ft_mu);", fn_body)
-        self.assertIn("g_ft[i] = g_ft[--g_nft];", fn_body)
+        self.assertIn("ft_remove(i);", fn_body)
         self.assertIn("m0 < b1 && b0 < m1", fn_body)
 
         m_fin = re.search(
-            r"NVN\(nvnMemoryPoolFinalize, void, NVNmemoryPool \*p\)\s*\{.*?\n\}",
-            src,
+            r"NVN_SHARED\(nvnMemoryPoolFinalize, void, NVNmemoryPool \*p\)\s*\{.*?\n\}",
+            pool_src,
             re.DOTALL,
         )
         self.assertIsNotNone(m_fin, "nvnMemoryPoolFinalize() missing")
@@ -283,7 +288,7 @@ class CoreRtStructuralTests(unittest.TestCase):
         ):
             self.assertEqual((ROOT / rel).read_bytes().count(b"\r"), 0, f"CR bytes found in {rel}")
 
-        if not NDK_CLANG.is_file():
+        if NDK_CLANG is None:
             self.skipTest("Android NDK clang required")
 
         with tempfile.TemporaryDirectory(prefix="opt-a-ndk-") as td:
@@ -408,7 +413,8 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertIn("DY_SET1(dw, (uint32_t)(dt_on && d->ds.dw),", block)
 
     def test_nvn_bind_program_host_arena_and_cb_enabled(self) -> None:
-        hle_c = (ROOT / "engine/gfx/nvn/hle_nvn.c").read_text(encoding="utf-8")
+        rec_c = (ROOT / "engine/gfx/nvn/nvn_record.c").read_text(encoding="utf-8")
+        cmd_c = (ROOT / "engine/gfx/nvn/nvn_cmdmem.c").read_text(encoding="utf-8")
         progsnap_h = (ROOT / "engine/gfx/nvn/nvn_progsnap.h").read_text(encoding="utf-8")
         obj_h = (ROOT / "engine/gfx/nvn/nvn_obj.h").read_text(encoding="utf-8")
 
@@ -418,16 +424,16 @@ class CoreRtStructuralTests(unittest.TestCase):
 
         bind_block = re.search(
             r"NVN\(nvnCommandBufferBindProgram,.*?\n\}",
-            hle_c,
+            rec_c,
             re.DOTALL,
         )
-        self.assertIsNotNone(bind_block, "nvnCommandBufferBindProgram missing in hle_nvn.c")
+        self.assertIsNotNone(bind_block, "nvnCommandBufferBindProgram missing in nvn_record.c")
         self.assertIn("pk_bind_snap(g, key, &ok)", bind_block.group(0))
         self.assertIn("REC(c, OP_BIND_PROGRAM, p_bind_program)", bind_block.group(0))
-        self.assertIn("o->cb_disabled", hle_c)
+        self.assertIn("o->cb_disabled", cmd_c)
         self.assertIn(
             "NVN_NOPROTO(nvnCommandBufferSetCommandMemoryCallbackEnabled, void, NVNcommandBuffer *c, uint32_t on) { CB(c)->cb_disabled = !B(on); }",
-            hle_c,
+            cmd_c,
         )
 
     def test_android_execute_program_driver_fallback(self) -> None:
@@ -456,7 +462,7 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertIn("VkDescriptorSet vka_aux_desc_alloc(VkDescriptorSetLayout dsl);", vka_h)
 
         m_aux = re.search(
-            r"enum \{ AUX_MAXPOOLS = 8 \};.*?VkDescriptorSet vka_aux_desc_alloc\(VkDescriptorSetLayout dsl\) \{.*?\n\}",
+            r"enum \{ AUX_MAXPOOLS = 10 \};.*?VkDescriptorSet vka_aux_desc_alloc\(VkDescriptorSetLayout dsl\) \{.*?\n\}",
             exec_c,
             re.DOTALL,
         )
@@ -474,7 +480,8 @@ class CoreRtStructuralTests(unittest.TestCase):
 
         m_sub = re.search(r"void vka_rp_sub_begin\(uint64_t reserved\) \{.*?\n\}", exec_c, re.DOTALL)
         self.assertIsNotNone(m_sub)
-        self.assertIn("dcp_sub_reset(k);\n    aux_sub_reset(k);", m_sub.group(0))
+        self.assertIn("aux_sub_reset(k);", m_sub.group(0))
+        self.assertIn("vka_aux_desc_alloc(g_dcp_dsl)", exec_c)
 
         # vka_tex.c: tiled_wb_pipeline, tiled_wb_record, vka_tex_b2t_mirror, img_written_core
         m_twp = re.search(r"static int tiled_wb_pipeline\(void\) \{.*?\n\}", tex_c, re.DOTALL)
@@ -590,7 +597,7 @@ class CoreRtStructuralTests(unittest.TestCase):
             data = (ROOT / rel).read_bytes()
             self.assertEqual(data.count(b"\r"), 0, f"CR bytes found in {rel}")
 
-        if not NDK_CLANG.is_file():
+        if NDK_CLANG is None:
             self.skipTest("Android NDK clang required")
 
         with tempfile.TemporaryDirectory(prefix="rg406v-ndk-") as td:

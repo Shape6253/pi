@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-//! Pipelines and shaders for the Vulkan replay. Today: the SPIR-V rewrites the replay makes when it creates a
-//! shader module (`engine/gfx/vk_android/vka_spvpatch.c`), one at a time, each byte for byte as the C one, so the
-//! replay can compare both before it takes the Rust one. They live here and not in `spv-passes`: a change there
-//! moves the build's shader chain (its source hash is part of every game's library), a change here does not.
+//! Pipeline-time SPIR-V rewrites for Vulkan replay. These do not affect the build-time shader chain.
 
+pub mod clip_dist;
 pub mod dual_src;
 pub mod facts;
 pub mod fout_comps;
@@ -13,12 +11,17 @@ pub mod pool_fb;
 pub mod pos_invariant;
 pub mod precise_depth;
 pub mod relay_cache;
-pub mod shadow;
+pub mod replay;
 pub mod spec_freeze;
 pub mod subgroup_rows;
 pub mod vin_retype;
 mod words;
 
+pub use clip_dist::{
+    PN_PSO_CLIP_CAP, PN_PSO_CLIP_STANDALONE, PN_PSO_CLIP_STRUCT_MEMBER, clip_dist_scan,
+    lower_clip_dist_fragment, lower_clip_dist_vertex, pn_pso_clip_dist_fragment_alloc,
+    pn_pso_clip_dist_scan, pn_pso_clip_dist_vertex_alloc,
+};
 pub use dual_src::{dual_src, pn_pso_dual_src};
 pub use facts::{
     PN_PSO_UNBOUNDED_BUFFER, PN_PSO_UNBOUNDED_IMAGE, PnPsoFsFacts, fs_facts, pn_pso_facts_get,
@@ -38,10 +41,9 @@ pub use relay_cache::{
     pn_pso_relay_init, pn_pso_relay_line, pn_pso_relay_note, pn_pso_stages_pick, pn_pso_twin_add,
     pn_pso_twin_pick, pn_pso_twin_take, relay_kept,
 };
-pub use shadow::{
-    pn_pso_dual_src_alloc, pn_pso_fs_scan, pn_pso_sh_pfb,
-    pn_pso_sh_precise_depth, pn_pso_spec_freeze_alloc, pn_pso_sh_vin_retype,
-    pn_pso_shadow_line,
+pub use replay::{
+    pn_pso_dual_src_alloc, pn_pso_fs_scan, pn_pso_pool_fb_alloc, pn_pso_precise_depth_alloc,
+    pn_pso_spec_freeze_alloc, pn_pso_vin_retype_alloc,
 };
 pub use spec_freeze::{pn_pso_spec_freeze, spec_fold, spec_freeze, spec_set};
 pub use subgroup_rows::{pn_pso_subgroup_rows, subgroup_rows};
