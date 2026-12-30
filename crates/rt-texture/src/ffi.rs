@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::astc_spv;
 use crate::format::{self, PnFormatPlan};
 use crate::pool;
 use crate::upload::{self, PnUploadIn, PnUploadPart, PnUploadPiece, PnUploadPlan};
@@ -83,6 +84,61 @@ pub extern "C" fn pn_tex_needs_no_compression(
     has_rgb9e5_alias: bool,
 ) -> bool {
     format::needs_no_compression(vk_format, is_storage, has_rgb9e5_alias)
+}
+
+/// Whether an NVN BC1/BC2/BC3/BC7 texture is eligible for GPU transcoding to ASTC 4x4
+/// (`format::bcn_astc_eligible`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_bcn_astc_eligible(
+    nvn_format: i32,
+    target: u32,
+    flags: u32,
+    samples: u32,
+    is_sparse_pool: bool,
+    has_uncomp_alias: bool,
+    astc_4x4_ok: bool,
+) -> bool {
+    format::bcn_astc_eligible(
+        nvn_format,
+        target,
+        flags,
+        samples,
+        is_sparse_pool,
+        has_uncomp_alias,
+        astc_4x4_ok,
+    )
+}
+
+/// Returns a pointer to the validated Vulkan 1.1 SPIR-V words for the GPU
+/// BCn to ASTC 4x4 transcoder (`variant`: 0 = Path A storage buffer `uvec4`,
+/// 1 = Path B `rgba32ui` storage `uimage2D`). Returns null and writes 0 to
+/// `*out_words` for invalid variants or on a panic.
+///
+/// # Safety
+/// `out_words` is null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_tex_astc_spv(variant: u32, out_words: *mut usize) -> *const u32 {
+    let res = catch_unwind(AssertUnwindSafe(|| match variant {
+        0 => Some(astc_spv::ASTC_PATH_A_SPV),
+        1 => Some(astc_spv::ASTC_PATH_B_SPV),
+        _ => None,
+    }))
+    .ok()
+    .flatten();
+    match res {
+        Some(words) => {
+            if let Some(o) = unsafe { out_words.as_mut() } {
+                *o = words.len();
+            }
+            words.as_ptr()
+        }
+        None => {
+            if let Some(o) = unsafe { out_words.as_mut() } {
+                *o = 0;
+            }
+            core::ptr::null()
+        }
+    }
 }
 
 /// The block rows the deswizzler gives a texture level (`nvn_deswizzle_block_rows`), < 0 for none.

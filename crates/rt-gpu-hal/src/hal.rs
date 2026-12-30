@@ -136,6 +136,12 @@ pub struct PnHalProbeInput {
     pub has_occlusion_query_precise: bool,
     /// `PN_CAP_OFF_*` bits from `pn_hal_caps_off` (`DM_VK_CAPS_OFF`): capabilities counted as missing.
     pub caps_off: u32,
+    /// Native `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` (and sRGB) sampled image support.
+    pub has_astc_4x4: bool,
+    /// Selects Path B (direct ASTC storage view) vs Path A (buffer fallback) for GPU BCn-to-ASTC
+    /// transcoding; Path A still enables `bcn_astc_transcode` when `has_astc_4x4` is `true` and
+    /// this field is `false`.
+    pub has_astc_block_texel_view: bool,
 }
 
 impl Default for PnHalProbeInput {
@@ -165,6 +171,8 @@ impl Default for PnHalProbeInput {
             ram_available_mb: 0,
             has_occlusion_query_precise: true,
             caps_off: 0,
+            has_astc_4x4: false,
+            has_astc_block_texel_view: false,
         }
     }
 }
@@ -223,6 +231,9 @@ pub struct PnHalProfile {
     /// MaliStock, PowerVR, Xclipse, or any driver without full native BCn support), off when all
     /// BCn formats are native; `DM_VK_UPLOAD_MT_BCN` overrides it.
     pub upload_mt_bcn: bool,
+    /// Transcode eligible BCn textures to ASTC 4x4 on the GPU when native BCn support is missing
+    /// and the device supports native ASTC 4x4 sampling.
+    pub bcn_astc_transcode: bool,
 }
 
 pub fn classify_backend(driver_id: i32, vendor_id: u32, _api_version: u32) -> PnGpuBackend {
@@ -481,6 +492,7 @@ pub fn evaluate_hal(input: &PnHalProbeInput) -> PnHalProfile {
         ahb_alias: backend == PnGpuBackend::MaliStock,
         mem_lifetime: true,
         upload_mt_bcn: bcn_fallback,
+        bcn_astc_transcode: bcn_fallback && input.has_astc_4x4,
     }
 }
 

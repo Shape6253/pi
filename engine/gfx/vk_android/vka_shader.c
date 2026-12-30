@@ -11,7 +11,6 @@
 #include "../nvn/dmsh_chain.h"
 #include "../nvn/dmsh_chain_vk.h"
 #include "game_profile.h"
-#include "vka_spvpatch.h"
 #include "../../include/pn_pso.h"
 #include "vka_dynsrc.h"
 #include "vka_hal.h"
@@ -305,7 +304,7 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
     uint64_t nm = atomic_fetch_add(&g_pfb_mods, 1) + 1; atomic_fetch_add(&g_pfb_sites, (uint64_t)sites);
     if (kind) {   // the twin without EarlyFragmentTests
         atomic_fetch_add(&g_pfb_early, 1);
-        size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = pn_pso_pool_fb_alloc(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY,
+        size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = pn_pso_pool_fb_alloc(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)PN_PSO_PFB_EARLY,
                                                             DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
         VkShaderModule lm = VK_NULL_HANDLE;
         if (l) { c2.codeSize = ln * 4; c2.pCode = l; if (demote_csm_next(d, &c2, a, &lm)) lm = VK_NULL_HANDLE; free(l); }
@@ -313,7 +312,7 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
         if (!l) {   // no twin: the module without the mode serves every pipeline (late tests: correct, slower)
             pn_pso_relay_forget((uint64_t)*m);
             g_dsm_next(d, *m, a); *m = VK_NULL_HANDLE;
-            uint32_t *w2 = pn_pso_pool_fb_alloc(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY, DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
+            uint32_t *w2 = pn_pso_pool_fb_alloc(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)PN_PSO_PFB_EARLY, DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
             if (!w2) return pn_pso_relay_note(demote_csm_next(d, ci, a, m), ci, m, "");
             c2.codeSize = ln * 4; c2.pCode = w2; r = pn_pso_relay_note(demote_csm_next(d, &c2, a, m), ci, m, ""); free(w2);
         }
@@ -373,7 +372,7 @@ static VkResult VKAPI_CALL csm_addr64(VkDevice d, const VkShaderModuleCreateInfo
 }
 void vka_shader_addr64_hook(int has_int64) {
     // DM_VK_I64_ADDR_LOWER (restart): 1 rewrites with any device (a test on one that has shaderInt64), 0 never; unset: only without shaderInt64
-    int sw = SHADER_CFG_GET(i64_addr_lower, -1), on = vka_spv_addr64_wanted(sw, has_int64);
+    int sw = SHADER_CFG_GET(i64_addr_lower, -1), on = pn_pso_addr64_wanted(sw, has_int64);
     g_addr64_reason = sw >= 0 ? "DM_VK_I64_ADDR_LOWER=1" : "the device lacks shaderInt64";
     VLOG("64-bit integers in shaders: the device %s shaderInt64; address-only ones %s", has_int64 ? "has" : "lacks", on ? "rewritten to 32-bit words" : "kept");
     if (!on || !vk.vkCreateShaderModule || vk.vkCreateShaderModule == csm_addr64) return;
@@ -384,19 +383,203 @@ void vka_shader_addr64_hook(int has_int64) {
 // ---------- Shaders by key ----------
 typedef struct { uint64_t key; vka_shader *sh; const vka_shlib *lib; } shent;
 static shent *g_sh; static size_t g_shcap, g_shn;
+typedef struct {
+    VkShaderModule mods[VKA_MOD_CENTROID_INPUT + 1];
+    struct vka_vinmod *vin, *fout;
+    struct vka_imgmod *img;
+    struct vka_texmod *tex;
+    struct vka_gslink *gslink;
+    VkShaderModule gs_claim;
+    VkShaderModule frz[2];
+} sh_detached;
+typedef struct { vka_shader *sh; uint32_t pins; } sh_pin_ent;
+#define SH_PIN_TOMB ((vka_shader *)(uintptr_t)1)
+static pthread_mutex_t g_pin_mu = PTHREAD_MUTEX_INITIALIZER;
+static sh_pin_ent *g_pins;
+static size_t g_pin_cap, g_pin_used, g_pin_live;
+static _Atomic int g_pp_drop_ok;
+
+static size_t sh_pin_slot(const vka_shader *s, size_t cap) {
+    return (size_t)(((uintptr_t)s * 0x9E3779B97F4A7C15ull) >> 17) & (cap - 1);
+}
+
+static void sh_pin_grow(void) {
+    size_t nc = g_pin_cap ? (g_pin_live * 4 > g_pin_cap ? g_pin_cap * 2 : g_pin_cap) : 64;
+    sh_pin_ent *n = calloc(nc, sizeof *n);
+    if (!n) return;
+    for (size_t i = 0; i < g_pin_cap; i++) {
+        vka_shader *s = g_pins[i].sh;
+        if (!s || s == SH_PIN_TOMB || !g_pins[i].pins) continue;
+        size_t j = sh_pin_slot(s, nc);
+        while (n[j].sh) j = (j + 1) & (nc - 1);
+        n[j] = g_pins[i];
+    }
+    free(g_pins);
+    g_pins = n;
+    g_pin_cap = nc;
+    g_pin_used = g_pin_live;
+}
+
+static uint32_t sh_pin_count_locked(const vka_shader *s) {
+    if (!g_pin_cap || !s) return 0;
+    for (size_t i = sh_pin_slot(s, g_pin_cap);; i = (i + 1) & (g_pin_cap - 1)) {
+        vka_shader *cur = g_pins[i].sh;
+        if (!cur) return 0;
+        if (cur == s) return g_pins[i].pins;
+    }
+}
+
+static int sh_detach_locked(vka_shader *s, sh_detached *out) {
+    memset(out, 0, sizeof *out);
+    int any = 0;
+    for (size_t v = 0; v < sizeof s->mods / sizeof *s->mods; v++) {
+        VkShaderModule m = __atomic_load_n(&s->mods[v], __ATOMIC_RELAXED);
+        if (m) {
+            out->mods[v] = m;
+            __atomic_store_n(&s->mods[v], VK_NULL_HANDLE, __ATOMIC_RELEASE);
+            any = 1;
+        }
+    }
+    if (s->vin) { out->vin = s->vin; s->vin = NULL; any = 1; }
+    if (s->fout) { out->fout = s->fout; s->fout = NULL; any = 1; }
+    if (s->img) { out->img = s->img; s->img = NULL; any = 1; }
+    if (s->tex) { out->tex = s->tex; s->tex = NULL; any = 1; }
+    if (s->gslink) { out->gslink = s->gslink; s->gslink = NULL; any = 1; }
+    VkShaderModule gc = __atomic_load_n(&s->gs_claim, __ATOMIC_RELAXED);
+    if (gc) {
+        out->gs_claim = gc;
+        __atomic_store_n(&s->gs_claim, VK_NULL_HANDLE, __ATOMIC_RELEASE);
+        any = 1;
+    }
+    for (size_t i = 0; i < 2; i++) {
+        if (s->frz[i]) { out->frz[i] = s->frz[i]; s->frz[i] = VK_NULL_HANDLE; any = 1; }
+    }
+    return any;
+}
+
+static void sh_mod_push(VkShaderModule *stk, VkShaderModule **heap, size_t *n, size_t *cap, VkShaderModule m) {
+    if (!m) return;
+    VkShaderModule *arr = *heap ? *heap : stk;
+    for (size_t i = 0; i < *n; i++) if (arr[i] == m) return;
+    if (*n == *cap) {
+        size_t nc = *cap * 2;
+        VkShaderModule *p = *heap ? realloc(*heap, nc * sizeof *p) : malloc(nc * sizeof *p);
+        if (!p) return;
+        if (!*heap) memcpy(p, stk, *n * sizeof *p);
+        *heap = p;
+        *cap = nc;
+        arr = p;
+    }
+    arr[(*n)++] = m;
+}
+
+static void sh_destroy_mod(VkShaderModule m) {
+    if (!m) return;
+    if (g_dsm_next) dsm_pfb(V.dev, m, NULL);
+    else vk.vkDestroyShaderModule(V.dev, m, NULL);
+}
+
+static size_t sh_destroy_detached(sh_detached *d);
+
+void vka_shader_pp_allow_drop(int allow) {
+    atomic_store_explicit(&g_pp_drop_ok, allow != 0, memory_order_release);
+}
+
+void vka_shader_lib_advise_drop(void) {
+    pthread_mutex_lock(&g_mu);
+    if (g_lib_state > 0) vka_shlib_advise_drop(&g_lib);
+    for (unsigned i = 0; i < g_nmlib; i++) vka_shlib_advise_drop(&g_mlib[i]);
+    pthread_mutex_unlock(&g_mu);
+}
+
+void vka_shader_pp_pin(vka_shader *s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_pin_mu);
+    if (2 * (g_pin_used + 1) > g_pin_cap) sh_pin_grow();
+    if (g_pin_cap) {
+        size_t first_tomb = SIZE_MAX;
+        for (size_t i = sh_pin_slot(s, g_pin_cap);; i = (i + 1) & (g_pin_cap - 1)) {
+            vka_shader *cur = g_pins[i].sh;
+            if (!cur) {
+                size_t at = first_tomb != SIZE_MAX ? first_tomb : i;
+                if (at == i) g_pin_used++;
+                g_pins[at] = (sh_pin_ent){s, 1};
+                g_pin_live++;
+                break;
+            }
+            if (cur == SH_PIN_TOMB) {
+                if (first_tomb == SIZE_MAX) first_tomb = i;
+                continue;
+            }
+            if (cur == s) {
+                g_pins[i].pins++;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_pin_mu);
+}
+
+void vka_shader_pp_unpin(vka_shader *s) {
+    if (!s) return;
+    sh_detached det;
+    int do_free = 0;
+    pthread_mutex_lock(&g_pin_mu);
+    if (g_pin_cap) {
+        for (size_t i = sh_pin_slot(s, g_pin_cap);; i = (i + 1) & (g_pin_cap - 1)) {
+            vka_shader *cur = g_pins[i].sh;
+            if (!cur) break;
+            if (cur != s) continue;
+            if (g_pins[i].pins > 1) {
+                g_pins[i].pins--;
+            } else {
+                g_pins[i].sh = SH_PIN_TOMB;
+                g_pins[i].pins = 0;
+                if (g_pin_live) g_pin_live--;
+                if (!g_pin_live) {
+                    memset(g_pins, 0, g_pin_cap * sizeof *g_pins);
+                    g_pin_used = 0;
+                }
+                if (atomic_load_explicit(&g_pp_drop_ok, memory_order_acquire)) {
+                    pthread_mutex_lock(&g_mu);
+                    do_free = sh_detach_locked(s, &det);
+                    pthread_mutex_unlock(&g_mu);
+                }
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pin_mu);
+    if (do_free) sh_destroy_detached(&det);
+}
+
 // the library modules of every shader destroyed (vka_shader_module makes one again at its next use). For the end of the preparing step (vka_pso.c
 // pp_prepare), which makes the modules of every program of the game to compile them into the driver's cache: tens of thousands, 1.2 GiB in Super Mario Odyssey,
 // of which a session draws with a few hundred. Only while no other thread makes pipelines, and no kept pipeline library is keyed by a module. A shader with
 // derived modules (retyped inputs or textures, a geometry claim, folded constants) is left as it is. Returns the modules destroyed
 size_t vka_shader_drop_modules(void) {
-    size_t n = 0;
+    // Derived lists are detached and destroyed outside g_mu via dsm_pfb for unpinned shaders so pool-fb twins do not leak.
+    sh_detached *list = NULL;
+    size_t count = 0, cap = 0;
+    pthread_mutex_lock(&g_pin_mu);
     pthread_mutex_lock(&g_mu);
     for (size_t i = 0; i < g_shcap; i++) {
         vka_shader *s = g_sh[i].sh;
-        if (!s || s->vin || s->fout || s->img || s->tex || s->gslink || s->gs_claim || s->frz[0] || s->frz[1]) continue;
-        for (size_t v = 0; v < sizeof s->mods / sizeof *s->mods; v++) if (s->mods[v]) { vk.vkDestroyShaderModule(V.dev, s->mods[v], NULL); s->mods[v] = VK_NULL_HANDLE; n++; }
+        if (!s || sh_pin_count_locked(s)) continue;
+        if (count == cap) {
+            size_t nc = cap ? cap * 2 : 64;
+            sh_detached *p = realloc(list, nc * sizeof *p);
+            if (!p) break;
+            list = p;
+            cap = nc;
+        }
+        if (sh_detach_locked(s, &list[count])) count++;
     }
     pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_pin_mu);
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) n += sh_destroy_detached(&list[i]);
+    free(list);
     return n;
 }
 
@@ -519,7 +702,7 @@ static void single_lane(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     // A task or mesh workgroup uses its subgroup operations across the workgroup (output counts, compaction): one-lane subgroups give it wrong results. The Adreno 840's
     // driver has them in both stages at its fixed 64 (subgroupSupportedStages 0xf0), so this is a device the library was not made for
     if (stage >= DMSH_VK_STAGE_TS) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("%s shader %016llx: its subgroup operations run as one lane (the device's subgroups in this stage do not fit the library): its output is likely wrong", stage == DMSH_VK_STAGE_TS ? "task" : "mesh", (unsigned long long)key); }
-    size_t on = 0; int ch = 0; char e[256] = ""; uint32_t *o = vka_spv_subgroup_single(*w, *nb / 4, &on, &ch, e, sizeof e);
+    size_t on = 0; int ch = 0; char e[256] = ""; uint32_t *o = pn_pso_subgroup_single_alloc(*w, *nb / 4, &on, &ch, e, sizeof e);
     if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: subgroup operations in a stage without them not rewritten: %s", (unsigned long long)key, e); } return; }
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: subgroup operations rewritten as one-invocation subgroups (%s)", (unsigned long long)key,
                                                             forced ? "profile subgroup_one_lane / DM_VK_ONE_LANE" : stage == DMSH_VK_STAGE_GS && !vka_hal_defaults()->subgroup_gs ? "Turnip's geometry stage (DM_VK_SUBGROUP_GS)" : V.subgroup_stages & g_stage_bit[stage] ? "the device's subgroup size in this stage is not the library's and cannot be pinned" : "the device has none in this stage");
@@ -532,7 +715,7 @@ static void gs_fill(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     if (stage != DMSH_VK_STAGE_GS) return;
     int gf = SHADER_CFG_GET(gs_fill, -1);
     if (!(gf >= 0 ? gf : vka_hal_defaults()->gs_fill)) return;
-    size_t on = 0; char e[256] = ""; uint32_t *o = vka_spv_gs_fill(*w, *nb / 4, &on, e, sizeof e);
+    size_t on = 0; char e[256] = ""; uint32_t *o = pn_pso_gs_fill_alloc(*w, *nb / 4, &on, e, sizeof e);
     if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("geometry shader %016llx: not made to emit a primitive when it emits none: %s", (unsigned long long)key, e); } return; }
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("geometry shader %016llx: emits a degenerate primitive where it would emit none (DM_VK_GS_FILL)", (unsigned long long)key);
     free(*w); *w = o; *nb = on * 4;
@@ -544,7 +727,7 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     if (stage != DMSH_VK_STAGE_FS || !V.subgroup_quad || runs_one_lane(key, stage)) return;
     int qs = SHADER_CFG_GET(quad_shfl, -1);
     if (!(qs >= 0 ? qs : vka_hal_defaults()->quad_shfl)) return;
-    size_t on = 0; int sites = 0; char e[200] = ""; uint32_t *o = vka_spv_quad_shfl(*w, *nb / 4, &on, &sites, e, sizeof e);
+    size_t on = 0; int sites = 0; char e[200] = ""; uint32_t *o = pn_pso_quad_shfl_alloc(*w, *nb / 4, &on, &sites, e, sizeof e);
     if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("pixel shader %016llx: warp shuffles inside a quad not made quad operations: %s", (unsigned long long)key, e); } return; }
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("pixel shader %016llx: %d warp shuffle%s inside a quad made quad operations (DM_VK_QUAD_SHFL)", (unsigned long long)key, sites, sites == 1 ? "" : "s");
     free(*w); *w = o; *nb = on * 4;
@@ -568,17 +751,17 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
 // the entry's modules are rewritten whenever their words are read (lib_words) and its shaders get a copy of the records where each such array is its sampler alone
 // (kind = the sampler half's, count 1, VKA_BF_TABPOOL: vka_walk then counts the shader a pool reader, so set 1 is bound and the pool reads' feedback makes the textures).
 // Not when the device has no pool set or no pool read feedback (a texture read only through the pool would never be made), nor with DM_VK_TABLE_POOL=0 (restart)
-typedef struct { const dmsh_vk_entry *e; dmsh_vk_bind *b; vka_tabpool t[16]; int nt; } tp_ent;   // b NULL: left as built
+typedef struct { const dmsh_vk_entry *e; dmsh_vk_bind *b; PnTabPool t[16]; int nt; } tp_ent;   // b NULL: left as built
 static tp_ent *g_tp; static size_t g_ntp, g_tpcap; static pthread_mutex_t g_tpmu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_tp_on, g_tp_sites, g_tp_refused;
-static int tabpool_plan(const vka_shlib *L, const dmsh_vk_entry *e, vka_tabpool *t, unsigned *rec) {   // up to 16 of each
+static int tabpool_plan(const vka_shlib *L, const dmsh_vk_entry *e, PnTabPool *t, unsigned *rec) {   // up to 16 of each
     const dmsh_vk_bind *b = vka_shlib_binds(L, e); int n = 0;
     for (unsigned i = 0; i < e->bind_count && n < 16; i++) {   // (vka_spv_table_pool takes 16)
         if (b[i].kind != DMSH_VK_KIND_TEX_UBO || b[i].count < 2 || b[i].set != DMSH_VK_SET_DRAW || b[i].desc != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || (b[i].flags & DMSH_VK_BF_NOSLOT) || b[i].reg < 0) continue;
         int combined = b[i].skind == DMSH_VK_KIND_SAMP_UBO && b[i].sreg == b[i].reg && b[i].soff == b[i].off && !(b[i].flags & DMSH_VK_BF_SAMP_RAW);
         if (!combined && b[i].skind != DMSH_VK_KIND_SAMP && b[i].skind != DMSH_VK_KIND_SAMP_TEX && b[i].skind != DMSH_VK_KIND_SAMP_ID) continue;
         if (b[i].step && b[i].step != 8) continue;   // an array read by record (step, Tomodachi Life #182) stays an array: vka_spv_table_pool reads entry k at off + 8 k
-        for (unsigned j = 0; j < e->bind_count; j++) if (b[j].kind == DMSH_VK_KIND_CBUF && b[j].set == DMSH_VK_SET_DRAW && b[j].reg == b[i].reg) { t[n] = (vka_tabpool){b[i].binding, b[j].binding, b[i].off, combined ? DMSH_VK_POOL_SAMP_BINDING : 0}; rec[n++] = i; break; }
+        for (unsigned j = 0; j < e->bind_count; j++) if (b[j].kind == DMSH_VK_KIND_CBUF && b[j].set == DMSH_VK_SET_DRAW && b[j].reg == b[i].reg) { t[n] = (PnTabPool){b[i].binding, b[j].binding, b[i].off, combined ? DMSH_VK_POOL_SAMP_BINDING : 0}; rec[n++] = i; break; }
     }
     return n;
 }
@@ -596,7 +779,7 @@ static const tp_ent *tabpool_of(const vka_shlib *L, const dmsh_vk_entry *e) {
     for (int v = 0; ok && v <= DMSH_VK_MOD_SHUFFLE_LDS; v++) {
         const dmsh_vk_module *m = vka_shlib_module(L, e, v); if (!m) continue;
         size_t nb = 0, on = 0; int s = 0; char e2[96]; uint32_t *w = vka_shlib_spirv(L, m, &nb, e2, sizeof e2);
-        uint32_t *o = w ? vka_spv_table_pool(w, nb / 4, n.t, n.nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, slots - 1, &on, &s, err, sizeof err) : NULL;
+        uint32_t *o = w ? pn_pso_table_pool_alloc(w, nb / 4, n.t, n.nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, slots - 1, &on, &s, err, sizeof err) : NULL;
         free(w); free(o); sites += s;
         if (err[0]) ok = 0;
     }
@@ -729,7 +912,7 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
     const csimg_ent *ci = w ? csimg_of(L, e) : NULL;   // compute UBO_PTR NOSLOT storage image arrays -> scalar IMG_UBO
     if (ci) e = ci->orig_e;   // The copied entry's larger bind_count belongs to ci->b, not L->bind.
     const tp_ent *tp = w && (!ci || ci->table_pool) ? tabpool_of(L, e) : NULL;   // its arrays over tables of handles read through the pool (above)
-    if (tp) { size_t on = 0; int s = 0; char e2[200]; uint32_t *o = vka_spv_table_pool(w, *nb / 4, tp->t, tp->nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, vka_bindless_tex_slots() - 1, &on, &s, e2, sizeof e2);
+    if (tp) { size_t on = 0; int s = 0; char e2[200]; uint32_t *o = pn_pso_table_pool_alloc(w, *nb / 4, tp->t, tp->nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, vka_bindless_tex_slots() - 1, &on, &s, e2, sizeof e2);
               if (o) { free(w); w = o; *nb = on * 4; } }
     if (ci) { size_t on = 0; int ns = 0; PnCsImgSite s2[32];
               uint32_t *o = pn_pso_cs_img_ubo(w, *nb / 4, ci->ubo_binds, ci->ubo_regs, ci->n_ubo, ci->c0_bind, ci->ns_binds, ci->n_ns, ci->used_mask, s2, 32, &ns, &on, err, errn);
@@ -749,7 +932,7 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
         }
         if (gmem_b != ~0u && cm && sm) {
             size_t on = 0; int sites = 0; char e2[200] = "";
-            uint32_t *o = vka_spv_gmem_bypass(w, *nb / 4, base, cm, sm, gmem_b, &on, &sites, e2, sizeof e2);
+            uint32_t *o = pn_pso_gmem_bypass_alloc(w, *nb / 4, base, cm, sm, gmem_b, &on, &sites, e2, sizeof e2);
             if (o) {
                 free(w); w = o; *nb = on * 4;
                 static _Atomic int nlog;
@@ -824,7 +1007,7 @@ VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t 
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (!w) return VK_NULL_HANDLE;
     prep_words(s->e, s->key, &w, &nb);
-    size_t on = 0; uint32_t *o = vka_spv_instance(w, nb / 4, binding, loc, &on, err, sizeof err);
+    size_t on = 0; uint32_t *o = pn_pso_instance_alloc(w, nb / 4, binding, loc, &on, err, sizeof err);
     free(w);
     if (!o) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("instanced runs: shader %016llx (binding %u) takes no variant: %s", (unsigned long long)s->key, binding, err); return VK_NULL_HANDLE; }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
@@ -845,7 +1028,7 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
     const dmsh_vk_module *m = ncache < 32 ? vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE) : NULL;
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) single_lane(s->key, s->e->stage, &w, &nb);
-    size_t on = 0; uint32_t *o = w ? vka_spv_input_remap(w, nb / 4, map, &on, &mv, &cs, err, sizeof err) : NULL;
+    size_t on = 0; uint32_t *o = w ? pn_pso_input_remap_alloc(w, nb / 4, map, &on, &mv, &cs, err, sizeof err) : NULL;
     free(w);
     VkShaderModule mod = VK_NULL_HANDLE;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o}; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
@@ -870,7 +1053,8 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
 }
 VkShaderModule vka_shader_module(vka_shader *s, int variant) {
     if (variant < 0 || variant > VKA_MOD_CENTROID_INPUT) return VK_NULL_HANDLE;
-    if (s->mods[variant]) return s->mods[variant];
+    VkShaderModule cached = __atomic_load_n(&s->mods[variant], __ATOMIC_ACQUIRE);
+    if (cached) return cached;
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant == VKA_MOD_CENTROID_INPUT ? DMSH_VK_MOD_UINT_MIXED : variant); // PEANUTS (PR #164)
     if (!m && variant == DMSH_VK_MOD_DUAL) {
         if (s->e->stage != DMSH_VK_STAGE_FS || (s->e->fout_mask & 3u) != 3u ||
@@ -935,12 +1119,13 @@ static int gs_words(vka_shader *s, uint32_t **out, size_t *on, char *err, size_t
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, errn) : NULL;
     if (!w) return -1;
     prep_words(s->e, s->key, &w, &nb);
-    int r = vka_spv_gs_claim(w, nb / 4, VKA_GS_CLAIM_BINDING, out, on, err, errn);
+    int r = pn_pso_gs_claim_alloc(w, nb / 4, VKA_GS_CLAIM_BINDING, out, on, err, errn);
     free(w); return r;
 }
 VkShaderModule vka_shader_gs_module(vka_shader *s) {
     if (s->gs_fx <= 0) return VK_NULL_HANDLE;
-    if (s->gs_claim) return s->gs_claim;
+    VkShaderModule cached = __atomic_load_n(&s->gs_claim, __ATOMIC_ACQUIRE);
+    if (cached) return cached;
     uint32_t *o = NULL; size_t on = 0; char err[256] = ""; VkShaderModule mod = VK_NULL_HANDLE;
     if (gs_words(s, &o, &on, err, sizeof err) > 0 && o) {
         VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
@@ -999,7 +1184,7 @@ VkShaderModule vka_shader_gs_link_module(vka_shader *gs, vka_shader *vs, vka_sha
     if (claim) { if (gs_words(gs, &g, &gn, err, sizeof err) <= 0) { free(g); g = NULL; } }   // (gn in words)
     else if ((g = base_words(gs, &gn, err, sizeof err))) { prep_words(gs->e, gs->key, &g, &gn); gn /= 4; }
     uint32_t *v = g ? base_words(vs, &vn, err, sizeof err) : NULL, *f = v ? base_words(fs, &fn, err, sizeof err) : NULL;
-    if (f) o = vka_spv_gs_link(g, gn, v, vn / 4, f, fn / 4, &copied, &nulled, &on, err, sizeof err);
+    if (f) o = pn_pso_gs_link_alloc(g, gn, v, vn / 4, f, fn / 4, &copied, &nulled, &on, err, sizeof err);
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
     free(g); free(v); free(f); free(o);
@@ -1049,7 +1234,7 @@ VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t sm
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (w) prep_words(s->e, s->key, &w, &nb);
-    size_t on = 0; uint32_t *o = w ? vka_spv_fout_retype(w, nb / 4, umask, smask, &on, err, sizeof err) : NULL;
+    size_t on = 0; uint32_t *o = w ? pn_pso_fout_retype_alloc(w, nb / 4, umask, smask, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } else own = 1; }
     free(w); free(o);
@@ -1084,10 +1269,10 @@ VkShaderModule vka_shader_img_module(vka_shader *s, uint64_t umask, uint64_t sma
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (w) prep_words(s->e, s->key, &w, &nb);
     if (w && fmask) {   // (compute: stage 0's binding range)
-        size_t fn = 0; uint32_t *f = vka_spv_img_floatize(w, nb / 4, 0, fmask, h4mask, h2mask, &fn, err, sizeof err);
+        size_t fn = 0; uint32_t *f = pn_pso_img_floatize_alloc(w, nb / 4, 0, fmask, h4mask, h2mask, &fn, err, sizeof err);
         free(w); w = f; nb = fn * 4;
     }
-    size_t on = 0; uint32_t *o = w && (umask | smask) ? vka_spv_img_retype(w, nb / 4, 0, umask, smask, &on, err, sizeof err) : NULL;
+    size_t on = 0; uint32_t *o = w && (umask | smask) ? pn_pso_img_retype_alloc(w, nb / 4, 0, umask, smask, &on, err, sizeof err) : NULL;
     if (w && !(umask | smask)) { o = w; on = nb / 4; w = NULL; }   // fmask / h4mask / h2mask (vka_spv_img_floatize)
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
@@ -1148,9 +1333,9 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     }
     size_t on = 0; uint32_t *o;
     if (w && (k.vin_u | k.vin_s)) { o = pn_pso_vin_retype_alloc(w, nb / 4, k.vin_u, k.vin_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
-    if (w && (k.fout_u | k.fout_s)) { o = vka_spv_fout_retype(w, nb / 4, k.fout_u, k.fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
+    if (w && (k.fout_u | k.fout_s)) { o = pn_pso_fout_retype_alloc(w, nb / 4, k.fout_u, k.fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && k.frz >= 0) { o = pn_pso_spec_freeze_alloc(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)k.frz, &on); if (o) { free(w); w = o; nb = on * 4; } }
-    o = w ? vka_spv_img_retype(w, nb / 4, (uint32_t)vka_shader_tex_range(s) * DMSH_VK_STAGE_BINDINGS, k.tex_u, k.tex_s, &on, err, sizeof err) : NULL;
+    o = w ? pn_pso_img_retype_alloc(w, nb / 4, (uint32_t)vka_shader_tex_range(s) * DMSH_VK_STAGE_BINDINGS, k.tex_u, k.tex_s, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
     free(w); free(o);
@@ -1168,6 +1353,48 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     if (v) { v->next = s->tex; v->k = k; v->mod = mod; s->tex = v; }
     pthread_mutex_unlock(&g_mu);
     return mod;
+}
+static size_t sh_destroy_detached(sh_detached *d) {
+    VkShaderModule stk[16], *heap = NULL;
+    size_t n = 0, cap = sizeof stk / sizeof *stk;
+    for (size_t v = 0; v < sizeof d->mods / sizeof *d->mods; v++) sh_mod_push(stk, &heap, &n, &cap, d->mods[v]);
+    sh_mod_push(stk, &heap, &n, &cap, d->gs_claim);
+    sh_mod_push(stk, &heap, &n, &cap, d->frz[0]);
+    sh_mod_push(stk, &heap, &n, &cap, d->frz[1]);
+    for (struct vka_vinmod *v = d->vin; v; ) {
+        struct vka_vinmod *nx = v->next;
+        sh_mod_push(stk, &heap, &n, &cap, v->mod);
+        free(v);
+        v = nx;
+    }
+    for (struct vka_vinmod *v = d->fout; v; ) {
+        struct vka_vinmod *nx = v->next;
+        sh_mod_push(stk, &heap, &n, &cap, v->mod);
+        free(v);
+        v = nx;
+    }
+    for (struct vka_imgmod *v = d->img; v; ) {
+        struct vka_imgmod *nx = v->next;
+        sh_mod_push(stk, &heap, &n, &cap, v->mod);
+        free(v);
+        v = nx;
+    }
+    for (struct vka_texmod *v = d->tex; v; ) {
+        struct vka_texmod *nx = v->next;
+        sh_mod_push(stk, &heap, &n, &cap, v->mod);
+        free(v);
+        v = nx;
+    }
+    for (struct vka_gslink *v = d->gslink; v; ) {
+        struct vka_gslink *nx = v->next;
+        sh_mod_push(stk, &heap, &n, &cap, v->mod);
+        free(v);
+        v = nx;
+    }
+    VkShaderModule *arr = heap ? heap : stk;
+    for (size_t i = 0; i < n; i++) sh_destroy_mod(arr[i]);
+    free(heap);
+    return n;
 }
 int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask) {
     VkShaderModule m = vka_shader_fout_module(s, umask, smask);
