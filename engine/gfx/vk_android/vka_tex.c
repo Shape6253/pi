@@ -290,7 +290,7 @@ static _Atomic uint64_t g_up_ns, g_up_bytes;
 uint64_t gpb_upload_ns_take(void) { return atomic_exchange(&g_up_ns, 0); }
 uint64_t gpb_upload_bytes(void) { return atomic_load(&g_up_bytes); }
 // New images (vka_tex_get: the search for one to share, the cache's prune, the image, its memory and its first content, the uploads above included), cumulative: the
-// [longframe] line's "new images" (vka_perf.c gpb_frame_extra), which tells a frame of many first texture uses from one of slow uploads
+// [longframe] line's "new images" (rt-vk-backend diag/host/perf gpb_frame_extra), which tells a frame of many first texture uses from one of slow uploads
 static _Atomic uint64_t g_new_ns, g_new_n;
 void vka_tex_new_stats(uint64_t *n, uint64_t *ns) { *n = atomic_load_explicit(&g_new_n, memory_order_relaxed); *ns = atomic_load_explicit(&g_new_ns, memory_order_relaxed); }
 // mem_any over guest storage: pages the guest has not mapped are skipped (inaccessible; they read as zeros: unmapped_content)
@@ -3151,7 +3151,7 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {   // PEANUTS: image r
     pthread_mutex_unlock(&g_tmu);
 }
 
-// ---------- The frame capture (vka_capture.c, DM_NVN_CAPTURE) and its replayer (vka_replay.c) ----------
+// ---------- The frame capture (rt-vk-backend diag/host/capture.rs, DM_NVN_CAPTURE) and its replayer (rt-vk-backend diag/host/frame_replay.rs) ----------
 // Read under the texture lock: a registry entry (0 = none registered at id; *n = the table's size), a sampler entry, whether the CPU wrote a serial before its image existed,
 // and an image a texture would share at its first use (same storage and shape: vka_tex_get), with a reference the caller drops (vka_tex_drop)
 int vka_cap_treg(int index, tex_t *t, view_t *v, uint8_t *has_v, uint8_t *img, int *n, int *host_id) {   // PEANUTS(upstream-candidate)
