@@ -4,6 +4,13 @@ The audio renderer (`engine/host/hle_audren.c`), AudioOut, audio devices and cod
 
 ## Audio renderer
 
+### Silence after the headphones go (Android)
+
+- **Symptom:** a second or more of silence when headphones are pulled or a Bluetooth headset connects, and the music has moved on meanwhile; `the device has not called back … (stream lost/error)`, then `AudioUnit restarted` a second later.
+- **Cause:** the watchdog found the lost stream within 50 ms, put the silent sink in its place and planned its first try for a second later. The launcher's word of the change (`dm_audio_reset`), meant to do it at once, looked only for outputs with a running stream and so opened a new one without starting it.
+- **Fix:** every game. The first loss of a stream is a new route: the watchdog opens and starts a stream on it at once, and backs off (1, 2, 4, 8 s) only when that fails. `dm_audio_reset` also starts the outputs the silent sink stands in for, and leaves alone a stream that was started within the last 1.5 s and is well: it is on the new route already. It runs off the UI thread. The feeder ring's thread and the one that signals the game's buffer event have Android's audio priority, as the renderer's has.
+- **Check:** `tests/test_audio_route.py`: a stream again 34 ms after the change, a second change while the new device is not ready yet, and a change that takes no stream away.
+
 ### Running the SDK's own renderer on the CPU
 
 Check whether the SDK carries the renderer: list the `sdk` module's exports for `nn::audio::server::` and `nn::audio::dsp::CommandListProcessor`. If they are there ([Super Mario Bros. Wonder](../../games/010015100B514000/README.md), SDK 16), do not write a mixer:
@@ -217,6 +224,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Fix:** disarm with an acquire-release exchange. If the producer's armed exchange precedes it, the notifier acquires the pending publication. Otherwise the producer sees zero and posts, or finds the notifier already re-armed with its own semaphore post. No timeout, polling, callback logging or audio pacing changes are needed.
 - **Found on:** shared CI's `t_audio_stats` ASan/UBSan fixture, reproduced locally without a sound device or game. This is a general AudioOut mechanism; no gameplay reproduction is claimed.
 - **Check:** the existing blocked-diagnostics cases remain intact. The fixture also renders and individually reclaims 100,000 event-driven PCM buffers, so releases cannot be hidden by bulk notification coalescing. The old notifier naturally strands a release in this case; diagnostics distinguish event delivery, PCM contents and returned-buffer identity without retrying the failed wait.
+
+### An AudioOut event signalled once for several released buffers
+
+- **Symptom:** a game's sound stops or stutters for good after a hitch although its AudioOut plays on: the game waits for the buffer event with released buffers still in the queue, and appends no more.
+- **Cause:** the release event is an auto-clear one, and the notify thread signals it once for all buffers released since it last ran. A game that takes one buffer per wake-up then sleeps with the others left behind, and with each such wake-up fewer buffers go round.
+- **Fix:** general (`h_au_Released` in `hle_audio.c`): `GetReleasedAudioOutBuffer` leaves the event as the queue is: signalled again while released buffers are left, cleared when none is, so a game that takes all of them in a loop does not wake up once more for nothing. After the clear it looks at the queue again and signals for a buffer released in between. An OutputStream's own reclaim leaves the event alone (it stands for room to write there), and so do the host's own outputs, which have none. An event the game has destroyed is not touched. After nxnative `32f246a6` and Banana Native `7022bfdf`.
+- **Found on:** those changes; no game was seen to need it here.
+- **Check:** `t_audio_spsc`: of five buffers released at once each take but the last leaves the event set, a buffer released between the last take and the clear sets it again, and a reader that takes one buffer per wake-up gets all 100,000.
 
 ### Stopping an AudioOut releases its pending buffers
 

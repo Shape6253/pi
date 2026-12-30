@@ -17,6 +17,8 @@
 
 /* The diagnostics that are on (PN_VKB_DIAG_*), from each submission's begin (vka_draw.c); 0 = none, and nothing here is called. */
 extern uint32_t g_diag;
+/* DM_VK_VATTR_CLEAR as the submission read it (vka_draw.c), the whole_attributes of the state records. */
+extern int g_vattr_clear;
 
 /**
  * `DM_VK_SB_PEEK`: storage buffers of the listed shaders.
@@ -3790,6 +3792,10 @@ typedef struct PnVkbGuest {
      * The GPU time of the report with a query and its slot's use ([`PnVkbEffect::v`], [`PnVkbEffect::q0`]); 0 = none yet.
      */
     uint64_t (*ticks)(uint32_t query, uint32_t usage);
+    /**
+     * Does an effect of the samples' counter (kinds 5, 6 and 8), whose queries the GPU is done with. Once, and in order.
+     */
+    void (*count)(const struct PnVkbEffect *e, uint64_t ticks);
 } PnVkbGuest;
 
 /**
@@ -4975,6 +4981,47 @@ void pn_vkb_enc_pace(const char *const *names,
  * `t` is valid, `to` has `size` bytes.
  */
 void pn_vkb_enc_stats(const struct PnVkbEncStats *t, double frames, char *to, size_t size);
+
+/**
+ * Logs the fault report of a lost device. `get`: `vkGetDeviceFaultInfoEXT`; null: why there is none is `off`.
+ *
+ * # Safety
+ * `device` is the device `get` belongs to, `get` null or the driver's function, `off` NUL-terminated.
+ */
+void pn_vkb_fault_report(void *device,
+                         const void *get,
+                         const char *off);
+
+/**
+ * Before the device is made: reads what the runs before left and sets this one's path in `defaults`.
+ * `temp`: the game's temporary folder, or `home` without one; `on` = `DM_VK_ADAPT`; `tag`: the driver's name when it is
+ * one of the player's.
+ *
+ * # Safety
+ * `temp`, `home` and `tag` are null or NUL-terminated; `ids` are three numbers (vendor, device, driver version);
+ * `defaults` is null or the replay's defaults, which stay where they are.
+ */
+void pn_vkb_lost_open(const char *temp,
+                      const char *home,
+                      const char *tag,
+                      const uint32_t *ids,
+                      PnBackendDefaults *defaults,
+                      bool on);
+
+/**
+ * The GPU was lost in `frame`: written at once, before anything else is asked of the driver, which may not survive it.
+ *
+ * # Safety
+ * `why` is NUL-terminated.
+ */
+void pn_vkb_lost(uint64_t frame,
+                 const char *why);
+
+/**
+ * Whether the launcher may be asked to start the game again. True once in ten minutes: it is noted before the launcher is
+ * asked, as the process may not come back from that.
+ */
+bool pn_vkb_lost_may_restart(void);
 
 /**
  * Reads the startup switches and returns `DM_VK_NANSCAN` as it is in effect: 0 = off, 1 = every pass is scanned, 2 = long
@@ -6415,6 +6462,35 @@ uint64_t pn_vkb_win_run(const struct PnVkbMemHost *mem,
                         uint64_t *offset);
 
 /**
+ * No call is made again from now on.
+ */
+void pn_vkb_no_memory_lost(void);
+
+/**
+ * One submission with `submit` (`vkQueueSubmit`), made again while it has no memory. It waits for no semaphore whose payload
+ * was imported for a time, as a swapchain's image has.
+ *
+ * # Safety
+ * `submit` is the table's function; the rest are its arguments.
+ */
+int32_t pn_vkb_submit_again(const void *submit,
+                            void *queue,
+                            const void *info,
+                            uint64_t fence);
+
+/**
+ * Puts this file's functions in the place of those of the replay's table that are there. Once the table is loaded, before
+ * other threads use it.
+ *
+ * # Safety
+ * Each points to the table's entry for the function of its name, which is null or a function of that type.
+ */
+void pn_vkb_no_memory_install(void **queue_bind_sparse,
+                              void **wait_for_fences,
+                              void **wait_semaphores,
+                              void **signal_semaphore);
+
+/**
  * After the part was handed to the queue with the result `queued`: waits until `step` does not time out any more, and returns its
  * `VkResult`: 0 = the part is done.
  *
@@ -7061,6 +7137,20 @@ bool pn_vkb_skip_warn(struct PnVkbSkipWarn *s,
  * `d` is null or points to a zeroed state.
  */
 void pn_vkb_state_defaults(struct PnVkbState *d);
+
+/**
+ * Takes the state records from `p` on, up to the first that is anything else, and returns that one; `n` grows by those
+ * taken. A draw has some 20 of them before it, so they are not worth a trip through the replay's record loop each. Textures
+ * whose handles are read at the replay end it too: only the replay can read them.
+ *
+ * # Safety
+ *
+ * `d` points to a state, `p` to a record of a list that ends (`OP_END`, `OP_JUMP`), `n` to a number.
+ */
+const uint8_t *pn_vkb_state_run(struct PnVkbState *d,
+                                const uint8_t *p,
+                                bool whole_attributes,
+                                uint32_t *n);
 
 /**
  * Takes a record of a list: 1 = a state record, taken; 0 = any other. `whole_attributes` is `DM_VK_VATTR_CLEAR`.
