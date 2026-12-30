@@ -294,7 +294,7 @@ class Telemetry(unittest.TestCase):
 
 
     def test_read_ext_fallback(self):
-        dev = ds.Device('serial', 'dev.nxnative.android.peanutscorev2')
+        dev = ds.Device('serial', 'dev.nxnative.android.peanutscore')
         calls = []
         def fake_read(path, as_app=False):
             calls.append((path, as_app))
@@ -312,7 +312,7 @@ class Telemetry(unittest.TestCase):
         self.assertEqual(calls, [('/sdcard/Android/data/p/files/ctl/status.json', False), ('/sdcard/Android/data/p/files/ctl/status.json', True)])
 
     def test_fan_mode_settings_and_cli(self):
-        dev = ds.Device('serial', 'dev.nxnative.android.peanutscorev2')
+        dev = ds.Device('serial', 'dev.nxnative.android.peanutscore')
         seen = []
         dev.sh = lambda cmd, timeout=180: (seen.append(cmd), '5' if 'settings get' in cmd else '')[1]
         self.assertEqual(dev.get_setting('fan_mode'), '5')
@@ -341,7 +341,7 @@ class Telemetry(unittest.TestCase):
 
     def test_shadow_copies(self):   # vka_perf.c's "shadow pool" line after each pace line: MB copied and time in the syncs a frame, the window's median
         log = ''.join(f'[dm] [vk] pace up to frame {f} (5.0 s): interval 2 100 %; 30.0 fps; GPU busy p50/p90 20.0/30.0 ms\n'
-                      f'[dm] [vk] shadow pool (5.0 s): slabs=3 syncs=150 fast_skips=10 (6.7%) pages_copied=900 hot_chunks=2; a frame: copied {mb} MB, sync {ms} ms\n'
+                      f'[dm] [vk] shadow pool (5.0 s): slabs=3 syncs=150 fast_skips=10 (0.1 slabs a sync) pages_copied=900 hot_chunks=2; a frame: copied {mb} MB, sync {ms} ms\n'
                       for f, mb, ms in ((3500, 9.0, 0.9), (3800, 2.0, 0.2), (4100, 2.4, 0.3), (4400, 2.2, 0.25)))
         x = ds.read_log(log)
         self.assertEqual(x['shadow'][0], (3500, 9.0, 0.9))
@@ -355,12 +355,33 @@ class Telemetry(unittest.TestCase):
                '[dm] [vk] pass ends up to frame 4100 (300 frames, 3630 ends): targets 2400, barrier 900, bar_hazard 300, unknown 30\n'
                '[dm] [vk] pass ends up to frame 4400 (300 frames, 0 ends): none\n')
         x = ds.read_log(log)
-        self.assertEqual(x['pass_ends'][1], (3800, 300, {'targets': 2400, 'barrier': 900, 'bar_hazard': 300, 'area_crop': 30}))
-        self.assertEqual(x['pass_ends'][3], (4400, 300, {}))
+        self.assertEqual(x['pass_ends'][1], (3800, 300, {'targets': 2400, 'barrier': 900, 'bar_hazard': 300, 'area_crop': 30}, {}))
+        self.assertEqual(x['pass_ends'][3], (4400, 300, {}, {}))
         j = ds.judge_run(run(ticks=ticks((60, 3600), (100, 6000)), pace=[], pass_ends=x['pass_ends']), ds.read_route(ROUTE))
         self.assertEqual(j['pass_ends_unknown'], 30)   # 3500 is before the window
         self.assertEqual(j['pass_ends_per_frame'], round(7230 / 900, 2))
         self.assertEqual(j['pass_end_causes']['targets'], round(4800 / 900, 3))
+        self.assertIsNone(j['attachments'])   # builds without the attachments part
+
+    def test_attachment_ops(self):   # the "; attachments" part of the pass ends line: load / store ops per kind and the MB loaded and stored, a frame over the window
+        log = ('[dm] [vk] pass ends up to frame 3800 (300 frames, 900 ends): targets 600, barrier 300; flags area_crop 3; attachments '
+               'color load=600/300.0MB clear=300 dont_care=0 store=870/600.0MB store_dont_care=30, depth load=0/0.0MB clear=300 dont_care=0 store=300/150.0MB store_dont_care=0\n'
+               '[dm] [vk] pass ends up to frame 4100 (300 frames, 900 ends): none; attachments color load=600/300.0MB clear=300 dont_care=0 store=900/600.0MB store_dont_care=0\n')
+        x = ds.read_log(log)
+        self.assertEqual(x['pass_ends'][0][2], {'targets': 600, 'barrier': 300, 'area_crop': 3})
+        self.assertEqual(x['pass_ends'][0][3]['depth'], [0, 300, 0, 300, 0, 0.0, 150.0])
+        j = ds.judge_run(run(ticks=ticks((60, 3600), (100, 6000)), pace=[], pass_ends=x['pass_ends']), ds.read_route(ROUTE))
+        self.assertEqual(j['attachments']['color'], [2.0, 1.0, 0.0, 2.95, 0.05, 1.0, 2.0])
+        self.assertEqual((j['att_load_mb_per_frame'], j['att_store_mb_per_frame']), (1.0, 2.25))
+
+    def test_cb_switches(self):   # the replay line's "(N parts; switches C chunk, G gate, W flush wait)": command buffer switches a frame by reason, the window's median
+        line = '[dm] [vk] replay up to frame {f}: per frame 700 draws, 54 render passes, 9 clears / copies (8 in a pass), 90 barriers (80 full, 10 scoped), 5 inline uniform updates, 1.0 submissions (3.0 parts; switches {c} chunk, 1.00 gate, 0.50 flush wait); recording 4.00 ms a frame (5.71 us a draw)\n'
+        x = ds.read_log(''.join(line.format(f=f, c=c) for f, c in ((3500, 9.0), (3800, 1.0), (4100, 1.0))))
+        self.assertEqual(x['replay_stats'][1], (3800, 54.0, 90.0, (1.0, 1.0, 0.5)))
+        j = ds.judge_run(run(ticks=ticks((60, 3600), (100, 6000)), pace=[], replay_stats=x['replay_stats']), ds.read_route(ROUTE))
+        self.assertEqual(j['cb_switches'], {'chunk': 1.0, 'gate': 1.0, 'flush_wait': 0.5})
+        old = line.replace('(3.0 parts; switches {c} chunk, 1.00 gate, 0.50 flush wait)', '(3.0 parts)').format(f=3800)
+        self.assertIsNone(ds.read_log(old)['replay_stats'][0][3])   # older lines: no switch part
 
     def test_game_death_needs_more_than_one_empty_pidof(self):   # an adb hiccup once judged a running game dead and left it running for the next start
         class Fake(ds.Device):
@@ -387,6 +408,39 @@ class Telemetry(unittest.TestCase):
             f = Fake(['', '123'] + [''] * 3)   # one empty answer, then the game: it is stopped
             self.assertTrue(f.stop_game()); self.assertTrue(any(c.startswith('ctl game') for c in f.cmds))
         finally: ds.time.sleep = orig
+
+    def test_install_waits_for_the_new_apk(self):   # "Success", then pm path named the old, deleted APK for a moment: judged a failed install
+        class Fake(ds.Device):
+            def __init__(self, shas):
+                super().__init__('x', 'pkg'); self.shas = list(shas)
+            def apk_sha(self): return self.shas.pop(0) if len(self.shas) > 1 else self.shas[0]
+        orig = ds.time.sleep; ds.time.sleep = lambda s: None
+        try:
+            self.assertTrue(Fake([None, 'old', 'new']).has_apk('new'))
+            self.assertFalse(Fake(['old']).has_apk('new', wait=0))
+        finally: ds.time.sleep = orig
+
+        class Gone(ds.Device):   # pm path names an APK that sha256sum can no longer read: no hash, not an IndexError
+            def __init__(self): super().__init__('x', 'pkg')
+            def sh(self, cmd, timeout=180): return 'package:/data/app/old/base.apk' if cmd.startswith('pm path') else ''
+        self.assertIsNone(Gone().apk_sha())
+
+    def test_faults(self):   # a job's failure named by kind: the runner's own, adb losing the device, or the game
+        rep = {'games': {'g': {'name': 'G', 'status': 'ERROR', 'reasons': ['install of c.apk failed (installed now: none, after 20 s): Success'],
+                               'runs': [dict(n=1, side='baseline', exit='died', max_frame=486), dict(n=2, side='candidate', exit=None, error='adb shell did not answer in 180 s')]}},
+               'restore': []}
+        f = ds.faults(rep)
+        self.assertEqual([len(f[k]) for k in ('harness', 'device', 'game')], [1, 1, 1])
+        self.assertTrue(ds.fault_line(f).startswith('Faults: harness 1, device 1, game 1\n'))
+        rep['games']['g'].update(status='PASS', reasons=['install of c.apk failed'])   # reasons of a judged game are no errors
+        self.assertEqual(len(ds.faults(rep)['harness']), 0)
+        runs = [dict(n=1, side='baseline', exit='died', error='the game ended before its host started'),
+                dict(n=2, side='baseline', exit='nostart', error='no game start in 10 min', log='x.log'),
+                dict(n=3, side='candidate', exit='nostart', error='no game start in 10 min', log=None),
+                dict(n=4, side='candidate', exit='stopped', error='the app did not answer `game` in 30 s (seen)')]
+        f = ds.faults({'games': {'g': {'name': 'G', 'status': 'ERROR', 'reasons': ['GPU drivers differ between the runs: a | b'], 'runs': runs}}, 'restore': []})
+        self.assertEqual([len(f[k]) for k in ('harness', 'device', 'game')], [2, 1, 2])
+        self.assertEqual(ds.fault_kind("adb: device 'RG406V' not found"), 'device')
 
     def test_screenshots(self):   # PNG thumbnails with every filter type, and shots judged against the baseline's own spread as regress.py does
         import struct, zlib

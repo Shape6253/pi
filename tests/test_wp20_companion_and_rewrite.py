@@ -1,4 +1,4 @@
-# Peanuts Native Core v2 — WP-20 Companion Host API & PackService Rewrite Cutover Tests
+# Peanuts Native — WP-20 Companion Host API & PackService Rewrite Cutover Tests
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 davdxpx
 """Verification tests for WP-20: crates/rt-companion FFI & header, peanuts.c/peanuts_services.c
@@ -370,7 +370,9 @@ class Wp20CompanionAndRewriteTests(unittest.TestCase):
 
         cmake = HOST_CMAKE.read_text(encoding="utf-8")
         self.assertIn("PN_RT_COMPANION_LIB", cmake)
-        self.assertGreaterEqual(cmake.count("PN_HAS_RT_COMPANION=1"), 2)
+        # Every host links the four Rust libraries through pn_rt_link, which turns on PN_HAS_RT_<lib>=1 for each (COMPANION among them)
+        self.assertRegex(cmake, r"foreach\(rt CONFIG GPU_HAL FRAMEGEN COMPANION\)\s*\n\s*target_compile_definitions\(\$\{tgt\} PRIVATE PN_HAS_RT_\$\{rt\}=1\)")
+        self.assertGreaterEqual(cmake.count("pn_rt_link(${tgt})"), 2)
 
     def test_peanuts_c_and_services_c_wire_companion_abi(self) -> None:
         peanuts_c = PEANUTS_C.read_text(encoding="utf-8")

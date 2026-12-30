@@ -42,6 +42,8 @@ Prior to `crates/rt-gpu-hal`, Vulkan replay code in `engine/gfx/vk_android/` ass
 
 Centralizing classification and policy evaluation in `crates/rt-gpu-hal` guarantees zero overhead on `TurnipAdreno` while routing fallback strategies cleanly for `QualcommStock`, `MaliStock`, `MaliPanVk`, `XclipseRadv`, and `GenericFallback`.
 
+`vka_hal.c` has a single path: it forwards to the `pn_hal_*` functions and keeps no C copy of the classification, quirk, tier, or adaptive logic. Every host links the four Rust core libraries (`librt_config.a`, `librt_gpu_hal.a`, `librt_framegen.a`, `librt_companion.a`): `app/host/CMakeLists.txt` stops at configure with a `FATAL_ERROR` naming any `PN_RT_*_LIB` that is empty or missing, and `app/build.gradle` always runs `nxRustAndroid` and passes all four (`-PnxRust=false` fails the build).
+
 ## Backend classification (`PnGpuBackend`)
 
 `pn_hal_classify_backend(driver_id, vendor_id, api_version)` inspects `VkPhysicalDeviceDriverProperties.driverID` first and falls back to `VkPhysicalDeviceProperties.vendorID` when `driverID` is zero or unrecognized:
@@ -50,7 +52,7 @@ Centralizing classification and policy evaluation in `crates/rt-gpu-hal` guarant
 |---|---|---|---|---|
 | `TurnipAdreno` (`0`) | `VK_DRIVER_ID_MESA_TURNIP` (`18`) | `PlacedMap` | probed capability quirks only | `75%` flow, async compute on |
 | `QualcommStock` (`1`) | `VK_DRIVER_ID_QUALCOMM_PROPRIETARY` (`8`) or vendor `0x5143` | `ExportedAlias` or `PlacedMap` | conditional `SCALED_VERTEX_CVT`, plus probed capability quirks | `65%` flow, async compute off |
-| `MaliStock` (`2`) | `VK_DRIVER_ID_ARM_PROPRIETARY` (`9`) or vendor `0x13b5` | `ShadowBufferPool` | `NO_IMAGE_ALIASING`, `NO_MIDPASS_SPLIT`, plus probed capability quirks | `50%` flow, async compute off |
+| `MaliStock` (`2`) | `VK_DRIVER_ID_ARM_PROPRIETARY` (`9`) or vendor `0x13b5` | `ExportedAlias` over AHardwareBuffers (`ahb_alias`) when the startup probe passes, else `ShadowBufferPool` | `NO_IMAGE_ALIASING`, `NO_MIDPASS_SPLIT`, plus probed capability quirks | `50%` flow, async compute off |
 | `MaliPanVk` (`3`) | `VK_DRIVER_ID_MESA_PANVK` (`20`) | `PlacedMap` or `ShadowBufferPool` | `NO_MIDPASS_SPLIT`, plus probed capability quirks | `50%` flow, async compute on |
 | `XclipseRadv` (`4`) | `VK_DRIVER_ID_SAMSUNG_PROPRIETARY` (`21`) or `VK_DRIVER_ID_MESA_RADV` (`3`) with vendor `0x144d`/`0x1002` | `PlacedMap` (RADV) / `ShadowBufferPool` (SPAL) | probed capability quirks only | `65%` flow, async compute on |
 | `GenericFallback` (`5`) | PowerVR and unrecognized Vulkan 1.2+ GPUs | `ShadowBufferPool` | probed quirks only (PowerVR: `NO_IMAGE_ALIASING`, `NO_MIDPASS_SPLIT`) | `50%` flow, async compute off |
@@ -139,7 +141,7 @@ hal: backend=XclipseRadv memory=ShadowBufferPool bcn=partial (mask=0x7) tier=1 a
 
 **Driver profiles** (`PnDriverProfile`, `pn_hal_driver_profile`): `vka_dev.c` names a driver build the HAL knows from `driverInfo` in a red log line: `MaliSx2` (driver ID 9, `driverInfo` names `malisx2`: Arm's driver repackaged, loaded as a custom driver) and `PanVkMesa27Devel` (driver ID 20, `Mesa 27.0.0-devel`: one build, git-58f2c55, crashed in `libvulkan_panfrost.so` on the RG406V's Mali-G57 on a Super Mario Bros. Wonder route where Mesa 26.3 and the stock driver ran). No behaviour depends on a profile yet.
 
-A bit is set only where code outside the HAL acts on it (render-core plan, principle P4). Bits without a reader yet are in `PN_QUIRK_RESERVED_MASK` and `evaluate_hal` clears them; the bits that only report a probed capability (`NO_D24_S8`, `SMALL_PUSH_CONSTANTS`, `NO_SPARSE_BINDING`, `NO_SAMPLER_MINMAX`, `SCALED_VERTEX_CVT`, `NO_OCCLUSION_PRECISE`) are in `PN_QUIRK_FACT_MASK`: they appear in the `hal:` log line and in conformance, and the code that depends on the capability reads its own probe. `scripts/check_driver_branches.py` fails when a set bit has no reader or a reserved bit gains one; the LSFG profile flags `use_dummy_descriptor`, `prefer_async_compute`, `prefer_slab_aliasing`, `prefer_afbc_readonly_layouts` and `recommended_mult` have no reader yet and are listed as reserved there.
+A bit is set only where code outside the HAL acts on it (principle: driver decisions only in the HAL). Bits without a reader yet are in `PN_QUIRK_RESERVED_MASK` and `evaluate_hal` clears them; the bits that only report a probed capability (`NO_D24_S8`, `SMALL_PUSH_CONSTANTS`, `NO_SPARSE_BINDING`, `NO_SAMPLER_MINMAX`, `SCALED_VERTEX_CVT`, `NO_OCCLUSION_PRECISE`) are in `PN_QUIRK_FACT_MASK`: they appear in the `hal:` log line and in conformance, and the code that depends on the capability reads its own probe. `scripts/check_driver_branches.py` fails when a set bit has no reader or a reserved bit gains one; the LSFG profile flags `use_dummy_descriptor`, `prefer_async_compute`, `prefer_slab_aliasing`, `prefer_afbc_readonly_layouts` and `recommended_mult` have no reader yet and are listed as reserved there.
 
 ### Atomic snapshot and lock-free hot-path queries (`vka_hal.c`)
 
@@ -197,7 +199,7 @@ It passes `scaled_vertex_probed = true` and `scaled_vertex_missing = count` into
 Switch NVN games allocate textures, vertex buffers, and command data inside guest-mapped memory pools and alias resources at arbitrary offsets. `pn_hal_evaluate` selects one of three `PnMemStrategy` paths in strict precedence:
 
 1. **`PnMemStrategy_PlacedMap` (`0`)**: Selected when `has_placed` is verified by `peanuts_placed_probe()`, which executes a real `vkMapMemory2KHR` remap at a reserved virtual address (catching drivers like PanVK that advertise `VK_EXT_map_memory_placed` yet reject guest pool remaps). Also detects drivers with unadvertised `vkMapMemory2` placed support (`vka_placed_probe()`).
-2. **`PnMemStrategy_ExportedAlias` (`1`)**: Selected when `has_placed` is false and `vka_fd_probe()` succeeds using `VK_KHR_external_memory_fd` (`ExportedAlias`, standard on modern `QualcommStock` devices such as AYN Thor, Poco F6, and Infinix Note 60 Pro).
+2. **`PnMemStrategy_ExportedAlias` (`1`)**: Selected when `has_placed` is false and `vka_fd_probe()` succeeds using `VK_KHR_external_memory_fd` (`ExportedAlias`, standard on modern `QualcommStock` devices such as AYN Thor, Poco F6, and Infinix Note 60 Pro). On `MaliStock` the HAL's `ahb_alias` default (`DM_VK_AHB_ALIAS`) takes the same path over AHardwareBuffers instead of an exported fd (`vka_fd_alias.h`), when a startup probe finds the GPU and the CPU seeing each other's writes through the alias; otherwise it stays on `ShadowBufferPool`.
 3. **`PnMemStrategy_ShadowBufferPool` (`2`)**: Selected when neither placed mapping nor FD aliasing is usable, or when `force_shadow` (`DM_VK_FORCE_SHADOW=1`) is active for conformance testing.
 
 ### `ShadowBufferPool` architecture (`vka_shadow.c` + `nvn_dirty.c`)
@@ -245,7 +247,7 @@ Four implementation details make `ShadowBufferPool` safe and fast under heavy ga
 - **Retired `dirty_span` invalidation**: Before evaluating fast-skip masks or calling `nvn_dirty_protect()`, `vka_shadow.c` re-checks `nvn_dirty_span((const void *)s->lo, (size_t)(s->hi - s->lo))` once per `g_sub_epoch` (`span_check_epoch`). If an underlying NVN pool was destroyed and unmapped, stale `dirty_span` pointers are cleared immediately instead of dereferencing retired tracking slots.
 - **256 KiB hot-chunk hysteresis**: Uniform rings and dynamic vertex buffers change every frame. Repeatedly `mprotect`-ing and faulting on them causes `SIGSEGV` storms in `nvn_dirty`. Promoting a chunk after `SH_HOT_THRESH = 4` consecutive dirty submissions eliminates fault overhead while `SH_COOL_THRESH = 60` restores protection once a buffer goes idle.
 - **Safe unmapped-page copies**: `copy_guest_to_shadow` and `copy_shadow_to_guest` check `dm_guest_unmapped()` and split page-by-page across `4096`-byte boundaries via `dm_guest_read_mapped()` if any guest sub-range is unmapped, preventing host `SIGSEGV` during partial pool reads or GPU-to-CPU write-backs.
-- **Periodic efficiency telemetry (`vka_perf.c`)**: Every 5-second performance tick when `vka_shadow_on()` is active, `vka_perf.c` queries `vka_shadow_stats(&slabs, &syncs, &fast_skips, &pages_copied, &hot_chunks)` and logs `shadow pool (...): slabs=... syncs=... fast_skips=... (...%) pages_copied=... hot_chunks=...`.
+- **Periodic efficiency telemetry (`vka_perf.c`)**: Every 5-second performance tick when `vka_shadow_on()` is active, `vka_perf.c` queries `vka_shadow_stats(&slabs, &syncs, &fast_skips, &pages_copied, &hot_chunks)` and logs `shadow pool (...): slabs=... syncs=... fast_skips=... (... slabs a sync) pages_copied=... hot_chunks=...`.
 
 On Samsung Galaxy S24 FE (`SM-S731B`, Exynos 2400 Xclipse 940, SPAL `25.3.3`), `ShadowBufferPool` eliminated the `116+ ms` CPU stalls observed with full-slab scanning during *Batman: Arkham Asylum* gameplay.
 
@@ -353,13 +355,13 @@ Real commercial gameplay verification on Samsung Galaxy S24 FE (`SM-S731B`, *Bat
 - **Samsung SPAL `25.3.3`**: `0 [RED]` lines, `bcn=partial (mask=0x7)`, `ShadowBufferPool`, `30.2 to 58.9 FPS` (overlay `32 FPS`, `31.5 ms` frame, `15.4 ms` GPU, `2.9 W`, `0.8 GB` game RAM), `243 MiB` images (`652`) compared to previous `116+ ms` stalls and `>1.5 GiB` image memory bloat.
 - **Mesa RADV 27.0**: `0 [RED]` lines, `skipped host-event probe on Mesa RADV`, `PlacedMap`, `bcn=native (mask=0x7f)`, `26.3 to 59.7 FPS`, `249 MiB` images (`653`).
 
-Real ARM Mali (`MaliStock`, `MaliPanVk`) and PowerVR devices should achieve equivalent stability via `ShadowBufferPool`, Rust `BC1` to `BC7` decoding, and RAM-tier cache limits, pending community `conformance-report.json` submissions and gameplay logs.
+Real ARM Mali (`MaliStock`, `MaliPanVk`) and PowerVR devices should achieve equivalent stability via `ShadowBufferPool` (on `MaliStock` the AHardwareBuffer alias where its probe passes), Rust `BC1` to `BC7` decoding, and RAM-tier cache limits, pending community `conformance-report.json` submissions and gameplay logs.
 
 ## Failure diagnosis guide
 
 | Observed Symptom | Likely HAL Cause | Diagnostic Check / Resolution |
 |---|---|---|
-| Severe `100+ ms` CPU frame spikes on non-placed driver | `ShadowBufferPool` fallback or disabled `nvn_dirty` write-protect | Check `shadow pool` telemetry in `vka_perf.c` for `fast_skips %` and `hot_chunks` |
+| Severe `100+ ms` CPU frame spikes on non-placed driver | `ShadowBufferPool` fallback or disabled `nvn_dirty` write-protect | Check `shadow pool` telemetry in `vka_perf.c` for `fast_skips` (clean slabs passed over a sync) and `hot_chunks` |
 | Black or missing UI/Scaleform shapes on Qualcomm Stock | Driver omits `USCALED`/`SSCALED` vertex buffer formats | Inspect `scaled_vertex_missing_count` in `hal.probe` or set `DM_VK_VIN_SCALED_CVT=1` |
 | Missing `BC4`-`BC7` normal/HDR maps on partial BCn driver | Driver rejected coarse `textureCompressionBC` or omitted upper BCn bits | Verify `bcn_native_mask` in `hal:` init log (`mask=0x07` routes `BC4`-`BC7` to `bcn.rs`) |
 | 2-second boot stall or timeline timeout warning on RADV | Host-event timeline probe triggered unnecessarily | Confirm `V.driver_id == 3` (`VK_DRIVER_ID_MESA_RADV`) skips `tl_zero_query_waits` |

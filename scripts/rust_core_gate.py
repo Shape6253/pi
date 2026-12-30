@@ -15,7 +15,12 @@ REPO = Path(__file__).resolve().parent.parent
 UNITTEST_MODULES = [
     "tests/test_check_no_hotpath_env.py",
     "tests/test_no_new_c_subsystems.py",
+    "tests/test_check_driver_branches.py",
+    "tests/test_no_working_name.py",
+    "tests/test_check_core_release.py",
+    "tests/test_check_shader_keys.py",
     "tests/test_no_internal_reflection.py",
+    "tests/test_knowledge_ledger.py",
     "tests/test_copyright_headers.py",
     "tests/test_core_purity.py",
     "tests/test_conformance_hal.py",
@@ -27,6 +32,7 @@ UNITTEST_MODULES = [
     "tests/test_malistock_bcn_copy.py",
     "tests/test_watchdog.py",
     "tests/test_hal_rt_migration.py",
+    "tests/test_rust_libs_mandatory.py",
     "tests/test_framegen_ui.py",
     "tests/test_conformance_apk.py",
     "tests/test_ctl.py",
@@ -37,6 +43,7 @@ UNITTEST_MODULES = [
     "tests/test_testlab_corpus.py",
     "packer/tests/test_android_readiness.py",
     "packer/tests/test_android_recommend.py",
+    "packer/tests/test_env_switches.py",
 ]
 
 LF_CHECK_ROOTS = [
@@ -86,14 +93,28 @@ LF_CHECK_ROOTS = [
     "app/src/main/java/dev/peanuts/ui/FrameGenSheet.java",
     "scripts/check_no_hotpath_env.py",
     "scripts/check_no_new_c_subsystems.py",
+    "scripts/check_driver_branches.py",
+    "scripts/check_no_working_name.py",
+    "scripts/check_core_release.py",
+    "scripts/check_shader_keys.py",
+    "scripts/shader_key_baseline.json",
     "scripts/check_no_internal_reflection.py",
     "scripts/check_copyright_headers.py",
     "scripts/check_core_purity.py",
     "scripts/check_game_ids.py",
     "scripts/c_subsystem_baseline.json",
+    "scripts/driver_branch_baseline.json",
     "scripts/rust_core_gate.py",
+    "packer/env_switches.py",
+    "packer/advanced_switches.py",
+    "peanuts-docs/reference/env_switches.tsv",
+    "peanuts-docs/reference/advanced_settings.tsv",
     "tests/test_check_no_hotpath_env.py",
     "tests/test_no_new_c_subsystems.py",
+    "tests/test_check_driver_branches.py",
+    "tests/test_no_working_name.py",
+    "tests/test_check_core_release.py",
+    "tests/test_check_shader_keys.py",
     "tests/test_no_internal_reflection.py",
     "tests/test_copyright_headers.py",
     "tests/test_core_purity.py",
@@ -106,6 +127,7 @@ LF_CHECK_ROOTS = [
     "tests/test_malistock_bcn_copy.py",
     "tests/test_watchdog.py",
     "tests/test_hal_rt_migration.py",
+    "tests/test_rust_libs_mandatory.py",
     "tests/test_framegen_ui.py",
     "tests/test_conformance_apk.py",
     "tests/test_ctl.py",
@@ -198,6 +220,7 @@ def main() -> int:
     cargo_flags = ["--manifest-path", "crates/Cargo.toml", "--workspace"]
     if args.offline:
         cargo_flags.append("--offline")
+        env["CARGO_NET_OFFLINE"] = "true"   # the cargo builds inside the unit tests (test_mali_hal_shadow) stay offline too
 
     rc = run_step(
         "1. Rust workspace tests (--locked)",
@@ -223,9 +246,41 @@ def main() -> int:
     if rc != 0:
         return rc
 
+    base = ["--base", args.check_publish] if args.check_publish else []   # raised ceilings need a recorded exception
     rc = run_step(
-        "3b. No-new-C-subsystems guardrail",
-        [py, "scripts/check_no_new_c_subsystems.py"],
+        "3b. No-new-C-subsystems guardrail and C line ratchet",
+        [py, "scripts/check_no_new_c_subsystems.py", *base],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    rc = run_step(
+        "3b2. Driver-branch ratchet (driver checks only in the HAL)",
+        [py, "scripts/check_driver_branches.py"],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    # the switch tables follow the code: a switch rt-config or the C reads has its row, meaning and Advanced tier (packer/env_switches.py, packer/advanced_switches.py)
+    for name, script in (("3b3. Switch table current (env_switches.tsv)", "packer/env_switches.py"),
+                         ("3b4. Advanced settings table current (advanced_settings.tsv)", "packer/advanced_switches.py")):
+        rc = run_step(name, [py, script, "--check"], env)
+        if rc != 0:
+            return rc
+
+    rc = run_step(
+        "3b5. No version in the runtime's name",
+        [py, "scripts/check_no_working_name.py"],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    rc = run_step(
+        "3b6. Shader-key ratchet (no shader keys in engine code)",
+        [py, "scripts/check_shader_keys.py"],
         env,
     )
     if rc != 0:
@@ -234,6 +289,14 @@ def main() -> int:
     rc = run_step(
         "3c. No-internal-reflection guardrail",
         [py, "scripts/check_no_internal_reflection.py"],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    rc = run_step(
+        "3c2. Knowledge-ledger guardrail",
+        [py, "scripts/check_knowledge_ledger.py"],
         env,
     )
     if rc != 0:

@@ -62,10 +62,28 @@ jobs:
           fi
       - name: Enforce zero hot-path getenv/VKA_ENV calls
         run: python3 scripts/check_no_hotpath_env.py
-      - name: Enforce no new C subsystems outside Rust crates
-        run: python3 scripts/check_no_new_c_subsystems.py
+      - name: Enforce no new C subsystems and no C file growth (line ratchet)
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/check_no_new_c_subsystems.py --base "${{ github.event.pull_request.base.sha }}"
+          else
+            python3 scripts/check_no_new_c_subsystems.py
+          fi
+      - name: Enforce driver checks only in the HAL (driver-branch ratchet)
+        run: python3 scripts/check_driver_branches.py
+      - name: Enforce no shader keys in engine code (shader-key ratchet)
+        run: python3 scripts/check_shader_keys.py
+      - name: Enforce no version in the runtime's name
+        run: python3 scripts/check_no_working_name.py
       - name: Enforce static Java dispatch (no internal reflection)
         run: python3 scripts/check_no_internal_reflection.py
+      - name: Keep open knowledge-ledger rows with their C code
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # no base on a new branch, a manual run or a force push that dropped the old head
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || BASE_SHA=
+          python3 scripts/check_knowledge_ledger.py ${BASE_SHA:+--base "$BASE_SHA"}
       - name: Syntax-check guard scripts
         run: python3 -m py_compile scripts/check_*.py scripts/rust_core_gate.py
       - name: Run policy guardrail unit tests
@@ -75,7 +93,11 @@ jobs:
             tests/test_core_purity.py \
             tests/test_check_no_hotpath_env.py \
             tests/test_no_new_c_subsystems.py \
+            tests/test_check_driver_branches.py \
+            tests/test_no_working_name.py \
+            tests/test_check_shader_keys.py \
             tests/test_no_internal_reflection.py \
+            tests/test_knowledge_ledger.py \
             tests/test_protected_files.py
       - name: Enforce publish hygiene on pull requests
         if: github.event_name == 'pull_request'

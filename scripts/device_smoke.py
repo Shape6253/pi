@@ -335,7 +335,7 @@ class Device:
     def install(self, apk, sha):
         if self.apk_sha() == sha: return
         rc, o = self.adb('install', '-r', '-d', apk, timeout=600)
-        if rc or self.apk_sha() != sha: raise Stop(f'install of {Path(apk).name} failed: {o.strip()[-200:]}')
+        if rc or not self.has_apk(sha): raise Stop(f'install of {Path(apk).name} failed (installed now: {self.apk_sha() or "none"}, after 20 s): {o.strip()[-200:]}')
         self.sh(f'pm grant {self.pkg} android.permission.POST_NOTIFICATIONS 2>/dev/null || true')
         self.sh(f'am force-stop {self.pkg}')
 
@@ -418,7 +418,15 @@ class Device:
 
     def apk_sha(self):
         p = self.installed_apk()
-        return self.sh(f'sha256sum {shlex.quote(p)}').split()[0] if p else None
+        out = self.sh(f'sha256sum {shlex.quote(p)}').split() if p else []
+        return out[0] if out else None
+
+    def has_apk(self, sha, wait=20):   # right after "Success", pm path can still name the old, deleted APK for a few seconds
+        end = time.monotonic() + wait
+        while self.apk_sha() != sha:
+            if time.monotonic() >= end: return False
+            time.sleep(1)
+        return True
 
 
 def sha256(path):
@@ -459,7 +467,7 @@ class Kept:
         def apk():
             if d.apk_sha() != self.apk_sha:
                 rc, out = d.adb('install', '-r', '-d', self.apk, timeout=600)
-                if rc or d.apk_sha() != self.apk_sha: raise Stop(f'not put back ({out.strip()[-160:]})')
+                if rc or not d.has_apk(self.apk_sha): raise Stop(f'not put back (installed now: {d.apk_sha() or "none"}, after 20 s; {out.strip()[-160:]})')
         def gone(n): d.app(f'rm -f shared_prefs/{shlex.quote(n)}')
         if d.game_alive(): step('the running game', lambda: (d.ctl('game', wait=30, do='stop', confirm='true'), time.sleep(5)))
         d.sh(f'am force-stop {d.pkg}')
@@ -638,7 +646,7 @@ def one_run(dev, gid, route, rd, keep_minutes):
             if any('DM_CTL: reading' in l for l in lines): t0, n0 = time.time(), len(lines); break
         if log and dev.game_gone(): return dict(run, error='the game ended before its host started', exit='died')
         time.sleep(1)
-    if t0 is None: return dict(run, error=f'no game start in {keep_minutes} min', exit='nostart')
+    if t0 is None: return dict(run, error=f'no game start in {keep_minutes} min', exit='nostart', log=log.split('/')[-1] if log else None)
     run['log'] = log.split('/')[-1]
     at = {round(t, 1) for t in [*range(0, int(route['secs']) + 1, int(TICK)), *route['shots']]}
     if route['reach']: at.add(route['reach'][1])
@@ -731,8 +739,9 @@ def _parse_vka_perf(text):
         bm = re.search(r'(\d+) (?:full )?barriers', ln)
         pas = float(pm.group(1)) if pm else None
         bar = float(bm.group(1)) if bm else None
+        sw = re.search(r'parts; switches ([\d.]+) chunk, ([\d.]+) gate, ([\d.]+) flush wait\)', ln)   # command buffer switches a frame by reason (older builds: none)
         if pas is not None or bar is not None:
-            replay_stats.append((f, pas, bar))
+            replay_stats.append((f, pas, bar, tuple(float(x) for x in sw.groups()) if sw else None))
     shadow = []   # (frame, MB copied a frame, ms in the syncs a frame): vka_perf.c prints "shadow pool" right after the window's pace line, which names the frame
     last = None
     for ln in text.splitlines():
@@ -740,10 +749,14 @@ def _parse_vka_perf(text):
         if m: last = int(m.group(1)); continue
         m = re.search(r'shadow pool \([\d.]+ s\):.*; a frame: copied ([\d.]+) MB, sync ([\d.]+) ms', ln)
         if m and last is not None: shadow.append((last, float(m.group(1)), float(m.group(2))))
-    ends = []   # (frame, frames in the window, {cause: count}): "pass ends up to frame F (N frames, E ends): targets 12, barrier 3; flags area_crop 1" (vka_perf.c)
+    ends = []   # (frame, frames in the window, {cause: count}, {kind: [load, clear, dont_care, store, store_dont_care, load MB, store MB]}):
+    # "pass ends up to frame F (N frames, E ends): targets 12, barrier 3; flags area_crop 1; attachments color load=4/8.3MB clear=1 dont_care=0 store=5/10.4MB store_dont_care=0" (vka_perf.c)
     for m in re.finditer(r'pass ends up to frame (\d+) \((\d+) frames, \d+ ends\): ([^\n]*)', text):
-        causes = dict((k, int(v)) for k, v in re.findall(r'(\w+) (\d+)', m.group(3).replace('; flags', ',')))
-        ends.append((int(m.group(1)), int(m.group(2)), causes))
+        head, _, att = m.group(3).partition('; attachments')
+        causes = dict((k, int(v)) for k, v in re.findall(r'(\w+) (\d+)', head.replace('; flags', ',')))
+        kinds = {a[0]: [int(a[1]), int(a[3]), int(a[4]), int(a[5]), int(a[7]), float(a[2]), float(a[6])] for a in
+                 re.findall(r'(\w+) load=(\d+)/([\d.]+)MB clear=(\d+) dont_care=(\d+) store=(\d+)/([\d.]+)MB store_dont_care=(\d+)', att)}
+        ends.append((int(m.group(1)), int(m.group(2)), causes, kinds))
     return pace_perf, pace_cost, replay_stats, shadow, ends
 
 
@@ -883,7 +896,7 @@ def judge_run(run, route):
         'throttled_ticks': None, 'throttled_at_s': None,
         'submits_per_frame': None, 'passes_per_frame': None, 'barriers_per_frame': None,
         'replay_ms': None, 'gpu_busy_p50_ms': None, 'shadow_mb_per_frame': None, 'shadow_cpu_ms': None,
-        'pass_ends_per_frame': None, 'pass_end_causes': None, 'pass_ends_unknown': None,
+        'pass_ends_per_frame': None, 'pass_end_causes': None, 'pass_ends_unknown': None, 'attachments': None, 'att_load_mb_per_frame': None, 'att_store_mb_per_frame': None, 'cb_switches': None,
         **{k: None for k, _ in GPUCTR_KEYS.values()},
     }
     if route['reach']:
@@ -921,6 +934,8 @@ def judge_run(run, route):
             if pass_l: out['passes_per_frame'] = round(statistics.median(pass_l), 1)
             if bar_l: out['barriers_per_frame'] = round(statistics.median(bar_l), 1)
             if recs: out['replay_ms'] = round(statistics.median(recs), 2)
+            sws = [r[3] for r in rs if len(r) > 3 and r[3]]
+            if sws: out['cb_switches'] = dict(zip(('chunk', 'gate', 'flush_wait'), (round(statistics.median(x[i] for x in sws), 2) for i in range(3))))   # a frame
             if gpus: out['gpu_busy_p50_ms'] = round(statistics.median(gpus), 2)
             pe = [r for r in run.get('pass_ends') or [] if ta['frame'] < r[0] <= tb['frame']]   # the window's own lines only: their sums are counts
             nfr = sum(r[1] for r in pe)
@@ -930,6 +945,12 @@ def judge_run(run, route):
                 out['pass_end_causes'] = {k: round(v / nfr, 3) for k, v in sorted(tot.items())}   # per frame
                 out['pass_ends_per_frame'] = round(sum(v for k, v in tot.items() if k not in ('classic_miss', 'area_crop')) / nfr, 2)
                 out['pass_ends_unknown'] = tot.get('unknown', 0)   # ends no caller named (vka_rp_end): should be 0
+                att = {}
+                for r in pe:
+                    for kind, v in r[3].items(): att[kind] = [a + b for a, b in zip(att.get(kind, [0] * 7), v)]
+                if att:   # per frame: [load, clear, dont_care, store, store_dont_care] passes, then MB loaded and stored
+                    out['attachments'] = {kind: [round(x / nfr, 3) for x in v] for kind, v in sorted(att.items())}
+                    out['att_load_mb_per_frame'], out['att_store_mb_per_frame'] = (round(sum(v[i] for v in att.values()) / nfr, 2) for i in (5, 6))
             sh = _win(run.get('shadow') or [])
             if sh: out['shadow_mb_per_frame'], out['shadow_cpu_ms'] = round(statistics.median(r[1] for r in sh), 3), round(statistics.median(r[2] for r in sh), 3)
             g = run.get('gpuctr')
@@ -1109,7 +1130,32 @@ def tested_on(rep):
     return '\n'.join([head, '', hdr, sep, *rows])
 
 
+DEVICE_FAULT = re.compile(r"adb \S+ did not answer|no devices?\b|device offline|unauthorized|device '?\S*'? ?not found|GPU drivers differ", re.I)
+
+
+def fault_kind(msg):   # an error the device caused (adb lost it) or one of the runner's own
+    return 'device' if DEVICE_FAULT.search(msg) else 'harness'
+
+
+def faults(rep):
+    """What went wrong, by whose fault: harness (this runner or the app's controls), device (adb, or runs on different GPU drivers), game (a run died, or its log began but its host never ran)"""
+    f = {'harness': [], 'device': [], 'game': []}
+    errs = [e for g in rep['games'].values() if g['status'] == 'ERROR' for e in g.get('reasons', [])] + list(rep.get('restore') or [])
+    for g in rep['games'].values():
+        for r in g.get('runs', []):
+            if r.get('exit') == 'died' or (r.get('exit') == 'nostart' and r.get('log')):   # a game log but no running host: the game's own failure
+                f['game'].append(f'{g["name"]} run {r["n"]} {r["side"]}: {r["exit"]}, frame {r.get("max_frame")}' + (f' ({r["error"]})' if r.get('error') else ''))
+            elif r.get('error'): errs.append(f'run {r["n"]} {r["side"]}: {r["error"]}')
+    for e in errs: f[fault_kind(e)].append(e)
+    return f
+
+
+def fault_line(f):   # one line a queue job's notes quote: which kind of failure to look at first
+    return 'Faults: ' + ', '.join(f'{k} {len(f.get(k, []))}' for k in ('harness', 'device', 'game')) + ''.join(f'\n  - {k}: {x}' for k in ('harness', 'device') for x in f.get(k, []))
+
+
 def write_report(rep, out):
+    rep['faults'] = faults(rep)
     (out / 'report.json').write_text(json.dumps(rep, indent=1, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
     md = [tested_on(rep)]
     env = (rep.get('device') or {}).get('env')
@@ -1139,6 +1185,10 @@ def write_report(rep, out):
             if r.get('pass_end_causes'):
                 top = sorted(r['pass_end_causes'].items(), key=lambda kv: -kv[1])[:6]
                 tel.append(f'pass ends {r["pass_ends_per_frame"]} a frame (' + ', '.join(f'{k} {v:g}' for k, v in top) + ')' + (f', {r["pass_ends_unknown"]} unnamed' if r.get('pass_ends_unknown') else ''))
+            if r.get('att_load_mb_per_frame') is not None:
+                tel.append(f'attachments loaded/stored {r["att_load_mb_per_frame"]}/{r["att_store_mb_per_frame"]} MB a frame ('
+                           + ', '.join(f'{k} load/clear/dont_care {v[0]:g}/{v[1]:g}/{v[2]:g}, store/dont_care {v[3]:g}/{v[4]:g}' for k, v in r['attachments'].items()) + ')')
+            if r.get('cb_switches'): tel.append('command buffer switches ' + ', '.join(f'{k.replace("_", " ")} {v:g}' for k, v in r['cb_switches'].items()) + ' a frame')
             if r.get('shadow_mb_per_frame') is not None: tel.append(f'shadow copies {r["shadow_mb_per_frame"]} MB / {r.get("shadow_cpu_ms")} ms a frame')
             if r.get('ext_rd_mb_per_frame') is not None:
                 tel.append(f'memory read/written {r["ext_rd_mb_per_frame"]}/{r.get("ext_wr_mb_per_frame")} MB a frame, '
@@ -1147,6 +1197,7 @@ def write_report(rep, out):
                       + (', ' + ', '.join(tel) if tel else '')
                       + (f', {r["error"]}' if r.get('error') else '') + (f', prepared in {r["prepared_s"]} s' if r.get('prepared_s') else ''))
     if rep.get('restore'): md += ['', 'Not put back: ' + '; '.join(rep['restore'])]
+    md += ['', fault_line(rep['faults'])]
     (out / 'report.md').write_text('\n'.join(md) + '\n', encoding='utf-8', newline='\n')
 
 
@@ -1346,7 +1397,7 @@ def main(argv):
     sys.stdout.reconfigure(errors='replace')   # a console in a code page without the report's arrows
     try: return {'run': cmd_run, 'routes': cmd_routes, 'rejudge': cmd_rejudge}[a.cmd](a)
     except Stop as e:
-        print(f'device_smoke: {e}', file=sys.stderr); return 2
+        print(f'device_smoke: {e}', file=sys.stderr); print(fault_line({fault_kind(str(e)): [str(e)]}), flush=True); return 2
 
 
 if __name__ == '__main__':
