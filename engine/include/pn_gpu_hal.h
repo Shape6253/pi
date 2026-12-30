@@ -57,7 +57,7 @@
 /**
  * Layout version of `PnBackendDefaults`; bump on any field change.
  */
-#define PN_BACKEND_DEFAULTS_VERSION 5
+#define PN_BACKEND_DEFAULTS_VERSION 7
 
 /**
  * No queue family can run the replay.
@@ -571,6 +571,16 @@ typedef struct PnBackendDefaults {
      * `DM_VK_FSR3_WAVE`.
      */
     bool fsr3_wave;
+    /**
+     * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass is made in a pass of
+     * its own (Turnip's image clear can leave another value than the one asked for).
+     */
+    bool ds_clear_pass;
+    /**
+     * `DM_VK_GUARDED_LOG2`: a pixel shader's `log2` that only a condition's `exp2` reads takes no negative
+     * operand (Arm's driver lets the NaN the guest drops through).
+     */
+    bool guarded_log2;
     /**
      * `DM_VK_PSO_MISS_BUDGET_MS`: frame time in ms a frame may spend making the pipelines that
      * background threads were to make (`DM_VK_PSO_ASYNC`) instead of skipping their draws.

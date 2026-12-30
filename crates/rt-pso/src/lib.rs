@@ -15,6 +15,7 @@ pub mod gmem_bypass;
 pub mod gs_claim;
 pub mod gs_fill;
 pub mod gs_link;
+pub mod guarded_log2;
 pub mod has_cap;
 pub mod img_floatize;
 pub mod img_retype;
@@ -33,6 +34,7 @@ pub mod quad_shfl;
 pub mod relay_cache;
 pub mod replay;
 mod shader_library;
+pub mod shard_idx;
 pub mod spec_freeze;
 mod stamp;
 pub mod subgroup_rows;
@@ -61,6 +63,7 @@ pub use gmem_bypass::{gmem_bypass, pn_pso_gmem_bypass_alloc};
 pub use gs_claim::{gs_claim, pn_pso_gs_claim_alloc};
 pub use gs_fill::{gs_fill, pn_pso_gs_fill_alloc};
 pub use gs_link::{gs_link, pn_pso_gs_link_alloc};
+pub use guarded_log2::{guarded_log2, pn_pso_guarded_log2_alloc};
 pub use has_cap::{has_cap, pn_pso_has_cap};
 pub use img_floatize::{img_floatize, pn_pso_img_floatize_alloc};
 pub use img_retype::{img_retype, pn_pso_img_retype_alloc};
@@ -96,6 +99,18 @@ pub use relay_cache::{
 pub use replay::{
     pn_pso_dual_src_alloc, pn_pso_fs_scan, pn_pso_pool_fb_alloc, pn_pso_precise_depth_alloc,
     pn_pso_spec_freeze_alloc, pn_pso_vin_retype_alloc,
+};
+#[cfg(unix)]
+pub use shader_library::{
+    vka_shlib_advise_drop, vka_shlib_candidate_abi, vka_shlib_check_abi, vka_shlib_close,
+    vka_shlib_decode, vka_shlib_entry_hash, vka_shlib_find, vka_shlib_module,
+    vka_shlib_open_abi, vka_shlib_str,
+};
+pub use shard_idx::{
+    PN_PSO_SHARD_IDX_MAX_ENTRIES, PN_PSO_SHARD_IDX_VERSION, pick_victim, plan_cold_scan,
+    pn_pso_shard_idx_count, pn_pso_shard_idx_load, pn_pso_shard_idx_lookup, pn_pso_shard_idx_op,
+    pn_pso_shard_idx_plan, pn_pso_shard_idx_record, pn_pso_shard_idx_reset, pn_pso_shard_idx_save,
+    pn_pso_shard_idx_shift_pending, pn_pso_shard_pick_victim,
 };
 pub use spec_freeze::{pn_pso_spec_freeze, spec_fold, spec_freeze, spec_set};
 pub use subgroup_rows::{pn_pso_subgroup_rows, subgroup_rows};

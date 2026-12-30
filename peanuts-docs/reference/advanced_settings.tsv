@@ -380,6 +380,7 @@ DM_VK_DRAW_TEXTURE	developer	Graphics			text			both						Opt-in until Vulkan dev
 DM_VK_DRIVER	advanced	Graphics	GPU driver		toggle			game		Settings > GPU driver				
 DM_VK_DRV_MEMO	developer	Memory			text			both						
 DM_VK_DRV_STAMP	developer	Graphics			text			both						
+DM_VK_DS_CLEAR_PASS	developer	Graphics			text		1 on Turnip, 0 on other drivers	both						
 DM_VK_DS_PASS	developer	Diagnostics			text			both						
 DM_VK_DYN_FILTER	developer	Diagnostics			text		On; 0 (off) with Qualcomm's driver before 512.800	both						
 DM_VK_EAGER_TEX	developer	Diagnostics			text			both						
@@ -436,6 +437,7 @@ DM_VK_GSR2_TUNE	developer	Diagnostics			text			both
 DM_VK_GS_CLAIM	developer	Graphics			text			both						
 DM_VK_GS_FILL	developer	Graphics			text		1 with Qualcomm's driver, 0 with others	both						
 DM_VK_GS_SPV	internal	Diagnostics			text			both						test harness
+DM_VK_GUARDED_LOG2	developer	Graphics			text		1 with Arm's driver, 0 with others	both						
 DM_VK_GUEST_FPCR	developer	Diagnostics			text			both						
 DM_VK_GW_ROWS	developer	Performance			text			both						
 DM_VK_GW_SORT_KEEP	developer	Graphics			text			both						

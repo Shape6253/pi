@@ -81,6 +81,8 @@ function(pn_rt_link tgt)
     target_compile_definitions(${tgt} PRIVATE PN_HAS_RT_${rt}=1)
   endforeach()
   target_link_libraries(${tgt} PRIVATE "${PN_RT_HOST_LIB}")
+  # The VM looks this up by name, so no C reference pulls it from the archive.
+  target_link_options(${tgt} PRIVATE -Wl,-u,Java_dev_peanuts_Bridge_frameTimes)
 endfunction()
 if(NOT EXISTS "${NX_COOP_VENDOR_DIR}/coop.h" AND EXISTS "${ROOT}/engine/peanuts/coop/coop.h")   # PEANUTS: a build tree configured with an earlier default
   set(NX_COOP_VENDOR_DIR "${ROOT}/engine/peanuts/coop" CACHE PATH "The portable co-op module's sources (coop.h and its .c files)" FORCE)   # PEANUTS
@@ -109,7 +111,6 @@ list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts.c)   # the companion's reader 
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_nup.c)   # the companion runtime's RomFS provider over a .nup (peanuts_nup.h)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_services.c)   # the host's side of the companion runtime's battery, frame totals and add-on content (rt/shim/shim_services.cpp)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_graph.c)   # the overlay graph's bars painted by the host on every game frame (Bridge.graphRect)
-list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_frametime.c)   # the time between the game's presented frames, for the launcher's frame-time graph (Bridge.frameTimes)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_audiosync.c)   # the audio renderer's output follows the game's pace (peanuts_audiosync.h)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_audiovoice.c)   # the game's voice play-state changes for the audio follower (peanuts_audiovoice.c)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_gpufloor.c)   # the GPU clock floor on "highest only" KGSL kernels and an earlier first part (peanuts_gpufloor.c)
@@ -117,9 +118,9 @@ list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_amiibo.c)   # amiibo placed fr
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_shaderwatch.c)   # Smoother next start: the prewarm list's counts for the Peanuts tab (Bridge.shaderWatch)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_local.c)   # Peanuts Local, the room up to the app and the host's kick (Bridge.localRoom / localKick; peanuts_local.h)
 # the RomFS read straight from the player's dumps (DM_ROMFS=nsp:..., engine/peanuts/peanuts_nsp.h, DM_NSP_DIRECT below): the image over the dumps and
-# the three files of the importer that read them (keys, containers, NCA sections, AES, LZ4; engine/peanuts/import). Their AES and SHA paths for arm64 are picked at
+# the two files of the importer that read them (keys, containers, NCA sections, AES; engine/peanuts/import). Their AES and SHA paths for arm64 are picked at
 # run time and carry their own target attributes, so no file needs a flag for them; -O2 as the importer's own build (the cipher and the decoder are the cost of a read)
-set(NSP_C ${ROOT}/engine/peanuts/peanuts_nsp.c ${ROOT}/engine/peanuts/import/nx_nca.c ${ROOT}/engine/peanuts/import/nx_crypto.c ${ROOT}/engine/peanuts/import/nx_lz4.c)
+set(NSP_C ${ROOT}/engine/peanuts/peanuts_nsp.c ${ROOT}/engine/peanuts/import/nx_nca.c ${ROOT}/engine/peanuts/import/nx_crypto.c)
 set_source_files_properties(${NSP_C} PROPERTIES COMPILE_OPTIONS -O2)
 list(APPEND HOST_C ${NSP_C})
 file(GLOB PN_NET_C CONFIGURE_DEPENDS ${ROOT}/engine/peanuts/net/*.c)   # online play on Nextendo Network (PN_ONLINE=1, engine/peanuts/net), with Mbed TLS (third_party/mbedtls)
@@ -158,7 +159,7 @@ if(NX_LSFG)
   list(APPEND GFX_C ${LSFG_C})
 endif()
 # ZeroFG frame generation (third_party/zerofg, ZeroFG 1.3.0, used under Apache-2.0: app/NOTICE.md), the frame generator without Lossless.dll (vka_fg_zerofg.c,
-# DM_FG_BACKEND). On by default; -DNX_ZEROFG=OFF (Gradle -PnxZerofg=false) leaves it out. It rides on the LSFG path's pacing (lsfg/lsfg_pacer.c), so NX_LSFG=OFF leaves
+# DM_FG_BACKEND). On by default; -DNX_ZEROFG=OFF (Gradle -PnxZerofg=false) leaves it out. It rides on the LSFG path's pacing (rt-framegen), so NX_LSFG=OFF leaves
 # it out too. Only ZeroFG's shipped SPIR-V is used (ZEROFG_PREBUILT_SHADERS forced ON): no glslang or spirv-opt runs, whatever the build machine has on its PATH
 option(NX_ZEROFG "ZeroFG frame generation (third_party/zerofg)" ON)
 if(NX_ZEROFG AND NOT NX_LSFG)
@@ -186,7 +187,7 @@ add_library(vpx STATIC ${VPX_C})
 target_include_directories(vpx PRIVATE ${TP}/libvpx ${TP}/libvpx/config)
 target_compile_options(vpx PRIVATE -O2 -w)
 
-# zstd's decompressor (one file, third_party/zstd): the Vulkan replay's shader library stores its SPIR-V modules as zstd frames (vka_shlib.c)
+# zstd's decompressor (one file, third_party/zstd): the Vulkan replay's shader library stores its SPIR-V modules as zstd frames (rt-pso)
 add_library(zstddec STATIC ${TP}/zstd/zstddeclib.c)
 target_compile_options(zstddec PRIVATE -O2 -w -fvisibility=hidden)
 

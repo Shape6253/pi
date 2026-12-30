@@ -3,6 +3,11 @@
 // Copyright (C) 2026 davdxpx
 // Frame generation ported from Eden and lsfg-vk.
 
+// Standalone host tests do not link the replay clock or GPU timestamp provider.
+#[cfg(any(target_os = "android", feature = "native-replay", test))]
+mod fps;
+#[cfg(any(target_os = "android", feature = "native-replay", test))]
+pub use fps::{nxhost_fps, vka_fps_fg, vka_fps_note};
 pub mod lossless_pe;
 pub mod pacer;
 pub mod readiness;

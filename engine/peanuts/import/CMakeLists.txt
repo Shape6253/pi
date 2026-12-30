@@ -1,4 +1,4 @@
-# libnximport — Peanuts Native's importer (nximport.h), plain C11. Two ways in:
+# libnximport — Peanuts Native's importer (nximport.h), C11 and Rust. Two ways in:
 #   - the app's native build adds this folder (app/src/main/cpp/CMakeLists.txt, one hook line, see HOOKS.md): target `nximport`,
 #     a shared library libnximport.so with the JNI (dev.peanuts.importer.Native), 16 KB page aligned like the host's libraries;
 #   - standalone on a PC for the tests: cmake -S engine/peanuts/import -B build && cmake --build build → nximport_cli (and libnximport.so).
@@ -13,9 +13,34 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # no default visibility of their own, so -fvisibility=hidden covers them (another library of the app with its own zstd never meets this one)
 get_filename_component(NX_ZSTD ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/zstd/zstddeclib.c ABSOLUTE)
 set_source_files_properties(${NX_ZSTD} PROPERTIES COMPILE_OPTIONS "-w" COMPILE_DEFINITIONS "ZSTDLIB_VISIBLE=;ZSTDERRORLIB_VISIBLE=")
+# The host gets this same module from librt_host. Standalone importers need only rustc.
+find_program(NX_RUSTC rustc HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+set(LZ4_RS ${CMAKE_CURRENT_SOURCE_DIR}/../../../crates/rt-host/src/nx_lz4.rs)
+set(LZ4_RAW ${CMAKE_CURRENT_SOURCE_DIR}/../../../crates/archives/src/lz4_raw.rs)
+set(LZ4_OBJ ${CMAKE_CURRENT_BINARY_DIR}/nx_lz4.o)
+set(LZ4_LIB ${CMAKE_CURRENT_BINARY_DIR}/libnx_lz4.a)
+set(LZ4_WORKDIR ${CMAKE_CURRENT_BINARY_DIR})
+if(ANDROID)
+  set(LZ4_TARGET --target aarch64-linux-android)
+  set(LZ4_WORKDIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../crates)
+elseif(MINGW)
+  set(LZ4_TARGET --target x86_64-pc-windows-gnu)
+endif()
+add_custom_command(OUTPUT ${LZ4_LIB}
+  # Only our object crosses the ABI. The C toolchain selects the CRT (UCRT64 on MinGW).
+  COMMAND ${NX_RUSTC} --edition 2024 --crate-type lib --emit=obj -C panic=abort -O ${LZ4_TARGET} ${LZ4_RS} -o ${LZ4_OBJ}
+  COMMAND ${CMAKE_COMMAND} -E rm -f ${LZ4_LIB}
+  COMMAND ${CMAKE_AR} rcs ${LZ4_LIB} ${LZ4_OBJ}
+  BYPRODUCTS ${LZ4_OBJ}
+  WORKING_DIRECTORY ${LZ4_WORKDIR}
+  DEPENDS ${LZ4_RS} ${LZ4_RAW} ${CMAKE_CURRENT_SOURCE_DIR}/../../../crates/rust-toolchain.toml VERBATIM)
+add_custom_target(nx_lz4_build DEPENDS ${LZ4_LIB})
+add_library(nx_lz4 STATIC IMPORTED)
+set_target_properties(nx_lz4 PROPERTIES IMPORTED_LOCATION ${LZ4_LIB})
+add_dependencies(nx_lz4 nx_lz4_build)
+link_libraries(nx_lz4)
 set(NXIMPORT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_crypto.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/nx_lz4.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_ncz.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_verify.c
@@ -45,14 +70,14 @@ else()
   target_include_directories(comp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(comp_test PRIVATE Threads::Threads ZLIB::ZLIB)
   target_compile_options(comp_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
-  add_executable(zip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/zip_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_zip.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_crypto.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_lz4.c)   # nx_zip.c against a synthetic fixture (tests/make_zip_fixture.py); the rest only for nx_err/nx_pread_all (nx_nca.c references nx_lz4_decompress even unused here), no keys needed
+  add_executable(zip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/zip_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_zip.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_crypto.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c)   # nx_zip.c against a synthetic fixture (tests/make_zip_fixture.py); the rest only for nx_err/nx_pread_all (nx_nca.c references nx_lz4_decompress even unused here), no keys needed
   target_include_directories(zip_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(zip_test PRIVATE Threads::Threads ZLIB::ZLIB)   # Threads: nx_nca.c's shared cache of decoded entries has locks
   target_compile_options(zip_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
   # the AES and LZ4 routines alone: known answers, the hardware cipher against the portable one, the LZ4 decoder against the plain one it replaced
   # (tests/nx_selftest.h); no keys and no game needed: ctest, or run them by hand (once under -DCMAKE_C_FLAGS=-fsanitize=address,undefined)
   add_executable(crypto_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/crypto_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_crypto.c)
-  add_executable(lz4_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/lz4_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_lz4.c)
+  add_executable(lz4_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/lz4_test.c)
   foreach(t crypto_test lz4_test)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(${t} PRIVATE NX_TEST_HOOKS)   # nx_aes_test_portable (and, below, the shared cache's size and counters): in the test programs only
@@ -172,3 +197,8 @@ if(TARGET nximport)
   target_compile_options(nximport PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation -fvisibility=hidden)
 endif()
 # exported: the nximport.h API (NXIMPORT_API) and the JNI (JNIEXPORT); the nx_* internals stay hidden
+if(APPLE)
+  target_link_options(nximport PRIVATE "LINKER:-exported_symbol,_nximport_*")
+elseif(UNIX)
+  target_link_options(nximport PRIVATE -Wl,--exclude-libs,libnx_lz4.a)
+endif()

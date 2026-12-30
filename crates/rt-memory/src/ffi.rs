@@ -16,12 +16,15 @@ use crate::gml_coalesce::{self, PnAliasFlushIn, PnFlushDecision, PnGmlCoalesceCf
 use crate::guest::{self, Found, GuestMap, PnHoles, PnMemRange, ReleasePlan, Segment};
 use crate::lifetime::{Lifetimes, PnResHandle, ReleaseError};
 use crate::pool_policy::{self, PnPoolKind, PnPoolPlan, PnPoolPolicyCfg, PnPoolState, PnRamTier};
+use crate::seg_linger::{PnSegLingerCfg, PnSegLingerDecision, SegLinger};
 use crate::shadow::{MemShadow, PnMemShadowStats};
 use crate::strategy::{self, PnMemChoice, PnMemProbe};
+use crate::tex_defer::{PnTexDeferRange, TexDefer};
 use crate::texlimit::{self, PnEvictCand, PnPruneKept, PnTexLimitCfg, PnTexLimitIn, PsiState};
 use crate::trim::{self, Trim};
 use crate::vwin::{
-    self, PnVwAutoIn, PnVwBind, PnVwCopy, PnVwMirrorPlan, PnVwPiece, Refusal, Window, Windows,
+    self, PnVwAutoIn, PnVwBind, PnVwCopy, PnVwMirrorPlan, PnVwPiece, PnVwScatter, Refusal, Window,
+    Windows,
 };
 
 pub const PN_MEM_ABI_VERSION: u32 = 1;
@@ -1112,12 +1115,18 @@ pub unsafe extern "C" fn pn_mem_gs_lookup(
 // ---------- windows over a virtual pool (vwin.rs; vka_mem.c vka_vwin_run) ----------
 
 static VW: Mutex<Option<Windows>> = Mutex::new(None);
+static VW_DIRTY_COUNT: AtomicU32 = AtomicU32::new(0);
+static VW_GATHERED_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Runs `f` on the window table, made on first use; `fallback` when it refuses after a panic.
 fn vw<R>(fallback: R, f: impl FnOnce(&mut Windows) -> R) -> R {
     catch_unwind(AssertUnwindSafe(|| {
         let mut g = VW.lock().ok()?;
-        Some(f(g.get_or_insert_with(Windows::default)))
+        let t = g.get_or_insert_with(Windows::default);
+        let r = f(t);
+        VW_DIRTY_COUNT.store(t.dirty_count(), Ordering::Release);
+        VW_GATHERED_COUNT.store(t.gathered_count(), Ordering::Release);
+        Some(r)
     }))
     .ok()
     .flatten()
@@ -1130,7 +1139,10 @@ fn vw<R>(fallback: R, f: impl FnOnce(&mut Windows) -> R) -> R {
 /// `buf` is null or holds `cap` bytes.
 unsafe fn put_text(text: &str, buf: *mut c_char, cap: usize) {
     if !buf.is_null() && cap > 0 {
-        let n = text.len().min(cap - 1);
+        let mut n = text.len().min(cap - 1);
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1;
+        }
         // SAFETY: `buf` holds `cap` > n bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(text.as_ptr(), buf.cast::<u8>(), n);
@@ -1139,7 +1151,7 @@ unsafe fn put_text(text: &str, buf: *mut c_char, cap: usize) {
     }
 }
 
-/// A window: guest `[lo, hi)`, its buffer, whether it is a mirror, and its pieces now.
+/// A window: guest `[lo, hi)`, its buffer, whether it is a mirror, its piece count, and RW state.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PnVwInfo {
@@ -1147,6 +1159,9 @@ pub struct PnVwInfo {
     pub hi: u64,
     pub buf: u64,
     pub mirror: bool,
+    pub rw_active: bool,
+    pub gathered: bool,
+    pub dirty: bool,
     pub pieces: u32,
 }
 
@@ -1275,6 +1290,9 @@ pub unsafe extern "C" fn pn_mem_vw_window(w: i32, out: *mut PnVwInfo) -> bool {
             hi: x.hi,
             buf: x.buf,
             mirror: x.mirror,
+            rw_active: x.rw_active,
+            gathered: x.gathered,
+            dirty: x.dirty,
             pieces: x.pieces.len() as u32,
         })
     });
@@ -1315,6 +1333,33 @@ pub extern "C" fn pn_mem_vw_piece(v: u64, n: u64, mem: u64, moff: u64, msize: u6
             msize,
             buf,
         })
+    })
+}
+
+/// Same as `pn_mem_vw_piece`, plus the piece's guest physical start address `phys_addr` for
+/// shadow write-back notifications during RW mirror scatter.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_piece_phys(
+    v: u64,
+    n: u64,
+    mem: u64,
+    moff: u64,
+    msize: u64,
+    buf: u64,
+    phys_addr: u64,
+) {
+    vw((), |t| {
+        t.piece_phys(
+            PnVwPiece {
+                v,
+                n,
+                mem,
+                moff,
+                msize,
+                buf,
+            },
+            phys_addr,
+        )
     })
 }
 
@@ -1395,7 +1440,8 @@ pub extern "C" fn pn_mem_vw_copied(w: i32, batch: u64) {
     })
 }
 
-/// The `k`th copy of the last `pn_mem_vw_copies` into `*out`; false past the last.
+/// The `k`th copy of the last `pn_mem_vw_copies` or `pn_mem_vw_plan_gather` into `*out`;
+/// false past the last.
 ///
 /// # Safety
 /// `out` is null or valid.
@@ -1407,6 +1453,96 @@ pub unsafe extern "C" fn pn_mem_vw_copy(k: u32, out: *mut PnVwCopy) -> bool {
         *o = c;
     }
     c.is_some()
+}
+
+/// Per-window byte cap for RW mirror windows at `tier`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_rw_win_cap(tier: PnRamTier) -> u64 {
+    vwin::rw_window_cap_for_tier(tier)
+}
+
+/// Lock-free check for whether any RW mirror window currently has pending dirty writes.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_any_dirty() -> bool {
+    VW_DIRTY_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Whether mirror window `w` needs an in-command-buffer gather before its next GPU use.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_need_gather(w: i32, is_rw: bool) -> bool {
+    vw(false, |t| {
+        usize::try_from(w)
+            .ok()
+            .is_some_and(|i| t.need_gather(i, is_rw))
+    })
+}
+
+/// Plans an in-command-buffer gather for mirror window `w` into the shared copy list
+/// (`pn_mem_vw_copy`); returns the number of copy/zero-fill operations.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_plan_gather(w: i32) -> u32 {
+    vw(0, |t| {
+        usize::try_from(w)
+            .ok()
+            .filter(|&i| i < t.wins.len())
+            .map_or(0, |i| t.plan_gather(i) as u32)
+    })
+}
+
+/// Marks mirror window `w` as gathered in the current command buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_mark_gathered(w: i32) {
+    vw((), |t| {
+        if let Some(i) = usize::try_from(w).ok().filter(|&i| i < t.wins.len()) {
+            t.mark_gathered(i);
+        }
+    })
+}
+
+/// Marks mirror window `w` as RW-active and unions `[addr, addr + len)` into its dirty range.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_mark_dirty(w: i32, addr: u64, len: u64) {
+    vw((), |t| {
+        if let Some(i) = usize::try_from(w).ok().filter(|&i| i < t.wins.len()) {
+            t.mark_dirty(i, addr, len);
+        }
+    })
+}
+
+/// Plans scatter copies for all dirty mirror windows, clearing their dirty flags.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_plan_scatter_all() -> u32 {
+    vw(0, |t| t.plan_scatter_all() as u32)
+}
+
+/// Writes the `k`th scatter copy from the last `pn_mem_vw_plan_scatter_all` into `*out`.
+///
+/// # Safety
+/// `out` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_vw_scatter(k: u32, out: *mut PnVwScatter) -> bool {
+    let s = vw(None, |t| t.scatters.get(k as usize).copied());
+    // SAFETY: as documented.
+    if let (Some(s), Some(o)) = (s, unsafe { out.as_mut() }) {
+        *o = s;
+    }
+    s.is_some()
+}
+
+/// Returns the source mirror buffer handle for the `k`th scatter copy from the last
+/// `pn_mem_vw_plan_scatter_all`, or `0` past the last.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_scatter_src(k: u32) -> u64 {
+    vw(0, |t| t.scatter_srcs.get(k as usize).copied().unwrap_or(0))
+}
+
+/// Invalidates the gathered state on all mirror windows (lock-free no-op when none are gathered).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_invalidate_gathered() {
+    if VW_GATHERED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    vw((), Windows::invalidate_gathered);
 }
 
 // ---------- deferred pool materialization and gmem_active policy (pool_policy.rs) ----------
@@ -2024,4 +2160,165 @@ pub unsafe extern "C" fn pn_mem_gml_decide_alias_flush(
     guard(PnFlushDecision::Flush, || {
         gml_coalesce::decide_alias_flush(inp)
     })
+}
+
+// ---------- deferred texture-pool address coalescing (tex_defer.rs) ----------
+
+static TEX_DEFER: Mutex<Option<TexDefer>> = Mutex::new(None);
+static TEX_DEFER_ANY: AtomicBool = AtomicBool::new(false);
+
+fn tex_defer_mut<R>(fallback: R, f: impl FnOnce(&mut TexDefer) -> R) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = TEX_DEFER.lock().ok()?;
+        let q = g.get_or_insert_with(TexDefer::new);
+        let r = f(q);
+        TEX_DEFER_ANY.store(!q.is_empty(), Ordering::Release);
+        Some(r)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(fallback)
+}
+
+/// Inserts `[lo, hi)` into the deferred texture-pool interval set, coalescing overlaps and
+/// touching neighbors. Returns `false` on capacity overflow (or lock failure).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tex_defer_push(lo: u64, hi: u64) -> bool {
+    tex_defer_mut(false, |q| q.push(lo, hi))
+}
+
+/// Lock-free hint indicating whether any deferred texture-pool ranges may be queued.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tex_defer_any() -> bool {
+    TEX_DEFER_ANY.load(Ordering::Acquire)
+}
+
+/// Drains up to `out_cap` queued deferred texture-pool ranges into `out`.
+/// Returns how many ranges were written (`0` when empty or on null `out` / zero `out_cap`).
+///
+/// # Safety
+/// `out` is null or points to at least `out_cap` writable [`PnTexDeferRange`] slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_tex_defer_drain(
+    out: *mut PnTexDeferRange,
+    out_cap: usize,
+) -> usize {
+    if out.is_null() || out_cap == 0 {
+        return 0;
+    }
+    tex_defer_mut(0, |q| {
+        // SAFETY: caller guarantees `out` has room for `out_cap` writable slots.
+        let slice = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+        q.drain(slice)
+    })
+}
+
+/// Clears all queued deferred texture-pool ranges.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tex_defer_clear() {
+    tex_defer_mut((), TexDefer::clear);
+}
+
+// ---------- placed-segment linger cache (seg_linger.rs) ----------
+
+static SEG_LINGER: Mutex<Option<SegLinger>> = Mutex::new(None);
+
+fn seg_linger_mut<R>(fallback: R, f: impl FnOnce(&mut SegLinger) -> R) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = SEG_LINGER.lock().ok()?;
+        let l = g.get_or_insert_with(SegLinger::new);
+        Some(f(l))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(fallback)
+}
+
+/// Records that placed segment `[lo, hi)` dropped `refs 1 -> 0` at `now_ns`.
+/// Strict leaf lock: never acquires host or Vulkan locks.
+///
+/// # Safety
+/// `cfg` is null or valid; `evict_lo_out` is null or points to `evict_cap` writable `u64` slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_linger_on_release(
+    lo: u64,
+    hi: u64,
+    now_ns: u64,
+    cfg: *const PnSegLingerCfg,
+    evict_lo_out: *mut u64,
+    evict_cap: usize,
+) -> PnSegLingerDecision {
+    // SAFETY: caller passes null or a valid config pointer.
+    let c = unsafe { cfg.as_ref() }.copied().unwrap_or_default();
+    seg_linger_mut(PnSegLingerDecision::default(), |l| {
+        // SAFETY: caller passes null/0 or a valid slice of `evict_cap` slots.
+        let out = if evict_lo_out.is_null() || evict_cap == 0 {
+            &mut [][..]
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(evict_lo_out, evict_cap) }
+        };
+        l.on_release(lo, hi, now_ns, &c, out)
+    })
+}
+
+/// Claims a lingering segment whose reference count just transitioned `0 -> 1`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_linger_claim(lo: u64) -> bool {
+    seg_linger_mut(false, |l| l.claim(lo))
+}
+
+/// Removes all lingering entries overlapping `[lo, hi)`. Returns how many were removed.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_linger_remove_range(lo: u64, hi: u64) -> usize {
+    seg_linger_mut(0, |l| l.remove_range(lo, hi))
+}
+
+/// Sweeps expired lingering entries (or all entries under urgent trim / high map pressure).
+/// Returns how many victim start addresses were written into `evict_lo_out`.
+///
+/// # Safety
+/// `evict_lo_out` is null or points to `evict_cap` writable `u64` slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_linger_sweep(
+    now_ns: u64,
+    trim_level: i32,
+    map_pressure_pct: u32,
+    evict_lo_out: *mut u64,
+    evict_cap: usize,
+) -> usize {
+    if evict_lo_out.is_null() || evict_cap == 0 {
+        return 0;
+    }
+    seg_linger_mut(0, |l| {
+        // SAFETY: caller guarantees `evict_lo_out` holds `evict_cap` writable slots.
+        let out = unsafe { core::slice::from_raw_parts_mut(evict_lo_out, evict_cap) };
+        l.sweep(now_ns, trim_level, map_pressure_pct, out)
+    })
+}
+
+/// Writes current linger cache counters into any non-null output pointers.
+///
+/// # Safety
+/// Each pointer is null or valid writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_linger_stats(
+    hits: *mut u64,
+    misses: *mut u64,
+    bytes: *mut u64,
+    count: *mut u32,
+) {
+    let (h, m, b, c) = seg_linger_mut((0, 0, 0, 0), |l| l.stats());
+    // SAFETY: caller passes null or valid writable pointers.
+    if let Some(o) = unsafe { hits.as_mut() } {
+        *o = h;
+    }
+    if let Some(o) = unsafe { misses.as_mut() } {
+        *o = m;
+    }
+    if let Some(o) = unsafe { bytes.as_mut() } {
+        *o = b;
+    }
+    if let Some(o) = unsafe { count.as_mut() } {
+        *o = c;
+    }
 }

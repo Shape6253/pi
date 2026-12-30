@@ -634,6 +634,8 @@ dependencies = [
 name = "rt-companion"
 version = "0.3.0-alpha.1"
 dependencies = [
+ "jni-sys",
+ "libc",
  "serde",
  "thiserror",
  "toml",
@@ -684,6 +686,7 @@ version = "0.3.0-alpha.1"
 name = "rt-pso"
 version = "0.3.0-alpha.1"
 dependencies = [
+ "libc",
  "serde_json",
 ]
 

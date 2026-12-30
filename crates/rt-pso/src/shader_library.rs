@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
 //! Little-endian dmsh_vk.lib v1 records (engine/gfx/nvn/dmsh_abi_vk.h).
-//! The host maps the file and owns the ABI compatibility table.
+//! The replay supplies its ABI compatibility table.
+
+#[cfg(unix)]
+/// cbindgen:ignore
+mod reader;
+#[cfg(unix)]
+pub use reader::{
+    vka_shlib_advise_drop, vka_shlib_candidate_abi, vka_shlib_check_abi, vka_shlib_close,
+    vka_shlib_decode, vka_shlib_entry_hash, vka_shlib_find, vka_shlib_module,
+    vka_shlib_open_abi, vka_shlib_str,
+};
 use std::ffi::c_char;
 
 fn u16_at(b: &[u8], i: usize) -> u16 {

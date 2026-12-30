@@ -208,6 +208,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_TEXU_ELEM",
     "DM_VK_CS_IMG_ALIAS",
     "DM_VK_PUSH_DELTA",
+    "DM_VK_DS_CLEAR_PASS",
     "DM_VK_TABLE_PREMAKE",
     "DM_VK_BISECT",
     "DM_VK_SKIP_FS",
@@ -586,6 +587,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert_eq!(cfg.shader.one_lane_nkeys, 0);
     assert_eq!(cfg.shader.gs_fill, -1);
     assert_eq!(cfg.shader.quad_shfl, -1);
+    assert_eq!(cfg.shader.guarded_log2, -1);
     assert!(cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, -1);
     assert!(cfg.shader.one_lane_base);
@@ -745,6 +747,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_ADAPT".into(), "-3".into());
     env.insert("DM_VK_GS_FILL".into(), "1".into());
     env.insert("DM_VK_QUAD_SHFL".into(), "0".into());
+    env.insert("DM_VK_GUARDED_LOG2".into(), "1".into());
     env.insert("DM_VK_QUAD_DERIV".into(), "0".into());
     env.insert("DM_VK_IMG_DECL".into(), "1".into());
 
@@ -945,6 +948,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(cfg.pso.adapt, 0, "clamped to 0..=1: off");
     assert_eq!(cfg.shader.gs_fill, 1);
     assert_eq!(cfg.shader.quad_shfl, 0);
+    assert_eq!(cfg.shader.guarded_log2, 1);
     assert!(!cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, 1);
     assert_ne!(cfg.debug.flags & PN_DBG_SHLIB_CHECK, 0);
@@ -1218,6 +1222,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_TEXU_ELEM", "0"),
         ("DM_VK_CS_IMG_ALIAS", "1"),
         ("DM_VK_PUSH_DELTA", "0"),
+        ("DM_VK_DS_CLEAR_PASS", "0"),
         ("DM_VK_TABLE_PREMAKE", "0"),
         ("DM_VK_VEGETATION", "0"),
         ("DM_VK_MESH_PREPASS_SKIP", "1"),

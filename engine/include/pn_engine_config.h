@@ -1079,6 +1079,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) mesh_prepass_skip;
     /**
+     * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass, `-1` = auto (`Turnip`), `0` = image clear, `1` = in a pass of its own.
+     */
+    PN_ATOMIC(int32_t) ds_clear_pass;
+    /**
      * `DM_VK_OQ_SYSMEM`: occlusion query sysmem feedback mode (`0`, `1`, `2`).
      */
     PN_ATOMIC(uint32_t) oq_sysmem;
@@ -2659,6 +2663,10 @@ typedef struct PnShaderConfig {
      * `DM_VK_QUAD_SHFL`: `-1` = auto (`driver == Turnip`), `0` = off, `1` = on.
      */
     int32_t quad_shfl;
+    /**
+     * `DM_VK_GUARDED_LOG2`: `-1` = HAL default (`guarded_log2`: Arm's driver), `0` = off, `1` = on.
+     */
+    int32_t guarded_log2;
     /**
      * `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
      * where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through
