@@ -220,6 +220,7 @@ static int ovl_wanted(void) { return PRES_LIVE_BOOL(overlay_visible, 1); }
 int nxhost_overlay_set(int slot, const void *px, int w, int h, int stride) { return pn_vkb_present_overlay_set(slot, px, w, h, stride) && ovl_wanted(); }
 int nxhost_overlay_state(void) { return ovl_wanted() ? pn_vkb_present_overlay_state() : -1; }
 
+static int g_fg_on;   // frame generation on (present thread): its generated frames follow the panel's refresh (vka_framegen.c), so the refresh is read on while it runs
 static bool pq_wanted(void) { return g_sc.own_queue_ok && nxhost_framegen_enabled() && PRES_LIVE_BOOL(present_queue, 1); }
 static void swap_destroy(bool surface_too) {
     pn_vkb_swapchain_destroy(g_vkp, &g_sc, surface_too);   // (waits until the queue is idle)
@@ -294,7 +295,6 @@ static void frame_rate(double period) {
 }
 void vka_present_rates(int *fps, double *hz) { if (fps) *fps = g_sc.rate.fps; if (hz) *hz = g_sc.rate.refresh ? 1e9 / (double)g_sc.rate.refresh : 0; }   // the pace line (vka_perf.c)
 static int g_fg_n;    // generated images shown before the current game frame (present thread)
-static int g_fg_on;   // frame generation on (present thread): its generated frames follow the panel's refresh (vka_framegen.c), so the refresh is read on while it runs
 static VkFormat present_fmt(const pq_item *it, const vka_img *im) {
     if (!im) return VK_FORMAT_UNDEFINED;
     VkFormat own = pn_tex_raw_unorm_twin(im->f.vk); vka_fmt wf;
@@ -340,7 +340,7 @@ static int present_one(const pq_item *it) {
     VkResult rb_fw = VK_SUCCESS;   // the wait's result is kept for the texture readback below (it was a variable of the loop)
     for (; g_fr[k].submitted && !vka_hung() && (rb_fw = vk.vkWaitForFences(V.dev, 1, &g_fr[k].fence, VK_TRUE, 100000000ull)) == VK_TIMEOUT;) {}
     if (vka_hung()) { VRED_ONCE("GPU hang: nothing more is presented"); vka_tex_drop(im); return 0; }
-    // texture readback (vka_readback.inc): poll completed copies riding on frame k's fence; leave slot intact on failed wait unless device lost
+    // texture readback for the companion runtime (vka_readback.inc): rb is 0 unless a companion's request is queued or its copy in flight, and then this present hands over the copies that rode on frame k's fence, records the queued ones below and notes their fence. After a wait that failed the copy may be in flight still: the slot stays as it is for the next one, unless the device is lost
     int rb = atomic_load_explicit(&vka_rb_on, memory_order_relaxed);
     if (rb_fw == VK_ERROR_DEVICE_LOST) vka_device_lost("vkWaitForFences on a present");
     if (rb && (rb_fw == VK_SUCCESS || rb_fw == VK_ERROR_DEVICE_LOST)) vka_rb_poll(g_fr[k].fence, rb_fw);

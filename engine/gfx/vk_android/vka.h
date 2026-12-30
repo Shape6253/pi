@@ -11,7 +11,7 @@
 #include <string.h>
 #include <stdlib.h>   // getenv/atoi (vka_red_repeat)
 #include "../nvn/nvn_obj.h"
-#include "../nvn/nvn_progsnap.h"   // vka_dstate.pown: the queue's own copies of the programs it binds
+#include "../../include/pn_nvn.h"   // the queues' program bindings (pn_nvn_prog_*)
 #include "../../host/dm.h"
 #include "../../include/pn_texture.h"   // PnTexImgLink, PnTexFormats
 #include "../../include/pn_vk_backend.h"
@@ -298,7 +298,7 @@ uint64_t vks_bytes_nolock(void);
 // Guest RAM is anonymous memory; each NVN memory pool becomes placed Vulkan memory at its own address when it is made (gpb_pool_add) and anonymous again when it goes (gpb_pool_del):
 // the CPU and GPU see the same bytes. A placed range is a segment with one VkBuffer over it
 int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDeviceAddress *bda);   // 1 = [addr, addr + len) lies in one placed segment
-int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) back: segments there stay with the range noted as holes (rt-memory PnHoles) until their pools are finalized, after any give-back already running there ends; 0 = the host releases the range itself
+int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) back: segments there stay with the range noted as holes (rt-memory PnHoles) until their pools are finalized, after any give-back already running there ends; 1 = its pages went back to the system too, 0 = the host releases the range itself
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // bytes from addr (at most len) in the segment that holds addr, 0 = none
 // GPU-only lookups also resolve NVN virtual pools; their virtual addresses are still inaccessible to the CPU.
 uint64_t vka_gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);
@@ -628,7 +628,7 @@ typedef struct {
     uint64_t s_vfmt, s_vbuf, s_ssbo[VKA_NSTAGE], s_tex[VKA_NSTAGE], s_push;
     // Up to here it is crates/rt-vk-backend's PnVkbState
     const prog_t *bst[VKA_NSTAGE], *cprog;   // the program bound per graphics stage (NVN stage bits; [5] unused, [6] / [7] NVN2's task and mesh bits), the compute program
-    prog_snap_t pown[VKA_NSTAGE + 2];   // the copies bst / cprog name: a BindProgram record's copy lives in the game's command memory (nvn_progsnap.h nvn_prog_own)
+    prog_snap_t pown[VKA_NSTAGE + 2];   // the copies bst / cprog name: a BindProgram record's copy lives in the game's command memory (crates/rt-nvn/src/bindings.rs)
 } vka_dstate;
 void vka_dstate_moved(vka_dstate *to, const vka_dstate *from);   // after a struct copy: the bindings name the copy's own program copies (vka_dstate.c)
 int vka_classic_rp(void);   // DM_VK_CLASSIC_RP: the game's passes as VkRenderPasses with imageless framebuffers (vka_draw.c)
