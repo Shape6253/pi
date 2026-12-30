@@ -310,6 +310,7 @@ static void swap_nomark_end(uintptr_t lo, uintptr_t hi, int exact) {
 }
 // The memory calls of this library: the system call, then the mark (after it, so a snapshot read meanwhile is older than the mark)
 // (A failed MAP_FIXED mmap or MREMAP_FIXED mremap may have unmapped its target already: marked too)
+#if !defined(__APPLE__)   // the macOS desktop replay keeps the system's calls: nothing reads /proc/self/maps there
 void *mmap(void *a, size_t n, int prot, int fl, int fd, off_t off) {
     long r = syscall(__NR_mmap, a, n, prot, fl, fd, off);
     if (r == -1) { if (fl & MAP_FIXED) prot_mark((uintptr_t)a, n); return MAP_FAILED; }
@@ -324,6 +325,7 @@ void *mremap(void *a, size_t n, size_t nn, int fl, ...) {
     if (r == -1) { if (to) prot_mark((uintptr_t)to, nn); return MAP_FAILED; }
     prot_mark((uintptr_t)r, nn); return (void *)r;
 }
+#endif
 static int prot_runs_text(uintptr_t lo, uintptr_t hi, prun *out, int max);
 static uint64_t g_maps_lines;   // lines of /proc/self/maps read (placement phases, below)
 static struct { prun *r; int n, cap; uint64_t gen; int ok, off; } g_snap;   // under g_snapmu
@@ -1709,7 +1711,7 @@ static void pool_need(const void *addr, uint64_t len, const char *why, int join)
     if (!atomic_load_explicit(&g_nlazy, memory_order_relaxed)) return;
     uintptr_t a = (uintptr_t)addr, e = a + (len ? len : 1);
     if (e < a) e = UINTPTR_MAX;
-    if (!len || len == UINT64_MAX || e - a > (1ull << 20)) {
+    if (len == UINT64_MAX || e - a > (1ull << 20)) {
         struct PnBoundHit bh;
         if (pn_mem_bounds_narrow((uint64_t)a, len, 0, &bh) && bh.lo <= (uint64_t)a && bh.hi > (uint64_t)a && (uintptr_t)bh.hi < e)
             e = (uintptr_t)bh.hi;   // strict leaf lock: narrow unknown or oversized ranges without widening
