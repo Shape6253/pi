@@ -136,6 +136,12 @@ typedef struct PnPsoFsFacts {
     uint8_t unbounded_reads;
 } PnPsoFsFacts;
 
+typedef struct PnPwCursor {
+    size_t offset;
+    uint32_t remaining;
+    uint32_t key_size;
+} PnPwCursor;
+
 /**
  * The driver's vkCreateShaderModule (or the next hook under it), as the module hook passes it on.
  */
@@ -189,6 +195,12 @@ typedef struct PnTfLayout {
     uint8_t loc[4][32];
     uint8_t comp[4][32];
 } PnTfLayout;
+
+typedef struct PnGmemBindings {
+    uint64_t cbuf;
+    uint64_t sbuf;
+    uint32_t map;
+} PnGmemBindings;
 
 typedef struct PnStampEntry {
     uint64_t key;
@@ -527,6 +539,24 @@ uint32_t *pn_pso_instance_alloc(const uint32_t *w,
                                 size_t errn);
 
 /**
+ * Return VKA_PW_OK, SHORT, FORMAT or LAYOUT as defined in vka_pwlist.h.
+ * # Safety
+ * data must cover len readable bytes and out must be writable and disjoint.
+ */
+int32_t pn_pw_open(const uint8_t *data,
+                   size_t len,
+                   uint32_t key_size,
+                   uint32_t layout,
+                   struct PnPwCursor *out);
+
+/**
+ * # Safety
+ * Null inputs return null. Otherwise data must cover len readable bytes
+ * and cursor must be an exclusive initialized cursor disjoint from data.
+ */
+const uint8_t *pn_pw_next(const uint8_t *data, size_t len, struct PnPwCursor *cursor);
+
+/**
  * C ABI of [`pool_fb`]. Returns 1 with the rewritten module in `out`, its length in `*out_nw`, the reads given the
  * code in `*sites` and the mode added in `*early`; 0 when the module reads no pool (`err` empty); -3 when it cannot
  * take the code, with the reason in `err` (`errn` bytes, NUL-terminated and cut to fit, as `snprintf`); -2 when
@@ -653,6 +683,45 @@ int32_t pn_pso_precise_depth(const uint32_t *w,
                              uint32_t *out,
                              size_t out_cap,
                              size_t *out_nw);
+
+/**
+ * C ABI entry for first-frame power-of-two square 2D non-linear level-0 colour atlas detection.
+ */
+bool pn_pso_is_first_square_draw(bool enabled,
+                                 uint64_t serial,
+                                 uint64_t frame,
+                                 uint32_t level,
+                                 uint32_t target,
+                                 uint32_t flags,
+                                 uint32_t w,
+                                 uint32_t h);
+
+/**
+ * Decides whether a missing graphics pipeline is built synchronously on the frame path
+ * (`VKPS_SMALL=1`, `VKPS_WRITES=2`, `VKPS_BUDGET=3`, or `0` to skip while background compiles),
+ * writing the unscaled game-pixel target dimensions to `*out_w` / `*out_h`.
+ *
+ * # Safety
+ * `out_w` and `out_h` may be null or valid writable pointers.
+ */
+int32_t pn_pso_sync_miss_reason(bool writes,
+                                uint64_t frame,
+                                int32_t budget_env,
+                                uint32_t budget_default_ms,
+                                bool first_square,
+                                uint32_t full_w,
+                                uint32_t full_h,
+                                float rsf,
+                                uint32_t layers,
+                                bool warm,
+                                uint32_t *out_w,
+                                uint32_t *out_h);
+
+/**
+ * Charges `elapsed_ns` against the current frame's `VKPS_BUDGET` miss allowance when
+ * `why == VKPS_BUDGET`, returning `last_pending` for budget builds and `0` otherwise.
+ */
+int32_t pn_pso_sync_miss_finish(int32_t why, uint64_t elapsed_ns, int32_t last_pending);
 
 /**
  * C ABI of [`blob_hash`]: returns `0` when `data` is null or `len == 0`.
@@ -948,6 +1017,27 @@ uint64_t pn_shlib_key(const uint8_t *md);
 const uint8_t *pn_shlib_find(const uint8_t *p, uint32_t n, uint64_t key);
 
 /**
+ * Count every matching entry, writing at most max keys in library order.
+ * # Safety
+ * entries covers count checked 64-byte records. A non-null out has room
+ * for max keys and does not overlap the library.
+ */
+int32_t pn_shlib_stage_keys(const uint8_t *entries,
+                            uint32_t count,
+                            int32_t stage,
+                            uint64_t *out,
+                            int32_t max);
+
+/**
+ * Draw set binding kinds and offsets from dmsh_abi_vk.h.
+ * # Safety
+ * A non-null bindings pointer covers count checked 24-byte records.
+ */
+struct PnGmemBindings pn_shlib_gmem_bindings(const uint8_t *bindings,
+                                             uint16_t count,
+                                             uint32_t base);
+
+/**
  * # Safety
  * p points to n contiguous 16-byte module records.
  */
@@ -962,6 +1052,38 @@ uint64_t pn_shlib_hash(const uint8_t *e,
                        const uint8_t *binds,
                        const uint8_t *modules,
                        const uint8_t *blob);
+
+/**
+ * # Safety
+ * Header has passed pn_shlib_check. Optional strings are NUL-terminated.
+ * compat is the host table result, or -1 when unavailable. err covers cap bytes when present.
+ */
+int32_t pn_shlib_match(const uint8_t *header,
+                       const char *chain,
+                       const char *vk,
+                       const char *game,
+                       const char *abi,
+                       int32_t compat,
+                       char *err,
+                       size_t cap);
+
+/**
+ * Prefer native over compatible over unversioned. Keep the first on ties.
+ */
+bool pn_shlib_prefer(int32_t mode, int64_t time, int32_t best, int64_t modified);
+
+/**
+ * Decode a checked module into caller-owned storage. The host supplies its linked zstd.
+ * # Safety
+ * m and blob belong to the checked library, dst covers the declared output size,
+ * and a non-null err covers cap bytes. The decoder follows ZSTD_decompress.
+ */
+bool pn_shlib_decode(const uint8_t *m,
+                     const uint8_t *blob,
+                     uint32_t *dst,
+                     size_t (*decompress)(void*, size_t, const void*, size_t),
+                     char *err,
+                     size_t cap);
 
 /**
  * C ABI of [`spec_freeze`]. Writes the rewritten module into `out` (room for `out_cap` words; the result is never

@@ -151,17 +151,11 @@
       "ceiling": 67,
       "exception": "upstream/dev intake ba5eb6f58a"
     },
-    "engine/gfx/vk_android/vka.h": {
-      "ceiling": 962,
-      "exception": "ASTC 4x4 probe fields, vka_after_drain, vka_scratch_trim_urgent, vka_imem_trim, vka_fileback_bytes, vka_hal_bcn_astc, vka_bcn_astc_* declarations, and vka_tex_demote_astc"
-    },
+    "engine/gfx/vk_android/vka.h": 960,
     "engine/gfx/vk_android/vka_abi_compat.h": 49,
     "engine/gfx/vk_android/vka_acqwait.h": 18,
     "engine/gfx/vk_android/vka_auto.h": 71,
-    "engine/gfx/vk_android/vka_bcn_fallback.c": {
-      "ceiling": 405,
-      "exception": "clean-room GPU compute BCn to ASTC 4x4 dispatch (Path A/B, push_desc + aux_desc fallback, serialized compile)"
-    },
+    "engine/gfx/vk_android/vka_bcn_fallback.c": 364,
     "engine/gfx/vk_android/vka_bind.c": 261,
     "engine/gfx/vk_android/vka_bind.h": 92,
     "engine/gfx/vk_android/vka_block_linear_spv.h": 108,
@@ -187,8 +181,8 @@
     "engine/gfx/vk_android/vka_dlss.c": 258,
     "engine/gfx/vk_android/vka_dlss_fsr.h": 1448,
     "engine/gfx/vk_android/vka_draw.c": {
-      "ceiling": 4893,
-      "exception": "PR #73: one call noting a written storage buffer for the ShadowBufferPool copy back; upstream/dev intake ba5eb6f58a; one-shot gmem_active latch; Wave 12 !V.vin_dyn vertex input cache, vka_state_op redundant-stamp skip, and 4-way LRU drv_seg memo",
+      "ceiling": 4907,
+      "exception": "PR #73: one call noting a written storage buffer for the ShadowBufferPool copy back; upstream/dev intake ba5eb6f58a; one-shot gmem_active latch; Wave 12 !V.vin_dyn vertex input cache, vka_state_op redundant-stamp skip, 4-way LRU drv_seg memo, and R.dim + R.sread/draw_reads_img + vka_gbar_pass_end_imgs target pass-through",
       "platform_lines": 12,
       "platform_exception": "x86_64 desktop replay (testlab level 2): cntvct() and tick_us() without the ARM64 counter"
     },
@@ -201,8 +195,8 @@
       "platform_exception": "x86_64 desktop replay (testlab level 2): wait_change() without WFE, enc_cnt() and the counter frequency without the ARM64 counter"
     },
     "engine/gfx/vk_android/vka_exec.c": {
-      "ceiling": 2528,
-      "exception": "PR #65 closing #endif for __ANDROID__"
+      "ceiling": 2533,
+      "exception": "PR #65 closing #endif for __ANDROID__; clear_rect return-checked vka_gbar_try_clear_only and vka_clear_outside vka_gbar_clear_end hookup"
     },
     "engine/gfx/vk_android/vka_extents.h": 60,
     "engine/gfx/vk_android/vka_fd_alias.h": 149,
@@ -231,8 +225,8 @@
     },
     "engine/gfx/vk_android/vka_fsr3.c": 428,
     "engine/gfx/vk_android/vka_gbar.c": {
-      "ceiling": 117,
-      "exception": "thin clear-only pass flag hook for rt-rendergraph gbar"
+      "ceiling": 151,
+      "exception": "thin clear-only pass flag hook, GBAR_LIVE_I32, gbar_target, vka_gbar_try_clear_only, vka_gbar_pass_end_imgs, and vka_gbar_clear_end wrappers for rt-rendergraph gbar"
     },
     "engine/gfx/vk_android/vka_gkey.h": 20,
     "engine/gfx/vk_android/vka_gl.c": 608,
@@ -265,7 +259,7 @@
     "engine/gfx/vk_android/vka_livemap.h": 63,
     "engine/gfx/vk_android/vka_mapbudget.h": 153,
     "engine/gfx/vk_android/vka_mclear_spv.h": 44,
-    "engine/gfx/vk_android/vka_mem.c": 2889,
+    "engine/gfx/vk_android/vka_mem.c": 2886,
     "engine/gfx/vk_android/vka_memu.c": 220,
     "engine/gfx/vk_android/vka_memu.h": 34,
     "engine/gfx/vk_android/vka_memu_abi.h": 57,
@@ -302,14 +296,11 @@
     "engine/gfx/vk_android/vka_present_rot.h": 132,
     "engine/gfx/vk_android/vka_present_sgsr.h": 844,
     "engine/gfx/vk_android/vka_presentpin.h": 9,
-    "engine/gfx/vk_android/vka_pso.c": {
-      "ceiling": 3854,
-      "exception": "pn_prep_budget_step controller, sharded g_pcl_active, mallopt(M_PURGE), worker recycling, and post-Skip 2560 MiB floor"
-    },
+    "engine/gfx/vk_android/vka_pso.c": 3853,
     "engine/gfx/vk_android/vka_psogate.h": 73,
     "engine/gfx/vk_android/vka_psoguard.h": 13,
     "engine/gfx/vk_android/vka_psosync.h": 53,
-    "engine/gfx/vk_android/vka_pwlist.h": 82,
+    "engine/gfx/vk_android/vka_pwlist.h": 75,
     "engine/gfx/vk_android/vka_pwquiesce.h": 92,
     "engine/gfx/vk_android/vka_qsched.h": 331,
     "engine/gfx/vk_android/vka_raw32.h": 15,
@@ -340,12 +331,9 @@
       "exception": "PR #65 DrawTexture and UBO rounding via Rust; closing #endif for __ANDROID__"
     },
     "engine/gfx/vk_android/vka_selftest_spv.h": 444,
-    "engine/gfx/vk_android/vka_shader.c": {
-      "ceiling": 1729,
-      "exception": "single_lane calls pn_pso_one_lane_alloc (DM_VK_QUAD_DERIV) and logs its sites; prepare shader pin/unpin table freeing derived lists and acquire/release handle atomics"
-    },
+    "engine/gfx/vk_android/vka_shader.c": 1723,
     "engine/gfx/vk_android/vka_shadow.c": 990,
-    "engine/gfx/vk_android/vka_shlib.c": 105,
+    "engine/gfx/vk_android/vka_shlib.c": 96,
     "engine/gfx/vk_android/vka_shlib.h": {
       "ceiling": 42,
       "exception": "vka_shlib_advise_drop declaration"
@@ -359,10 +347,7 @@
     "engine/gfx/vk_android/vka_t2tpath.h": 39,
     "engine/gfx/vk_android/vka_tbuf.c": 214,
     "engine/gfx/vk_android/vka_tbuf.h": 156,
-    "engine/gfx/vk_android/vka_tex.c": {
-      "ceiling": 6477,
-      "exception": "g_retiring_bytes, atomic g_recorded_fence, urgent OS trim bypass, vka_fileback_bytes to texlimit, live-only MemShadow, ASTC 4x4 transcode hookup, compressible/virtual-pool sparse copy, and telemetry"
-    },
+    "engine/gfx/vk_android/vka_tex.c": 6208,
     "engine/gfx/vk_android/vka_texcontent.h": 30,
     "engine/gfx/vk_android/vka_texfollow.h": 109,
     "engine/gfx/vk_android/vka_texown.h": 30,
@@ -439,7 +424,7 @@
     "engine/host/hle_eos.c": 40,
     "engine/host/hle_fdstat.c": 39,
     "engine/host/hle_fontll.c": 167,
-    "engine/host/hle_fpslock.c": 889,
+    "engine/host/hle_fpslock.c": 887,
     "engine/host/hle_friends.c": 103,
     "engine/host/hle_fs.c": {
       "ceiling": 2015,
@@ -912,7 +897,7 @@
     "engine/peanuts/peanuts_services.c": 155,
     "engine/peanuts/peanuts_services.h": 59,
     "engine/peanuts/peanuts_shaderwatch.c": 46,
-    "engine/peanuts/peanuts_swhot.h": 87,
+    "engine/peanuts/peanuts_swhot.h": 77,
     "engine/peanuts/peanuts_swtf.h": 89,
     "engine/peanuts/profile/game_profile_generic.h": {
       "ceiling": 96,

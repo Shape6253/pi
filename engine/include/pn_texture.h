@@ -114,6 +114,18 @@ typedef uint8_t PnTexDecode;
 #endif // __cplusplus
 
 /**
+ * GPU-write ledger with lock-free atomic mirrors and caller-locked mutable state.
+ */
+typedef struct PnTexGw PnTexGw;
+
+/**
+ * Queue of pending `WriteTexels` region writes plus prepare-time texel-overlap tracker.
+ *
+ * The caller must serialize all access externally (under `g_tmu` in `vka_tex.c`).
+ */
+typedef struct PnTexRwQueue PnTexRwQueue;
+
+/**
  * The plan: pieces in level, then layer order, and the parts of each piece in row order after
  * those of the pieces before it.
  */
@@ -152,6 +164,36 @@ typedef struct PnFormatPlan {
     uint8_t bh;
     PnTexDecode decode;
 } PnFormatPlan;
+
+/**
+ * Inputs for validating and planning a GPU BCn-to-ASTC 4x4 compute dispatch.
+ */
+typedef struct PnAstcDispatchIn {
+    int32_t nvn_format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_blocks;
+    uint64_t src_off;
+    uint64_t src_size;
+    uint64_t dst_off;
+    uint64_t sb_align;
+    bool is_img;
+} PnAstcDispatchIn;
+
+/**
+ * Validated descriptor offsets, ranges, workgroup counts, and shader variant for ASTC dispatch.
+ */
+typedef struct PnAstcDispatchPlan {
+    uint64_t src_base;
+    uint64_t src_range;
+    uint64_t dst_base;
+    uint64_t dst_range;
+    uint32_t src_word_off;
+    uint32_t dst_block_off;
+    uint32_t groups_x;
+    uint32_t groups_y;
+    uint8_t variant;
+} PnAstcDispatchPlan;
 
 /**
  * A texture upload as the texture cache sees it. Sizes are the image's (a CPU-decoded BCn texture
@@ -261,6 +303,94 @@ typedef bool (*PnPageWrittenFn)(void *ctx, size_t pa0, uint32_t k);
  */
 typedef bool (*PnHotUploadFn)(void *ctx, size_t lo, size_t hi, bool reprotect);
 
+/**
+ * Plain C view of a drained GPU write entry returned by `pn_tex_gw_drain_done_locked`.
+ */
+typedef struct PnGwEntryView {
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t src;
+    uint64_t seq;
+    uint64_t fence;
+    uint32_t kind;
+    uint32_t value;
+    uint8_t queued;
+} PnGwEntryView;
+
+/**
+ * Callback reading `n` bytes from guest/GPU address `addr` into `out`.
+ */
+typedef bool (*PnGwReadCb)(void *ctx, uint64_t addr, uint64_t n, uint8_t *out);
+
+/**
+ * Result of `pn_tex_rw_push`.
+ *
+ * When `fallback_whole` is true, the queue has already cancelled all pending entries
+ * for `owner_key` and (when distinct) `im_key`, and reports the exact counts so the
+ * caller can zero `rw_pend` and release the corresponding references.
+ */
+typedef struct PnRwPushResult {
+    uint32_t enqueued;
+    uint32_t dropped_for_im;
+    uint32_t dropped_for_owner;
+    bool fallback_whole;
+    bool coalesced;
+    bool zero_size;
+} PnRwPushResult;
+
+/**
+ * Inputs for validating and queuing a `WriteTexels` region write.
+ */
+typedef struct PnRwValidateIn {
+    uint64_t storage_size;
+    size_t src_row;
+    size_t src_img;
+    uint32_t level;
+    uint32_t layer0;
+    uint32_t im_w;
+    uint32_t im_h;
+    uint32_t im_levels;
+    uint32_t im_layers;
+    int32_t x;
+    int32_t y;
+    int32_t zoffset;
+    int32_t w;
+    int32_t h;
+    int32_t depth;
+    uint32_t im_rw_pend;
+    uint8_t fmt_kind;
+    uint8_t bw;
+    uint8_t bh;
+    uint8_t bpb;
+    bool is_zshare;
+    bool is_video;
+    bool is_child;
+    bool has_base;
+    bool is_rsc;
+    bool astc_transcode;
+    bool is_bcn_decoded;
+} PnRwValidateIn;
+
+/**
+ * One queued region write yielded by `pn_tex_rw_drain_next`.
+ *
+ * `data_ptr` remains valid until `pn_tex_rw_drain_end` is called.
+ */
+typedef struct PnRwDrainItem {
+    size_t idx;
+    uint64_t im_key;
+    const uint8_t *data_ptr;
+    size_t data_len;
+    uint32_t level;
+    uint32_t layer;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t w;
+    uint32_t h;
+    bool overlaps_prev;
+} PnRwDrainItem;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -351,6 +481,16 @@ void pn_tex_bcn_astc_hist_reset(void);
  * `out_words` is null or a valid writable pointer.
  */
 const uint32_t *pn_tex_astc_spv(uint32_t variant, size_t *out_words);
+
+/**
+ * Validates and plans a GPU BCn-to-ASTC 4x4 compute dispatch (`format::plan_astc_dispatch`).
+ * Returns `false` and zeroes `*out` on invalid input, null pointers, or a panic.
+ *
+ * # Safety
+ * `input` and `out` are null or valid, aligned pointers for the duration of the call.
+ */
+bool pn_tex_astc_dispatch_plan(const struct PnAstcDispatchIn *input,
+                               struct PnAstcDispatchPlan *out);
 
 /**
  * The parallel upload's plan for `*input` (`upload::plan`), or null when the serial path takes the
@@ -545,6 +685,346 @@ bool pn_tex_hot_prepare(uint64_t serial,
  * Removes `serial` from the tracker; returns true if it was active.
  */
 bool pn_tex_hot_remove(uint64_t serial);
+
+/**
+ * Allocates a new GPU-write ledger (`pn_tex_gw_free` frees it).
+ */
+struct PnTexGw *pn_tex_gw_new(void);
+
+/**
+ * Frees a GPU-write ledger allocated by `pn_tex_gw_new` (null: no-op).
+ *
+ * # Safety
+ * `gw` must be null or a live pointer returned by `pn_tex_gw_new` with no concurrent users.
+ */
+void pn_tex_gw_free(struct PnTexGw *gw);
+
+/**
+ * Frees a byte buffer returned by `pn_tex_gw_content_locked` (null or len 0: no-op).
+ *
+ * # Safety
+ * `(ptr, len)` must come from `pn_tex_gw_content_locked` and not yet be freed.
+ */
+void pn_tex_gw_buf_free(uint8_t *ptr, size_t len);
+
+/**
+ * Frees an entry-view array returned by `pn_tex_gw_drain_done_locked` (null or len 0: no-op).
+ *
+ * # Safety
+ * `(ptr, len)` must come from `pn_tex_gw_drain_done_locked` and not yet be freed.
+ */
+void pn_tex_gw_views_free(struct PnGwEntryView *ptr, size_t len);
+
+/**
+ * Lock-free count of non-update writes recorded (copies, fills, opaque writes, raw stores).
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+uint64_t pn_tex_gw_other(const struct PnTexGw *gw);
+
+/**
+ * Lock-free increment of the non-update write counter (used for zero-length non-update writes).
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+void pn_tex_gw_note_other(const struct PnTexGw *gw);
+
+/**
+ * Lock-free check whether any pending GPU writes are tracked.
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+bool pn_tex_gw_has(const struct PnTexGw *gw);
+
+/**
+ * Lock-free check whether any storage texel buffer stores are tracked.
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+bool pn_tex_gw_tbuf_has(const struct PnTexGw *gw);
+
+/**
+ * Lock-free newest GPU write sequence number.
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+uint64_t pn_tex_gw_seq(const struct PnTexGw *gw);
+
+/**
+ * Lock-free 64-KiB chunk bloom check over `[addr, addr + n)`.
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+bool pn_tex_gw_may_hit(const struct PnTexGw *gw, uint64_t addr, uint64_t n);
+
+/**
+ * Lock-free 64-KiB chunk bloom check over storage texel buffer stores for `[addr, addr + n)`.
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+bool pn_tex_gw_tbuf_may_hit(const struct PnTexGw *gw, uint64_t addr, uint64_t n);
+
+/**
+ * Lock-free pre-check for `vka_tex_gw_since`: returns true only when the sequence moved,
+ * the ledger is non-empty, and the chunk bloom may hit `[addr, addr + n)`.
+ *
+ * # Safety
+ * `gw` must be null or valid.
+ */
+bool pn_tex_gw_since(const struct PnTexGw *gw, uint64_t addr, uint64_t n, uint64_t seq);
+
+/**
+ * Records a GPU write into guest memory (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held; for `GwKind::Update`, `data` must be null or readable for `n` bytes.
+ */
+void pn_tex_gw_add(struct PnTexGw *gw,
+                   uint32_t kind,
+                   uint64_t dst,
+                   uint64_t n,
+                   uint64_t src,
+                   uint32_t value,
+                   const uint8_t *data);
+
+/**
+ * Records a fenced opaque write (for raw global memory write log entries/pages; caller holds `g_tmu`).
+ * Returns `true` when appended, `false` when coalesced away, zero-length, or overflowed.
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held.
+ */
+bool pn_tex_gw_add_opaque_fenced(struct PnTexGw *gw,
+                                 uint64_t dst,
+                                 uint64_t n,
+                                 uint64_t fence,
+                                 size_t coalesce_window);
+
+/**
+ * Marks unfenced, unqueued tail writes as submitted in a chunk part (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held.
+ */
+void pn_tex_gw_part(struct PnTexGw *gw);
+
+/**
+ * Assigns `fence` to all unfenced tail writes (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held.
+ */
+void pn_tex_gw_commit(struct PnTexGw *gw, uint64_t fence);
+
+/**
+ * Checks whether a storage texel buffer store over `[addr, addr + n)` is pending as of the
+ * last `pn_tex_gw_drain_done_locked` snapshot (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held.
+ */
+bool pn_tex_gw_tbuf_pending_locked(struct PnTexGw *gw, uint64_t addr, uint64_t n);
+
+/**
+ * Checks whether any write with sequence > `seq` overlaps `[addr, addr + n)` (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held.
+ */
+bool pn_tex_gw_since_locked(struct PnTexGw *gw,
+                            uint64_t addr,
+                            uint64_t n,
+                            uint64_t seq);
+
+/**
+ * Checks whether any pending entry overlaps `[addr, addr + n)` (or, when `check_copy_src` is
+ * true, whether any pending `Copy` reads from it; caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held.
+ */
+bool pn_tex_gw_overlaps_range_locked(struct PnTexGw *gw,
+                                     uint64_t addr,
+                                     uint64_t n,
+                                     bool check_copy_src);
+
+/**
+ * Extends `*lo`/`*hi` and lowers `*cap` across all pending entries overlapping `[a, a + size)`
+ * (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held; `lo`, `hi`, and `cap` must be valid writable pointers.
+ */
+void pn_tex_gw_rows_extend_locked(const struct PnTexGw *gw,
+                                  uint64_t a,
+                                  uint64_t size,
+                                  uint64_t done,
+                                  uint64_t *lo,
+                                  uint64_t *hi,
+                                  uint64_t *cap);
+
+/**
+ * Applies pending writes newest-first over `out` (or validates readability when `out` is null;
+ * caller holds `g_tmu`).
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held; `out` is null or writable for `n` bytes; `out_scanned`
+ * is null or writable.
+ */
+bool pn_tex_gw_overlay_locked(struct PnTexGw *gw,
+                              uint64_t addr,
+                              uint64_t n,
+                              uint64_t done,
+                              uint8_t *out,
+                              PnGwReadCb read_cb,
+                              void *ctx,
+                              size_t *out_scanned);
+
+/**
+ * Reconstructs `[addr, addr + n)` oldest-first with pending writes applied over a copy filled
+ * by `base_read_cb` (caller holds `g_tmu`). Returns a Rust-allocated buffer of `*out_len` bytes
+ * (free with `pn_tex_gw_buf_free`), or null when no non-opaque pending write overlapped.
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held; `out_seen` and `out_len` must be valid writable pointers.
+ */
+uint8_t *pn_tex_gw_content_locked(struct PnTexGw *gw,
+                                  uint64_t addr,
+                                  uint64_t n,
+                                  uint64_t done,
+                                  PnGwReadCb base_read_cb,
+                                  PnGwReadCb copy_read_cb,
+                                  void *ctx,
+                                  uint64_t *out_seen,
+                                  size_t *out_len);
+
+/**
+ * Updates the `done` snapshot, removes entries with `0 < fence <= done`, rebuilds span indexes
+ * and bloom filters if any were removed, and returns the drained entry views (free with
+ * `pn_tex_gw_views_free`). Caller holds `g_tmu`.
+ *
+ * # Safety
+ * `gw` must be valid with `g_tmu` held; `out_count` must be non-null and writable (returns
+ * null immediately when `out_count` is null so no buffer length can be lost).
+ */
+struct PnGwEntryView *pn_tex_gw_drain_done_locked(struct PnTexGw *gw,
+                                                  uint64_t done,
+                                                  size_t *out_count);
+
+/**
+ * Allocates a new region-write queue (`pn_tex_rw_free` frees it).
+ */
+struct PnTexRwQueue *pn_tex_rw_new(void);
+
+/**
+ * Frees a region-write queue allocated by `pn_tex_rw_new` (null: no-op).
+ *
+ * # Safety
+ * `q` must be null or a live pointer returned by `pn_tex_rw_new` with no concurrent users.
+ */
+void pn_tex_rw_free(struct PnTexRwQueue *q);
+
+/**
+ * Pending region-write coalesce limit scaled by texture storage size (clamped to 64..=2048).
+ */
+uint32_t pn_tex_rw_coalesce_limit(uint64_t storage_size);
+
+/**
+ * Number of queued region writes (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held.
+ */
+size_t pn_tex_rw_len(const struct PnTexRwQueue *q);
+
+/**
+ * Validates, checks coalesce limits, repacks per-z-slice rows from `src`, and enqueues
+ * all slices atomically (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held; `input` must be null or valid; when `src`
+ * is non-null, all bytes read within `src_cap` must be readable.
+ */
+struct PnRwPushResult pn_tex_rw_push(struct PnTexRwQueue *q,
+                                     uint64_t im_key,
+                                     uint64_t owner_key,
+                                     const struct PnRwValidateIn *input,
+                                     const uint8_t *src,
+                                     size_t src_cap);
+
+/**
+ * Removes all queued region writes for `im_key`, preserving order of all other entries,
+ * and returns how many were removed (caller holds `g_tmu`).
+ *
+ * Must not be called while a drain pass is active (returns `0` as a no-op between
+ * `pn_tex_rw_drain_begin` and `pn_tex_rw_drain_end`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held.
+ */
+uint32_t pn_tex_rw_cancel(struct PnTexRwQueue *q, uint64_t im_key);
+
+/**
+ * Returns true if any queued region write matches `(im_key, level)` (and `layer` unless
+ * `any_layer`; caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held.
+ */
+bool pn_tex_rw_has_pending(const struct PnTexRwQueue *q,
+                           uint64_t im_key,
+                           uint32_t level,
+                           uint32_t layer,
+                           bool any_layer);
+
+/**
+ * Begins a drain pass over queued region writes and resets the overlap tracker (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held.
+ */
+void pn_tex_rw_drain_begin(struct PnTexRwQueue *q);
+
+/**
+ * Yields the next queued region write into `*out` and reports whether it overlaps any copy
+ * noted since the last barrier (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held; `out` must be null or writable.
+ * `out->data_ptr` stays valid until `pn_tex_rw_drain_end`.
+ */
+bool pn_tex_rw_drain_next(struct PnTexRwQueue *q, struct PnRwDrainItem *out);
+
+/**
+ * Marks drained item `idx` as copied and records it in the overlap tracker (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held.
+ */
+void pn_tex_rw_drain_note_copied(struct PnTexRwQueue *q, size_t idx);
+
+/**
+ * Records a transfer barrier emitted during drain, resetting the overlap tracker (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held.
+ */
+void pn_tex_rw_drain_barrier(struct PnTexRwQueue *q);
+
+/**
+ * Ends the drain pass, freeing drained payloads and resetting the overlap tracker (caller holds `g_tmu`).
+ *
+ * # Safety
+ * `q` must be null or valid with `g_tmu` held; callers must not access any `data_ptr` afterwards.
+ */
+void pn_tex_rw_drain_end(struct PnTexRwQueue *q);
 
 int32_t pn_tex_target_view(int32_t target, uint32_t layers);
 

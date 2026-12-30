@@ -364,10 +364,12 @@ static struct {
     uint32_t ncolor; VkFormat cf[8]; uint8_t ckind[8]; VkFormat df, sf;
     uint8_t c_load, c_dc; vka_img *catt[8];              // PEANUTS(upstream-candidate): loaded colour targets & image-only DONT_CARE stores
     vka_img *cim[8]; uint32_t clv[8], cl0[8], cnl_ci[8]; int nci;   // the colour attachments (DM_VK_NANSCAN); PEANUTS: cnl_ci for subregion BC alias sync
+    vka_img *dim;                                        // the depth / stencil attachment (vka_gbar_pass_end_imgs)
     int bc_full; uint32_t bc_x0, bc_y0, bc_x1, bc_y1;   // PEANUTS: union of draw write rects in this pass for BC alias sync
     p_set_rt rt; int has_rt;                             // the targets it was opened for: a later SET_RT of the same targets keeps it open
     uint32_t cnl[8], dnl; VkExtent2D cext[8], dext;      // each attachment's layers and level size (clears in the pass must cover what they would outside it)
-    int swrite;                                          // a draw of the pass wrote memory (storage buffers or images, raw global stores, a geometry shader's claim)
+    int swrite, sread;                                   // a draw of the pass wrote memory (storage buffers or images, raw global stores, a geometry shader's claim), or read textures / images / gmem
+    int first_square;                                    // first-frame draw into a power-of-two square offscreen colour atlas (pn_pso_is_first_square_draw)
     int bar_pending;                                     // a game barrier came inside the pass and was taken there (vka_rp_game_barrier): the draws after it are checked (bar_hazard)
     int rt_cont, dread, dloop;                           // SET_RT continued the pass; a draw of the pass sampled its depth attachment; a draw of the pass entered a depth feedback loop (V.fb_loop)   // PEANUTS: dloop
     int dwrote;                                          // PEANUTS: the pass wrote its depth / stencil attachment (a draw, a clear in it, a CLEAR load op): a draw sampling it ends the pass first (vka_dfeed_split)
@@ -610,11 +612,11 @@ static int rtl_size(uint32_t w, uint32_t h) {
 static int rtl_room(void) { int lim = DRAW_LIVE_I32(rt_log_lines, 400), n = atomic_load(&g_rtl_lines); while (n < lim) if (atomic_compare_exchange_weak(&g_rtl_lines, &n, n + 1)) return 1; return 0; }
 static uint64_t key_of(const prog_t *p, int st) { vka_progsh ps; return p && vka_prog_shaders(p, &ps) && ps.sh[st] ? ps.sh[st]->key : 0; }   // DM_VK_RT_LOG
 // A draw the replay does not record into a DM_VK_RT_LOG pass: why, with the bound programs' keys (vka_exec.c for render conditions)
+uint64_t vka_frame(void);
 void vka_rtlog_skip(const p_set_rt *rt, int has_rt, const vka_dstate *d, const char *why) {
     if (!has_rt || !rt) return;
     const tex_t *t = rt->n > 0 && rt->color[0] ? rt->color[0] : rt->depth; if (!t) return;
     if (!rtl_size(t->d.width, t->d.height) || !rtl_room()) return;
-    uint64_t vka_frame(void);
     VLOG("rt log draw: frame %llu into %ux%u (colour 0 serial %llu): vertex %016llx mesh %016llx fragment %016llx %s", (unsigned long long)vka_frame(), t->d.width, t->d.height,
          (unsigned long long)t->serial, (unsigned long long)key_of(d->bst[0], 0), (unsigned long long)key_of(d->bst[7], 7), (unsigned long long)key_of(d->bst[1], 1), why);
 }
@@ -718,7 +720,13 @@ static void rp_end(void) {
     int ub_keep = draw_end && pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP);   // B2: past a draw's pass end the deferred updates stay, nothing is copied here
     int ub_bar = UB.q.n && !ub_keep && pn_rg_ubtrk_reset_skips(&g_ub_trk, vka_bar_scoped(), (const PnRgUbEntry *)UB.q.e, (uint32_t)UB.q.n, UB.q.lo, UB.q.hi);   // ub_flush's barrier, which this one can take
     PnRgBarrier eb = pn_rg_end_barrier(R.df || R.sf, R.swrite, ub_bar, DRAW_LIVE_I32(rg_rules, -1));
-    vka_gbar_pass_end(g_cb, eb.src_stage, eb.src_access, eb.dst_stage, eb.dst_access, DRAW_LIVE_I32(rg_rules, -1));   // (B3: left pending, the command recorded next decides it: vka_gbar.c)
+    vka_img *t[9];
+    int nt = 0;
+    if (!R.sread && !R.nbc) {
+        for (int i = 0; i < R.nci; i++) t[nt++] = R.cim[i];
+        if (R.dim) t[nt++] = R.dim;
+    }
+    vka_gbar_pass_end_imgs(g_cb, eb.src_stage, eb.src_access, eb.dst_stage, eb.dst_access, DRAW_LIVE_I32(rg_rules, -1), (!R.sread && !R.nbc) ? t : NULL, nt);   // (B3: left pending, the command recorded next decides it: vka_gbar.c)
     if (eb.src_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) ub_trk_reset_local();
     vka_wd_pass_done(g_cb, vka_n_rp);   // the watchdog's breadcrumb (vka_dev.c, DM_VK_WATCHDOG): the GPU finished this pass
     vka_xp_ts(g_cb, 1);
@@ -794,7 +802,7 @@ static VkImageView bcrt_attach(const p_set_rt *rt, int i, vka_img *im, const vka
     uint32_t lv, l0, nl; rt_range(im, &rt->cview[i], rt->has_cview[i], &lv, &l0, &nl);
     if (lv >= im->levels || !nl || R.nbc == 8) return VK_NULL_HANDLE;
     uint32_t mw = im->w >> lv ? im->w >> lv : 1, mh = im->h >> lv ? im->h >> lv : 1;
-    // PEANUTS(upstream-candidate): round up tail mips (<1 block) to full block granularity (issue #6).
+    // PEANUTS(upstream-candidate): a tail mip smaller than one block (2x2, 1x1, ...) still occupies exactly one whole block in a BC texture's real storage, on the Switch as on desktop GPUs -- a compressed mip chain is always padded up to block granularity, never truncated. Rounding up here (instead of refusing the level outright) lets the BC render-target shadow path cover a game's full mip chain, down to 1x1, matching that padding; general fix, not Peanuts-specific (MK8D's attract-mode race replay regenerates such a chain and went almost entirely black for ~20s with the old all-or-nothing check: issue #6).
     uint32_t bw = (mw + (uint32_t)nbw - 1) / (uint32_t)nbw, bh = (mh + (uint32_t)nbh - 1) / (uint32_t)nbh;
     vka_img *sh = bcrt_shadow(rt->cview[i].format, bw, bh, nl);
     if (!sh || !(sh->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) { VRED_ONCE("block-compressed render target: no shadow image of NVN format %#x: not drawn into", rt->cview[i].format); return VK_NULL_HANDLE; }
@@ -1047,6 +1055,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (!v) continue;
         ca[i].imageView = v; R.cf[i] = f.view; R.ckind[i] = f.kind; R.catt[i] = im; samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[i] = im; s_lv[i] = lv; s_nl[i] = nl;
         R.cim[R.nci] = im; R.clv[R.nci] = lv; R.cl0[R.nci] = l0; R.cnl_ci[R.nci++] = nl;   // PEANUTS: cnl_ci
+        if (pn_pso_is_first_square_draw(DRAW_LIVE_BOOL(pso_first_atlas, 0), im->serial, vka_frame(), lv, t->d.target, t->d.flags, t->d.width, t->d.height)) R.first_square = 1;
         rt_peek("colour", i, t, im, lv, l0, nl);
         uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
         R.cnl[i] = nl; R.cext[i] = (VkExtent2D){lw, lh};
@@ -1067,6 +1076,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                 if (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { dp = &da; R.df = im->f.vk; }
                 if (im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sp = &da; R.sf = im->f.vk; }
                 samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[8] = im; s_lv[8] = lv; s_nl[8] = nl;
+                R.dim = im;
                 uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
                 R.dnl = nl; R.dext = (VkExtent2D){lw, lh};
                 rt_peek("depth", 0, rt->depth, im, lv, l0, nl);
@@ -1820,7 +1830,7 @@ uint64_t nvn_sparse_run(uint64_t addr, uint64_t len, uint64_t *physical);
 // shader reads and writes; Vulkan's range drops those stores and reads zeros. INAZUMA ELEVEN: Victory Road binds its luminance chain's buffers with size 4 and averages
 // 64 floats there: the average came out 64 times too small, the eye adaptation settled near zero and every 3D scene washed out to white. The declared size still picks
 // a virtual pool's sparse window below (want), so a buffer across several runs of physical memory binds as before
-static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
+static int ssbo_desc(uint64_t addr, uint64_t size, int is_rw, VkDescriptorBufferInfo *bi) {
     VkBuffer b; VkDeviceSize o;
     uint64_t want = size;   // the declared size: the sparse window below
     int sb_unbounded = 1;
@@ -1833,17 +1843,23 @@ static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     // PEANUTS: a range of a virtual pool across several runs of physical memory, as one sparse buffer. Only an address that is in a virtual pool: any other buffer keeps the
     // first run (or, not placed, is counted below), so games without virtual pools bind as before (nvn_sparse_run is 0 at once while no virtual pool exists)
     uint64_t ph;
-    if (want && run < want && nvn_sparse_run(addr, 1, &ph) > 0) { VkBuffer wb; VkDeviceSize wo; uint64_t wr = vka_vwin_run(addr, want, &wb, &wo); if (wr) { b = wb; o = wo; run = wr; } }
+    if (want && run < want && nvn_sparse_run(addr, 1, &ph) > 0) {
+        VkBuffer wb;
+        VkDeviceSize wo;
+        uint64_t wr = vka_vwin_run(addr, want, is_rw, &wb, &wo);
+        if (wr) {
+            b = wb;
+            o = wo;
+            run = wr;
+        }
+    }
     if (!run) { UNPLACED(UNP_STORAGE, addr); VRED_ONCE("storage buffer at %#llx is not in placed guest RAM: it is not bound", (unsigned long long)addr); return 0; }   // PEANUTS: counted
     if (run > V.sb_range) run = V.sb_range;
     ub_trk_add(addr, run);
     *bi = (VkDescriptorBufferInfo){b, o, run}; return 1;
 }
-// Driver segments (c0, c2, the push bank) and raw global memory's table, kept from the last draw of this submission that filled them: a draw whose segment holds the same
-// bytes binds the same scratch span (DM_VK_DRV_MEMO, live, default 1). Each draw used to fill a fresh 2.5 KB span per segment it reads (memset and fill into scratch, under
-// the scratch lock: ~10 KB of writes a draw, ~80 MB a frame in DKB's level), so no two draws' pushes were ever the same and the push dedupe (push_same) never matched them.
-// Graphics stages only: an indirect dispatch's counts are copied into its c0 by the GPU (vka_dispatch). A span lives until the submission's fence (vka_scratch_retire at
-// its commit), so the memo is forgotten at each submission's start (vka_draw_sub_begin)
+// Per-submission memo for graphics driver segments (c0, c2, push bank) and gmem table (DM_VK_DRV_MEMO, default 1).
+// Reset at submission start (vka_draw_sub_begin); indirect dispatches bypass this because the GPU writes c0 counts.
 typedef struct { VkBuffer buf; VkDeviceSize off; } c0_at;
 enum { DM_WAYS = 4 };
 static struct { int valid; uint64_t use; vka_span s; uint64_t k[3]; uint8_t b[DMSH_DRV_SIZE]; } g_dm[VKA_NSTAGE][3][DM_WAYS];   // k: what the bytes were filled from (drv_key)
@@ -2318,7 +2334,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             switch (r[i].what) {
-            case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
+            case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, (r[i].flags & DMSH_VK_BF_RW) != 0, bi) : ubo_desc(r[i].addr, r[i].size, bi);
                 // A storage buffer bound shorter than the game bound it (a range of a virtual pool cut at the first run of physical memory, ssbo_desc): the shader's reads past what is bound are undefined
                 if (ok && storage && r[i].size && bi->range < r[i].size) {
                     static struct { uint64_t key, addr, size; unsigned binding; } seen[64]; static int ns; int dup = 0;   // (render thread only) each distinct shader, binding and buffer once
@@ -2823,6 +2839,17 @@ static int draw_writes(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
         if (g_wk.n[st] < 0) return 1;   // PEANUTS: failed resource walk may write
         const vka_res *r = g_wk.r[st];
         for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC)) || r[i].what == VKA_R_GMEM_LOG) return 1;   // PEANUTS: read-only VKA_R_IMG does not write memory (vk_android_build.py sets DMSH_VK_BF_RW on OpImageWrite / atomics)
+    }
+    return 0;
+}
+// The draw reads a texture, image, texel buffer, or raw global memory (WAR safety across clear-only passes)
+static int draw_reads_img(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
+    for (int st = 0; st < VKA_NSTAGE; st++) {
+        if (!sh[st] || (st == 1 && d->rast_discard)) continue;
+        if (g_wk.n[st] < 0 || (g_wk.pool[st] & VKA_POOL_READS)) return 1;
+        const vka_res *r = g_wk.r[st];
+        for (int i = 0; i < g_wk.n[st]; i++)
+            if (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG || r[i].what == VKA_R_TBUF || r[i].what == VKA_R_GMEM_MAP || r[i].what == VKA_R_GMEM_LOG) return 1;
     }
     return 0;
 }
@@ -3847,6 +3874,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     if (depth_writes(d)) R.dwrote = 1;   // PEANUTS: (vka_dfeed_split)
     if (!R.swrite && draw_writes(sh, d)) R.swrite = 1;   // (a game barrier in this pass from now on ends it: vka_rp_game_barrier)
+    if (!R.sread && draw_reads_img(sh, d)) R.sread = 1;
     d->b.samples = R.samples;
     k.ncolor = (uint8_t)R.ncolor; k.samples = (uint8_t)R.samples; k.dfmt = R.df; k.sfmt = R.sf;   // PEANUTS: buffer-texture classes resolved before make_images (k and tex_masks moved above)
     if (g_fs_sub) { int rg = vka_shader_tex_range(g_fs_sub);   // a texture retype starts from the library's module, not the moved inputs: not drawn (the colour draw then tests LEQUAL)
@@ -3924,21 +3952,14 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     // or runs with the rasterizer off): theirs is made now, on the frame path (Super Mario Odyssey stayed black for a whole first run). Looked at only when a
     // pipeline is missing. A fixed rule, no switch
     if (!p && !mesh) {
-        float rf = R.rsf > 0.f ? R.rsf : 1.f;   // (the target in the game's own pixels: DM_RES_SCALE)
-        vkps_draw q = {.writes = d->rast_discard || draw_writes(sh, d), .w = (uint32_t)(R.full_w / rf + 0.5f), .h = (uint32_t)(R.full_h / rf + 0.5f), .layers = R.layers};
-        int why = vkps_why(&q);
-        if (!why && warm) {   // a miss a background thread is making: made now while the frame's budget lasts (DM_VK_PSO_MISS_BUDGET_MS, the HAL's per-backend default)
-            static uint64_t bf, bns;   // (the replay thread's only)
-            int bc = DRAW_LIVE_I32(pso_miss_budget_ms, -1);
-            uint32_t bms = bc < 0 ? vka_hal_defaults()->pso_miss_frame_budget_ms : (uint32_t)bc;
-            if (vkps_budget_take(vka_frame(), &bf, &bns, bms)) {
-                uint64_t t0 = now_ns();
-                p = vka_gfx_pipeline_now(sh, VKPS_BUDGET, ind != 0 || mdi != 0 ? -1 : (long long)(dw ? dw->count : di->count), q.w, q.h);
-                warm = vka_pso_last_pending();   // (none now: refused, or a thread makes it already and the budget does not wait for it)
-                bns += now_ns() - t0;
-            }
+        uint32_t qw, qh;
+        int why = pn_pso_sync_miss_reason(d->rast_discard || draw_writes(sh, d), vka_frame(), DRAW_LIVE_I32(pso_miss_budget_ms, -1), vka_hal_defaults()->pso_miss_frame_budget_ms,
+                                          R.first_square, R.full_w, R.full_h, R.rsf, R.layers, warm, &qw, &qh);
+        if (why > 0) {
+            uint64_t ts = now_ns();
+            p = vka_gfx_pipeline_now(sh, why, ind != 0 || mdi != 0 ? -1 : (long long)(dw ? dw->count : di->count), qw, qh);
+            warm = pn_pso_sync_miss_finish(why, now_ns() - ts, vka_pso_last_pending());
         }
-        if (why) { p = vka_gfx_pipeline_now(sh, why, ind != 0 || mdi != 0 ? -1 : (long long)(dw ? dw->count : di->count), q.w, q.h); warm = 0; }   // (none now: refused)
     }
     // PEANUTS end
     if (!p) { g_skipped++; if (warm) g_skip_warm++; else g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); PEANUTS: or a background thread makes it
@@ -4591,14 +4612,7 @@ void vka_disp_census(uint64_t frame) {
     memset(g_dc, 0, sizeof g_dc); g_dc_drop = 0; g_dc_frame = frame; g_disp_settled = g_disp_saved = vka_disp_cleared = 0;
 }
 // ---------- Dispatch objects (DM_VK_DISP_OBJ, diagnostic) ----------
-// Pokémon Pokopia's compute dispatches grow over a session (games/0400A3A01EE4C000/README.md "Android"): one small chain a frame for every object of its effect system,
-// and the number of objects grows. Whether the game keeps objects it should have retired (waiting for something the host answers) or simply has more of them shows in their
-// lives: DM_VK_DISP_OBJ=<hex key>[,…] (or 1: every compute shader; restart) takes each dispatch of those shaders as one object's, known by the guest addresses of the
-// storage buffers it binds (and, as a second reading, of storage and uniform buffers: a uniform buffer from a ring changes every frame, one of the object's own does not),
-// and every 600 frames logs per shader (`dispatch objects`) how many objects ran, how many appeared and how many stopped running since
-// the last line, their ages, and what the first 8 words of the object's first storage buffer held when its last dispatch was recorded (the CPU's view, which is what the
-// GPU left there by then): how many changed since the last line and how many are all zeros, and the oldest object's words. A second line (`dispatch objects: SyncWait`)
-// counts the game's nvnSyncWait answers and nvnQueueFinish calls in the same frames (hle_nvn.c nvn_sync_wait_n)
+// Logs per-shader dispatch object counts, ages, and first 8 buffer words every 600 frames when DM_VK_DISP_OBJ is set (see games/0400A3A01EE4C000/README.md).
 enum { DO_N = 1 << 16, DO_K = 256 };
 typedef struct { uint64_t key, id, a0, first, last, nd, nd0; uint32_t w[8], wc[8]; uint8_t used, kind, seen; } dobj;
 static dobj *g_do; static uint64_t g_do_frame, g_do_full;
