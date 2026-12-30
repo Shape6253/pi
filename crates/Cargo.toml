@@ -22,6 +22,7 @@ members = [
     "rt-pso",
     "rt-host",
     "desktop-host",
+    "nx-romfs",
 ]
 
 [workspace.package]
@@ -31,18 +32,20 @@ license = "GPL-3.0-only"
 version = "0.3.0-alpha.1"
 
 [workspace.dependencies]
+aes = "0.8"   # AES-128 of Nintendo Switch content (archives::nx): hardware AES where the CPU has it (cpufeatures), constant time
+ctr = "0.9"
 base64 = "0.22"
 capstone = { version = "0.14", default-features = false, features = ["full", "arch_arm64"] }
 crc32fast = "1.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
 hex = "0.4"
 jni-sys = "0.4"
-mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls", "v2"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-pnk = { git = "https://github.com/davdxpx/pnk-crates", rev = "50fa86e2d833b3828c900c373f901f0d99a41a33" }
-pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "50fa86e2d833b3828c900c373f901f0d99a41a33" }
-pnk-patchops = { git = "https://github.com/davdxpx/pnk-crates", rev = "50fa86e2d833b3828c900c373f901f0d99a41a33" }
-pnk-profile = { git = "https://github.com/davdxpx/pnk-crates", rev = "50fa86e2d833b3828c900c373f901f0d99a41a33" }
+pnk = { git = "https://github.com/davdxpx/pnk-crates", rev = "f3b62453e2889fad043614701600bfdcd17b623e" }
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "f3b62453e2889fad043614701600bfdcd17b623e" }
+pnk-patchops = { git = "https://github.com/davdxpx/pnk-crates", rev = "f3b62453e2889fad043614701600bfdcd17b623e" }
+pnk-profile = { git = "https://github.com/davdxpx/pnk-crates", rev = "f3b62453e2889fad043614701600bfdcd17b623e" }
 rayon = "1.12"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }

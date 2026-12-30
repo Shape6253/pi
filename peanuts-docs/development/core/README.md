@@ -72,7 +72,7 @@ Every crate, C bridge, Java module, and pull request must uphold six engineering
 
 ## Rust workspace (`crates/`) and `davdxpx/pnk-crates`
 
-`crates/Cargo.toml` defines an **11-crate** Cargo workspace (`edition = "2024"`, `rust-version = "1.85"`, `license = "GPL-3.0-only"`, `version = "0.3.0-alpha.1"`). Both `crates/android-pack-jni` and `crates/peanuts-pack` enable `mimalloc` (`local_dynamic_tls`) as the Android global allocator to eliminate bionic Scudo lock contention during parallel instruction rewriting. Container parsing, manifest verification, `patch-ops/1`, and runtime profile compilation live in one shared upstream repository, [davdxpx/pnk-crates](https://github.com/davdxpx/pnk-crates) (pinned by exact Git revision in `crates/Cargo.toml`), guaranteeing identical validation across Peanuts Native, Mistel Studio, and kit catalog CI.
+`crates/Cargo.toml` defines an **11-crate** Cargo workspace (`edition = "2024"`, `rust-version = "1.85"`, `license = "GPL-3.0-only"`, `version = "0.3.0-alpha.1"`). `crates/android-pack-jni` enables `mimalloc` 2 (`local_dynamic_tls`, `v2`) as the Android global allocator; `peanuts-pack` gets it by linking that crate, to eliminate bionic Scudo lock contention during parallel instruction rewriting. Container parsing, manifest verification, `patch-ops/1`, and runtime profile compilation live in one shared upstream repository, [davdxpx/pnk-crates](https://github.com/davdxpx/pnk-crates) (pinned by exact Git revision in `crates/Cargo.toml`), guaranteeing identical validation across Peanuts Native, Mistel Studio, and kit catalog CI.
 
 ```text
   davdxpx/pnk-crates (pinned Git rev in crates/Cargo.toml)
@@ -84,7 +84,7 @@ Every crate, C bridge, Java module, and pull request must uphold six engineering
         v                                               v
   [Build & Tooling Crates]                       [Runtime Core Crates]
   - archives     (O(1) streaming readers)        - rt-config    (PnEngineConfig, Epochs,
-  - shader-split (ShaderCollector + TSV/BTCDBTCD)               PnLiveControls, 49 strings)
+  - shader-split (ShaderCollector + TSV/BTCDBTCD)               PnLiveControls, 50 strings)
   - spv-passes   (39 SPIR-V passes, spvn_* ABI)  - rt-gpu-hal   (PnGpuBackend, BC1-BC7 SW
   - rewriter     (ARM64 NSO/NRO + patch-ops/1)                  decode, Adaptive HAL)
   - golden       (SHA-256 parity + benchmarks)   - rt-framegen  (Lossless PE, lslab, pacer)
@@ -105,9 +105,10 @@ Every crate, C bridge, Java module, and pull request must uphold six engineering
 | `spv-passes` | `crates/spv-passes` | All 39 SPIR-V post-passes (`P_STRIP_UNUSED_CAPS = 1` .. `P_IO_LOCATIONS = 39`), cycle guards, `spvn_*` C ABI (`catch_unwind`) | Replaced `spvn.c` (removed); `packer/vk_android_spv.py` stays as the fallback |
 | `rewriter` | `crates/rewriter` | Parallel Rayon ARM64 NSO/NRO rewriter (`rewrite_module`), `apply_patch_ops` with `ExpectMismatch`, `FrameStepProgram` | Replaces `packer/patch_nso.py` + `rwspin.c` |
 | `golden` | `crates/golden` | Byte-for-byte SHA-256 parity and microbenchmark suite comparing Rust crates against reference Python tools | Hard parity gate before retiring Python code |
+| `nx-romfs` | `crates/nx-romfs` | A game's RomFS read straight from its NSP or XCI (`archives::nx`: containers, NCA headers and keys, sections decrypted as they are read, the flat index) behind libnximport's `nximport_romfs_*` C ABI, so `engine/peanuts/nsp_romfs.py` loads it unchanged (`DM_NXIMPORT_LIB`) | Not the default yet (the APK does not carry it). Equal to libnximport on every fixture of `direct_test` (plain, LZ4-compressed, XCI, base with its BKTR update, add-on: the index and every file's SHA-256) and in `tests/test_nsp_direct.py` with `DM_NXIMPORT_LIB` set to it; sparse sections by its own test |
 | `peanuts-pack` | `crates/peanuts-pack` | Native host CLI (`split-shaders`, `extract-archive`, `rewrite-nso`, `probe-kit`, `compile-profile`, `diff-kit`, `spv-pass`, `inspect-uepak`, `inspect-unityfs`) | Desktop & CI native packer entry point |
 | `android-pack-jni` | `crates/android-pack-jni` | `cdylib` (`libpeanuts_pack.so`) exporting `PnkNative` (`nativeProbeKit`, `nativeInstallKit`, `nativeCompileProfile`, `nativeDiffKitImpact`, `nativeRewriteNso`, `nativeSplitShaders`, etc.) | Bridges `PackService` (`RustPackCutover`) & `PnkImporter` |
-| `rt-config` | `crates/rt-config` | `PnEngineConfig`, 14 `PnEngineFamily` presets, 15 typed policy enums, `PnLiveControls` (224 keys), `PnConfigStrTable` (49 slots), `PnLaunchSession`, `PnEpochGateId` (`1..15`) | Eliminates hot-path `getenv()` & `ctl.txt` polling |
+| `rt-config` | `crates/rt-config` | `PnEngineConfig`, 14 `PnEngineFamily` presets, 15 typed policy enums, `PnLiveControls` (224 keys), `PnConfigStrTable` (50 slots), `PnLaunchSession`, `PnEpochGateId` (`1..15`) | Eliminates hot-path `getenv()` & `ctl.txt` polling |
 | `rt-gpu-hal` | `crates/rt-gpu-hal` | `PnGpuBackend` (6 profiles), `PnMemStrategy`, `PN_QUIRK_*` bitmask, per-format `bcn_native_mask`, `PnAdaptiveState`, Rust BC1 to BC7 software decoder | Bridges `vka_hal.c`, `vka_shadow.c`, `vka_bcn_fallback.c` |
 | `rt-framegen` | `crates/rt-framegen` | Safe PE32/PE32+ `Lossless.dll` validator & 25-module SPIR-V extractor, `SlabPlanner` (16 x 16 MiB slabs), `PnLsfgReadiness`, `PnFgPacer` | Bridges `vka_framegen.c` & `lsfg/*` |
 | `rt-companion` | `crates/rt-companion` | Versioned `PnCoreHostApi` (`PN_CORE_HOST_API_VERSION_1`), `CompanionRegistry` (max 32 extensions), `anchors.rs`, zero-idle guard | Bridges `peanuts.c` & `peanuts_services.c` |
@@ -128,7 +129,7 @@ One topic per crate, and dependencies point one way (`scripts/check_crate_layers
 | runtime | `rt-memory`, `rt-rendergraph`, `rt-scheduler`, `rt-pso`, `rt-texture`, `rt-framegen`, `rt-companion` | base crates only, never another runtime crate |
 | backend | `rt-vk-backend` (the Vulkan output), `rt-nvn` (the NVN front end) | base and runtime crates, never each other |
 | link | `rt-host` (the one static library a host binary links, `librt_host.a`) | base, runtime and backend crates |
-| build | `archives`, `shader-split`, `spv-passes`, `rewriter`, `android-pack-jni`, `peanuts-pack`, `golden` | build crates and `rt-config` |
+| build | `archives`, `shader-split`, `spv-passes`, `rewriter`, `android-pack-jni`, `peanuts-pack`, `golden`, `nx-romfs` | build crates and `rt-config` |
 | tool | `nvn-ir-gen`, `conformance` | base crates only |
 | testhost | `desktop-host` (the replay's conformance run on an x86_64 Linux desktop, testlab level 2) | base, runtime, backend and tool crates; no crate depends on it |
 
@@ -303,7 +304,7 @@ Checked on Windows (`cargo test --manifest-path crates/Cargo.toml --release --of
 |---|---|---|
 | 1 | [README.md](README.md) | Historical diagnosis, 4-layer architecture, 6 invariants, 17-crate map, `cbindgen` ABIs, and hardware baselines |
 | 2 | [core-kit-contract.md](core-kit-contract.md) | Core-to-Kit contract, `.pnk` bundle anatomy, `profile/runtime.toml`, `patch-ops/1`, `profile.bin`, `pnk-crates`, and 3-tier Ed25519 trust |
-| 3 | [runtime-config.md](runtime-config.md) | `PnEngineConfig`, atomic `PnLiveControls` (224 keys), `PnConfigStrTable` (49 slots), Universal Epoch Gates (`1..15`), and hot-path `getenv()` elimination |
+| 3 | [runtime-config.md](runtime-config.md) | `PnEngineConfig`, atomic `PnLiveControls` (224 keys), `PnConfigStrTable` (50 slots), Universal Epoch Gates (`1..15`), and hot-path `getenv()` elimination |
 | 4 | [thermals-and-efficiency.md](thermals-and-efficiency.md) | Tile-GPU efficiency, `PN_GPU_FLOOR_BEAT=0` clock discipline, live 5-second thermal/RAM scaling, and zero-idle power pacing |
 | 5 | [gpu-hal.md](gpu-hal.md) | Multi-backend Vulkan HAL (`crates/rt-gpu-hal`), per-format `bcn_native_mask`, RAM-tier cache ceilings, `ShadowBufferPool`, and Vulkan 1.2 fallback |
 | 6 | [frame-generation.md](frame-generation.md) | Lossless Scaling (`crates/rt-framegen`), 1x1 dummy descriptor fallback, `lslab` memory pooling, live thermal scaling, `VkPipelineCache`, AFBC layouts, and `FrameGenSheet` |

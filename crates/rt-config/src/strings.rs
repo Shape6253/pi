@@ -62,9 +62,10 @@ pub enum PnConfigStrId {
     Ir3ShaderDebug = 46,
     ResScale = 47,
     ResScalePot = 48,
+    CompatSkip = 49,
 }
 
-pub const CONFIG_STR_COUNT: usize = 49;
+pub const CONFIG_STR_COUNT: usize = 50;
 
 impl PnConfigStrId {
     pub const ALL: [Self; CONFIG_STR_COUNT] = [
@@ -117,6 +118,7 @@ impl PnConfigStrId {
         Self::Ir3ShaderDebug,
         Self::ResScale,
         Self::ResScalePot,
+        Self::CompatSkip,
     ];
 
     /// Canonical environment variable name for this string ID.
@@ -172,6 +174,7 @@ impl PnConfigStrId {
             Self::Ir3ShaderDebug => "IR3_SHADER_DEBUG",
             Self::ResScale => "DM_RES_SCALE",
             Self::ResScalePot => "DM_RES_SCALE_POT",
+            Self::CompatSkip => "DM_COMPAT_SKIP",
         }
     }
 
@@ -246,7 +249,12 @@ where
 
     for id in PnConfigStrId::ALL {
         let idx = id as usize;
-        let val = get(id.env_key()).and_then(|s| to_nonempty_cstring(&s));
+        let mut val = get(id.env_key()).and_then(|s| to_nonempty_cstring(&s));
+        if id == PnConfigStrId::Temp
+            && let Some(t) = val.as_ref().and_then(|c| c.to_str().ok())
+        {
+            val = to_nonempty_cstring(&crate::temp_dir::resolve(t, get("TMPDIR").as_deref()));
+        }
         match val {
             Some(cs) => {
                 let raw = cs.as_ptr().cast_mut();
@@ -270,6 +278,14 @@ where
 /// Refreshes the startup string table from the single-boundary `env_store` snapshot.
 pub fn refresh_strings_from_env() {
     refresh_strings_with(crate::env_store::get_var);
+}
+
+/// Re-reads the startup string table from `env_store` when something has read it already (else its first reader
+/// does): called when the environment snapshot is refreshed.
+pub(crate) fn refresh_strings_if_read() {
+    if STARTUP_INIT.load(Ordering::Acquire) {
+        refresh_strings_from_env();
+    }
 }
 
 fn ensure_strings_initialized() {

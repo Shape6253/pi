@@ -8,6 +8,7 @@ pub mod parse;
 pub mod policy;
 pub mod session;
 pub mod strings;
+pub mod temp_dir;
 pub mod vulkan;
 
 pub use env_store::{pn_rt_env_get, pn_rt_env_init, pn_rt_env_refresh, pn_rt_env_set_override};
@@ -348,7 +349,7 @@ thermal_cap_30fps = true
         assert_eq!(ctl.fps_limit.load(Ordering::Relaxed), 0);
         assert!(!ctl.lsfg_enabled.load(Ordering::Relaxed));
         assert_eq!(ctl.lsfg_mult.load(Ordering::Relaxed), 2);
-        assert_eq!(ctl.lsfg_flow_pct.load(Ordering::Relaxed), 75);
+        assert_eq!(ctl.lsfg_flow_pct.load(Ordering::Relaxed), 0);
         assert_eq!(ctl.lsfg_min_fps.load(Ordering::Relaxed), 30);
         assert_eq!(ctl.ndsr_mode.load(Ordering::Relaxed), 4);
         assert_eq!(ctl.gsr2_clarity.load(Ordering::Relaxed), 2);
@@ -580,6 +581,12 @@ thermal_cap_30fps = true
         cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_owned()));
         assert_eq!(cfg.dev.robust_buffer, 1);
         assert_eq!(PnConfigStrId::Ir3ShaderDebug.env_key(), "IR3_SHADER_DEBUG");
+        assert!(cfg.dev.compat, "the fix table applies by default");
+        env.insert("DM_COMPAT", "0");
+        cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_owned()));
+        assert!(!cfg.dev.compat);
+        assert_eq!(PnConfigStrId::CompatSkip.env_key(), "DM_COMPAT_SKIP");
+        assert!(!PnConfigStrId::CompatSkip.is_live());
     }
 
     #[test]
