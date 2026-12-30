@@ -150,12 +150,39 @@ pub fn subsecs(tb: &[u8], out: &mut [Subsec], data_end: u64, ctr_val: u32, size:
     }
 }
 
-/// A compressed section's entries into `out`, which has room for the count its header gives: sorted, each ending where the next begins. `tb` is the root
-/// and the sets that count needs, `table_off` where the table lies, after the data. How many were read
+/// How many L2 nodes a bucket tree of `sets` entry sets has between the root and the sets
+/// (Atmosphere's `BucketTree::GetNodeL2Count`). Returns `Some(0)` when the root names every set
+/// directly, or `None` when more than two levels would be needed.
+pub fn l2_count(sets: usize) -> Option<usize> {
+    const FAN: usize = (NODE - HEAD) / 8;
+    if sets <= FAN {
+        return Some(0);
+    }
+    let rough = sets.div_ceil(FAN);
+    if rough > FAN {
+        return None;
+    }
+    Some(sets.checked_sub(FAN - (rough - 1))?.div_ceil(FAN))
+}
+
+/// A compressed section's entries into `out`, which has room for the count its header gives: sorted, each ending where the next begins. `tb` is the root,
+/// any L2 nodes, and the sets that count needs; `table_off` is where the table lies, after the data. How many were read
 pub fn comps(tb: &[u8], out: &mut [CompEntry], table_off: u64) -> Result<usize, Bad> {
+    let sets = out.len().div_ceil(COMPS);
+    let l2 = l2_count(sets).ok_or(Bad::Root)?;
+    if sets != 0 {
+        let nodes = 1usize
+            .checked_add(l2)
+            .and_then(|x| x.checked_add(sets))
+            .and_then(|x| x.checked_mul(NODE))
+            .ok_or(Bad::Root)?;
+        if tb.len() < nodes {
+            return Err(Bad::Root);
+        }
+    }
     let total = u64le(tb.first_chunk::<NODE>().ok_or(Bad::Root)?, 8);
     let mut n = 0;
-    for (i, set) in arrays::<NODE>(tb).skip(1).enumerate() {
+    for (i, set) in arrays::<NODE>(tb).skip(1 + l2).enumerate() {
         let to = out.get_mut(n..).unwrap_or_default();
         let k = to.len().min(COMPS);
         if u32le(set, 4) as usize != k {
@@ -246,5 +273,60 @@ fn sift<T>(v: &mut [T], mut at: usize, key: &impl Fn(&T) -> (u64, u64)) {
         }
         core::mem::swap(a, b);
         at = kid;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l2_compression_table_roundtrip() {
+        const FAN: usize = (NODE - HEAD) / 8;
+        assert_eq!(l2_count(0), Some(0));
+        assert_eq!(l2_count(1), Some(0));
+        assert_eq!(l2_count(FAN), Some(0));
+        assert_eq!(l2_count(FAN + 1), Some(1));
+        assert_eq!(l2_count(3251), Some(1)); // The Witcher 3 HK (2,216,718 entries)
+        assert_eq!(l2_count(2 * FAN - 1), Some(1));
+        assert_eq!(l2_count(2 * FAN), Some(2));
+        assert_eq!(l2_count(FAN * FAN), Some(FAN));
+        assert_eq!(l2_count(FAN * FAN + 1), None);
+
+        // Build a minimal 2047-set table (1 L2 node between root and sets).
+        let sets = FAN + 1;
+        let count = FAN * COMPS + 1;
+        let l2 = 1usize;
+        let mut tb = vec![0u8; (1 + l2 + sets) * NODE];
+        tb[4..8].copy_from_slice(&(l2 as u32).to_le_bytes());
+        tb[8..16].copy_from_slice(&(count as u64).to_le_bytes());
+        // L2 node sits at offset NODE; fill it with a sentinel so skipping 0 nodes fails.
+        tb[NODE + 4..NODE + 8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        for s in 0..sets {
+            let base = (1 + l2 + s) * NODE;
+            let ne = if s + 1 < sets { COMPS } else { 1 };
+            tb[base..base + 4].copy_from_slice(&(s as u32).to_le_bytes());
+            tb[base + 4..base + 8].copy_from_slice(&(ne as u32).to_le_bytes());
+            let end_v = ((s * COMPS + ne) as u64).min(count as u64);
+            tb[base + 8..base + 16].copy_from_slice(&end_v.to_le_bytes());
+            for j in 0..ne {
+                let idx = (s * COMPS + j) as u64;
+                let r = base + HEAD + 0x18 * j;
+                tb[r..r + 8].copy_from_slice(&idx.to_le_bytes());
+                tb[r + 8..r + 16].copy_from_slice(&0u64.to_le_bytes());
+                tb[r + 0x10] = 1; // zeros
+            }
+        }
+        let mut out = vec![CompEntry::default(); count];
+        assert_eq!(comps(&tb, &mut out, 0x10000), Ok(count));
+        assert_eq!(out[0].virt, 0);
+        assert_eq!(out[0].end, 1);
+        assert_eq!(out[count - 1].virt, (count - 1) as u64);
+        assert_eq!(out[count - 1].end, count as u64);
+        // Truncated table missing the last set must fail with Bad::Root.
+        assert_eq!(
+            comps(&tb[..tb.len() - NODE], &mut out, 0x10000),
+            Err(Bad::Root)
+        );
     }
 }
