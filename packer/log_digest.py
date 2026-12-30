@@ -35,6 +35,7 @@ ERRORS_TSV = REPO / 'packer/errors.tsv'
 SYMPTOMS_MD = REPO / 'peanuts-docs/agents/symptoms.md'
 CUT = 200                 # printed line length
 MAX_GROUPS = 15           # [RED] / error groups shown
+MAX_GAME_TEXT = 10        # texts of a crashed game shown
 HEADER_LINES = 20000      # the header lines come in the first lines of a run
 TRACK_GROUPS = 4000       # distinct groups kept in memory; later new ones are only counted
 KINDS = ('crash', 'fatal', 'red', 'driver', 'oom', 'hang', 'perf', 'info')
@@ -570,6 +571,7 @@ DRIVER_ID_RX = re.compile(r'driver ID (\d+)')
 APP_ID_RX = re.compile(r'/Android/data/([\w.]+)/files')
 CRASH_RX = re.compile(r'^\[dm\] CRASH sig=(\d+)(.*)$')
 GAME_MOD = re.compile(r'^(main|sdk|subsdk\d*|rtld)\+0x[0-9a-f]+$')
+CRASH_TEXT = '[dm] crash text: '   # the host's lines with the text a stopped game left in its memory (crash_report.rs)
 JAVA_CRASH_RX = re.compile(r'\[RED\] crash: uncaught exception on thread (.+?), the game process ends')
 
 # ---------------------------------------------------------------- the error catalogue (packer/errors.tsv; LogDigest.java does the same, test_android_logdigest.py compares)
@@ -698,6 +700,7 @@ class Digest:
         self.rule_hits = {}   # rule index -> [count, first line, last line, example, source]
         self.crash, self.crash_n, self.crash_wait = None, 0, 0
         self.java = None
+        self.game_text = []   # what the crashed game left as text, each with where it was
         self.dropped_keys = 0
         self.flags = collections.Counter()
         self.perf = Perf()
@@ -713,6 +716,9 @@ class Digest:
         if key_like(line): self.dropped_keys += 1; return
         self.tail.append((n, line))
         if self.crash_wait: self._crash_more(n, line)
+        if line.startswith(CRASH_TEXT):   # the game's words, not the host's: "FATAL" or "out of memory" in them is no line of this log's rules
+            if len(self.game_text) < MAX_GAME_TEXT: self.game_text.append(redact(line[len(CRASH_TEXT):]))
+            return
         if line.startswith('[nxlaunch] env '):
             m = ENV_RX.match(line)
             if m:
@@ -960,6 +966,7 @@ class Digest:
         if self.java:
             crash = crash or {}
             crash['java'] = {'line': self.java['line'], 'thread': self.java['thread'], 'trace': self.java['trace']}
+        if self.crash and self.game_text: crash['game_text'] = self.game_text
         groups = [{'count': self.groups[k][0], 'first_line': self.groups[k][1], 'last_line': self.groups[k][2], 'example': redact(self.groups[k][3])}
                   for k in self.group_order]
         errors = {'groups': groups[:MAX_GROUPS], 'more_groups': max(0, len(groups) - MAX_GROUPS) + (1 if self.untracked else 0),
@@ -1020,6 +1027,7 @@ def render(d):
             o.append(f"  L{c['line']}: {c['text']}" + (f'  (+{c["count"] - 1} more CRASH lines)' if c['count'] > 1 else ''))
             if c['first_game_frame']: o.append(f"  first game frame: {c['first_game_frame']}")
             if c.get('guest'): o.append(f"  guest: {c['guest']}")
+            o += [f'  text: {t}' for t in c.get('game_text', ())]
             if c['backtrace']: o.append('  bt: ' + ' '.join(c['backtrace']))
             if c['stack_scan']: o.append('  stack scan: ' + ' '.join(c['stack_scan']))
             if c.get('thread'): o.append(f"  thread: {c['thread']} (logcat)")
