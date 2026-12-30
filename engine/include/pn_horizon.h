@@ -32,7 +32,7 @@
 #define PN_AUDREN_COUNTED (1 << 5)
 
 /**
- * It had no command with the ID `sink_was`: `sink_id` was taken from its size, or (SDK 4 and 5) from theirs, or none fits.
+ * It had no command with the ID `sink_was` that can be a sink: `sink_id` was taken from its size, or (SDK 4 and 5) from theirs, or none fits.
  */
 #define PN_AUDREN_SINK_BY_SIZE (1 << 6)
 
@@ -44,6 +44,21 @@
  * The list has an enabled DeviceSink: the frame's fields are set.
  */
 #define PN_AUDREN_SINK (1 << 9)
+
+/**
+ * The path goes above the mount's root (`ENOENT`).
+ */
+#define PN_FS_NOT_FOUND -1
+
+/**
+ * The path or a component does not fit (`ENAMETOOLONG`).
+ */
+#define PN_FS_TOO_LONG -2
+
+/**
+ * The players, on npads No1 to No8 (engine/host/dm_input.h `DM_PLAYERS`).
+ */
+#define PN_PAD_PLAYERS 8
 
 /**
  * The layout of the SDK's command headers.
@@ -95,7 +110,11 @@ typedef struct PnAudrenLists {
     bool sink4;
     bool sink5;
     /**
-     * The first full list was seen.
+     * A full list was seen.
+     */
+    bool listed;
+    /**
+     * The sink's ID is certain: no list has to be counted any more.
      */
     bool counted;
     uint32_t bad_command;
@@ -127,6 +146,70 @@ typedef struct PnAudrenFrame {
     const int32_t *upsampled;
     int16_t input[6];
 } PnAudrenFrame;
+
+/**
+ * What a RomFS's file table holds besides its root directory: directories and files, and the bytes of their entries.
+ */
+typedef struct PnRomfsTables {
+    size_t dirs;
+    size_t dir_bytes;
+    size_t files;
+    size_t file_bytes;
+} PnRomfsTables;
+
+/**
+ * What the game finds on one npad.
+ */
+typedef struct PnPad {
+    /**
+     * The player there, -1 for none.
+     */
+    int32_t player;
+    /**
+     * The style the game is told, 0 for none.
+     */
+    uint32_t style;
+    /**
+     * The players whose controllers this one is made of; 0 without a player.
+     */
+    uint32_t sources;
+} PnPad;
+
+/**
+ * What decides who is on which npad.
+ */
+typedef struct PnPads {
+    /**
+     * The players with a controller.
+     */
+    uint32_t players;
+    /**
+     * The npads the game supports, as [`pn_hz_pad_ids`] gives them.
+     */
+    uint32_t ids;
+    /**
+     * Operation mode: handheld, not docked.
+     */
+    bool handheld;
+    /**
+     * The game has set its supported styles, or read a controller without: until then no npad has a style.
+     */
+    bool styles_set;
+} PnPads;
+
+/**
+ * The buttons and sticks of one controller read.
+ */
+typedef struct PnPadRead {
+    /**
+     * NpadButton bits: 0 to 15, and the sticks' directions in 16 to 23.
+     */
+    uint64_t buttons;
+    /**
+     * Left x and y, right x and y.
+     */
+    int32_t axes[4];
+} PnPadRead;
 
 #ifdef __cplusplus
 extern "C" {
@@ -163,13 +246,138 @@ int32_t pn_hz_audren_effects(const uint8_t *param);
  *
  * # Safety
  * `lists` and `frame` are valid and only this call uses them (the render lock); `cl` points to the `len` bytes the SDK's
- * GenerateCommand returned, which it does not rewrite during the call; a
- * command in it with DeviceSink's ID is as long as DeviceSink (not checked).
+ * GenerateCommand returned, which it does not rewrite during the call.
  */
 uint32_t pn_hz_audren_list(struct PnAudrenLists *lists,
                            const uint8_t *cl,
                            size_t len,
                            struct PnAudrenFrame *frame);
+
+/**
+ * Horizon's file system accessor turns each backslash in a path into a slash before it normalizes the path
+ * (`FileSystemAccessor::SetUpPath`, `InitializeWithReplaceBackslash`), on every mount but the PC host's: Metroid Prime 4
+ * (SDK 19) names its RomFS files `rom:\StartupUI.pak`. Each guest path resolver takes `p` through here first: `p` itself, or
+ * its copy in `buf` with slashes (a path too long for `buf` is left as it is, and is not found).
+ *
+ * # Safety
+ * `p` is null or a C string; `buf` has room for `n` bytes and does not overlap it.
+ */
+const char *pn_hz_fs_fwd_slashes(const char *p,
+                                 char *buf,
+                                 size_t n);
+
+/**
+ * The length of the mount name before the first ':' of a guest path, 0 when it has none (or `p` is null). An empty name
+ * counts as none: an entry of the mount table an Unmount freed has the empty name.
+ *
+ * # Safety
+ * `p` is null or a C string.
+ */
+size_t pn_hz_fs_mount_len(const char *p);
+
+/**
+ * The path after the mount name, normalized lexically as Horizon's PathNormalizer does: "." is dropped, ".." goes up one
+ * level, and going above the root is an error (ResultDirectoryUnobtainable on hardware, `PN_FS_NOT_FOUND` here).
+ * Metroid Dread's stream sound paths are `rom:/system/snd/../../sounds/streams/...`: ".." used to be reported as not found,
+ * and Atk's stream load task got an unexpected error code and aborted (main+0x1225a8c).
+ *
+ * Only a path with a "/." is normalized: `*rest` is then `out`. Any other is left as it is, for `pn_hz_fs_next_part`. 1, or
+ * `PN_FS_NOT_FOUND` or `PN_FS_TOO_LONG` with `*rest` as it was.
+ *
+ * # Safety
+ * `*rest` is a C string; `out` has room for `n` bytes and does not overlap it.
+ */
+int pn_hz_fs_normalize(const char **rest,
+                       char *out,
+                       size_t n);
+
+/**
+ * The next component of `*rest` that is not ".", copied to `part`, with `*rest` moved behind it: 1; 0 at the end of the path.
+ * ".." is `PN_FS_NOT_FOUND`: no lookup on the disk may leave the mount's folder (`pn_hz_fs_normalize` has resolved the ones a
+ * game may use). `last` is null or gets whether nothing but slashes follows.
+ *
+ * # Safety
+ * `*rest` is a C string; `part` has room for `n` bytes and does not overlap it.
+ */
+int pn_hz_fs_next_part(const char **rest,
+                       char *part,
+                       size_t n,
+                       bool *last);
+
+/**
+ * The name a guest path gives its entry, copied to `name`: what follows the last '/' or ':', slashes at the end left out.
+ * Taken as written, so "." and ".." are names here. 1, or `PN_FS_TOO_LONG`.
+ *
+ * # Safety
+ * `path` is a C string; `name` has room for `n` bytes and does not overlap it.
+ */
+int pn_hz_fs_last_part(const char *path,
+                       char *name,
+                       size_t n);
+
+/**
+ * Counts one entry with a name of `name_len` bytes (padded to 4 in the table).
+ */
+void pn_hz_fs_romfs_add(struct PnRomfsTables *t, bool file, size_t name_len);
+
+/**
+ * The bytes of the file table, as `RomFsFileSystem::GetRequiredWorkingMemorySize` sizes it: the directory and file hash
+ * tables (4 bytes a bucket) and the entries, the root's (a directory with an empty name) included.
+ */
+size_t pn_hz_fs_romfs_work_size(const struct PnRomfsTables *t);
+
+/**
+ * What the game finds on npad `id`.
+ */
+struct PnPad pn_hz_pad_on(struct PnPads pads, uint32_t id);
+
+/**
+ * The npad ID of player `player`: 0 (or less) is player 1.
+ */
+uint32_t pn_hz_pad_npad(bool handheld, int32_t player);
+
+/**
+ * The player whose npad `id` is, with a controller or not; -1 for none.
+ */
+int32_t pn_hz_pad_player(bool handheld, uint32_t id);
+
+/**
+ * The players whose controllers player `player` is read from; 0 when there is no such player.
+ */
+uint32_t pn_hz_pad_sources(uint32_t players, uint32_t ids, int32_t player);
+
+/**
+ * The players the game is told of.
+ */
+uint32_t pn_hz_pad_reported(uint32_t players, uint32_t ids);
+
+/**
+ * The players the game reads: every one in a one-player game, where further controllers feed player 1.
+ */
+uint32_t pn_hz_pad_usable(uint32_t ids);
+
+/**
+ * The supported npads of a SetSupportedNpadIdType list as a mask: bits 0 to 7 for No1 to No8, 8 for Handheld, 9 for
+ * Other. An ID that is none of them has no bit.
+ *
+ * # Safety
+ *
+ * `ids` must be null or point to `n` npad IDs.
+ */
+uint32_t pn_hz_pad_ids(const uint32_t *ids,
+                       uint64_t n);
+
+/**
+ * One controller read from `n` sources: `buttons` are theirs ORed (the bits past 15 are dropped), and `axes` one packed
+ * value for each, in the order that decides between equal deflections.
+ *
+ * # Safety
+ *
+ * `axes` must point to `n` values.
+ */
+struct PnPadRead pn_hz_pad_merge(uint64_t buttons,
+                                 const uint64_t *axes,
+                                 uint32_t n);
 
 #ifdef __cplusplus
 }  // extern "C"

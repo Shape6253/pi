@@ -603,10 +603,10 @@ static conf_status_t run_hal_adaptive(ANativeWindow *w, conf_res_t *out) {
     snprintf(out->path, sizeof out->path, "native");
     out->simulated = 0;
     snprintf(out->detail, sizeof out->detail,
-             "memory=%s tier=%s bcn_mask=0x%02x quirks=%#x tex_cache=%uMB staging=%uMB workers=%u flow=%u->%u->%u->pause(ok)",
+             "memory=%s tier=%s bcn_mask=0x%02x quirks=%#x tex_cache=%uMB staging=%uMB workers=%u flow=%u->%u->%u->pause(ok) timeline_timeout=%d",
              vka_hal_mem_name(), tier_name, (unsigned)mask, hal->quirks, hal->tex_cache_budget_mb,
-             hal->staging_budget_mb, hal->packer_recommended_workers,
-             a1.lsfg_flow_pct, a2.lsfg_flow_pct, a3.lsfg_flow_pct);
+             hal->staging_budget_mb, hal->packer_recommended_workers, a1.lsfg_flow_pct, a2.lsfg_flow_pct, a3.lsfg_flow_pct,
+             pn_hal_timeline_timeout_answer(V.dev, (void *)vk.vkCreateSemaphore, (void *)vk.vkDestroySemaphore));
     return CONF_PASS;
 }
 
@@ -949,7 +949,7 @@ static conf_status_t run_tex_rgba_bcn(ANativeWindow *w, conf_res_t *out) {
 }
 
 // tex.bcn_copy: buffer -> texture copies into block-linear BC1 / BC3 textures (the copy path, not the linear upload), each texture then drawn 1:1 through a NEAREST
-// sampler and the drawn texels read back. On a device that decodes BCn in software (path bcn_transcode) this runs vka_exec.c copy_bt_swbcn: the blocks decoded on the CPU,
+// sampler and the drawn texels read back. On a device that decodes BCn in software (path bcn_transcode) this runs rt-vk-backend exec/copies.rs decoded: the blocks decoded on the CPU,
 // with the game's row stride, a part of the level, a GPU copy into the source before it (recorded transfers) and a texture -> buffer copy into it (an opaque GPU write: the
 // replay waits for it), and a 4x4 region into a 2x2 mip (clamped to the level). Natively the same copies go to Vulkan as blocks
 static uint16_t bc_565(int r5, int b5) { return (uint16_t)((r5 << 11) | b5); }

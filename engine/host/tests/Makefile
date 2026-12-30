@@ -314,29 +314,33 @@ $(B)/t_thread_leak: t_thread_leak.c ../thread.c ../dm.h $(GAME_H) | $(B)
 # zstd's decompressor for the NUP container tests (nup_image.h, built with DM_NUP_ZSTD as the Android host is; the Mac host is built without it)
 $(B)/zstddec.o: ../../../third_party/zstd/zstddeclib.c | $(B)
 	$(CLANG) -O2 -w -c -o $@ $<
-$(B)/t_fs: t_fs.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../nup_image.h ../nsp_toc.h nup_fixture_zst.h $(B)/zstddec.o $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wno-unused-function -DDM_NUP_ZSTD -I.. $(GINC) -o $@ t_fs.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(B)/zstddec.o
+$(B)/t_fs: t_fs.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../nup_image.h ../nsp_toc.h nup_fixture_zst.h $(B)/zstddec.o ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -Wno-unused-function -DDM_NUP_ZSTD -I.. $(GINC) -o $@ t_fs.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(B)/zstddec.o $(call RT_LINK,horizon)
 # Manual check of the NUP reader against a real dump (not in run): build/t_nup_dump <file>.nup:<selector> <RomFS folder>. The host builds only for Android arm64
 # (plat/plat.h), so CLANG must target it; plat_android.c is the platform layer save_sync.c and hle_fs.c call, and _GNU_SOURCE is what the Android build defines for every file
-$(B)/t_nup_dump: t_nup_dump.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../hle_bigstack.c ../plat/plat_android.c ../nup_image.h ../nsp_toc.h ../romfs_image.h $(B)/zstddec.o $(GAME_H) | $(B)
-	$(CLANG) -O2 -Wno-unused-function -D_GNU_SOURCE -DDM_NUP_ZSTD -I.. $(GINC) -o $@ t_nup_dump.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c ../plat/plat_android.c $(B)/zstddec.o
+# hle_fs.c's path rules for that target: librt_host.a is this computer's. They need no other file of the crate.
+RUSTC ?= rustc
+$(B)/libpn_fs_paths.a: $(RT_CRATES)/rt-horizon/src/fs_paths.rs | $(B)
+	$(RUSTC) --edition 2024 --crate-type staticlib --crate-name pn_fs_paths --target aarch64-linux-android -C panic=abort -O $< -o $@
+$(B)/t_nup_dump: t_nup_dump.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../hle_bigstack.c ../plat/plat_android.c ../nup_image.h ../nsp_toc.h ../romfs_image.h $(B)/zstddec.o ../../include/pn_horizon.h $(GAME_H) $(B)/libpn_fs_paths.a | $(B)
+	$(CLANG) -O2 -Wno-unused-function -D_GNU_SOURCE -DDM_NUP_ZSTD -I.. $(GINC) -o $@ t_nup_dump.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c ../plat/plat_android.c $(B)/zstddec.o $(B)/libpn_fs_paths.a -ldl
 # Inject only the folder handle allocation; directory I/O remains real.
-$(B)/t_fs_directory: t_fs_directory.c t_fs_stub.c ../hle_fs.c ../romfs_image.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_fs_directory.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c
+$(B)/t_fs_directory: t_fs_directory.c t_fs_stub.c ../hle_fs.c ../romfs_image.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_fs_directory.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(call RT_LINK,horizon)
 .PHONY: fs-directory
 fs-directory: $(B)/t_fs_directory
 	TMPDIR="$(abspath $(B))" $(B)/t_fs_directory
-$(B)/t_fs_commit_list: t_fs_commit_list.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_fs_commit_list.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c
-$(B)/t_fs_commit_list_tsan: t_fs_commit_list.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -fsanitize=thread -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_fs_commit_list.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c
+$(B)/t_fs_commit_list: t_fs_commit_list.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_fs_commit_list.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(call RT_LINK,horizon)
+$(B)/t_fs_commit_list_tsan: t_fs_commit_list.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -fsanitize=thread -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_fs_commit_list.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(call RT_LINK,horizon)
 .PHONY: fs-tsan
 fs-tsan: $(B)/t_fs_commit_list_tsan
 	TMPDIR="$(abspath $(B))" $(B)/t_fs_commit_list_tsan
-$(B)/t_fs_case: t_fs_case.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_fs_case.c ../hle_bigstack.c ../save_sync.c
-$(B)/t_save_sync: t_save_sync.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_save_sync.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c
+$(B)/t_fs_case: t_fs_case.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_fs_case.c ../hle_bigstack.c ../save_sync.c $(call RT_LINK,horizon)
+$(B)/t_save_sync: t_save_sync.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h ../../include/pn_horizon.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_save_sync.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c $(call RT_LINK,horizon)
 $(B)/t_save_sync_metadata: t_save_sync_metadata.c ../save_sync.c ../save_sync.h | $(B)
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. -o $@ t_save_sync_metadata.c
 .PHONY: save-sync
@@ -415,10 +419,10 @@ $(B)/t_account: t_account.c ../hle_account.c ../hle.h ../dm.h $(GAME_H) | $(B)
 # On Linux built as if for Android, with t_hid_stubs.c for what hle_hid.c names in files it does not link (-Wno-format: hle_hid.c prints uint64_t with %llx)
 HID_LINUX = $(if $(filter Linux,$(shell uname -s)),$(ASIF) -Wno-format)
 HID_LINUX_SRC = $(if $(filter Linux,$(shell uname -s)),t_hid_stubs.c -lpthread -lm)
-$(B)/t_hid: t_hid.c t_hid_stubs.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../pad_join.h ../dm_input.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(HID_LINUX) -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c $(HID_LINUX_SRC)
-$(B)/t_hid_tsan: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../pad_join.h ../dm_input.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c
+$(B)/t_hid: t_hid.c t_hid_stubs.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../pad_join.h ../dm_input.h ../hle.h ../dm.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(HID_LINUX) -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c $(HID_LINUX_SRC) $(call RT_LINK,horizon)
+$(B)/t_hid_tsan: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../pad_join.h ../dm_input.h ../hle.h ../dm.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -fsanitize=thread -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c $(call RT_LINK,horizon)
 $(B)/t_haptics: t_haptics.c ../hle_haptics.c ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_haptics.c ../hle_haptics.c -lm
 $(B)/t_time: t_time.c ../hle_time.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -607,7 +611,7 @@ $(B)/t_android_psoguard: t_android_psoguard.c ../../include/pn_pso.h $(RT_LIB) |
 $(B)/t_nvn_progsnap: t_nvn_progsnap.c ../../gfx/nvn/nvn_progsnap.h ../../gfx/nvn/nvn_obj.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I../../gfx/nvn/include -o $@ t_nvn_progsnap.c
 run: $(B)/t_nvn_progsnap
-# A scaled texture copy is a blit only into a blit destination; a depth one into a format that is none is a draw (rt-rendergraph/src/t2t_path.rs; vka_exec.c copy_t2t)
+# A scaled texture copy is a blit only into a blit destination; a depth one into a format that is none is a draw (rt-rendergraph/src/t2t_path.rs; rt-vk-backend exec/blits.rs)
 $(B)/t_android_t2tpath: t_android_t2tpath.c ../../include/pn_rendergraph.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_t2tpath.c $(call RT_LINK,rendergraph)
 run: $(B)/t_android_t2tpath
@@ -767,9 +771,9 @@ $(B)/t_android_gmem: t_android_gmem.c $(VKA)/vka_gmem.h ../../gfx/nvn/dmsh_abi.h
 # The pace line's parts (crates/rt-scheduler/src/pace.rs)
 $(B)/t_android_pace: t_android_pace.c ../../include/pn_scheduler.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pace.c $(call RT_LINK,scheduler) -lm
-# The skipped-work warning's window logic (vka_skipwarn.h)
-$(B)/t_android_skipwarn: t_android_skipwarn.c $(VKA)/vka_skipwarn.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_skipwarn.c
+# The skipped-work warning's window logic (crates/rt-vk-backend/src/skip_warn.rs)
+$(B)/t_android_skipwarn: t_android_skipwarn.c ../../include/pn_vk_backend.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_skipwarn.c $(call RT_LINK,vk_backend)
 # the "Preparing graphics" notice's counters (vka_warmnote.h)
 run: $(B)/t_android_warmnote
 $(B)/t_android_warmnote: t_android_warmnote.c $(VKA)/vka_warmnote.h | $(B)
@@ -783,8 +787,8 @@ $(B)/t_android_fpenv: t_android_fpenv.c $(VKA)/vka_fpenv.h | $(B)
 $(B)/t_android_glattr: t_android_glattr.c ../../include/pn_gpu_hal.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_glattr.c $(call RT_LINK,gpu_hal)
 # GPU waits across NVN queues on the Android replay (engine/gfx/vk_android/vka_qsched.h): parks, producers, the SDK's predicates, syncs, timeline signals, safety valves
-$(B)/t_android_qsched: t_android_qsched.c $(VKA)/vka_qsched.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_qsched.c
+$(B)/t_android_qsched: t_android_qsched.c $(VKA)/vka_qsched.h ../../include/pn_scheduler.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_qsched.c $(call RT_LINK,scheduler)
 $(B)/t_android_compwake: t_android_compwake.c $(VKA)/vka_compwake.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_compwake.c -lpthread
 
@@ -896,8 +900,8 @@ run: peanuts-host
 endif
 $(B)/t_peanuts_stopworld: t_peanuts_stopworld.c ../hle_thread.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-format -Wno-unused-function -Wno-unused-variable $(PN_ASIF) -DDM_TEST_THREAD_ENTER -I.. $(GINC) -o $@ t_peanuts_stopworld.c -lpthread -lm
-$(B)/t_peanuts_padgate: t_peanuts_padgate.c t_hid.c t_hid_stubs.c t_peanuts_hid_stubs.c ../hle_hid.c ../hle_haptics.c ../dm_input.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-unused-variable $(PN_ASIF) -I.. $(GINC) -o $@ t_peanuts_padgate.c t_hid_stubs.c t_peanuts_hid_stubs.c ../hle_haptics.c -lpthread -lm
+$(B)/t_peanuts_padgate: t_peanuts_padgate.c t_hid.c t_hid_stubs.c t_peanuts_hid_stubs.c ../hle_hid.c ../hle_haptics.c ../dm_input.h ../dm.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-unused-variable $(PN_ASIF) -I.. $(GINC) -o $@ t_peanuts_padgate.c t_hid_stubs.c t_peanuts_hid_stubs.c ../hle_haptics.c $(call RT_LINK,horizon)
 $(B)/t_peanuts_host: t_peanuts_host.c stub_android/android/log.h ../../peanuts/peanuts.c ../../peanuts/peanuts.h ../../peanuts/peanuts_frametime.h ../../peanuts/peanuts_graph.h ../../peanuts/rt/peanuts_rt.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-unused-variable $(PN_ASIF) -Istub_android -I.. $(GINC) -o $@ t_peanuts_host.c -lpthread -lm
 # The ring and graph tests use the same Rust frame times as the Android host.

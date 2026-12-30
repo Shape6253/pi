@@ -16,7 +16,7 @@ Peanuts Native executes Nintendo Switch 1 titles natively on Android ARM64 handh
 | 2. Android App Shell (dev.peanuts.* plain-Java modules, zero reflection)     |
 |    - MainActivity, GameActivity, Library, ConformanceActivity                |
 |    - PackService (RustPackCutover + RustPackBridge), PnkNative, PnkImporter, |
-|      PnkStore, PnkCapabilitySheet, FrameGenSheet, CompanionDisplayController |
+|      PnkStore, KitFile, KitAsk, FrameGenSheet, CompanionDisplayController    |
 +--------------------------------------+---------------------------------------+
                                        | Direct JNI (libpeanuts_pack.so +
                                        | libnxhost.so) + atomic PnLiveControls
@@ -120,7 +120,7 @@ Every crate, C bridge, Java module, and pull request must uphold six engineering
 | `rt-pso` | `crates/rt-pso` | The SPIR-V rewrites the Vulkan replay makes when it creates a shader module, implemented in Rust (`spec_freeze`, `dual_src`, `fout_comps`, `precise_depth`, `vin_retype`; C ABI `engine/include/pn_pso.h`); kept out of `spv-passes`, whose source hash is part of every game's shader library | Linked into every host (`PN_HAS_RT_PSO`); replaces `vka_spvpatch.c` one rewrite at a time |
 | `rt-vk-backend` | `crates/rt-vk-backend` | The Vulkan output of the replay, part by part as it leaves `vka_draw.c`: today the NVN state a queue keeps (`state`), a draw's pipeline key (`key`), vertex input and buffers (`vertex`), dynamic state (`dynamic`), index buffer (`index`), the ring of timeline values the host signals (`tlsig`), and the draw path's diagnostics (`diag`), asked for once per submission and never called for a draw, a descriptor or a pass while none is on, and what textures need of Vulkan (`texture`: formats, the pool's tables, samplers, buffer textures, `ReadTexels`, the first content of an image, the compute passes that encode BCn as ASTC and pack levels into block-linear storage); C ABI `engine/include/pn_vk_backend.h` | Linked into every host (`PN_HAS_RT_VK_BACKEND`) |
 | `rt-nvn` | `crates/rt-nvn` | The NVN front end, part by part as it leaves `engine/gfx/nvn`: today the descriptor pools' ranges in the host's tables (`desc_pools`), command memory and what the host lends when the game's runs out (`cmd_memory`, `cmd_rooms`), the textures the CPU fills in place (`flushed_textures`), what a frame took, for the log (`frame_stats`), what `nvnDeviceGetInteger` answers (`device_info`), which uses of a shader-code pool the GPU needs its memory for (`shader_pools`) and the programs' shader keys and the copies binds name (`programs`). It knows no Vulkan; C ABI `engine/include/pn_nvn.h` | Linked into every host (`PN_HAS_RT_NVN`); the C files of `engine/gfx/nvn` call it |
-| `rt-horizon` | `crates/rt-horizon` | Horizon's services and the rules of its processes, part by part as they leave `engine/host`: today the audio renderer's work buffer size, effect count and command lists (`audren`); C ABI `engine/include/pn_horizon.h` | Linked into every host (`PN_HAS_RT_HORIZON`) |
+| `rt-horizon` | `crates/rt-horizon` | Horizon's services and the rules of its processes, part by part as they leave `engine/host`: today the audio renderer's work buffer size, effect count and command lists (`audren`), how a guest path is read (`fs_paths`), and which player sits on which npad (`pads`); C ABI `engine/include/pn_horizon.h` | Linked into every host (`PN_HAS_RT_HORIZON`) |
 
 ### Crate layers
 
@@ -215,7 +215,7 @@ Per-game intent never lives in shared engine branches; it flows through self-ver
      +--> PnkNative.probeKit        -> checks ZIP bounds, zero game data, Ed25519 tier
      +--> PnkNative.diffKitImpact   -> classifies meta | play_only | content |
      |                                 shaders | code against installed pack
-     +--> PnkCapabilitySheet        -> shows trust tier, holds, Tier-2 opt-in gate
+     +--> KitFile / KitAsk          -> shows trust tier, holds, Tier-2 opt-in gate
      +--> PnkNative.installKit      -> extracts verified modules + compiles profile.bin
                                        (< 10 ms on device, zero PC Gradle rebuild)
 ```
@@ -239,7 +239,7 @@ See [core-kit-contract.md](core-kit-contract.md) and [pnk-kits.md](../pnk-kits.m
 | `XclipseRadv` | `VK_DRIVER_ID_MESA_RADV` (3) | `PlacedMap` / `ExportedAlias` | Driver-probed quirk flags; skips blocking 2 s host-event probe; LSFG 65% flow, async on |
 | `GenericFallback` | PowerVR & Vulkan 1.2+ GPUs | `ShadowBufferPool` | Conservative Vulkan 1.2 fallback; LSFG 50% flow, async off |
 
-On the Android side, `app/src/main/java/dev/peanuts/` enforces static Java dispatch (`scripts/check_no_internal_reflection.py` forbids `Class.forName` over `dev.peanuts.*` or `dev.nxnative.*`). Kit handling sits cleanly in `build/PnkNative`, `build/PnkImporter`, `build/PnkStore`, and `ui/PnkCapabilitySheet`; asset splitting and rewriting route through `PackService`, `RustPackBridge`, and `RustPackCutover`; frame generation UI lives in `ui/FrameGenSheet`; companion display lifecycle is scoped to `CompanionDisplayController`; and standalone hardware diagnostics run in `ConformanceActivity` (`app/src/conformance/`).
+On the Android side, `app/src/main/java/dev/peanuts/` enforces static Java dispatch (`scripts/check_no_internal_reflection.py` forbids `Class.forName` over `dev.peanuts.*` or `dev.nxnative.*`). Kit handling sits cleanly in `build/PnkNative`, `build/PnkImporter`, `build/PnkStore`, and `ui/KitFile`; asset splitting and rewriting route through `PackService`, `RustPackBridge`, and `RustPackCutover`; frame generation UI lives in `ui/FrameGenSheet`; companion display lifecycle is scoped to `CompanionDisplayController`; and standalone hardware diagnostics run in `ConformanceActivity` (`app/src/conformance/`).
 
 ## C99 ABI headers (`cbindgen` boundary in `engine/include/`)
 

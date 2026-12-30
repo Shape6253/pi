@@ -345,7 +345,7 @@ public final class GameSettings {
                 .value(envLines == 0 ? "None" : envLines + (envLines == 1 ? " line: " : " lines: ") + env.replace('\n', ' ')).chevron(a));
 
         options.rows.addView(dev.peanuts.mods.CheatsPage.entry(a, id, g.name, g.gameDir, g.packDir, again));   // Mods & Cheats, above Companion: its page has the cheats and the Mods section (install, on/off, delete; a code mod's build with mods)
-        options.rows.addView(dev.peanuts.settings.CompanionSection.view(a, id, dev.peanuts.settings.CompanionSection.root(g.packDir)));   // the Companion section (install/update/remove, second screen)
+        options.rows.addView(dev.peanuts.settings.CompanionSection.view(a, id, g.name, dev.peanuts.settings.CompanionSection.root(g.packDir)));   // the Companion section (install/update/remove, second screen)
         Section[] all = GamePagePort.harvesting() ? new Section[] {picture, speed, options, controls, advanced} : perf ? new Section[] {picture, speed, advanced} : new Section[] {options, controls};   // Performance: what changes speed and picture; Game: the game's own options, language and controls   // the page in areas takes every section's rows from one build
         View reset = recLine != null ? null : Ui.button(a, "Reset to defaults", Ui.Kind.SOFT, v -> new dev.peanuts.ui.Sheet(a).setTitle("Reset to defaults \u00b7 " + g.name)
                 .setMessage("The game will follow global settings. Extra environment lines are kept.")
@@ -841,7 +841,8 @@ public final class GameSettings {
             Integer rc = Prefs.recCap(a, g.titleId);
             // Describe the game-owned default for an optional presentation cap.
             Profile p = Profile.of(g.titleId);
-            if (rc != null) labels[0] = "Recommended (" + Prefs.paceLabel(rc) + ")";
+            boolean clock = Prefs.needsClock(a, g.titleId);
+            if (rc != null && !clock) labels[0] = "Recommended (" + Prefs.paceLabel(rc) + ")";
             else if (FrameRateCaps.ownedBefore(p)) labels[0] = "Default (" + Prefs.paceLabel(FrameRateCaps.defaultLimit(p)) + ")";   // opt-in present pacing and fps_owned_default: 60 fps, 30 without 60
             else if (pl > 0) labels[0] = "Default (this game's: " + Prefs.paceLabel(Prefs.paceOf(pl)) + ")";
             else labels[0] = "Default (Settings: " + Prefs.paceLabel(Prefs.paceOf(Prefs.fpsCap(a))) + ")";
@@ -849,8 +850,9 @@ public final class GameSettings {
             // a rate the game has but this display cannot show is greyed with the reason; a stored one stays checked (it runs at the display's rate: capLabel)
             for (int k = 0; k < choices.length; k++) {
                 boolean has = FrameRateCaps.contains(allowed, choices[k]);
-                enabled[k + 1] = has && FrameRateCaps.contains(FrameRateCaps.onScreen(allowed, hz), choices[k]);
-                labels[k + 1] = Prefs.paceLabel(choices[k]) + (enabled[k + 1] ? "" : has ? ", this screen shows up to " + FrameRateCaps.screenMax(hz) + " fps" : ", unavailable for this game");   // a comma, not a middle dot (build-text-style.md)
+                boolean held = clock && FrameRateCaps.withoutClock(choices[k]) != choices[k];
+                enabled[k + 1] = has && !held && FrameRateCaps.contains(FrameRateCaps.onScreen(allowed, hz), choices[k]);
+                labels[k + 1] = Prefs.paceLabel(choices[k]) + (enabled[k + 1] ? "" : has && held ? ", prepare the game again first" : has ? ", this screen shows up to " + FrameRateCaps.screenMax(hz) + " fps" : ", unavailable for this game");   // a comma, not a middle dot (build-text-style.md)
                 if (Prefs.ownFpsCap(a, g.titleId) && choices[k] == cur) checked = k + 1;
             }
             new dev.peanuts.ui.Sheet(a).setTitle("Frame rate cap \u00b7 " + g.name).setSingleChoiceItems(capItems(a, labels, enabled), checked, (x, w) -> {

@@ -321,6 +321,11 @@ extern uint32_t g_diag;
 #define PN_VKB_DYN_DEPTH_LOOP 2147483648
 
 /**
+ * A copy brought an image of another scale to the target's by converting it, for the statistics (`DM_RES_SCALE`).
+ */
+#define PN_VKB_COPY_RESCALED 8
+
+/**
  * What a clear did, for the replay's counters: it went into the open pass; it was left out as its targets could not be
  * brought to one scale; it logged a line for [`PnVkbTargets::log`].
  */
@@ -329,6 +334,30 @@ extern uint32_t g_diag;
 #define PN_VKB_CLEAR_UNSCALED 2
 
 #define PN_VKB_CLEAR_LOGGED 4
+
+/**
+ * How a copy uses the image it asks for ([`PnVkbCopyHost::image`]).
+ */
+#define PN_VKB_COPY_INTO 0
+
+/**
+ * As the first, and it is not made as ASTC.
+ */
+#define PN_VKB_COPY_INTO_PLAIN 1
+
+#define PN_VKB_COPY_FROM 2
+
+/**
+ * Why a scaled image is made 1x ([`PnVkbCopyHost::unscale`]): a buffer is copied into it, or it into a buffer; it is resolved
+ * into an image that is not scaled; it is copied to or from one, and a blit cannot convert it.
+ */
+#define PN_VKB_UNSCALE_INTO 0
+
+#define PN_VKB_UNSCALE_FROM 1
+
+#define PN_VKB_UNSCALE_RESOLVE 2
+
+#define PN_VKB_UNSCALE_KIND 3
 
 #define QueryPoolInfo_OCCLUSION 0
 
@@ -571,6 +600,46 @@ extern uint32_t g_diag;
  * Added to the kind: one that is left out is made in a careful version instead.
  */
 #define PN_COMPILE_AGAIN 512
+
+/**
+ * Mesh draws on a device without `VK_EXT_mesh_shader`.
+ */
+#define PN_VKB_SKIP_MESH 0
+
+/**
+ * Shaders that were refused or are missing.
+ */
+#define PN_VKB_SKIP_SHADER 1
+
+/**
+ * Pipelines the driver refused.
+ */
+#define PN_VKB_SKIP_PIPELINE 2
+
+/**
+ * Features the device lacks.
+ */
+#define PN_VKB_SKIP_FEATURE 3
+
+/**
+ * How many causes there are.
+ */
+#define PN_VKB_SKIP_CAUSES 4
+
+/**
+ * Frames in a window.
+ */
+#define PN_VKB_SKIP_WINDOW 300
+
+/**
+ * No window counts before this frame.
+ */
+#define PN_VKB_SKIP_FIRST 900
+
+/**
+ * The share (%) that warns where the configuration names none.
+ */
+#define PN_VKB_SKIP_DEFAULT_PCT 5
 
 /**
  * [`PnVkbDiagHost::tail_never`]: the host signals the timelines, so a cut in a submission cannot be seen.
@@ -1706,6 +1775,13 @@ typedef struct PnVkbExecFns {
     PnVkbFn create_pipeline_layout;
     PnVkbFn create_shader;
     PnVkbFn create_pipelines;
+    PnVkbFn copy_buffer;
+    PnVkbFn fill_buffer;
+    PnVkbFn copy_buffer_to_image;
+    PnVkbFn copy_image_to_buffer;
+    PnVkbFn copy_image;
+    PnVkbFn blit_image;
+    PnVkbFn resolve_image;
 } PnVkbExecFns;
 
 /**
@@ -1820,9 +1896,9 @@ typedef struct PnVkbClearHost {
                      uint32_t layer,
                      uint32_t layers);
     /**
-     * The GPU writes the image; `line` of the file `clears.rs` says where.
+     * The GPU writes the image; `line` of `file` says where.
      */
-    void (*written)(vka_img *image, int line);
+    void (*written)(vka_img *image, const char *file, int line);
     /**
      * An operation is recorded, before the barrier that ends it: the statistics count it to that barrier.
      */
@@ -1834,8 +1910,8 @@ typedef struct PnVkbClearHost {
     /**
      * A full memory barrier, and one from a stage and its accesses to everything after it.
      */
-    void (*barrier)(void *cmd, int line);
-    void (*barrier_from)(void *cmd, uint32_t stage, uint32_t access, int line);
+    void (*barrier)(void *cmd, const char *file, int line);
+    void (*barrier_from)(void *cmd, uint32_t stage, uint32_t access, const char *file, int line);
     /**
      * Around a pass that only clears the image: before it, and its barrier from a stage and its accesses to everything.
      */
@@ -1867,6 +1943,147 @@ typedef struct PnVkbTargets {
     bool log;
     uint64_t frame;
 } PnVkbTargets;
+
+/**
+ * Bytes the CPU can write in a buffer, until the submission being recorded is done (`vka_span`).
+ */
+typedef struct PnVkbScratch {
+    uint64_t buffer;
+    uint8_t *bytes;
+    uint64_t offset;
+} PnVkbScratch;
+
+/**
+ * `VkImageSubresourceLayers`, as the callbacks take it.
+ */
+typedef struct PnVkbLayers {
+    uint32_t aspect;
+    uint32_t level;
+    uint32_t layer;
+    uint32_t layers;
+} PnVkbLayers;
+
+/**
+ * What a copy needs of the replay beside [`PnVkbClearHost`].
+ */
+typedef struct PnVkbCopyHost {
+    /**
+     * Where the GPU has guest memory: the bytes from `addr` on that lie in one buffer, at most `len`; 0 = none.
+     */
+    uint64_t (*gpu_run)(uint64_t addr, uint64_t len, uint64_t *buffer, uint64_t *offset);
+    /**
+     * Memory for this submission; 0 = there is none.
+     */
+    int (*scratch)(uint64_t bytes, uint64_t align, struct PnVkbScratch *out);
+    /**
+     * The GPU's writes into guest memory, for the textures over it: a copy, a fill, bytes the CPU has, and unknown ones.
+     */
+    void (*gpu_copies)(uint64_t from, uint64_t to, uint64_t bytes);
+    void (*gpu_fills)(uint64_t to, uint64_t bytes, uint32_t value);
+    void (*gpu_updates)(uint64_t to, uint64_t bytes, const void *data);
+    void (*gpu_writes)(uint64_t to, uint64_t bytes);
+    /**
+     * Guest memory as the GPU sees it at this point of the queue; 0 = the GPU wrote something there the CPU does not know.
+     */
+    int (*read_as_gpu)(uint64_t addr, uint64_t bytes, void *out);
+    /**
+     * Guest memory as it is now; 0 = it cannot be read.
+     */
+    int (*read_now)(uint64_t addr, uint64_t bytes, void *out);
+    /**
+     * The GPU reads, or writes, guest memory whose pool is shadowed.
+     */
+    void (*shadow_reads)(uint64_t addr, uint64_t bytes);
+    void (*shadow_writes)(uint64_t addr, uint64_t bytes);
+    /**
+     * A texture's image for a copy (`PN_VKB_COPY_*`), made at its first use; null = it has none.
+     */
+    vka_img *(*image)(const PnNvnTexture *tex, void *cmd, int for_copy);
+    /**
+     * Makes an image that is ASTC one of plain texels, for a reason; 0 = not now.
+     */
+    int (*make_plain)(vka_img *image, void *cmd, const char *why);
+    /**
+     * Makes a scaled image one of the texture's size, for a reason (`PN_VKB_UNSCALE_*`); 0 = not now (`DM_RES_SCALE`).
+     */
+    int (*unscale)(vka_img *image, void *cmd, uint32_t why);
+    /**
+     * Makes an image a scaled one; 0 or less = not now, or never.
+     */
+    int (*scale)(vka_img *image, void *cmd);
+    /**
+     * Fills in what the image leaves out, before a copy into its `level`, or out of it (-1).
+     */
+    void (*complete)(vka_img *image, int level, void *cmd);
+    /**
+     * The same bytes into a layer of the texture's own storage: 0 = it takes none.
+     */
+    int (*mirror)(void *cmd,
+                  const vka_img *image,
+                  const PnNvnTexture *tex,
+                  uint32_t level,
+                  uint32_t layer,
+                  const int32_t (*region)[6],
+                  uint64_t buffer,
+                  uint64_t offset,
+                  size_t row,
+                  size_t bytes);
+    /**
+     * A copy between textures (its record) that takes a whole level, into the destination's storage, too; 0 = it is not one.
+     */
+    int (*mirror_copy)(const void *copy, vka_img *from, vka_img *to);
+    /**
+     * Copies depth, or the stencil, by a draw that samples the source: a rectangle's corners (x, y of the first and of the
+     * last, swapped where the copy mirrors) into a rectangle; 0 = not done.
+     */
+    int (*draw_depth)(vka_img *from,
+                      vka_img *to,
+                      const struct PnVkbLayers *part,
+                      const struct PnVkbLayers *into,
+                      const int32_t (*corners)[4],
+                      const struct PnVkbRect *rect,
+                      int stencil);
+    /**
+     * The GPU writes a rectangle of some layers of a level; `line` of `file` says where.
+     */
+    void (*written_part)(vka_img *image,
+                         uint32_t level,
+                         uint32_t layer,
+                         uint32_t layers,
+                         const struct PnVkbRect *rect,
+                         const char *file,
+                         int line);
+    /**
+     * Brings a new colour image into the layout every image is in.
+     */
+    void (*lay_out)(void *cmd, uint64_t image);
+    /**
+     * Decodes a slice of blocks of an `NVNformat` into texels; 0 = it could not.
+     */
+    int (*decode)(int nvn,
+                  uint32_t width,
+                  uint32_t height,
+                  const uint8_t *blocks,
+                  size_t block_row,
+                  uint8_t *texels,
+                  size_t texel_row);
+    /**
+     * A pass is open.
+     */
+    int (*pass_open)(void);
+    /**
+     * Records the uniform updates that wait.
+     */
+    void (*flush_updates)(void);
+    /**
+     * Submits what is recorded, waits for it and opens the next command buffer; 0 = it did not get there.
+     */
+    int (*submit_and_wait)(void);
+    /**
+     * Counters of the copies through the decoder (`VKA_SWBCN_*`).
+     */
+    const PN_ATOMIC(uint64_t) *decoded;
+} PnVkbCopyHost;
 
 /**
  * What LSFG 4 needs to know of the device beside what the textures know (`pn_vkb_tex_init`).
@@ -2399,6 +2616,48 @@ typedef struct PnVkbPipelineCounts {
     uint64_t kept_ns;
     uint64_t waited_ns;
 } PnVkbPipelineCounts;
+
+/**
+ * The warning's window and, once it fired, what it says. All zeros at first.
+ */
+typedef struct PnVkbSkipWarn {
+    /**
+     * The frame the window began at; 0 = none has.
+     */
+    uint64_t f0;
+    /**
+     * The counter of draws and dispatches that ran, at the window's start.
+     */
+    uint64_t work0;
+    /**
+     * The counter of skips with other causes, at the window's start.
+     */
+    uint64_t other0;
+    /**
+     * The counters of the device's skips by cause, at the window's start.
+     */
+    uint64_t dev0[PN_VKB_SKIP_CAUSES];
+    /**
+     * Windows in a row over the threshold.
+     */
+    int strikes;
+    /**
+     * Whether the warning came.
+     */
+    int fired;
+    /**
+     * The share (%) that warned.
+     */
+    int pct;
+    /**
+     * The largest cause of the warning (`PN_VKB_SKIP_*`), the first one named.
+     */
+    int largest;
+    /**
+     * What the warning names, the largest cause first: `<cause> <skips>`, separated by commas.
+     */
+    char causes[224];
+} PnVkbSkipWarn;
 
 /**
  * What the CPU can do in the game's memory for the GPU. Each store is announced to whoever follows the game's writes.
@@ -3837,6 +4096,58 @@ uint64_t pn_vkb_effects_release(const void *effects,
 uint64_t pn_vkb_reports_written(void);
 
 /**
+ * Hands over what a copy needs of the replay. The first call counts.
+ *
+ * # Safety
+ *
+ * `p` points to it; the callbacks stay callable from the replay thread, and the counters live on.
+ */
+void pn_vkb_copy_host(const struct PnVkbCopyHost *p);
+
+/**
+ * Copies `n` bytes of guest memory on the GPU.
+ */
+void pn_vkb_buffer_copy(uint64_t from, uint64_t to, uint64_t n);
+
+/**
+ * Fills `n` bytes of guest memory with a word on the GPU.
+ */
+void pn_vkb_buffer_fill(uint64_t to, uint64_t n, uint32_t value);
+
+/**
+ * Writes `n` bytes of a record into guest memory on the GPU.
+ *
+ * # Safety
+ *
+ * `data` has `n` bytes.
+ */
+void pn_vkb_buffer_update(const void *data, uint64_t to, uint64_t n);
+
+/**
+ * `CopyBufferToTexture` (`into`) and `CopyTextureToBuffer`, with the queue's strides: what it did, as a clear says it.
+ *
+ * # Safety
+ *
+ * `c` is the record; on the replay thread, with a command buffer and no pass open.
+ */
+uint32_t pn_vkb_buffer_texture(const void *c,
+                               bool into,
+                               int64_t row_stride,
+                               int64_t image_stride);
+
+/**
+ * `CopyTextureToTexture` and `Downsample`: what it did, as a clear says it, and `PN_VKB_COPY_RESCALED`. `scaled`: images may
+ * be scaled, by `scale` quarters.
+ *
+ * # Safety
+ *
+ * `c` is the record; on the replay thread, with a command buffer and no pass open.
+ */
+uint32_t pn_vkb_texture_copy(const void *c,
+                             bool scaled,
+                             uint32_t scale);
+
+/**
  * Whether samples are counted on the GPU (1), or every report is the constant 1 (0). Decided at the first call.
  */
 int pn_vkb_oq_on(void);
@@ -4604,6 +4915,22 @@ void pn_vkb_parts_line(char *out, size_t n);
  * `out` has `n` writable bytes.
  */
 void pn_vkb_async_line(char *out, size_t n);
+
+/**
+ * Takes the counters of `frame`, all of them since the start: `work` = draws and dispatches that ran, `dev` = the
+ * device's skips by cause (`PN_VKB_SKIP_*`), `other` = every other skip. True once, at the second window in a row whose
+ * share of the device's skips in all draws and dispatches attempted is over `threshold_pct` (0 = never), with the
+ * share and the causes in `s`. A window with little work says nothing and breaks the row.
+ *
+ * # Safety
+ * `s` must point to a `PnVkbSkipWarn` that began as zeros and nothing else writes, `dev` to `PN_VKB_SKIP_CAUSES` counters.
+ */
+bool pn_vkb_skip_warn(struct PnVkbSkipWarn *s,
+                      uint64_t frame,
+                      uint64_t work,
+                      const uint64_t *dev,
+                      uint64_t other,
+                      int threshold_pct);
 
 /**
  * NVN's defaults in a zeroed state, with new stamps.

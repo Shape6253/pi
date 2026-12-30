@@ -147,8 +147,8 @@ final class Up {
     static void panelGoOrPause(Object panel) throws ReflectiveOperationException { ((dev.peanuts.app.Ondevice.Panel) panel).goOrPause(); }
 
     /** The card's Prepare again without its question (the path the launcher's own start flag takes): checked off the main thread, then started or refused in a dialog */
-    static void panelPrepareAgain(Object panel, File dump) throws ReflectiveOperationException {
-        ((dev.peanuts.app.Ondevice.Panel) panel).picked(dump, true, null, true);
+    static void panelPrepareAgain(Object panel, File dump, String titleId) throws ReflectiveOperationException {
+        ((dev.peanuts.app.Ondevice.Panel) panel).picked(dump, titleId, true, null, true, false, false);
     }
 
     /** What the card's Try anyway does after its warning was accepted: the job goes on with its checks relaxed, from where it stopped */
@@ -208,11 +208,10 @@ final class Up {
     static int[] offeredCaps(Context c, String titleId) throws ReflectiveOperationException {
         return dev.peanuts.app.Prefs.offeredCaps(c, titleId).clone();
     }
-    /** why a frame limit the game has is not offered (the display's limit, Prefs.screenNote), null when that is not the reason */
+    /** why a frame limit the game has is not offered (the display's limit, or a build without the game's clock: Prefs.screenNote), null when that is not the reason */
     static String screenWhy(Context c, String titleId, String value, int[] offered) throws ReflectiveOperationException {
         int v;
         try { v = Integer.parseInt(value.trim()); } catch (NumberFormatException e) { return null; }
-        if (v <= 60) return null;
         boolean has = false, on = false;
         for (int x : caps(true, titleId)) has |= x == v;
         for (int x : offered) on |= x == v;

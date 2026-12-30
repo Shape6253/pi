@@ -134,7 +134,7 @@
     "engine/gfx/vk_android/vka_dlss.c": 258,
     "engine/gfx/vk_android/vka_dlss_fsr.h": 1448,
     "engine/gfx/vk_android/vka_draw.c": {
-      "ceiling": 3934,
+      "ceiling": 3932,
       "exception": "DM_VK_MSAA_DOWN: bindings of single-sampled 2x textures in tex_masks and img_retype; PR #73: one call noting a written storage buffer for the ShadowBufferPool copy back; upstream/dev intake ba5eb6f58a; one-shot gmem_active latch; Wave 12 !V.vin_dyn vertex input cache, vka_state_op redundant-stamp skip, 4-way LRU drv_seg memo, and R.dim + R.sread/draw_reads_img + vka_gbar_pass_end_imgs target pass-through",
       "platform_lines": 12,
       "platform_exception": "x86_64 desktop replay (testlab level 2): cntvct() and tick_us() without the ARM64 counter"
@@ -147,7 +147,7 @@
       "platform_exception": "x86_64 desktop replay (testlab level 2): wait_change() without WFE, enc_cnt() and the counter frequency without the ARM64 counter"
     },
     "engine/gfx/vk_android/vka_exec.c": {
-      "ceiling": 1992,
+      "ceiling": 1564,
       "exception": "DM_VK_MSAA_DOWN: a resolve of a 2x texture made with one sample is a copy of the same region"
     },
     "engine/gfx/vk_android/vka_fd_alias.h": 149,
@@ -186,7 +186,7 @@
       "ceiling": 493,
       "exception": "pass ASTC 4x4 probe fields to rt-gpu-hal and expose vka_hal_bcn_astc"
     },
-    "engine/gfx/vk_android/vka_hal.h": 259,
+    "engine/gfx/vk_android/vka_hal.h": 238,
     "engine/gfx/vk_android/vka_imgmem.c": 302,
     "engine/gfx/vk_android/vka_mclear_spv.h": 44,
     "engine/gfx/vk_android/vka_mem.c": 2606,
@@ -214,7 +214,7 @@
     "engine/gfx/vk_android/vka_present_sgsr.h": 844,
     "engine/gfx/vk_android/vka_presentpin.h": 9,
     "engine/gfx/vk_android/vka_pso.c": 1835,
-    "engine/gfx/vk_android/vka_qsched.h": 331,
+    "engine/gfx/vk_android/vka_qsched.h": 271,
     "engine/gfx/vk_android/vka_rcgpu.c": 84,
     "engine/gfx/vk_android/vka_rcgpu.h": 57,
     "engine/gfx/vk_android/vka_readback.h": 114,
@@ -238,7 +238,6 @@
     "engine/gfx/vk_android/vka_shader.c": 548,
     "engine/gfx/vk_android/vka_shadow.c": 990,
     "engine/gfx/vk_android/vka_shlib.h": 38,
-    "engine/gfx/vk_android/vka_skipwarn.h": 46,
     "engine/gfx/vk_android/vka_sparse.c": 337,
     "engine/gfx/vk_android/vka_sparse_plain.h": 13,
     "engine/gfx/vk_android/vka_tex.c": 3644,
@@ -321,15 +320,12 @@
     "engine/host/hle_fontll.c": 167,
     "engine/host/hle_fpslock.c": 887,
     "engine/host/hle_friends.c": 103,
-    "engine/host/hle_fs.c": {
-      "ceiling": 2015,
-      "exception": "upstream/dev intake ba5eb6f58a"
-    },
+    "engine/host/hle_fs.c": 1953,
     "engine/host/hle_glslc.c": 47,
     "engine/host/hle_guestthread.c": 89,
     "engine/host/hle_haptics.c": 95,
     "engine/host/hle_haptics.h": 23,
-    "engine/host/hle_hid.c": 1166,
+    "engine/host/hle_hid.c": 1130,
     "engine/host/hle_hooks.c": 74,
     "engine/host/hle_lifecycle.c": 25,
     "engine/host/hle_mii.c": 238,

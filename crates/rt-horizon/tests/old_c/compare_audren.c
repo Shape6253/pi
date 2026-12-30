@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // rt-horizon's audio renderer rules against the C they were (old_audren.h): the same random parameters and command lists, intact and damaged, to both, and the same answers,
-// state and log lines from each. It also fails when a state was never reached. Built and run by tests/test_audren_old_c.py.
+// state and log lines from each, but for a DeviceSink too short for its fields, which the old C read past its end and now is none, and
+// but for a sink the old C never found: behind another command with the ID it was looked for by, or after a first full list without one. It also fails when a state was never reached. Built and run by tests/test_audren_old_c.py.
 #include <stdlib.h>
 #include "old_audren.h"
 #include "pn_horizon.h"
@@ -10,9 +11,9 @@ static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; retur
 #define R(n) ((unsigned)(rnd() % (n)))
 static long failed;
 #define SAME(c, ...) do { if (!(c) && failed++ < 10) { printf("DIFF %d: ", __LINE__); printf(__VA_ARGS__); puts(""); } } while (0)
-enum { SIZED, UNSIZED, EFFECTS, NO_EFFECTS, HDR8, HDR6, HDR21, NONE, SEVERAL, MALFORMED, COUNTED, CUT, BY_SIZE, SDK4, SDK5, NO_SINK, SINK, SINK_ID8, OUTSIDE, STATES };
+enum { SIZED, UNSIZED, EFFECTS, NO_EFFECTS, HDR8, HDR6, HDR21, NONE, SEVERAL, MALFORMED, COUNTED, CUT, BY_SIZE, SDK4, SDK5, NO_SINK, SINK, SINK_ID8, OUTSIDE, HIDDEN, STATES };
 static const char *const names[] = {"service size", "no service size", "effects", "no effect count", "SDK 8 header", "SDK 6 header", "SDK 21 header", "no layout", "several layouts",
-    "malformed", "counted", "cut ID text", "sink by size", "SDK 4 sink", "SDK 5 sink", "no sink", "sink", "negative input", "short sink"};
+    "malformed", "counted", "cut ID text", "sink by size", "SDK 4 sink", "SDK 5 sink", "no sink", "sink", "negative input", "short sink", "sink hidden by another command"};
 static uint64_t reached[STATES];
 
 static void params(void) {
@@ -29,7 +30,7 @@ static void params(void) {
 }
 
 enum { ROOM = 0x180000 };
-static uint8_t *mem;   // the list, with room after it: a sink's fields are read past a command too short for them (both do)
+static uint8_t *mem;   // the list, with room after it: the old C reads a sink's fields past a command too short for them
 static int put(uint8_t *q, int hdr, int id, int size) {
     for (int i = 0; i < size; i++) q[i] = R(3) ? 0 : (uint8_t)rnd();
     int16_t n = (int16_t)size, d = (int16_t)id; uint32_t magic = 0xcafebabeu; int on = R(8) != 0;
@@ -56,16 +57,40 @@ static size_t build(int hdr) {
     if (!R(30) && hdr == 6) { int n = 2; memcpy(mem + 4, &n, 4); at = 0x20; at += (size_t)put(mem + at, 6, 0x14, 0x14); at += (size_t)put(mem + at, 6, 0xa, 0x28); }   // Bastion's
     return at;
 }
+// The command the old C took as the sink (its state is what it was then), switched off if it is too short for DeviceSink's fields: 1 = it was. The new rules never take such a one
+static int short_sink_off(void) {
+    int needed = (g_sink4 ? g_sink5 ? 0x130 : 0x12a : 0x140) + sink_body();
+    for (uint8_t *c = mem + 0x20;; c += cmd_size(c)) if (cmd_id(c) == g_sink_id && cmd_on(c)) {
+        if (cmd_size(c) >= needed) return 0;
+        c[g_hdr21 ? 0 : g_hdr6 ? 0x10 : 4] = 0;
+        return 1;
+    }
+}
+// Whether the list has a command with this ID that can be a sink: the old C kept the ID for any command that had it, the new rules only for such a one
+static int kept(uint32_t commands, int id) {
+    const uint8_t *c = mem + 0x20;
+    for (uint32_t i = 0; i < commands; i++, c += cmd_size(c)) if (cmd_id(c) == id && cmd_size(c) >= 0x140 + sink_body()) return 1;
+    return 0;
+}
 static char new_log[2048];
 #define NOTE(...) snprintf(new_log + strlen(new_log), sizeof new_log - strlen(new_log), __VA_ARGS__)
 static void lists(void) {
     static const int hdrs[] = {8, 6, 21};
     for (int run = 0; run < 12000; run++) {
-        int hdr = hdrs[R(3)], n_logged = 0, n_skipped = 0; PnAudrenLists l = {.sink_id = R(2) ? 0x13 : 0x14};
+        int hdr = hdrs[R(3)], n_logged = 0, n_skipped = 0; uint32_t none = 0; PnAudrenLists l = {.sink_id = R(2) ? 0x13 : 0x14};
         g_sink_id = l.sink_id; g_hdr6 = g_hdr21 = g_sink4 = g_sink5 = logged = hist_logged = layout_done = skipped = 0;
         for (int k = 0; k < 12; k++) {
             size_t len = build(R(40) ? hdr : hdrs[R(3)]); old_frame a = {0}; PnAudrenFrame b; old_log[0] = new_log[0] = 0;
-            int found = old_capture(mem, len, &a); uint32_t s = pn_hz_audren_list(&l, mem, len, &b);
+            uint32_t s = pn_hz_audren_list(&l, mem, len, &b);
+            int found = old_capture(mem, len, &a), shorts = 0;
+            if (s & PN_AUDREN_COUNTED && !strstr(old_log, "no ID") && !strstr(old_log, "no DeviceSink") && !kept(b.commands, l.sink_was)) {   // the old C is silent from here on
+                SAME(strstr(old_log, l.ids) != NULL, "ids\n%s%s", old_log, l.ids);
+                SAME(s & (PN_AUDREN_SINK_BY_SIZE | PN_AUDREN_SINK_SDK4 | PN_AUDREN_NO_SINK), "hidden %#x", s);
+                reached[HIDDEN]++; reached[CUT] += strlen(l.ids) > 495;
+                break;
+            }
+            if (none && (l.sink_id != g_sink_id || l.sink4 != g_sink4)) { SAME(!kept(b.commands, l.sink_was), "the start ID passed over"); break; }   // a sink found in a later list, where the old C does not look any more
+            while (found && short_sink_off()) { shorts++; found = old_capture(mem, len, &a); }
             if (s & PN_AUDREN_HEADER_SDK6) NOTE("SDK 6 layout\n");
             if (s & PN_AUDREN_HEADER_SDK21) NOTE("SDK 21 layout\n");
             if (s & (PN_AUDREN_WALKS_IN_NONE | PN_AUDREN_WALKS_IN_SEVERAL) && !n_skipped++) NOTE("%u commands walk in %s\n", b.commands, s & PN_AUDREN_WALKS_IN_SEVERAL ? "more than one" : "no");
@@ -77,13 +102,14 @@ static void lists(void) {
             SAME(!strcmp(old_log, new_log), "log\n%s%s", old_log, new_log);
             SAME(found == !!(s & PN_AUDREN_SINK), "sink %d %#x", found, s);
             SAME(l.sink_id == g_sink_id && (l.header == PnAudrenHeader_Sdk6) == g_hdr6 && (l.header == PnAudrenHeader_Sdk21) == g_hdr21 && (l.header != PnAudrenHeader_Unknown) == layout_done
-                 && l.sink4 == g_sink4 && l.sink5 == g_sink5 && l.counted == hist_logged, "state");
+                 && l.sink4 == g_sink4 && (!l.sink4 || l.sink5 == g_sink5) && l.listed == hist_logged, "state");
             if (found) SAME(a.samples == b.samples && a.rate == b.rate && a.nin == b.inputs && a.mix == b.mix && a.up == b.upsampled && !memcmp(a.in, b.input, sizeof a.in), "frame");
             reached[HDR8] += l.header == PnAudrenHeader_Sdk8; reached[HDR6] += g_hdr6; reached[HDR21] += g_hdr21; reached[NONE] += !!(s & PN_AUDREN_WALKS_IN_NONE);
             reached[SEVERAL] += !!(s & PN_AUDREN_WALKS_IN_SEVERAL); reached[MALFORMED] += !!(s & PN_AUDREN_MALFORMED); reached[COUNTED] += !!(s & PN_AUDREN_COUNTED);
             reached[CUT] += s & PN_AUDREN_COUNTED && strlen(l.ids) > 495; reached[BY_SIZE] += !!(s & PN_AUDREN_SINK_BY_SIZE); reached[SDK4] += s & PN_AUDREN_SINK_SDK4 && !l.sink5;
             reached[SDK5] += s & PN_AUDREN_SINK_SDK4 && l.sink5; reached[NO_SINK] += !!(s & PN_AUDREN_NO_SINK); reached[SINK] += found; reached[SINK_ID8] += found && a.in[0] < 0;
-            reached[OUTSIDE] += found && b.commands < 14 && len < 0x140;
+            reached[OUTSIDE] += shorts != 0;
+            none |= s & PN_AUDREN_NO_SINK;
         }
     }
 }
