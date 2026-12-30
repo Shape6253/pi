@@ -79,12 +79,26 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Dying Light Platinum Edition](../../games/01008C8012920000/README.md) (SDK 12.3; `main+0x1e1ce94` while starting), in reported runs on an AYN Odin 3: it boots to its menus.
 - **Without a `Uid`:** the same list for the current user (`_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdEiiRKNS0_12FriendFilterE`) reports an empty list and a failure, as the `Friend` overload. Tomb Raider: Definitive Edition (0100092021C80000; GitHub pull requests #1831, #1851) asks for it while starting and did not boot without the hook; with it the game reaches gameplay in the author's runs on a OnePlus Pad 2 (Turnip T30 and Qualcomm's 762.41 driver).
 
+### `friends::UserPresence` accepted and sent nowhere
+
+- **Symptom:** `nn::diag` abort with Result `0x2a2` (the host's general failure) soon after the game starts, from code that calls `nn::friends::UserPresence::Initialize` and `Commit` (Dragon Ball Xenoverse 2: `main+0x9499c8`).
+- **Cause:** the host failed `Initialize`, `SetDescription` and `Commit`. In the SDK (10.4.1) `Initialize` checks the user and stores the `Uid`, and `SetDescription` adds a string to the game's object; only `Commit` sends to the friends service. The game aborts when `Initialize` or `Commit` fails.
+- **Fix:** the three calls in `hle_friends.c` succeed and send nothing, as the "submitted" kinds in `hle_offline.c` do. The host has no friends service, so nobody sees the presence.
+- **Found on:** Dragon Ball Xenoverse 2 1.27.00 (`010078D000F88000`, SDK 10.4.1): with the fix it plays through its hub and first battles on an Adreno 840 with Turnip. No other game was tried.
+
 ### SDK 12's `friends::GetPlayHistoryRegistrationKey` without a `Uid`
 
 - **Symptom:** `nn::diag` abort with Result `0xe15` (`sm`, not registered) under `nn::friends::GetPlayHistoryRegistrationKey`, right after `[RED] sf: the game connects to service friend:u itself, which the host does not serve`, within a second of the first frames.
 - **Cause:** the overload without the `Uid` (`EPNS0_26PlayHistoryRegistrationKeyEb`), which the host did not take over: the SDK's `friends::detail::ipc::Initialize` opened `friend:u` itself.
-- **Fix:** `hle_friends.c` takes it over like the overload with a `Uid`, for the user the game starts with (`DM_USER`, else the first): a local key while a co-op node exists, else a failure, as the other friends calls that need the service do ([Account, friends, play data and Nintendo Account calls](#account-friends-play-data-and-nintendo-account-calls)).
+- **Fix:** `hle_friends.c` takes it over like the overload with a `Uid`, for the user the game starts with (`DM_USER`, else the first), and makes the same local key ([a failing key ends the game at start](#friendsgetplayhistoryregistrationkey-fails-without-a-co-op-node)).
 - **Found on:** Hotline Miami and Hotline Miami 2: Wrong Number, programs 1 and 2 of Hotline Miami Collection (SDK 12.3.3; both start and play past it).
+
+### `friends::GetPlayHistoryRegistrationKey` fails without a co-op node
+
+- **Symptom:** the game closes by itself within half a second of its start, with no crash and no `[RED]` line: `game asks to show an error (ErrorResultVariant)`, then `nnMain returned`, right after `>>> nnMain`.
+- **Cause:** the host made the play history key only while a co-op node exists (`DM_COOP`) and returned a failure otherwise. A console's friends service makes the key from local data, with no network, so a game may take a failure as fatal: this one asks for the key right after `account::GetUserId`, shows the error applet and leaves `nnMain` (`main+0x32364`).
+- **Fix:** `hle_friends.c` makes the local key with or without a node, in both overloads; the invalid `Uid` is still refused. `AddPlayHistory` still fails without a node.
+- **Found on:** Umamusume: Pretty Derby - Party Dash 1.0.5 (0100F9301B30C000, SDK 17.5.6): with the fix it boots and plays.
 
 ### SDK 6's `account::OpenPreselectedUser` returns a Result
 

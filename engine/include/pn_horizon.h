@@ -1166,6 +1166,12 @@ typedef struct PnAudrenSvc {
     struct PnAudrenSvcVoice voice[PN_AUDREN_SVC_VOICES];
 } PnAudrenSvc;
 
+typedef struct PnChatCameraLayout {
+    uint32_t stride;
+    uint32_t picture;
+    uint64_t total;
+} PnChatCameraLayout;
+
 /**
  * What a file holds beside its entries.
  */
@@ -2114,6 +2120,12 @@ typedef struct PnMovieEvents {
     size_t len;
 } PnMovieEvents;
 
+typedef void *(*PnMovieAlloc)(size_t, size_t, void*);
+
+typedef void (*PnMovieFree)(void*, void*);
+
+typedef void *(*PnMovieRealloc)(void*, size_t, void*);
+
 /**
  * A picture in a decoder's buffer. The crop is `width` x `height` from its left and top edge.
  */
@@ -3016,6 +3028,12 @@ struct PnAudrenSvcUpdate pn_hz_audren_svc_update(struct PnAudrenSvc *mixer,
  */
 int32_t pn_hz_audren_svc_render(struct PnAudrenSvc *mixer,
                                 int16_t *out);
+
+/**
+ * All fields are zero for a request outside the SDK's limits.
+ * Rows start on 256-byte boundaries and each picture occupies whole pages.
+ */
+struct PnChatCameraLayout pn_hz_chat_camera_layout(int32_t w, int32_t h, int32_t n);
 
 /**
  * Reads a cheat file of `n` bytes, called `path` in the log, and its meta file of `meta_n` bytes (NULL: it has none) for `build`,
@@ -4213,6 +4231,18 @@ bool pn_hz_av1_software(const char *name);
  * Zero means no override. The default frame delay follows the resolved thread count.
  */
 struct PnAv1Workers pn_hz_av1_workers(long cores, int32_t threads, int32_t delay);
+
+ * Forward the game's callbacks when the SDK uses NvOsAlloc for android::HeapObject.
+ *
+ * # Safety
+ * `lookup` returns guest symbol addresses or null. The SDK setter must have the
+ * SetGraphicsAllocator ABI. The callbacks and user data live as long as the SDK uses them.
+ */
+bool pn_hz_movie_allocator(void *(*lookup)(const char*),
+                           PnMovieAlloc alloc,
+                           PnMovieFree free,
+                           PnMovieRealloc realloc,
+                           void *user);
 
 /**
  * The colour space the SPS NAL unit `sps` (with its header byte) declares: `matrix` 0 BT.601, 1 BT.709, 2 BT.2020, and `full`

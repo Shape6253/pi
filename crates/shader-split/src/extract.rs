@@ -373,7 +373,14 @@ pub fn extract_glslc(
                 if let Some(secs) = glslc_section(d, h, size) {
                     if secs.len() == 1 {
                         let (sc, sk) = secs[0];
-                        if sk.starts_with(&CS_MAGIC)
+                        // SDK 1.6 can put constants after the control length at +0x20.
+                        // Accept a longer section only for the affected compiler versions
+                        // and a nonzero Maxwell scheduling word with bit 63 clear.
+                        let old_compute = u32_le(d, h + 0x10) == Some(17)
+                            && matches!(u32_le(d, h + 0x14), Some(10 | 12))
+                            && sc.len() > ctl.len()
+                            && u64_le(sk, 0).is_some_and(|w| w != 0 && w >> 63 == 0);
+                        if (sk.starts_with(&CS_MAGIC) || old_compute)
                             && sc.starts_with(ctl)
                             && check_shader(ShaderStage::Cs, sc, sk).is_none()
                         {
@@ -1239,6 +1246,7 @@ pub fn scan_ue_pak_reader<R: Read + Seek>(
 
         if bytes.starts_with(b"SARC")
             || bytes.starts_with(&YAZ0_MAGIC)
+            || bytes.starts_with(b"#EMZ")
             || bytes.starts_with(&BAHS_MAGIC)
             || bytes.starts_with(b"MSHD")
             || bytes.windows(BNSH_MAGIC.len()).any(|w| w == BNSH_MAGIC)
@@ -1716,6 +1724,35 @@ fn scan_blob_inner(
                 b[1] -= dec.len();
             }
             owned_buf = Some(dec);
+            cur_depth += 1;
+        } else if cur.starts_with(b"#EMZ") {
+            // Dimps EMZ wraps a raw deflate stream. Charge nested members before inflating.
+            if cur_depth + 1 > NEST_DEPTH_LIMIT {
+                return Err(bad(
+                    label,
+                    format!("archives nested more than {NEST_DEPTH_LIMIT} deep"),
+                ));
+            }
+            if cur.len() < 16 {
+                return Err(bad(label, "truncated EMZ header"));
+            }
+            let size = u32_le(cur, 8).unwrap() as usize;
+            let offset = u32_le(cur, 12).unwrap() as usize;
+            if !(16..cur.len()).contains(&offset) {
+                return Err(bad(label, "invalid EMZ stream offset"));
+            }
+            if size > max_blob_bytes || left.as_ref().is_some_and(|b| size > b[1]) {
+                return Err(bad(label, "EMZ exceeds the archive expansion limit"));
+            }
+            let decoded = miniz_oxide::inflate::decompress_to_vec_with_limit(&cur[offset..], size)
+                .map_err(|_| bad(label, "invalid EMZ deflate stream or length"))?;
+            if decoded.len() != size || Some(crc32fast::hash(&decoded)) != u32_le(cur, 4) {
+                return Err(bad(label, "EMZ length or CRC32 mismatch"));
+            }
+            if let Some(b) = left.as_mut() {
+                b[1] -= size;
+            }
+            owned_buf = Some(decoded);
             cur_depth += 1;
         } else if cur.starts_with(&YAZ0_MAGIC) && cur.len() >= 16 {
             if cur_depth + 1 > NEST_DEPTH_LIMIT {

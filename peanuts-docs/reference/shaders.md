@@ -60,6 +60,14 @@ Finding, keying and translating shaders (`packer/shader_split.py`, `dmsh_build.p
 - **Fix:** `scan_file` leaves out a file whose reader fails, with `[RED] <file>: <why> (its shaders are left out)`, and the split goes on; at the end it prints `[RED] <n> file(s) could not be read, their shaders are left out (first: …)` and writes its tables. The NSP script shows that line and packs a provisional profile's IPA without those shaders; for a registered profile it stops there, since the profile's tables were split from every file. `nlg_dict` checks that the records and chunks fit the index and every chunk index is in range before reading it. The format itself still needs a reader: the line names the archive and, for NLG, its header bytes.
 - **Found on:** Mario Strikers: Battle League (no profile; [seedds/nxnative#282](https://github.com/seedds/nxnative/pull/282)): one of its 879 Next Level Games archives, a revision `nlg_dict` does not read.
 
+### Dimps' EMZ files hide shaders from the split
+
+- **Symptom:** the full shader split of a Dimps game finds only the shaders in `main` (Dragon Ball Xenoverse 2: 3,963 of 8,014, 284 vertex shaders among them) and names no unreadable file.
+- **Cause:** the other shaders are BNSH files in `.emz` files inside the game's CPK archives. An EMZ file is `#EMZ`, then u32 CRC32 and u32 length of the data, u32 offset of the stream (0x10), and one raw deflate stream. No reader knew the magic, so the split passed over them.
+- **Fix:** `emz` in `packer/shader_split.py`, for a loose file (`plain_blob`) and an archive member (`scan_blob`). It checks the length and the CRC32 and names a damaged file; what a member expands to is charged to the same budget as Yaz0 ([below](#a-yaz0-member-that-expands-is-not-overlap)).
+- **Found on:** Dragon Ball Xenoverse 2 1.27.00 (`010078D000F88000`): all 13 EMZ files decompress to the length and CRC32 in their headers, and all 8,014 shaders translate.
+- **Tests:** `packer/tests/test_split_emz.py`.
+
 ### A Yaz0 member that expands is not overlap
 
 - **Symptom:** the split leaves out archives whose members do not overlap: `[RED] <file>/<member>.szs/#7: the archive members add up to more than 16 times the file (members that overlap)`, then `[RED] <n> file(s) could not be read`, and a registered profile's build stops there.
@@ -856,6 +864,7 @@ Finding, keying and translating shaders (`packer/shader_split.py`, `dmsh_build.p
 - **Fix:** an output's own section headers say where everything is: the output's +0x4c is the section count, section i's header is at +0x90 + 0x90 i (`{size, data offset from the output, type}`, type 0 = GPU code), and a GPU code header adds +0x30 control offset, +0x34 code offset (both from the section's data), +0x38 code length, +0x3c control length. `glslc_section` reads them for outputs the old rule rejects.
 - **Found on:** [DARK SOULS: REMASTERED](../../games/01004AB00A260000/README.md) (SDK 4.5.0).
 - **Check:** on every output the old rule keeps (1,073 in 13 Sentinels, Three Houses, FINAL FANTASY TACTICS, Engage and Age of Calamity) both give the same key; the new reading also takes 8 outputs of [Fire Emblem: Three Houses](../../games/010055D009F78000/README.md) and 3 of [Hyrule Warriors: Age of Calamity](../../games/01002B00111A2000/README.md) (GLSLC version 0x1d.0, whose control +0x20 holds odd values) that used to be dropped, so those two profiles' tables gained them.
+- **Note (compute shaders of SDK 1.6's GLSLC):** <!-- PEANUTS(upstream-candidate) --> versions 17.10 and 17.12 (output +0x10 / +0x14) store a +0x20 that is short in compute control sections too (0xc8 in `HBAO.g1s`). Where the short length is a multiple of 4, the old rule kept the output with the constants after it as headerless code: one shader stopped the translator (`IndexOutOfRangeException`) and seven translated from wrong bytes, with no message. For these versions the section header's longer control section wins (`old_glslc`). Found on Nights of Azure 2: Bride of the New Moon (`0100628004BCE000`, SDK 1.6.0): 8 of its 42 compute shaders.
 
 ### VertexA and VertexB parts merged into one vertex shader
 

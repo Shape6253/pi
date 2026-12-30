@@ -596,6 +596,10 @@ def nvn_dumps(d, label='/nvn_shdump'):
 def sched_word(code):   # PEANUTS: headerless Maxwell code starts with a scheduling word: three 21-bit control fields, so bit 63 is clear, and not all zero (glslc_shaders)
     return len(code) >= 8 and (w := struct.unpack_from('<Q', code)[0]) != 0 and not w >> 63
 
+def old_glslc(d, h):
+    """PEANUTS(upstream-candidate): the output at h comes from the GLSLC of SDK 1.6 (its version at +0x10 / +0x14: 17.10 in Nights of Azure 2's G2S containers, 17.12 in its main)"""
+    return struct.unpack_from('<2I', d, h + 0x10) in ((17, 10), (17, 12))
+
 def glslc_stage(ctl, code):
     """A GLSLC output's stage, from its code area's header (graphics: the SPH's stage bits), or compute when the code has no header and the control's thread group (+0x748) is filled"""
     if nvn2_ctl(ctl): return nvn2_stage(ctl, code)
@@ -675,10 +679,12 @@ def glslc_shaders(d, label, need=True, skip=(), sink=None, wide=False):   # PEAN
             # scheduling word, not CS_MAGIC), so, for EA BIG4 content only (glslc_shaders wide, set by ea_blob; no other game's map changes), a header control section that is longer than the rule's and starts with it also wins when the header's code starts with a
             # scheduling word (sched_word): the rule's code area then begins inside the control section. The game binds the header's code (key ad6448a83337e2ef; missing from
             # the map, every player and the crowd drew black). FIFA 18: 1 of 189 outputs
+            # PEANUTS(upstream-candidate): SDK 1.6's GLSLC (old_glslc; Nights of Azure 2) too: its compute control sections store a +0x20 that is short (by 0xc8 in HBAO.g1s), and where that is a
+            # multiple of 4 the rule above took the constants after it for headerless code: 8 of the game's 42 compute outputs (the other 34 give the same bytes both ways)
             sec = glslc_section(d, h, size)
             if sec and len(sec) == 1:
                 sc, sk = sec[0]
-                if (sk.startswith(CS_MAGIC) or wide and len(sc) > len(ctl) and sched_word(sk)) and sc.startswith(ctl) and not check(label, st, sc, sk): ctl, code = sc, sk   # PEANUTS: or, for EA BIG4 content only (wide), a longer control section followed by a scheduling word (sched_word)
+                if (sk.startswith(CS_MAGIC) or (wide or old_glslc(d, h)) and len(sc) > len(ctl) and sched_word(sk)) and sc.startswith(ctl) and not check(label, st, sc, sk): ctl, code = sc, sk   # PEANUTS: or, for EA BIG4 content only (wide), a longer control section followed by a scheduling word (sched_word)
         out.append((f'{label}#GLSLC@{h:#x}', st, ctl, code))
     if not out and need: red(f'{label}: no GLSLC output')
     return out
@@ -3763,6 +3769,19 @@ def ungzip(d, label):
     return out
 
 
+# PEANUTS(upstream-candidate) begin: Dimps' EMZ
+EMZ = b'#EMZ'
+def emz(s, label='EMZ'):
+    """Dimps' compressed file (Dragon Ball Xenoverse 2: the 13 .emz files of data.cpk and data2.cpk, whose BNSH files the split did not see): '#EMZ', u32 CRC32 of the data, u32 its length,
+    u32 the stream's offset (0x10), then one raw deflate stream. The CRC32 is checked, so a file that only starts with the magic or is damaged is named, not scanned"""
+    if len(s) < 0x10: red(f'{label}: the EMZ header is cut off at {len(s):#x}')
+    crc, n, at = struct.unpack_from('<III', s, 4)
+    try: d = zlib.decompressobj(-15).decompress(s[at:], n + 1)   # n + 1: a stream longer than its header says stops here
+    except zlib.error as e: red(f'{label}: the EMZ stream does not decompress ({e})')
+    if len(d) != n or zlib.crc32(d) != crc: red(f'{label}: the EMZ stream does not hold the {n:#x} bytes its header names')
+    return d
+# PEANUTS end
+
 def _load_yaz0():
     """Find the Rust library in lib-dynload or the PC builder's PYTHONPATH."""
     lib = next((f for d in sys.path if os.path.isfile(f := os.path.abspath(os.path.join(d, '_nxyaz0_rs.so')))), None)
@@ -4203,6 +4222,11 @@ def scan_blob(d, label, out, depth=0, left=None):
             left[1] -= int.from_bytes(d[4:8], 'big')
             if left[1] < 0: red(f'{label}: the Yaz0 archive members expand to more than {NEST} times the file')
         d = yaz0(d, label)
+    elif d[:4] == EMZ:   # PEANUTS(upstream-candidate): charged as Yaz0 is
+        if left is not None:
+            left[1] -= int.from_bytes(d[8:12], 'little')
+            if left[1] < 0: red(f'{label}: the EMZ archive members expand to more than {NEST} times the file')
+        d = emz(d, label)
     if left is None: left = [NEST * len(d)] * 2   # the file itself: what its archives' members may add up to, and what their Yaz0 may expand to
     else:
         left[0] -= stored
@@ -4895,6 +4919,7 @@ def plain_blob(path, rel, head):
     if d[:4] == b'RYHP' or d[8:12] == GFX_MAGIC: return d, 'phyre'
     if head[:4] != ZSTD_MAGIC and head[4:8] in (ZSTD_MAGIC, LZ4_FRAME_MAGIC): d = unsized(d, '/' + rel)
     if d[:4] == b'Yaz0': d = yaz0(d, '/' + rel)
+    elif d[:4] == EMZ: d = emz(d, '/' + rel)   # PEANUTS(upstream-candidate)
     return d, None
 
 # ---- Direct scan (DM_SPLIT_DIRECT=1, with DM_SPLIT_TARGETED=1): the recorded containers of a file instead of the whole file ----

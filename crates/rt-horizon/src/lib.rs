@@ -74,6 +74,7 @@ pub mod audren;
 pub mod audren_mix;
 pub mod audren_service;
 pub mod audren_svc;
+pub mod chat_camera;
 pub mod cheat_file;
 pub mod cheat_vm;
 pub mod clock;
@@ -118,6 +119,7 @@ pub mod motion;
 pub mod motion_sample;
 pub mod movie_aac;
 pub mod movie_av1;
+pub mod movie_allocator;
 /// cbindgen:ignore
 #[cfg(target_os = "android")]
 mod movie_avc;
