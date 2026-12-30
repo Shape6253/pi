@@ -9,7 +9,39 @@
 //! profile without the key keeps its `mem_alias`. iOS keeps the profile's size, since one reservation there is at most about
 //! 6 GB. `DM_ALIAS_SIZE` sets the size for one run over both, on every platform.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MAIN_STACK_LO: AtomicUsize = AtomicUsize::new(0);
+static MAIN_STACK_HI: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the main guest thread's host stack range `[top - size, top)` for read-only companion
+/// access (`engine/host/main.c` `guest_main`, matching the state `0xB` range in `svcQueryMemory`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_main_stack_record(top: u64, size: u64) {
+    if size != 0 && top >= size {
+        MAIN_STACK_HI.store(top as usize, Ordering::Relaxed);
+        MAIN_STACK_LO.store((top - size) as usize, Ordering::Release);
+    }
+}
+
+/// Returns `1` if `[addr, addr + len)` lies entirely inside the recorded main guest thread host
+/// stack, else `0`. Read-only gate for companions (`engine/peanuts/peanuts.c` `rt_mem_allowed`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_main_stack_contains(addr: usize, len: usize) -> c_int {
+    if len == 0 {
+        return 0;
+    }
+    let Some(last) = addr.checked_add(len - 1) else {
+        return 0;
+    };
+    let lo = MAIN_STACK_LO.load(Ordering::Acquire);
+    if lo == 0 {
+        return 0;
+    }
+    let hi = MAIN_STACK_HI.load(Ordering::Relaxed);
+    c_int::from(addr >= lo && last < hi)
+}
 
 /// Check the guest range against a region without forming either end address.
 /// A zero-length range may start exactly at the region's end.
@@ -301,5 +333,29 @@ mod tests {
             // SAFETY: as above.
             unsafe { *base.cast::<u64>().add(i) -= 1 };
         }
+    }
+
+    #[test]
+    fn main_host_stack_bounds_check() {
+        // Reset global range first in case tests run in any order.
+        MAIN_STACK_LO.store(0, Ordering::Release);
+        MAIN_STACK_HI.store(0, Ordering::Relaxed);
+        assert_eq!(pn_mem_main_stack_contains(0x1000, 4), 0);
+
+        // Invalid ranges are ignored.
+        pn_mem_main_stack_record(0x1000, 0);
+        assert_eq!(pn_mem_main_stack_contains(0x0ff0, 4), 0);
+        pn_mem_main_stack_record(0x100, 0x200);
+        assert_eq!(pn_mem_main_stack_contains(0x10, 4), 0);
+
+        // Valid range [0x1000, 0x2000).
+        pn_mem_main_stack_record(0x2000, 0x1000);
+        assert_eq!(pn_mem_main_stack_contains(0x1000, 4), 1);
+        assert_eq!(pn_mem_main_stack_contains(0x1ffc, 4), 1);
+        assert_eq!(pn_mem_main_stack_contains(0x0fff, 1), 0);
+        assert_eq!(pn_mem_main_stack_contains(0x1ffe, 4), 0);
+        assert_eq!(pn_mem_main_stack_contains(0x2000, 1), 0);
+        assert_eq!(pn_mem_main_stack_contains(0x1000, 0), 0);
+        assert_eq!(pn_mem_main_stack_contains(usize::MAX, 2), 0);
     }
 }

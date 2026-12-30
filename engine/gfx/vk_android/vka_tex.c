@@ -1834,6 +1834,7 @@ static int cube_view_layers(const view_t *v, const vka_img *im, int tgt, int sha
     return how;
 }
 // PEANUTS(upstream-candidate) end
+static int rb_refused(const vka_fmt *f) { if (f->rb) VRED_ONCE("an RGB5A1 texture bound as a shader image: not on this device, which has no A1B5G5R5: it reads as unbound"); return f->rb; }
 static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int storage, VkFormat ovr, int strict, VkFormat *actual, vka_draw_source *source) {   // PEANUTS
     vka_fmt f; const view_t *v = e->has_v ? &e->v : NULL;
     int view_nvn_fmt = v && v->set_format ? v->format : e->t.d.format;
@@ -1890,12 +1891,10 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
         if (v && v->set_swizzle) m = (VkComponentMapping){swz1(v->swz[0]), swz1(v->swz[1]), swz1(v->swz[2]), swz1(v->swz[3])};
         else if (e->t.modes & PN_NVN_TEX_SWIZZLED) m = (VkComponentMapping){swz1(e->t.swz & 7), swz1(e->t.swz >> 3 & 7), swz1(e->t.swz >> 6 & 7), swz1(e->t.swz >> 9 & 7)};
         else { int fmt = view_nvn_fmt; if (fmt == 0x37 || fmt == 0x6D || fmt == 0x6E || fmt == 0x6F || fmt == 0x70 || (fmt >= 0x71 && fmt <= 0x78) || fmt == 0x99 || fmt == 0x9B) m.a = VK_COMPONENT_SWIZZLE_ONE; }
-        if (im->astc_transcode) {
-            uint8_t gs[4] = {(uint8_t)m.r, (uint8_t)m.g, (uint8_t)m.b, (uint8_t)m.a}, os[4];
-            if (pn_tex_astc_swizzle(im->d.format, gs, os))
-                m = (VkComponentMapping){(VkComponentSwizzle)os[0], (VkComponentSwizzle)os[1], (VkComponentSwizzle)os[2], (VkComponentSwizzle)os[3]};
-        }
     }
+    if (f.rb && !ovr && (storage || e->img)) { rb_refused(&f); return VK_NULL_HANDLE; }
+    uint8_t gs[4] = {(uint8_t)m.r, (uint8_t)m.g, (uint8_t)m.b, (uint8_t)m.a}, os[4];
+    if (!storage && pn_tex_view_swizzle(im->astc_transcode, im->d.format, f.rb && !ovr, gs, os)) m = (VkComponentMapping){(VkComponentSwizzle)os[0], (VkComponentSwizzle)os[1], (VkComponentSwizzle)os[2], (VkComponentSwizzle)os[3]};
     VkImageViewType vt = vt_want >= 0 ? (VkImageViewType)vt_want : pn_tex_target_view(tgt, na);
     // What the image's type lets the view be (img_create: 3D for a 3D target, 1D for the 1D targets, cube-compatible for square 2D images of whole cubes).
     // PEANUTS: a 3D image also takes a 2D or 2D-array view of one or more of its depth slices (img_create's VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, Vulkan 1.1
@@ -2426,7 +2425,7 @@ VkImageView vka_tex_alias_copy(int id, VkCommandBuffer cb, uint8_t dim, uint32_t
     if (!storage_subres(&e, im, dim, &l0, &a0, &na, &vt)) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
     vka_fmt vf = view_fmt(&e, im);
     VkFormat ovr = VK_FORMAT_UNDEFINED;
-    if (!dim_view_fmt_ovr(&vf, dim, 1, im->aspect, &ovr)) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
+    if (!dim_view_fmt_ovr(&vf, dim, 1, im->aspect, &ovr) || (!ovr && rb_refused(&vf))) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
     VkFormat view_f = ovr ? ovr : vf.vk;
     VkFormat img_f = im->f.vk;
     VkImage src_img = im->img;
@@ -2587,6 +2586,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     } else if (!dim_view_fmt_ovr(&vf, dim, storage != 0, im->aspect, &ovr)) {   // PEANUTS: the class twin / image_raw32 override (dim_view_fmt_ovr, shared with vka_tex_alias_copy)
         pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE;
     }
+    if (storage && !ovr && rb_refused(&vf)) { pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }   // (before the image counts as written)
     // PEANUTS end
     VkFormat need = storage ? img_view_learn_fmt(ovr ? ovr : vf.vk, im) : VK_FORMAT_UNDEFINED;   // (a storage view in a format the image's list lacks: learned, the image remade below)
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); int owned = img_own(im, cb); pthread_mutex_unlock(&g_tmu); if (owned == 2) rewrite_pool_slots_now(im); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)

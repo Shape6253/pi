@@ -638,13 +638,19 @@ impl Nca {
         let (toff, tsize, cnt) = (u64le(ci, 0), u64le(ci, 8), u32le(ci, 0x18));
         let per = (0x4000 - 0x10) / 0x18u32;
         let sets = cnt.div_ceil(per);
-        if cnt == 0 || sets > (0x4000 - 0x10) / 8 {
+        let l2 = if cnt == 0 {
+            None
+        } else {
+            maps_raw::l2_count(sets as usize)
+        };
+        let Some(l2) = l2 else {
             return Err(NxError(format!(
                 "{}: section {sec}: {cnt} compression entries (not supported)",
                 self.id
             )));
-        }
-        let need = 0x4000 * (1 + sets as u64);
+        };
+        let root = if l2 != 0 { l2 } else { sets as usize };
+        let need = 0x4000 * (1 + l2 as u64 + sets as u64);
         if tsize < need || tsize > 256 << 20 || toff.checked_add(tsize).is_none() {
             return Err(NxError(format!(
                 "{}: section {sec}: compression table out of bounds",
@@ -662,11 +668,12 @@ impl Nca {
             })?,
             &mut tb,
         )?;
-        if u32le(&tb, 4) != sets {
+        if u32le(&tb, 4) as usize != root {
             return Err(NxError(format!(
-                "{}: section {sec}: compression table root has {} entry sets, expected {sets}",
+                "{}: section {sec}: compression table root has {} {}, expected {root}",
                 self.id,
-                u32le(&tb, 4)
+                u32le(&tb, 4),
+                if l2 != 0 { "L2 nodes" } else { "entry sets" }
             )));
         }
         let total = u64le(&tb, 8);

@@ -467,10 +467,12 @@ class ErrorCatalogue(unittest.TestCase):
             'crash-host-guest': 'crash sig=11 fault=accerr access=read pc=host:libnxhost.so lr=host:libnxhost.so addr=guest ready=pass',
             'crash-host': 'crash sig=11 fault=- access=- pc=system:memcpy lr=host:libnxhost.so addr=null ready=pass',
             'crash-stack': 'crash sig=11 fault=accerr access=write pc=game:main lr=game:main addr=stack ready=pass',
+            'crash-game-trap': 'crash sig=4 fault=trap access=- pc=game:main lr=game:main addr=code:main ready=pass',
             'crash-cpu': 'crash sig=4 fault=- access=- pc=game:main lr=game:main addr=code:main ready=pass',
             'crash-storage': 'crash sig=7 fault=adrerr access=read pc=game:main lr=game:main addr=wild ready=pass',
             'crash-abort': 'crash sig=6 fault=- access=- pc=system:abort lr=system:abort addr=wild ready=pass',
             'crash-game-jump': 'crash sig=11 fault=maperr access=read pc=zero lr=game:main addr=null ready=pass',
+            'crash-game-pointer': 'crash sig=11 fault=accerr access=read pc=wild lr=game:main addr=guest ready=pass',
             'crash-game-null': 'crash sig=11 fault=maperr access=read pc=game:sdk lr=game:main addr=null ready=pass',
             'crash-game-unmapped': 'crash sig=11 fault=maperr access=write pc=game:main lr=game:main addr=guest-unmapped ready=pass',
             'crash-game': 'crash sig=11 fault=accerr access=write pc=game:main lr=game:main addr=code:main ready=warn',
@@ -504,6 +506,11 @@ class ErrorCatalogue(unittest.TestCase):
             with self.subTest(want=want):
                 self.assertEqual(L.match_error(self.rows, fact)['id'], want)
         self.assertEqual(L.match_error(self.rows, facts['crash-mod'])['player'], "A mod's code (subsdk9) crashed the game.")
+        for want, fact in (('crash-game-trap', 'crash sig=5 fault=trap access=- pc=game:sdk lr=game:sdk addr=code:sdk ready=pass'),
+                           ('crash-game', 'crash sig=4 fault=nocode access=- pc=game:main lr=game:main addr=code:main ready=pass'),
+                           ('crash-mod', 'crash sig=5 fault=trap access=- pc=mod:subsdk9 lr=mod:subsdk9 addr=code:subsdk9 ready=pass'),
+                           ('crash-host', 'crash sig=5 fault=trap access=- pc=host:libnxhost.so lr=host:libnxhost.so addr=lib:libnxhost.so ready=pass')):
+            with self.subTest(fact=fact): self.assertEqual(L.match_error(self.rows, fact)['id'], want)
 
     def test_where(self):
         ctx = {'mods': {'subsdk9'}, 'game': {'nro59'}, 'guest': (0x4000000000, 0x270000000), 'ready': 'pass'}

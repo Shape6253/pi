@@ -118,6 +118,8 @@ These say the game did something the app does not handle like the console yet. S
 | `crash-game-null` | "The game read data that was never set up: something the app gives it differs from the console." |
 | `crash-game-unmapped` | "The game used memory the app had not given it." |
 | `game-abort` | "The game stopped itself on one of its own checks." |
+| `crash-game-trap` | "The game stopped itself: it reached a point its code should never reach." |
+| `crash-game-pointer` | "The game followed a damaged pointer to a place that holds no code." |
 | `hang` | "The game stopped responding and was closed." |
 | `crash-game-jump` | "The game called a function the app does not provide." Starting again does not help: share the log, the game needs a fix in the app. |
 | `crash-stack` | "One of the game's threads ran out of stack space." Share the log, so the app can give the game more. |

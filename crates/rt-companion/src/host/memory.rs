@@ -401,6 +401,9 @@ fn is_allowed(at: u64, len: usize, access: Access) -> bool {
     if access == Access::Read && c::dm_shared_font_contains(at as usize, len) != 0 {
         return true;
     }
+    if access == Access::Read && c::pn_mem_main_stack_contains(at as usize, len) != 0 {
+        return true;
+    }
     access != Access::Pointer && c::dm_ue_heap_live() != 0 && !in_block(last)
 }
 

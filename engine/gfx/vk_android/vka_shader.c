@@ -72,10 +72,10 @@ static void module_open(void) {
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
     h.cfg = vka_rt_cfg();
 #endif
+    pn_module_set_max_clip_cull(V.props.limits.maxCombinedClipAndCullDistances);
     pn_module_open(&h);
 }
 static PnModuleShader words_of(const vka_shader *s) { return (PnModuleShader){s->lib, s->e, s->key, s->tbuf_ssbo_mask}; }
-// A shader's module by a recipe, made at its first use (crates/rt-vk-backend/src/pipeline/modules.rs); VK_NULL_HANDLE: the module without it is the one, or it cannot be made (logged)
 static VkShaderModule kept_module(const vka_shader *s, PnModuleRecipe r) {
     PnModuleShader sh = words_of(s);
     return (VkShaderModule)pn_vkb_module(&sh, s->modules, &r);

@@ -1,5 +1,4 @@
-// Crash state: prints the faulting address, pc, lr (converted to module-relative offsets) and the registers; dispatches page fault hooks.
-// Only signal handling itself lives here: diagnostic features (probes / UI messages / sampling) are in diag.c, and this file does not depend on them (the graphics unit tests link only this file).
+// Crash state: faulting address, pc/lr offsets, registers, and page fault hooks; diagnostics live in diag.c.
 #include "dm.h"
 #include "../include/pn_rt_env.h"
 #include <signal.h>
@@ -16,7 +15,6 @@ static _Atomic int g_watch_pregame = 1;
 static _Atomic int g_watch_stage_idx;
 static char g_watch_stage[2][256] = {"startup", "startup"};
 static unsigned g_watch_stall;
-// DM_STALL_DUMP
 static unsigned g_watch_dump_s;   // DM_STALL_DUMP=<s>: dump the threads (no exit) when no frame was presented for this long
 static void (*g_dump_hook)(void);
 static int (*g_thread_line)(char *b, size_t n);   // the crash thread line (hle_thread.c svc_thread_crashed, set by main.c as the thread dump is)
@@ -47,20 +45,15 @@ static void *watchdog_main(void *arg) {
     (void)arg;
     for (;;) {
         usleep(250000);
-        // Read the last progress time first, then read now: reading in the opposite order, if the game thread happens to record progress between the two reads, last is newer than now and now − last underflows as unsigned into "no progress since second 18446744073",
-        // which is misjudged on the spot as a hang and exits (accept inv_drag_out, local load 11, the watchdog thread was switched out between the two reads). Reading this way gives last ≤ now; and if the clock ever wraps around it is not judged either
+        // Read last before now so a concurrent progress update never underflows (now - last) into a false hang.
         uint64_t last = atomic_load(&g_watch_last_ns), now = watch_now_ns();
         if (last > now) continue;
         if (atomic_load(&g_watch_hold)) { atomic_store(&g_watch_last_ns, now); continue; }   // suspended: no stall (crash_watch_hold)
-        // Second-scale stall (progress has stopped for more than 1 second but has not yet reached the kill threshold): do not exit, dump what each thread is waiting on. When hitting a case of "only one frame every 2 seconds", the 15-second threshold cannot catch it and the log has nothing on what it is waiting for.
-        // Dump only after entering a run; at most 3 dumps per process, at least 10 seconds between two dumps (the loading screen and the pause menu also stop ticks, do not let them flood the log)
+        // Stall over 1 s before the kill threshold: up to 3 dumps per run (10 s apart) once ticking has started.
         { static int dumps; static uint64_t last_dump, dumped_for;
           if (g_watch_stall && !atomic_load(&g_watch_pregame) && atomic_load(&g_watch_tick) > 0 && now - last >= 1000000000ull && now - last < (uint64_t)g_watch_stall * 1000000000ull
               && dumps < 3 && dumped_for != last && (!last_dump || now - last_dump >= 10000000000ull)) { dumps++; last_dump = now; dumped_for = last; crash_dump_now("progress stalled for over 1 second"); } }
-        // DM_STALL_DUMP
-        // DM_STALL_DUMP=<s>: the game's presents stopped for s seconds while the app is in the foreground (sound and the overlay usually go on). Dump what every guest thread waits on and the host's
-        // graphics wait points, without ending the game; again 10 s and 40 s into the same stall, so two dumps can be compared (a thread that spins shows its SVC count and CPU rising, a thread
-        // that waits for a signal nobody sends stays the same). A new stall (a frame in between) starts over. Needs a first frame (the loading before it is not a stall).
+        // DM_STALL_DUMP=<s>: after the first frame, dump threads/waits at +0, +10, +40 s without exiting; resets on a frame.
         if (g_watch_dump_s && atomic_load(&g_watch_count) > 0) {
             static uint64_t armed_for; static int stage;
             if (armed_for != last) { armed_for = last; stage = 0; }   // progress since: a new stall
@@ -161,9 +154,7 @@ static struct sigaction crash_prev[NSIG];   // the handlers before ours (crash_i
 #include <sys/auxv.h>
 int dm_host_has_pac(void) { static int v = -1; if (v < 0) v = (getauxval(AT_HWCAP) & (1ul << 30)) != 0; return v; }   // HWCAP_PACA
 
-// What the faulting address was, for SIGSEGV / SIGBUS: the kernel's code (unmapped or no permission), whether the access was a write, and the mappings of
-// /proc/self/maps around it. A write into a page that a fault hook should have released (the dirty tracker's write protection, a pool swap's read-only window) and
-// one into a range something unmapped look the same in pc and the registers; this tells them apart (a crash in Kirby's LZ4 decoder into a memory pool, 2026-11-13)
+// Fault address details (SIGSEGV / SIGBUS): kernel code, read/write, and /proc/self/maps around it.
 static void crash_fault_where(int sig, const siginfo_t *si, int is_write) {
     if (sig != SIGSEGV && sig != SIGBUS) return;
     const char *code = "?";
@@ -190,18 +181,24 @@ static void crash_fault_where(int sig, const siginfo_t *si, int is_write) {
 }
 // #976, the default when hle_sdk16.c is not linked (host tests); hle_sdk16.c's definition prints the game log's pending repeat count
 __attribute__((weak)) void diag_flush_repeats(int try_only) { (void)try_only; }
+__attribute__((weak)) int dm_guest_as_contains(uintptr_t a);
+__attribute__((weak)) size_t pn_hz_crash_insn(uint32_t w, uint32_t before, int back, char *out, size_t cap);
+__attribute__((weak)) size_t pn_hz_crash_text(int (*rd)(uint64_t, void *, size_t), int (*code)(uint64_t), int (*block)(uint64_t), const uint64_t *x, uint64_t pc, uint64_t fp, uint64_t sp, char *out, size_t cap);
+static int crash_in_module(uint64_t a) { return module_of((void *)a) != NULL; }
+static int crash_in_block(uint64_t a) { return dm_guest_as_contains && dm_guest_as_contains((uintptr_t)a); }
+static void crash_texts(ucontext_t *uc) {
+    char t[8]; if (!g_thread_line || !g_thread_line(t, sizeof t) || !pn_hz_crash_text) return;
+    static char out[2560];
+    uint64_t x[29]; for (int i = 0; i < 29; i++) x[i] = PLAT_UC_X(uc, i);
+    size_t n = pn_hz_crash_text(plat_mem_read, crash_in_module, crash_in_block, x, PLAT_UC_PC(uc), PLAT_UC_FP(uc), PLAT_UC_SP(uc), out, sizeof out);
+    if (n) fwrite(out, 1, n, stderr);
+}
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
-    // Armv9 pointer authentication on a host that has none. Switch 2 modules
-    // ("Ounce") are built with the B key: PACIBSP in every prologue, RETAB in
-    // every epilogue (main: 117,937 PACIBSP / 92,182 RETAB). On a core without
-    // FEAT_PAuth (Armv8.2 — Cortex-A78/X1 and older, so Snapdragon 888) the
-    // HINT forms decode as NOP, so the return address is never signed; but
-    // RETAA/RETAB are not hints — they are UNDEFINED there and raise SIGILL —
-    // and the register D/I forms fault the same way. Emulate what a core
-    // without PAC does: a return branches to the (unsigned) x30, and a
-    // sign/strip is a NOP. Hosts that implement PAC never reach this.
+    // Armv9 pointer auth on CPUs without FEAT_PAuth (Armv8.2, e.g. Snapdragon 888): Switch 2 ("Ounce") modules use
+    // PACIBSP/RETAB; HINTs decode as NOP, while RETAA/RETAB and register D/I forms fault with SIGILL. Emulate
+    // unsigned returns and NOPs; hosts with PAC never reach this.
     if (sig == SIGILL && !dm_host_has_pac()) {
         uint32_t insn = 0;
         if (!plat_mem_read(PLAT_UC_PC(uc), &insn, sizeof insn)) {
@@ -240,8 +237,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     crash_gate(sig);
     if (g_compile_note) g_compile_note(sig, PLAT_UC_PC(uc), PLAT_UC_LR(uc));   // first: the dump below may not come to its end
-    // The stderr lock may be held by another thread (stuck or suspended): the fprintf below would hang with it, the time limit's SIGALRM could not end the run, and the log would get nothing.
-    // If it still cannot be taken after 1 s, write a single line with write() (pc / lr as module offsets) and exit. When this thread itself holds the lock, ftrylockfile still succeeds (file locks are recursive), unaffected
+    // If another thread holds stderr for over 1 s, write one pc/lr line directly with write() and exit.
     for (int i = 0; ftrylockfile(stderr); i++) {
         if (i < 100) { usleep(10000); continue; }
         char b[256]; int n = snprintf(b, sizeof b, "[dm] CRASH sig=%d (stderr held for 1 s, no dump)", sig);
@@ -257,11 +253,17 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
     off("addr", (uint64_t)si->si_addr); off("pc", PLAT_UC_PC(uc)); off("lr", PLAT_UC_LR(uc));
     fprintf(stderr, " sp=%#llx\n", (unsigned long long)PLAT_UC_SP(uc));
+    if ((sig == SIGILL || sig == SIGTRAP) && pn_hz_crash_insn) {
+        uint64_t pc = PLAT_UC_PC(uc); uint32_t w, before; char line[128];
+        if (!plat_mem_read(pc, &w, sizeof w)) {
+            size_t n = pn_hz_crash_insn(w, pc >= 4 && !plat_mem_read(pc - 4, &before, sizeof before) ? before : 0, pc == PLAT_UC_LR(uc), line, sizeof line);
+            if (n) fwrite(line, 1, n, stderr);
+        }
+    }
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, (unsigned long long)PLAT_UC_X(uc, i), i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");
     crash_fault_where(sig, si, (sig == SIGSEGV || sig == SIGBUS) ? (int)((PLAT_UC_ESR(uc) >> 6) & 1) : 0);
-    // which guest thread crashed and the game code it came from (a pc in the host or a driver names none), and the main module's build ID, which the game's
-    // offsets belong to. One line, read by the log digest (packer/log_digest.py, LogDigest) for the error's technical line
+    // Crashing guest thread, last SVC and main build ID for the log digest.
     {   char tb[200]; const char *mb = dm_main_build();
         fprintf(stderr, "[dm] crash thread: %s; main build %s\n", g_thread_line && g_thread_line(tb, sizeof tb) ? tb : "not a guest thread", *mb ? mb : "-"); }
     // What the registers point at: the first six words of each readable target (read with vm_read_overwrite, which fails instead of faulting); a word inside a module prints as a module offset, so an object's vtable names its class
@@ -272,9 +274,9 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         for (int k = 0; k < 6; k++) off("", w[k]);
         fputc('\n', stderr);
     }
+    crash_texts(uc);   // the same as text, where there is some
     dm_backtrace(PLAT_UC_FP(uc));
-    // Both read the stack through the kernel, a word at a time: a stack overflow's sp lies at the end of its mapping, and a fault here would end the report before the thread dump
-    // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
+    // Read the stack through the kernel one word at a time; scan 512 words up from sp for module/host symbols when fp is broken.
     {   uint64_t sp = PLAT_UC_SP(uc);   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
         fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)PLAT_UC_FP(uc));
         for (int i = -32; i < 0 && sp && !(sp & 7); i++) { uint64_t v;
@@ -294,8 +296,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         }
         fputc('\n', stderr); }
     if (g_dump_hook) g_dump_hook();
-    // Hand the signal on to the handler that was there before ours (debuggerd's, behind ART's libsigchain), so the phone also writes a tombstone and logs a native backtrace with
-    // libnxhost's symbols. A fault returns and runs the instruction again into that handler; abort and the others are raised again. SIGALRM (the watchdogs) ends here
+    // Hand the signal on to the previous handler (debuggerd behind ART's libsigchain) for a tombstone; SIGALRM ends here.
     if (sig != SIGALRM && crash_prev[sig].sa_handler != SIG_IGN) {
         fflush(stderr); sigaction(sig, &crash_prev[sig], 0);
         if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP) return;
@@ -331,9 +332,7 @@ void crash_install(void) {
         pthread_t th; if (pthread_create(&th, NULL, watchdog_main, NULL)) die("watchdog thread");
         pthread_detach(th);
     }
-    // In an app these calls reach ART's libsigchain, which keeps its own handler in front: a SIGSEGV or SIGBUS goes to ART's fault manager first (implicit null checks, stack
-    // overflow and the userfaultfd GC, all for ART's own threads and code) and comes here when ART declines it, with SA_ONSTACK kept. Guest threads are plain pthreads that ART
-    // never attaches, so it declines every guest fault. What was installed before (debuggerd's handler) is kept for on_crash to hand on to
+    // ART's libsigchain keeps its handler in front and forwards guest faults here with SA_ONSTACK kept.
     sigaction(SIGSEGV, &sa, &crash_prev[SIGSEGV]); sigaction(SIGBUS, &sa, &crash_prev[SIGBUS]); sigaction(SIGILL, &sa, &crash_prev[SIGILL]); sigaction(SIGTRAP, &sa, &crash_prev[SIGTRAP]);
     sigaction(SIGABRT, &sa, &crash_prev[SIGABRT]);
 }

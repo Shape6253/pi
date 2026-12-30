@@ -58,7 +58,19 @@ impl Tex {
         // one bit per format: a format without one is said once
         static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
         match format::plan(nvn, bcn_fallback, |f| self.image_features(f)) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                if p.rb != 0 {
+                    static SAID_RB: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+                    let (word, bit) = ((nvn as usize & 255) >> 6, 1 << (nvn & 63));
+                    if SAID_RB[word].fetch_or(bit, Relaxed) & bit == 0 {
+                        self.log(format!(
+                            "NVN format {}: this device has no A1B5G5R5, its textures are A1R5G5B5 images sampled with red and blue exchanged",
+                            Hex(u64::from(nvn as u32))
+                        ));
+                    }
+                }
+                Some(p)
+            }
             Err(tried) => {
                 let (word, bit) = ((nvn as usize & 255) >> 6, 1 << (nvn & 63));
                 if SAID[word].fetch_or(bit, Relaxed) & bit == 0 {

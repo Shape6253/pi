@@ -247,6 +247,14 @@ impl Copying<'_> {
         }
         let cf = format(ct.d.format).unwrap_or(im(s).f);
         let of = format(ot.d.format).unwrap_or(im(d).f);
+        if cf.rb != 0 || of.rb != 0 {
+            red!(
+                self,
+                "DLSS stand-in: formats {}: red and blue exchanged on this device: the output stays unwritten",
+                names(ct, ot)
+            );
+            return 0;
+        }
         // the texture's view format over its image, where the image can have it
         let view = if cf.vk == im(s).f.vk { cf.view } else { 0 };
         let decoded = if view != 0 { cf.srgb } else { im(s).f.srgb };

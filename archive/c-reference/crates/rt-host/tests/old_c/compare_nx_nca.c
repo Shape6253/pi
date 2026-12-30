@@ -10,7 +10,7 @@ typedef struct NxNcaMeta { uint64_t nca_size, title_id; int content_type, key_ge
 typedef struct NxSectionHeader { uint64_t ms, me, off, size, data_off; int fs_type, hash_type, crypt_type, has_sparse, has_comp, comp_header_ok; uint8_t ctr[16]; } NxSectionHeader;
 typedef struct NxSparseInfo { uint64_t table_off, table_size, phys_base; uint32_t entry_count; uint16_t generation; uint8_t ctr_tmpl[16]; } NxSparseInfo;
 typedef struct NxBktrInfo { uint64_t reloc_off, reloc_size, sub_off, sub_size; int base_only; uint32_t ctr_val; } NxBktrInfo;
-typedef struct NxCompInfo { uint64_t table_off, table_size, need; uint32_t entry_count, sets; } NxCompInfo;
+typedef struct NxCompInfo { uint64_t table_off, table_size, need; uint32_t entry_count, sets, l2; } NxCompInfo;
 typedef struct NxRomfsHeader { uint64_t dir_meta_off, dir_meta_size, file_meta_off, file_meta_size, data_base, max_dirs, max_files; } NxRomfsHeader;
 typedef struct NxRomfsDirEntry { uint32_t sibling, child, file, name_off, name_len; } NxRomfsDirEntry;
 typedef struct NxRomfsFileEntry { uint32_t sibling; uint64_t off, size; uint32_t name_off, name_len; } NxRomfsFileEntry;
@@ -587,7 +587,10 @@ static void test_trees_romfs_nacp_cnmt(void) {
     w64(fh + 0x180, 0x4000);
     CHECK(nx_nca_parse_comp_info(fh, &ci) == -3, "comp too small");
     w64(fh + 0x180, 0x8000);
-    CHECK(nx_nca_parse_comp_info(fh, &ci) == 0 && ci.sets == 1 && ci.need == 0x8000, "comp ok");
+    CHECK(nx_nca_parse_comp_info(fh, &ci) == 0 && ci.sets == 1 && ci.l2 == 0 && ci.need == 0x8000, "comp ok");
+    w32(fh + 0x190, 2216718);
+    w64(fh + 0x180, 0x4000ull * (1 + 1 + 3251));
+    CHECK(nx_nca_parse_comp_info(fh, &ci) == 0 && ci.sets == 3251 && ci.l2 == 1 && ci.need == 0x4000ull * 3253, "comp l2 ok");
 
     uint8_t rh_raw[0x50];
     memset(rh_raw, 0, sizeof rh_raw);

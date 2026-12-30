@@ -137,6 +137,7 @@ fn mode(t: &Tex) -> i32 {
 /// Buffer texture `id` into `b`: in place, a copy of what the host just wrote field by field would stall every binding.
 fn texture(t: &Tex, id: i32, b: &mut BufferTexture) -> bool {
     static ODD: AtomicI32 = AtomicI32::new(0);
+    static RB: AtomicI32 = AtomicI32::new(0);
     // SAFETY: there is room for all.
     let known = unsafe { pn_vkb_reg_buffer(id, &mut b.addr, &mut b.elems, &mut b.nvn_format) };
     if !known || b.elems == 0 {
@@ -150,6 +151,15 @@ fn texture(t: &Tex, id: i32, b: &mut BufferTexture) -> bool {
         t.red_once(&ODD, || {
             format!(
                 "buffer texture of NVN format {}: not a plain colour format, not bound",
+                Hex(b.nvn_format as u32 as u64)
+            )
+        });
+        return false;
+    }
+    if b.f.rb != 0 {
+        t.red_once(&RB, || {
+            format!(
+                "buffer texture of NVN format {}: a texel buffer cannot exchange red and blue, not bound",
                 Hex(b.nvn_format as u32 as u64)
             )
         });
@@ -761,7 +771,7 @@ pub unsafe extern "C" fn pn_vkb_tbuf_img_ask(
     let Some(f) = t.format(format) else {
         return false;
     };
-    if (f.bw, f.bh) != (1, 1) || f.kind >= 3 || f.bpb == 0 {
+    if (f.bw, f.bh) != (1, 1) || f.kind >= 3 || f.bpb == 0 || f.rb != 0 {
         return false;
     }
     let bytes = u64::from(elems) * u64::from(f.bpb);

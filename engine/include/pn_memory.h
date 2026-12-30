@@ -2931,6 +2931,18 @@ void pn_mem_gmem_table(uint8_t *table,
 uint64_t pn_mem_gmem_sink_at(uint64_t raw);
 
 /**
+ * Records the main guest thread's host stack range `[top - size, top)` for read-only companion
+ * access (`engine/host/main.c` `guest_main`, matching the state `0xB` range in `svcQueryMemory`).
+ */
+void pn_mem_main_stack_record(uint64_t top, uint64_t size);
+
+/**
+ * Returns `1` if `[addr, addr + len)` lies entirely inside the recorded main guest thread host
+ * stack, else `0`. Read-only gate for companions (`engine/peanuts/peanuts.c` `rt_mem_allowed`).
+ */
+int pn_mem_main_stack_contains(size_t addr, size_t len);
+
+/**
  * Check the guest range against a region without forming either end address.
  * A zero-length range may start exactly at the region's end.
  */
