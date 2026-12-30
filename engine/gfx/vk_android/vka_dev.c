@@ -409,7 +409,7 @@ static int init_once(void) {
     if (x_tl) dext[ndext++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
     free(de);
 
-    // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
+    // Every feature the device has, but capture-replay and robustness (they cost; buffer robustness is on where a driver needs it, below); the shader side takes what it needs from the same device
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT fmp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5Features fm5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES};   // bounded draw ranges
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT fvin = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
@@ -449,7 +449,7 @@ static int init_once(void) {
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
     vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
-    {   // robustBufferAccess (a read past a buffer returns zero): DM_VK_ROBUST_BUFFER, unset the HAL's per-backend default (off everywhere until measured)
+    {   // robustBufferAccess (a read past a buffer returns zero): DM_VK_ROBUST_BUFFER, unset the HAL's per-backend default (on Arm's Mali driver only)
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
         int rb = cfg ? cfg->dev.robust_buffer : -1;
 #else
@@ -1490,9 +1490,9 @@ static void fault_report(void) {
     for (uint32_t i = 0; i < n.vendorInfoCount; i++)
         VRED("GPU hang: vendor fault \"%s\": code %#llx, data %#llx", vi[i].description, (unsigned long long)vi[i].vendorFaultCode, (unsigned long long)vi[i].vendorFaultData);
 }
-void vka_device_lost(const char *what) {
-    if (vka_hung()) return;
-    char w[96]; snprintf(w, sizeof w, "%s returned -4 (the device is lost)", what);
+void vka_gpu_stuck(int r, const char *what) {   // (once: the first one is said)
+    char w[96];
+    snprintf(w, sizeof w, r == VK_ERROR_DEVICE_LOST ? "%s returned -4 (the device is lost)" : "%s did not end in the hang time", what);
     uint64_t d = vka_done(); hang_declare(d + 1, d, 0, w);
 }
 static _Atomic int g_fault_reported;

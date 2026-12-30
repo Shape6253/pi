@@ -182,16 +182,14 @@ class CoreRtStructuralTests(unittest.TestCase):
         draw_c = (ROOT / "engine/gfx/vk_android/vka_draw.c").read_text(encoding="utf-8")
         tf_c = (ROOT / "engine/gfx/vk_android/vka_tf.c").read_text(encoding="utf-8")
 
-        # 1. Missing queue timestamps logged as optional feature via VLOG (query pool creation still VRED).
-        m_ts = re.search(r"static int ts_init\(void\) \{.*?\n\}", exec_c, re.DOTALL)
-        self.assertIsNotNone(m_ts, "ts_init() missing in vka_exec.c")
-        ts_body = m_ts.group(0)
+        # 1. Missing queue timestamps logged as optional feature via VLOG (query pool creation still a [RED] line).
+        times = (ROOT / "crates/rt-vk-backend/src/exec/times.rs").read_text(encoding="utf-8")
         self.assertIn(
-            'VLOG("GPU time: the queue has no timestamps (optional hardware feature unavailable; GPU timing disabled)")',
-            ts_body,
+            'h.log("GPU time: the queue has no timestamps (optional hardware feature unavailable; GPU timing disabled)"',
+            times,
         )
-        self.assertNotIn('VRED("GPU time: the queue has no timestamps")', ts_body)
-        self.assertIn('VRED("GPU time: no timestamp query pool")', ts_body)
+        self.assertNotIn('h.red("GPU time: the queue has no timestamps', times)
+        self.assertIn('h.red("GPU time: no timestamp query pool"', times)
 
         # 2. vka_rp_flush_wait declaration + safe mid-submission host-read flush/wait/reopen.
         self.assertIn("int vka_rp_flush_wait(void);", vka_h)
@@ -211,7 +209,7 @@ class CoreRtStructuralTests(unittest.TestCase):
             "vka_tex_gw_part();",
             "vka_shadow_sync_pre();",
             "vka_submit_fence(g_cb, 0, g_sync_fence, gate_take())",
-            "vk.vkWaitForFences(V.dev, 1, &g_sync_fence, VK_TRUE, vka_hang_ns())",
+            "pn_vkb_part_wait(r, sync_fence_step, vka_done, vka_hung, vka_queue_idle, vka_gpu_stuck)",
             'VRED_ONCE("mid-submission sync wait failed: %d", r);',
             "g_sync_fence = VK_NULL_HANDLE;",
             "g_cb = VK_NULL_HANDLE;\n        vka_draw_cb_switch(VK_NULL_HANDLE);",

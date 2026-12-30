@@ -628,7 +628,7 @@ typedef struct PnBackendDefaults {
     bool classic_rp;
     /**
      * `DM_VK_ROBUST_BUFFER`: `robustBufferAccess` where the device has it (a shader read past a
-     * buffer returns zero instead of faulting). Off on every backend until measured.
+     * buffer returns zero instead of faulting). On `MaliStock` only; the others are not measured.
      */
     bool robust_buffer_access;
     /**
@@ -796,8 +796,8 @@ typedef struct PnHalProfile {
     /**
      * `crates/rt-memory`'s lifetime table decides with the texture cache: images retire no earlier
      * than its fence, and a view of an image it released is not handed out (the class of a Mali
-     * driver crash in `vkUpdateDescriptorSets`). On for `MaliStock` (measured on the Mali-G57: no
-     * difference to the cache's own decisions over six runs, frame rate unchanged), off elsewhere;
+     * driver crash in `vkUpdateDescriptorSets`). On for every backend (measured on the Mali-G57: no
+     * difference to the cache's own decisions over six runs, frame rate unchanged);
      * `DM_VK_MEM_LIFETIME` overrides it.
      */
     bool mem_lifetime;
