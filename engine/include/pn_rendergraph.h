@@ -9,11 +9,11 @@
 
 #define PN_RG_ABI_MAJOR 1
 
-#define PN_RG_ABI_MINOR 1
+#define PN_RG_ABI_MINOR 2
 
 /**
- * Rule bits for `PnRgConfig::rule_mask`. ABI 1.0 implements none of them yet:
- * every load and store stays conservative until a rule lands.
+ * Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code (`pn_rg_plan_*`, ABI
+ * 1.2); with any other bit, and with no bit set, every load and store stays conservative.
  */
 #define PN_RG_RULE_L1_DISCARD (1 << 0)
 
@@ -151,6 +151,13 @@
  * Make every pending write visible before the old command buffer ends (any other switch).
  */
 #define PN_RG_CB_FLUSH 1
+
+/**
+ * Mid-submission submit + host fence wait + CB reset (`vka_rp_flush_wait`): flush all pending
+ * writes to both `ALL_COMMANDS` and `HOST` before `vkEndCommandBuffer` so host readbacks and
+ * subsequent command buffers see prior GPU writes.
+ */
+#define PN_RG_CB_FLUSH_WAIT 2
 
 #define PN_RG_MAX_ATTACHMENTS 9
 
@@ -323,8 +330,8 @@ typedef struct PnRgResKey {
 /**
  * One resource use. Images: `key.kind = PnRgResKind::Image`, `key.handle` = image serial.
  * Memory (texel buffers, storage buffers, aliased families): `key.kind = PnRgResKind::FamMem`,
- * `key.handle` = family key; `addr`/`len` give the range (0/0 = the whole family; ABI 1.0
- * tracks whole families only).
+ * `key.handle` = family key; `addr`/`len` give the range (0/0 = the whole family; ranges since ABI
+ * 1.2; handle 0 with `len > 0` is a buffer range outside any family).
  */
 typedef struct PnRgUse {
     struct PnRgResKey key;
@@ -352,7 +359,8 @@ typedef struct PnRgPassDesc {
     const struct PnRgUse *first_draw;
     uint32_t n_first_draw;
     /**
-     * Index into the submission plan's passes (ABI 1.1), or `PN_RG_NO_PLAN`. Ignored in 1.0.
+     * Index into the submission plan's passes (ABI 1.1), or `PN_RG_NO_PLAN`. Read by the rules
+     * (`rule_mask`, ABI 1.2): set it, a zeroed desc names pass 0.
      */
     uint32_t plan_pass;
     bool first_draw_writes;
@@ -462,6 +470,19 @@ typedef struct PnRgStatsV1 {
     uint64_t wrong_thread;
     bool poisoned;
 } PnRgStatsV1;
+
+/**
+ * Summary of one planned pass from `SkeletonPlan`, with rule-gated load/store ops.
+ */
+typedef struct PnRgPlanPass {
+    uint32_t first_op;
+    uint32_t last_op;
+    uint32_t draws;
+    uint32_t late_clears;
+    uint32_t end_cause;
+    uint8_t load[PN_RG_LOAD_SLOTS];
+    uint8_t store[PN_RG_LOAD_SLOTS];
+} PnRgPlanPass;
 
 /**
  * One attachment as the replay resolves it (`present` false: no attachment in this slot).
@@ -702,7 +723,8 @@ int32_t pn_rg_op(struct PnRenderGraph *rg,
                  struct PnRgBarrier *out);
 
 /**
- * Call before the old command buffer ends, with `PN_RG_CB_KEEP` or `PN_RG_CB_FLUSH`.
+ * Call before the old command buffer ends, with `PN_RG_CB_KEEP`, `PN_RG_CB_FLUSH` or
+ * `PN_RG_CB_FLUSH_WAIT` (the host waits for it).
  * Record `out` into the old command buffer when `emit`.
  *
  * # Safety
@@ -727,6 +749,51 @@ void pn_rg_full_barrier(struct PnRenderGraph *rg);
  * `rg` from `pn_rg_create` or null; `out` null or writable.
  */
 void pn_rg_stats(struct PnRenderGraph *rg, struct PnRgStatsV1 *out);
+
+/**
+ * Selects `sub` as the active submission for `pn_rg_pass_begin` (`plan_pass` lookup).
+ * Returns 0 if a certain plan exists for `sub`, or -1 otherwise.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null.
+ */
+int32_t pn_rg_plan_enter(struct PnRenderGraph *rg, uint64_t sub);
+
+/**
+ * Clears the active submission for `pn_rg_pass_begin`.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null.
+ */
+void pn_rg_plan_leave(struct PnRenderGraph *rg);
+
+/**
+ * Returns the number of planned passes for `sub`, or 0 if `sub` has no certain plan.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null.
+ */
+uint32_t pn_rg_plan_pass_count(struct PnRenderGraph *rg, uint64_t sub);
+
+/**
+ * Writes rule-gated info for planned pass `pass_idx` of `sub` into `out`.
+ * Returns 0 on success, or -1 on bad arguments or missing plan/pass.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null; `out` null or writable.
+ */
+int32_t pn_rg_plan_pass_info(struct PnRenderGraph *rg,
+                             uint64_t sub,
+                             uint32_t pass_idx,
+                             struct PnRgPlanPass *out);
+
+/**
+ * Returns `true` if the plan for `sub` schedules a command buffer part split before `op_seq`.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null.
+ */
+bool pn_rg_plan_is_split(struct PnRenderGraph *rg, uint64_t sub, uint32_t op_seq);
 
 /**
  * Lowers and plans submission `sub` (a key unique while it is open, such as its fence) for `queue`
@@ -796,6 +863,16 @@ void pn_rg_shadow_forget_queue(struct PnRenderGraph *rg, uint64_t queue);
  * `rg` from `pn_rg_create` or null; `out` null or writable and aligned.
  */
 void pn_rg_shadow_stats(struct PnRenderGraph *rg, struct PnRgShadowStats *out);
+
+/**
+ * Formats `pn_rg_shadow_stats` (totals + non-zero per-cause breakdowns) into `buf` as a
+ * NUL-terminated C string, cut to fit. Returns the byte length written (excluding NUL), or 0 on a
+ * null `buf`, `len == 0` or a panic; a null `rg` gives the line of zero counts.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null; `buf` valid for `len` bytes when `len > 0`.
+ */
+size_t pn_rg_shadow_summary(struct PnRenderGraph *rg, char *buf, size_t len);
 
 #ifdef __cplusplus
 }  // extern "C"
