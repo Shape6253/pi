@@ -1224,7 +1224,7 @@ typedef struct PnLiveControls {
     PN_ATOMIC(int32_t) chunk_pass_draws;
     /**
      * `DM_VK_CHUNK_FIRST`: draws in a submission's first part, doubling each part up to
-     * `DM_VK_CHUNK` (rt-rendergraph `part_draws`; default `0` = off).
+     * `DM_VK_CHUNK` (rt-rendergraph `part_draws`; `-1` = HAL default, `0` = off).
      */
     PN_ATOMIC(int32_t) chunk_first_draws;
     /**
@@ -1597,10 +1597,6 @@ typedef struct PnLiveControls {
      * `DM_VK_VB_FILTER`: filter redundant vertex/index buffer binds (default `true`).
      */
     PN_ATOMIC(bool) vb_filter;
-    /**
-     * `DM_VK_INSTANCE`: batch repeated indexed draws into instanced draws (default `false`).
-     */
-    PN_ATOMIC(bool) instance_draws;
     /**
      * `DM_VK_VIN_SKIP`: memoize vertex input state across draws (default `true`).
      */

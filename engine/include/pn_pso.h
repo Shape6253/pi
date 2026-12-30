@@ -393,6 +393,18 @@ bool pn_pso_cache_matches(const uint8_t *header,
                           const uint8_t *uuid);
 
 /**
+ * The bytes of the pipeline cache file `path`, 0 when there is none of this driver under `limit` bytes: only its
+ * header is read.
+ * # Safety
+ * `path` must be null or NUL-terminated and `uuid` null or 16 readable bytes.
+ */
+size_t pn_pso_cache_file_bytes(const char *path,
+                               size_t limit,
+                               uint32_t vendor,
+                               uint32_t device,
+                               const uint8_t *uuid);
+
+/**
  * Accept exactly the writer's .s%04u.bin suffix. Noncanonical aliases must
  * neither occupy a second slot nor change the order returned by discovery.
  * # Safety
@@ -675,21 +687,6 @@ uint32_t *pn_pso_input_remap_alloc(const uint32_t *w,
                                    size_t errn);
 
 /**
- * C ABI of [`instance`]. Returns a `malloc`'d module (release with `free`), or null.
- *
- * # Safety
- * `w` must be null or point to `nw` readable words. Non-null outputs must be writable for their
- * stated sizes.
- */
-uint32_t *pn_pso_instance_alloc(const uint32_t *w,
-                                size_t nw,
-                                uint32_t binding,
-                                uint32_t loc,
-                                size_t *out_nw,
-                                char *err,
-                                size_t errn);
-
-/**
  * A driver this game has not run on yet has no `.hot` file, and its pipeline cache is empty too:
  * the newest one of another driver beside the list says what the game uses. Writes its path to
  * `hot` and the path of its transform feedback file to `tf`; false when there is none or a path
@@ -877,18 +874,6 @@ int32_t pn_pso_precise_depth(const uint32_t *w,
                              uint32_t *out,
                              size_t out_cap,
                              size_t *out_nw);
-
-/**
- * The side table's key for a serial: never 0 (the pointer map's empty slot) nor 1 (its tombstone); serials start at 1.
- */
-const void *pn_pso_prog_id(uint64_t serial);
-
-/**
- * Whether the program object `p` may drop the record its serial finds: the owner may, and so may anyone when it has none
- * (keys a frame capture set). Only the addresses are compared.
- */
-bool pn_pso_prog_may_drop(const void *owner,
-                          const void *p);
 
 /**
  * Returns a static NUL-terminated label describing a `PN_PSO_SYNC_*` miss reason.
@@ -1690,6 +1675,12 @@ int32_t pn_pso_vin_retype(const uint32_t *w,
  * Returns `true` when `vk_format` is a supported unsigned normalized or sRGB colour format.
  */
 bool pn_pso_zonly_fixed(uint32_t vk_format);
+
+/**
+ * A `VkFormat`'s class for colour outputs: 1 UINT, 2 SINT, 0 the rest (float, normalized, scaled). Each UINT format of
+ * the core list is followed by its SINT twin.
+ */
+int32_t pn_pso_vk_int_class(uint32_t vk_format);
 
 /**
  * Returns a bitmask of colour targets (bits `0..8`) whose pixel shader output is float-class.

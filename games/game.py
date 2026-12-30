@@ -8,7 +8,7 @@
 #   (name, git blob id, bytes) and its bytes are in the store (tables_store; python3 scripts/tables.py get fills it, peanuts-docs/development/tables.md).
 #   g.table(name) is the one lookup: the folder's own file wins; a table the manifest names must be in the store with its bytes, or the tool stops; without a manifest
 #   (the phone, a build kit, any older tree) the path is the folder's, as before. DM_TABLES_STORE names another store folder
-# DM_GAMES_DIR (folders separated by ':') adds profile folders outside the repository, searched after games: the NSP script writes a provisional profile for a game without one into
+# DM_GAMES_DIR (folders separated by os.pathsep) adds profile folders outside the repository, searched after games: the NSP script writes a provisional profile for a game without one into
 #   <NSP folder>/<id>_build/profile/<id>/ and points DM_GAMES_DIR at <id>_build/profile, so the shader tools, the host build and build_ipa.sh all find it.
 #   DM_GAMES_FIRST=1 searches DM_GAMES_DIR before games (the NSP script's --provisional: a provisional profile for a game that has one in games, to test the guesses)
 import hashlib, os, re, sys
@@ -147,7 +147,7 @@ def table_path(d, name):
 
 
 def extra_dirs():   # profile folders outside the repository (DM_GAMES_DIR), searched after games
-    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(':') if p]
+    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if p]
 
 
 def search_dirs():   # games, then DM_GAMES_DIR; DM_GAMES_FIRST=1 the other way round
@@ -294,7 +294,7 @@ def header(g):
     if tfu not in ('on', 'off'): sys.exit(f'{g.id}: tex_flush_upload must be on or off: {tfu}')
     tdu = g.get('tex_dirty_upload', 'off')   # with tex_flush_upload: a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, vka_tex.c storage_mode): on / off
     if tdu not in ('on', 'off') or (tdu == 'on' and tfu != 'on'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off, and needs tex_flush_upload on: {tdu}')
-    tsf = g.get('tex_soft', 'off')   # large block-compressed packaged textures kept without their finest level (Android: vka_tex.c "Soft textures", vka_soft.h; from plumber-racer-2's nvn_mtl.m tex_soft): on / off
+    tsf = g.get('tex_soft', 'off')   # large block-compressed packaged textures kept without their finest level (Android: vka_tex.c "Soft textures", crates/rt-texture soft.rs; from plumber-racer-2's nvn_mtl.m tex_soft): on / off
     if tsf not in ('on', 'off'): sys.exit(f'{g.id}: tex_soft must be on or off: {tsf}')
     avl = g.get('avc_low_latency', 'on')   # PEANUTS: Android: H.264 movies whose output order is their decode order on MediaCodec's low latency (movie_avc_android.c open_codec; DM_AVC_LOW_LATENCY overrides): on for every game
     if avl not in ('on', 'off'): sys.exit(f'{g.id}: avc_low_latency must be on or off: {avl}')   # PEANUTS
@@ -490,8 +490,8 @@ def header(g):
     if len(dpe) > 8 or len(dpe) != len(set(dpe)): sys.exit(f'{g.id}: d16_pass_end: at most 8 keys, each once')
     asp = g.get('address_space', '0')   # the NPDM's address space type (META +0xc bits 1-3: 1 = 36-bit, 3 = 39-bit): 39 gives the alias region the Switch's 64 GB (engine/host/guest_layout.h)
     if asp not in ('0', '36', '39'): sys.exit(f'{g.id}: address_space must be 36 or 39 (the NPDM\'s address space type): {asp}')
-    if g.values('device_api'):   # retired: the NVN API version nvnDeviceGetInteger reports follows the game's SDK for every game (nvn_device.c nvn_api)
-        sys.exit(f"{g.id}: device_api is retired: the NVN API version follows the game's SDK for every game (nvn_device.c nvn_api; DM_NVN_API overrides it for a test)")
+    if g.values('device_api'):   # retired: the NVN API version nvnDeviceGetInteger reports follows the game's SDK for every game (rt-nvn device_info.rs)
+        sys.exit(f"{g.id}: device_api is retired: the NVN API version follows the game's SDK for every game (rt-nvn device_info.rs; DM_NVN_API overrides it for a test)")
     # The default-gate epoch the game was checked at (peanuts-docs/development/development.md "Default gates"): below a default gate's epoch it keeps that switch's old default; 0 without the row
     base = g.values('baseline')
     if len(base) > 1 or base and (len(base[0]) != 1 or not re.fullmatch(r'0|[1-9][0-9]{0,5}', base[0][0])):

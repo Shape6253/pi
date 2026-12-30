@@ -170,7 +170,6 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_DYN_FILTER",
     "DM_VK_PASS_KEEP",
     "DM_VK_VB_FILTER",
-    "DM_VK_INSTANCE",
     "DM_VK_VIN_SKIP",
     "DM_VK_VATTR_CLEAR",
     "DM_VK_UB_DEFER",
@@ -1206,7 +1205,6 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_DYN_FILTER", "2"),
         ("DM_VK_PASS_KEEP", "0"),
         ("DM_VK_VB_FILTER", "0"),
-        ("DM_VK_INSTANCE", "1"),
         ("DM_VK_VIN_SKIP", "0"),
         ("DM_VK_VATTR_CLEAR", "0"),
         ("DM_VK_UB_DEFER", "0"),
@@ -1527,7 +1525,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.replay_nice.load(Ordering::Acquire), -8);
     assert_eq!(live.chunk_draws.load(Ordering::Acquire), -1);
     assert_eq!(live.chunk_pass_draws.load(Ordering::Acquire), -1);
-    assert_eq!(live.chunk_first_draws.load(Ordering::Acquire), 0);
+    assert_eq!(live.chunk_first_draws.load(Ordering::Acquire), -1);
     assert_eq!(live.place_join_mb.load(Ordering::Acquire), -1);
     assert_eq!(live.adpf_span_pct.load(Ordering::Acquire), -1);
     assert_eq!(live.fsr3_wave.load(Ordering::Acquire), -1);

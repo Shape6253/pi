@@ -237,7 +237,7 @@ pub struct PnLiveControls {
     /// `DM_VK_CHUNK_PASS`: draws per in-pass chunk split in `vka_exec.c` (`-1` = HAL default, `0` = off).
     pub chunk_pass_draws: AtomicI32,
     /// `DM_VK_CHUNK_FIRST`: draws in a submission's first part, doubling each part up to
-    /// `DM_VK_CHUNK` (rt-rendergraph `part_draws`; default `0` = off).
+    /// `DM_VK_CHUNK` (rt-rendergraph `part_draws`; `-1` = HAL default, `0` = off).
     pub chunk_first_draws: AtomicI32,
     /// `DM_VK_SYNCLOG`: remaining sync diagnostic wait events to log (default `0`).
     pub synclog: AtomicI32,
@@ -430,8 +430,6 @@ pub struct PnLiveControls {
     pub pass_keep: AtomicBool,
     /// `DM_VK_VB_FILTER`: filter redundant vertex/index buffer binds (default `true`).
     pub vb_filter: AtomicBool,
-    /// `DM_VK_INSTANCE`: batch repeated indexed draws into instanced draws (default `false`).
-    pub instance_draws: AtomicBool,
     /// `DM_VK_VIN_SKIP`: memoize vertex input state across draws (default `true`).
     pub vin_skip: AtomicBool,
     /// `DM_VK_VATTR_CLEAR`: clear trailing vertex attributes on bind (default `true`).
@@ -717,7 +715,7 @@ impl PnLiveControls {
             replay_nice: AtomicI32::new(-8),
             chunk_draws: AtomicI32::new(-1),
             chunk_pass_draws: AtomicI32::new(-1),
-            chunk_first_draws: AtomicI32::new(0),
+            chunk_first_draws: AtomicI32::new(-1),
             synclog: AtomicI32::new(0),
             mesh_emu_mb: AtomicU32::new(256),
             enc_batch: AtomicU32::new(4096),
@@ -795,7 +793,6 @@ impl PnLiveControls {
             prof: AtomicBool::new(false),
             pass_keep: AtomicBool::new(true),
             vb_filter: AtomicBool::new(true),
-            instance_draws: AtomicBool::new(false),
             vin_skip: AtomicBool::new(true),
             vattr_clear: AtomicBool::new(true),
             ub_defer: AtomicBool::new(true),
@@ -1275,9 +1272,6 @@ impl PnLiveControls {
             "DM_VK_VB_FILTER" => {
                 self.vb_filter.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
             }
-            "DM_VK_INSTANCE" => {
-                self.instance_draws.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
-            }
             "DM_VK_VIN_SKIP" => {
                 self.vin_skip.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
             }
@@ -1694,7 +1688,7 @@ impl PnLiveControls {
                 self.chunk_pass_draws.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
             "DM_VK_CHUNK_FIRST" => {
-                self.chunk_first_draws.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
+                self.chunk_first_draws.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
             "DM_VK_PARTLOG" => {
                 let on = v.and_then(parse_c_bool).unwrap_or(false);
@@ -2008,7 +2002,6 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_DYN_FILTER",
     "DM_VK_PASS_KEEP",
     "DM_VK_VB_FILTER",
-    "DM_VK_INSTANCE",
     "DM_VK_VIN_SKIP",
     "DM_VK_VATTR_CLEAR",
     "DM_VK_UB_DEFER",

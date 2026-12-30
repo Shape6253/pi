@@ -11,7 +11,7 @@ use crate::hal::{
 };
 
 /// Layout version of `PnBackendDefaults`; bump on any field change.
-pub const PN_BACKEND_DEFAULTS_VERSION: u32 = 8;
+pub const PN_BACKEND_DEFAULTS_VERSION: u32 = 9;
 
 /// What the defaults depend on besides the backend.
 #[repr(C)]
@@ -93,6 +93,9 @@ pub struct PnBackendDefaults {
     pub turnip_debug_env: bool,
     /// The host-event timeline probe is skipped (the GPU signals timelines).
     pub skip_timeline_probe: bool,
+    /// Every call into the driver's shader compiler, on every thread, one at a time (`compile_lock.rs`). `DM_VK_PSO_SLOTS`
+    /// of 2 or more turns it off.
+    pub compile_lock: bool,
     // Other replay files (present, textures, FSR 3)
     /// `DM_VK_PRESENT_GATE_WAIT` default in milliseconds.
     pub present_gate_wait_ms: u32,
@@ -129,6 +132,14 @@ pub struct PnBackendDefaults {
     pub chunk_draws_default: u32,
     /// `DM_VK_CHUNK_PASS`: draws per mid-pass split when unset (`0` = never split inside a pass).
     pub chunk_pass_default: u32,
+    /// `DM_VK_CHUNK_FIRST`: draws in a submission's first part when unset (`0` = every part `DM_VK_CHUNK`).
+    pub chunk_first_default: u32,
+}
+
+/// A live switch's value, or `default` while it is unset (negative).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_hal_set_or(set: i32, default: u32) -> i32 {
+    if set >= 0 { set } else { i32::try_from(default).unwrap_or(i32::MAX) }
 }
 
 /// Qualcomm's own driver before 512.800: driver ID 8 and version 512.x with x below 800
@@ -142,6 +153,13 @@ pub const fn qcom_driver_before_512_800(driver_id: i32, driver_version: u32) -> 
 /// Arm's proprietary Mali driver at `r49p0` or newer (packed with `major << 22`).
 pub const fn mali_driver_at_least_r49(driver_id: i32, driver_version: u32) -> bool {
     driver_id == VK_DRIVER_ID_ARM_PROPRIETARY && (driver_version >> 22) >= 49
+}
+
+/// Arm's proprietary Mali driver of the `r49` line, whose shader compiler crashes with
+/// `cmpbe_v2_compile_multiple_shaders` on the stack (`r49p1`: Mali-G720 MC7, Immortalis-G925 MC12). Compiles on two
+/// threads at once are the suspected cause, not a proven one. Other lines have not been seen to do it.
+pub const fn mali_compiler_r49(driver_id: i32, driver_version: u32) -> bool {
+    driver_id == VK_DRIVER_ID_ARM_PROPRIETARY && (driver_version >> 22) == 49
 }
 
 /// PanVK Mesa 26.x builds before Mesa 27.0.0-devel (encoded as `26.99.x`) suffer escalating
@@ -231,6 +249,7 @@ pub fn backend_defaults(input: &PnBackendDefaultsInput) -> PnBackendDefaults {
         scaled_formats_missing: qcom && old,
         turnip_debug_env: turnip,
         skip_timeline_probe: input.driver_id == VK_DRIVER_ID_MESA_RADV,
+        compile_lock: mali_compiler_r49(input.driver_id, input.driver_version),
         present_gate_wait_ms: if turnip { 30 } else { 0 },
         zshare_big_color: turnip,
         fsr3_wave: turnip,
@@ -243,6 +262,9 @@ pub fn backend_defaults(input: &PnBackendDefaultsInput) -> PnBackendDefaults {
         depth_eq_relax: false,
         chunk_draws_default,
         chunk_pass_default,
+        // The GPU starts on a frame's first passes while the rest is still recorded. Mali-G57, r40p0: Mario vs. Donkey Kong
+        // 37 -> 41.8 fps, Super Mario Bros. Wonder (held at 30) the same speed and GPU time. The other drivers: not measured.
+        chunk_first_default: if mali_stock { 24 } else { 0 },
     }
 }
 

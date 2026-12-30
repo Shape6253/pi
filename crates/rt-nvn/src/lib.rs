@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 davdxpx
+//! `rt-nvn`: the NVN front end, part by part as it leaves `engine/gfx/nvn`. It knows a game's NVN objects and the records
+//! its commands become; it knows no Vulkan, and never depends on `rt-vk-backend`, which reads those records.
+//!
+//! - [`cmd_rooms`]: rooms for command memory grants from an empty pool (`nvn_cmdmem.c`).
+//! - [`desc_pools`]: the descriptor pools' ranges in the host's texture and sampler tables (`nvn_dpool.c`).
+//! - [`device_info`]: what `nvnDeviceGetInteger` answers (`nvn_device.c`).
+//! - [`flush_index`]: the registered textures by address, for a flush of CPU-written memory (`nvn_texture.c`).
+//! - [`programs`]: a stage's shader key, the keys kept by a program's serial, and the copy of a program a bind names
+//!   (`nvn_program.c`).
+//!
+//! The two NVN generations share all of it. What sets them apart is described in `generation`, one file each.
+//!
+//! What an NVN object looks like in the game's memory is described once, in `rt_ir::objects`.
+//!
+//! The C side reaches this crate through `engine/include/pn_nvn.h`.
+
+pub mod cmd_rooms;
+pub mod desc_pools;
+pub mod device_info;
+pub mod flush_index;
+mod generation;
+mod log;
+pub mod programs;

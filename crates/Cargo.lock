@@ -253,6 +253,7 @@ dependencies = [
  "rt-framegen",
  "rt-gpu-hal",
  "rt-memory",
+ "rt-nvn",
  "rt-pso",
  "rt-rendergraph",
  "rt-scheduler",
@@ -670,6 +671,7 @@ dependencies = [
  "rt-framegen",
  "rt-gpu-hal",
  "rt-memory",
+ "rt-nvn",
  "rt-pso",
  "rt-rendergraph",
  "rt-scheduler",
@@ -686,6 +688,14 @@ name = "rt-memory"
 version = "0.3.0-alpha.1"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rt-nvn"
+version = "0.3.0-alpha.1"
+dependencies = [
+ "rt-ir",
+ "sha2",
 ]
 
 [[package]]
@@ -706,6 +716,9 @@ dependencies = [
 [[package]]
 name = "rt-scheduler"
 version = "0.3.0-alpha.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rt-texture"
@@ -720,6 +733,10 @@ name = "rt-vk-backend"
 version = "0.3.0-alpha.1"
 dependencies = [
  "rt-config",
+ "rt-gpu-hal",
+ "rt-ir",
+ "rt-pso",
+ "rt-rendergraph",
 ]
 
 [[package]]

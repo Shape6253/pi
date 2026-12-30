@@ -16,15 +16,16 @@ a crate without a layer fails ([Crate layers](../peanuts-docs/development/core/R
 |---|---|---|
 | base | [rt-config](rt-config/README.md) | The configuration: values read once at start, switches that change while a game runs, default gates by epoch |
 | base | [rt-gpu-hal](rt-gpu-hal/README.md) | The GPU and its driver: backend, facts, quirks, every driver-dependent default, CPU BCn decoding, driver guards |
-| base | [rt-ir](rt-ir/README.md) | A read-only view over the NVN command records |
+| base | [rt-ir](rt-ir/README.md) | A read-only view over the NVN command records, and the layouts of the NVN objects |
 | runtime | [rt-memory](rt-memory/README.md) | Guest memory, image and view lifetime, the texture cache's limit and eviction, the memory strategy |
 | runtime | [rt-rendergraph](rt-rendergraph/README.md) | Pass planning and pass-end barriers for the Vulkan replay |
 | runtime | [rt-pso](rt-pso/README.md) | The SPIR-V rewrites the replay makes when it creates a shader module |
 | runtime | [rt-texture](rt-texture/README.md) | The format plan per NVN format and the parallel upload's plan |
-| runtime | [rt-scheduler](rt-scheduler/README.md) | Thread and clock decisions: audio update and catch-up, buffer depth, concealment, the stall watchdog |
+| runtime | [rt-scheduler](rt-scheduler/README.md) | Thread and clock decisions: audio update and catch-up, buffer depth, concealment, the stall watchdog, present pacing on the panel's grid, the GPU clock floor |
 | runtime | [rt-framegen](rt-framegen/README.md) | Frame generation's readiness, image slab, pacer and the bounded `Lossless.dll` reader |
 | runtime | [rt-companion](rt-companion/README.md) | The host API an extension gets, the extension registry and the `anchors.toml` parser |
-| backend | [rt-vk-backend](rt-vk-backend/README.md) | The Vulkan output of the replay as it leaves C: today the draw path's diagnostics |
+| backend | [rt-vk-backend](rt-vk-backend/README.md) | The Vulkan output of the replay as it leaves C: today the NVN state, the pipeline key, the vertex input, the dynamic state, the vertex and index buffers, the draw path's diagnostics and the ring of host-signalled timeline values |
+| backend | [rt-nvn](rt-nvn/README.md) | The NVN front end as it leaves C: today the programs' keys and copies, the device's answers, the descriptor pools' ranges, the command memory rooms and the flush index |
 | link | [rt-host](rt-host/README.md) | `librt_host.a`, the one static library a host binary links |
 | build | [archives](archives/README.md) | Streaming readers of the Switch's containers and compressions |
 | build | [shader-split](shader-split/README.md) | Finds, deduplicates and packages a game's shaders |
@@ -37,7 +38,23 @@ a crate without a layer fails ([Crate layers](../peanuts-docs/development/core/R
 | tool | [conformance](conformance/README.md) | The judge and combiner of conformance reports |
 | testhost | [desktop-host](desktop-host/README.md) | The replay's conformance run on an x86_64 Linux desktop (lavapipe), correctness only |
 
-The layer `backend` also has a place for `rt-nvn`, the NVN front end, which does not exist yet.
+## Which crate owns a piece of code
+
+A part that leaves C goes straight to the crate that keeps it. The callers and the topic decide, not the file's name. Take the
+first line that fits:
+
+1. The NVN front end and the Vulkan side both need it: a runtime crate, by topic. `rt-nvn` and `rt-vk-backend` never depend on
+   each other. Example: block-linear texture copies are in `rt-texture`, because the game's own texel reads and the upload use them.
+2. It describes only the game's NVN objects or commands: `rt-nvn`.
+3. It is a fact about a driver or a GPU (what it can do, what is broken, a default value): `rt-gpu-hal`. How a frame runs, its pace
+   and Vulkan's own mechanics do not go there.
+4. It decides about images, their formats, sizes and contents: `rt-texture`. About shaders, their rewrites and pipelines: `rt-pso`.
+   About passes, their order, barriers and what a draw does to a target: `rt-rendergraph`. About guest memory: `rt-memory`.
+5. It is Vulkan's mechanics (commands, semaphores, objects): `rt-vk-backend`.
+6. It is about when something runs (present pace, threads, the GPU's clock): `rt-scheduler`.
+
+If two of them fit, split the part. If none fits, ask in the pull request before moving it. An exported function that lost its last
+C caller goes with the move.
 
 ## One static library
 

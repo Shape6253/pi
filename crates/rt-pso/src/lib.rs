@@ -20,7 +20,6 @@ pub mod has_cap;
 pub mod img_floatize;
 pub mod img_retype;
 pub mod input_remap;
-pub mod instance;
 mod layouts;
 pub mod learned;
 mod operands;
@@ -29,7 +28,6 @@ pub mod pool_fb;
 pub mod pos_invariant;
 pub mod ppcover;
 pub mod precise_depth;
-pub mod prog_keys;
 pub mod pso_atlas;
 pub mod pso_cache;
 pub mod pso_gate;
@@ -73,7 +71,6 @@ pub use has_cap::{has_cap, pn_pso_has_cap};
 pub use img_floatize::{img_floatize, pn_pso_img_floatize_alloc};
 pub use img_retype::{img_retype, pn_pso_img_retype_alloc};
 pub use input_remap::{input_remap, pn_pso_input_remap_alloc};
-pub use instance::{instance, pn_pso_instance_alloc};
 pub use pool_fb::{
     PN_PSO_PFB_EARLY, PN_PSO_PFB_VTX_STORES, PoolFbArgs, PoolFbOut, RelayPlan, pn_pso_pool_fb,
     pn_pso_relay_pixel, pn_pso_relay_plan, pn_pso_relay_vertex, pool_fb, relay_pixel, relay_plan,
@@ -85,7 +82,6 @@ pub use ppcover::{
     ppcover_drop_cover, ppcover_key, ppcover_slot,
 };
 pub use precise_depth::{pn_pso_precise_depth, precise_depth};
-pub use prog_keys::{pn_pso_prog_id, pn_pso_prog_may_drop};
 pub use pso_atlas::{
     PN_PSO_SYNC_BUDGET, PN_PSO_SYNC_LAYERED_PX, PN_PSO_SYNC_SMALL, PN_PSO_SYNC_SMALL_PX,
     PN_PSO_SYNC_WRITES, is_first_cubemap_draw, is_first_square_draw, pn_pso_is_first_square_draw,
@@ -142,7 +138,7 @@ pub use tbuf_atomic::{
 pub use tf::{PnTfLayout, xfb};
 pub use vin_format::{pn_pso_vin_format, vin_format};
 pub use vin_retype::{pn_pso_vin_retype, vin_retype};
-pub use zonly::{pn_pso_zonly_fixed, pn_pso_zonly_float_outs, pn_pso_zonly_targets};
+pub use zonly::{pn_pso_vk_int_class, pn_pso_zonly_fixed, pn_pso_zonly_float_outs, pn_pso_zonly_targets};
 
 /// Bit offset for integer-to-float vertex input conversion masks (replaces `VKA_VIN_CVT`).
 pub const PN_PSO_VIN_CVT: u32 = 16;

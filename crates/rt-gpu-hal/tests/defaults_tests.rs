@@ -57,6 +57,7 @@ fn today(driver_id: i32, driver_version: u32, _adreno_740: bool) -> PnBackendDef
         scaled_formats_missing: q && old,         // vka_auto.h DM_VK_VIN_SCALED_CVT rule (probed on Qualcomm >= 512.800)
         turnip_debug_env: t,                      // vka_dev.c TU_DEBUG / IR3_SHADER_DEBUG
         skip_timeline_probe: driver_id == VK_DRIVER_ID_MESA_RADV, // vka_dev.c timelines
+        compile_lock: m && (driver_version >> 22) == 49, // vka_dev.c (new with compile_lock.rs)
         present_gate_wait_ms: if t { 30 } else { 0 }, // vka_present.c
         zshare_big_color: t,                      // vka_tex.c vkz_max
         fsr3_wave: t,                             // vka_fsr3.c
@@ -72,6 +73,7 @@ fn today(driver_id: i32, driver_version: u32, _adreno_740: bool) -> PnBackendDef
         depth_eq_relax: false,
         chunk_draws_default: 150,
         chunk_pass_default: if m || p || q || pv { 0 } else { 600 },
+        chunk_first_default: if m { 24 } else { 0 },
         guarded_log2: m, // vka_shader.c prep_words
     }
 }
@@ -231,7 +233,7 @@ fn ffi_fills_and_rejects_null() {
 #[test]
 fn layout_is_stable() {
     assert_eq!(core::mem::size_of::<PnBackendDefaultsInput>(), 16);
-    assert_eq!(core::mem::size_of::<PnBackendDefaults>(), 60);
+    assert_eq!(core::mem::size_of::<PnBackendDefaults>(), 64);
     assert_eq!(
         core::mem::offset_of!(PnBackendDefaults, prewarm_threads),
         12
@@ -243,6 +245,10 @@ fn layout_is_stable() {
     assert_eq!(
         core::mem::offset_of!(PnBackendDefaults, skip_timeline_probe),
         33
+    );
+    assert_eq!(
+        core::mem::offset_of!(PnBackendDefaults, compile_lock),
+        34
     );
     assert_eq!(
         core::mem::offset_of!(PnBackendDefaults, present_gate_wait_ms),
@@ -268,6 +274,7 @@ fn layout_is_stable() {
         core::mem::offset_of!(PnBackendDefaults, chunk_pass_default),
         56
     );
+    assert_eq!(core::mem::offset_of!(PnBackendDefaults, chunk_first_default), 60);
     assert_eq!(
         core::mem::offset_of!(PnBackendDefaultsInput, adreno_740),
         12
@@ -482,6 +489,26 @@ fn qcom_stock_serializes_background_pso_compiles_without_changing_prewarm() {
 }
 
 #[test]
+fn only_arms_r49_line_compiles_one_at_a_time() {
+    let lock = |id, version| hal(id, 0, version, false).compile_lock;
+    let arm = |major: u32, minor: u32| lock(VK_DRIVER_ID_ARM_PROPRIETARY, major << 22 | minor << 12);
+    assert!(!arm(48, 1));
+    assert!(arm(49, 0) && arm(49, 1));
+    assert!(lock(VK_DRIVER_ID_ARM_PROPRIETARY, 0x0c40_1000), "r49p1 as a Mali-G720 reports it");
+    assert!(!arm(50, 0));
+    for id in [
+        VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
+        VK_DRIVER_ID_MESA_PANVK,
+        VK_DRIVER_ID_MESA_TURNIP,
+        0,
+    ] {
+        assert!(!lock(id, 49 << 22 | 1 << 12), "another driver of the same number: {id}");
+    }
+    assert!(!lock(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, QCOM_512_676));
+    assert!(!lock(VK_DRIVER_ID_MESA_PANVK, 27 << 22));
+}
+
+#[test]
 fn chunk_defaults_and_qcom_img_decl_by_backend() {
     let q_old = hal(
         VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
@@ -527,4 +554,13 @@ fn chunk_defaults_and_qcom_img_decl_by_backend() {
 
     let generic = hal(0, 0x1234, 0, false);
     assert_eq!((generic.chunk_draws_default, generic.chunk_pass_default), (150, 600));
+}
+
+#[test]
+fn an_unset_switch_takes_the_default() {
+    use rt_gpu_hal::pn_hal_set_or;
+    assert_eq!(pn_hal_set_or(-1, 24), 24);
+    assert_eq!(pn_hal_set_or(0, 24), 0, "an explicit 0 turns it off");
+    assert_eq!(pn_hal_set_or(48, 24), 48);
+    assert_eq!(pn_hal_set_or(-1, u32::MAX), i32::MAX);
 }
