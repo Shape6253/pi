@@ -77,6 +77,7 @@ pub mod subgroup_single;
 pub mod table_pool;
 pub mod tbuf_atomic;
 mod tf;
+pub mod trim_cull;
 pub mod turn;
 pub mod vertex_layer;
 pub mod vin_retype;
@@ -180,6 +181,7 @@ pub use tbuf_atomic::{
     TbufAtomicResult, pn_pso_tbuf_atomic_desc, rewrite_tbuf_atomics_base, stage_binding_base,
 };
 pub use tf::{PnTfLayout, xfb};
+pub use trim_cull::trim_cull;
 pub use vin_retype::vin_retype;
 pub use zonly::{
     pn_pso_vk_int_class, pn_pso_zonly_fixed, pn_pso_zonly_float_outs, pn_pso_zonly_targets,
