@@ -3,20 +3,21 @@
 //! `rt-horizon`: what Horizon does for a game, its services and the rules of its processes, part by part as it leaves
 //! `engine/host`. Guest memory itself is `rt-memory`'s, threads and pace are `rt-scheduler`'s.
 //!
-//! - [`account`]: the console's users, their saves and pictures, and whom the user selector offers (`hle_account.c`).
+//! - [`account`]: the console's users, their saves and pictures, and whom the user selector offers (`host_os/account.rs`).
 //! - [`add_on`]: the add-on content (DLC) a game is told it has (`hle_misc.c`).
 //! - [`amiibo`]: the virtual amiibo stand's parser, `nn::nfp` state machine, info packers, area store, write queue and status (`peanuts_amiibo.c`).
-//! - [`app_error`]: what a game's own error screen says, for the log (`hle_offline.c`).
+//! - [`app_error`]: what a game's own error screen says, for the log (`host_os/offline.rs`).
 //! - [`audren`]: the SDK audio renderer's work buffer size and command lists (`hle_audren.c`).
 //! - [`audren_mix`]: its output, from the mix buffers to 48 kHz stereo (`hle_audren.c`).
-//! - [`audren_service`]: the `audren:u` service for an SDK with no renderer of its own (`hle_sf.c`).
+//! - [`audren_service`]: the `audren:u` service for an SDK with no renderer of its own (`host_os/sf.rs`).
 //! - [`audren_svc`]: that service's renderer, its updates and mix ([`audren_service`]).
 //! - [`cheat_file`]: the cheat files and their meta files, read into the list of cheats (`hle_cheats.c`).
 //! - [`cheat_vm`]: Atmosphère's cheat codes, decoded and run (`hle_cheats.c`).
-//! - [`clock`]: elapsed time and user clock changes between snapshots (`hle_time.c`).
+//! - [`clock`]: elapsed time and user clock changes between snapshots (`host_os/time.rs`).
 //! - [`console_six_axis`]: the handle of the console's own six-axis sensor on SDK 4 (`hle_hid.c`).
 //! - [`decoder_search`]: where a game's own Oodle decoder is in its main (`hle_oodle.c`).
 //! - `decoder_run`: the game's own Oodle or LZ5 decoder, run for the offline shader tools (`DM_OODLE_JOB`, `DM_OODLE_SERVE`).
+//! - [`diag`]: repeat counts for consecutive guest log lines (`hle_sdk16.c`).
 //! - [`eos`]: what Epic Online Services answer on a console with no network (`hle_eos.c`, `eos_standin.h`).
 //! - [`eventfd`]: the eventfds a game makes, and what Poll and Select say about them (`hle_net.c`).
 //! - [`font_file`]: whether a font file can stand in for a shared font, and the header it gets (`hle_sdk16.c`).
@@ -27,23 +28,25 @@
 //!   in it (`hle_fs.c`).
 //! - [`gamepad`]: an Android gamepad's keys and axes as a Switch controller's buttons and sticks (`input_map.c`).
 //! - [`haptics`]: controller motor state and the phone rumble mix.
-//! - [`hipc`]: the requests of a game's own service clients, and the answers they read (`hle_sf.c`).
-//! - `host_os`: the clocks, the suspended application, the entropy, the environment, the guest object table and the
-//!   hardware Opus decoders (`hle_codec.c`), in the Android host only.
+//! - [`hipc`]: the requests of a game's own service clients, and the answers they read (`host_os/sf.rs`).
+//! - `host_os`: the clocks, the suspended application, the entropy, the environment, the guest object table, the
+//!   hardware Opus decoders and the services (accounts, time, modules loaded at run time, host sessions, the offline network
+//!   services, the keyboard, ...), in the Android host only.
 //! - [`hook_guard`]: what an exlaunch-style hook module writes into main, against what the rewriter changed there
 //!   (`hle_hooks.c`).
-//! - [`inline_keyboard`]: what the calls of an inline keyboard leave for its `Calc`, and what that does (`hle_swkbd.c`).
+//! - [`inline_keyboard`]: what the calls of an inline keyboard leave for its `Calc`, and what that does (`host_os/swkbd.rs`).
 //! - [`hle_count`]: how many times the guest calls each host function, for `DM_HLECOUNT` (`hle_count.c`).
 //! - [`keys`]: the `DM_KEYS` and `DM_CTL` scripted input parser and step order (`hle_hid.c`).
 //! - [`language`]: the console's languages, the one `DM_LANG` asks for and its region (`hle_oe.c`, `hle_sdk16.c`).
 //! - [`mii`]: the Miis a game sees, and the stand-in for the data their heads are built from.
 //! - [`motion`]: a controller's or the phone's motion as the six-axis sensor reports it (`motion_fusion.h`).
 //! - [`movie_aac`]: a movie's AAC sound on the phone's own decoder (`aac_android.c`).
-//! - [`movie_colour`]: the colour space an H.264 stream declares (`hle_movie_avc.c`, `movie_avc`).
+//! - [`movie_colour`]: the colour space an H.264 stream declares (`movie_avc`).
 //! - [`movie_picture`]: how a decoded picture lies in a MediaCodec buffer, and its crop (`hle_movie_av1.c`,
 //!   `movie_avc`).
 //! - [`movie_stream`]: what is read of a movie's streams: picture sizes, AV1 sequence headers, Ogg pages (`hle_movie.c`,
 //!   `hle_movie_av1.c`).
+//! - [`nro`]: a module the game loads at run time, as `loader.c` tells `host_os` of it.
 //! - [`nsp_toc`]: a plaintext NSP read as a NUP file (`nup_image.h`).
 //! - `nup_image`: a package of a `.nup` file or a plaintext NSP as a RomFS image, and its compressed files' cache (`nup_image.h`).
 //! - [`oe`]: operating environment coalescing notification queue, focus nesting, graphics scale transitions, and `DM_OE_SCRIPT` parser (`hle_oe.c`).
@@ -55,14 +58,14 @@
 //! - [`pnk_tune`]: generic, build-ID-guarded runtime tuning gates loaded from a pack's `pnk_tune.tsv`.
 //! - `romfs_image`: a RomFS image file's index, read and checked (`romfs_image.h`).
 //! - [`save_notice`]: the player told that the game could not save (`hle_fs.c`).
-//! - [`sf`]: one request to a service the host answers itself (`hle.h`, `hle_sf.c`).
+//! - [`sf`]: one request to a service the host answers itself (`hle.h`, `host_os/sf.rs`).
 //! - [`single_joy`]: a controller read as a single Joy-Con, for a game that supports nothing else (`hle_hid.c`).
-//! - [`swkbd`]: what the software keyboard reads of a game and writes back (`hle_swkbd.c`).
+//! - [`swkbd`]: what the software keyboard reads of a game and writes back (`host_os/swkbd.rs`).
 //! - [`ue_cvar`]: Unreal Engine's texture streaming pool, raised to what a profile or `DM_UE_TEXTURE_POOL` asks for
 //!   (`hle_uecvar.c`).
 //! - [`ue_malloc`]: where Unreal Engine's allocator is in a main, the vtable the host puts there, and the heap behind it.
-//! - [`touch`]: the touch screen's points, its last reads and the gestures made from them (`hle_touch.c`).
-//! - [`udp_local`]: the game's own UDP sockets inside the process while the host is offline (`hle_net.c`, `hle_offline.c`).
+//! - [`touch`]: the touch screen's points, its last reads and the gestures made from them (`host_os/touch.rs`).
+//! - [`udp_local`]: the game's own UDP sockets inside the process while the host is offline (`hle_net.c`, `host_os/offline.rs`).
 //!
 //! The C side reaches this crate through `engine/include/pn_horizon.h`.
 
@@ -70,6 +73,10 @@ pub mod account;
 pub mod add_on;
 pub mod amiibo;
 pub mod app_error;
+/// cbindgen:ignore
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "host_os/audio_device.rs"]
+mod audio_device;
 pub mod audren;
 pub mod audren_mix;
 pub mod audren_service;
@@ -82,6 +89,7 @@ pub mod console_six_axis;
 #[cfg(unix)]
 pub mod decoder_run;
 pub mod decoder_search;
+pub mod diag;
 pub mod eos;
 pub mod eventfd;
 pub mod font_file;
@@ -108,7 +116,12 @@ pub mod hle_count;
 #[path = "hle_count_stub.rs"]
 pub mod hle_count;
 pub mod hook_guard;
-#[cfg(any(target_os = "android", feature = "c-host", feature = "c-opus"))]
+#[cfg(any(
+    target_os = "android",
+    feature = "c-host",
+    feature = "c-opus",
+    feature = "c-services"
+))]
 mod host_os;
 pub mod inline_keyboard;
 pub mod keys;
@@ -137,6 +150,7 @@ pub mod movie_stream;
 mod npns;
 // The host links the importer section reader on Android. Standalone tests
 // include the same module from engine/host/tests/nsp_host.rs.
+pub mod nro;
 /// cbindgen:ignore
 #[cfg(any(
     target_os = "android",
@@ -151,6 +165,11 @@ pub mod nsp_toc;
 /// cbindgen:ignore
 #[cfg(unix)]
 mod nup_image;
+/// cbindgen:ignore
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "host_os/nv.rs"]
+#[allow(dead_code)] // the table that has them all is Android's
+mod nv;
 #[cfg(all(test, unix, not(target_os = "android")))]
 /// cbindgen:ignore
 #[path = "host_os/nvdrv.rs"]
@@ -184,4 +203,9 @@ pub mod touch;
 pub mod udp_local;
 pub mod ue_cvar;
 pub mod ue_malloc;
+/// cbindgen:ignore
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "host_os/vi.rs"]
+#[allow(dead_code)] // the table that has them all is Android's
+mod vi;
 pub mod video_layout;

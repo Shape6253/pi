@@ -191,9 +191,12 @@ fn twins_and_texel_bytes_answer_what_the_c_functions_answered() {
         let c: Vec<i32> = l.split('\t').map(|x| x.parse().unwrap()).collect();
         let is_astc_srgb = (vk::ASTC_4X4_UNORM_BLOCK..=vk::ASTC_12X12_SRGB_BLOCK).contains(&c[0])
             && ((c[0] - vk::ASTC_4X4_UNORM_BLOCK) & 1) == 1;
-        let expected = if is_astc_srgb {
-            // Fixed off-by-one from the historical C table: sRGB ASTC stays on itself and maps back to UNORM.
+        // The C snapshot omitted the reverse BCn mappings and the packed
+        // forward mapping, and was off by one for sRGB ASTC.
+        let expected = if is_astc_srgb || matches!(c[0], 132 | 134 | 136 | 138 | 146) {
             [c[0], c[0] - 1, c[3]]
+        } else if c[0] == vk::A8B8G8R8_UNORM_PACK32 {
+            [vk::A8B8G8R8_SRGB_PACK32, c[2], c[3]]
         } else {
             [c[1], c[2], c[3]]
         };
@@ -740,8 +743,8 @@ fn bcn_astc_format_bpb_and_dispatch_plan() {
 #[test]
 fn bcn_astc_bc4_bc5_dispatch_swizzle_and_sign_guard() {
     use rt_texture::{
-        PnAstcDispatchIn, astc_compose_swizzle, astc_view_sign_mismatch, plan_astc_dispatch,
-        pn_tex_astc_swizzle, pn_tex_astc_view_sign_mismatch,
+        PnAstcDispatchIn, astc_compose_swizzle, astc_moves_channels, astc_view_sign_mismatch,
+        plan_astc_dispatch, pn_tex_astc_swizzle, pn_tex_astc_view_sign_mismatch,
     };
 
     // BC4_UNORM (0x49, 8 bpb) Path A and Path B.
@@ -828,6 +831,10 @@ fn bcn_astc_bc4_bc5_dispatch_swizzle_and_sign_guard() {
     // Non-BC4/BC5 passthrough.
     assert_eq!(astc_compose_swizzle(0x42, [ID, G, B, A]), [ID, G, B, A]);
     assert_eq!(astc_compose_swizzle(0x4D, [R, G, B, O]), [R, G, B, O]);
+
+    // Of all formats only BC5_UNORM has a channel elsewhere: BC4's R, and the constants, are where a blit finds them.
+    let moved: Vec<i32> = (0..=0xff).filter(|f| astc_moves_channels(*f)).collect();
+    assert_eq!(moved, [0x4B]);
 
     // Invalid swizzle values (> 6) pass through unchanged.
     assert_eq!(astc_compose_swizzle(0x49, [7, 8, 255, R]), [7, 8, 255, R]);
@@ -936,5 +943,23 @@ fn view_size_index_keeps_packed_extensions_separate_from_core_formats() {
     }
     for format in [i32::MIN, -1, vk::ASTC_12X12_SRGB_BLOCK + 1, i32::MAX] {
         assert_eq!(texel_bytes(format), 0);
+    }
+}
+
+#[test]
+fn packed_and_compressed_twins_round_trip_without_changing_the_layout() {
+    use vk::*;
+    for (linear, srgb) in [
+        (A8B8G8R8_UNORM_PACK32, A8B8G8R8_SRGB_PACK32),
+        (BC1_RGB_UNORM_BLOCK, BC1_RGB_SRGB_BLOCK),
+        (BC1_RGBA_UNORM_BLOCK, BC1_RGBA_SRGB_BLOCK),
+        (BC2_UNORM_BLOCK, BC2_SRGB_BLOCK),
+        (BC3_UNORM_BLOCK, BC3_SRGB_BLOCK),
+        (BC7_UNORM_BLOCK, BC7_SRGB_BLOCK),
+    ] {
+        assert_eq!(srgb_twin(linear), srgb);
+        assert_eq!(raw_unorm_twin(srgb), linear);
+        assert_eq!(srgb_twin(srgb), srgb);
+        assert_eq!(raw_unorm_twin(linear), linear);
     }
 }

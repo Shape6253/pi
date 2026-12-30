@@ -57,7 +57,7 @@ HLE_FORCE("nnsslFinalize", "releases one initialization reference, if any (cut)"
 static int sk_enetdown(void) { return dm_coop_node_made() ? SK_ENETDOWN : SK_ENETDOWN_OFF; }
 static __thread int t_skerr = SK_ENETDOWN_OFF;
 static int sk_fail(void) { t_skerr = sk_enetdown(); return -1; }
-int dm_sk_geterr(void) { return t_skerr; }   // hle_coop.c: the co-op module's socket error code
+int dm_sk_geterr(void) { return t_skerr; }   // host_os/coop.rs: the co-op module's socket error code
 #define SKF(m, cname, ...) HLE_FORCE(m, "bsd socket service (cut): returns -1/ENETDOWN", int, cname, __VA_ARGS__)
 // The calls that wait run on the host's big stack: only there a garbage collector that stops all threads (IL2CPP's, SetThreadActivity) can count one that waits as stopped and read its
 // registers (hle_thread.c nat_ctx_ok). It waited for the call to end instead: up to 100 ms at each collection, and for good behind an EventFdRead nobody writes to
@@ -68,7 +68,7 @@ int dm_sk_geterr(void) { return t_skerr; }   // hle_coop.c: the co-op module's s
 // collector (IL2CPP's, hle_thread.c) only once the hook returns, and the caller can still see a shutdown
 void dm_guest_sleep_ns(int64_t ns);
 // the waits of Poll and Select are native waits of the game's thread (hle_thread.c dm_thread_native_wait), as an HLE's condition wait and
-// the pacing sleep (nvn_present.c sleep_until_ns) are: the thread cannot come back to game code from one while a stop of all threads holds (dm_guest_stop_all), so the stop
+// the pacing sleep (rt-nvn host/rate.rs sleep_until) are: the thread cannot come back to game code from one while a stop of all threads holds (dm_guest_stop_all), so the stop
 // need not catch it in game code. Unbracketed, a thread that polls in a loop is in game code for microseconds between 100 ms waits, and the stop's signal, sent every
 // 100 us for at most 25 ms, never found it there: FINAL FANTASY RESONANCE's Unreal HttpManagerThread (Poll of its wakeup eventfd, 100 ms, from boot on) made all 40 tries
 // of a companion's load plan time out, so its guest helper was never installed. Eventfd waits leave the bracket without g_efd_mu (efd_wait), so a thread paused there cannot hold it.
@@ -183,7 +183,7 @@ static int coop_mixed_poll(coop_node *cn, PnPollFd *p, uint64_t n, int ms) {
         left -= 2;
     }
 }
-int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain pollfd form
+int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also host_os/offline.rs's plain pollfd form
     { coop_node *cn = dm_coop_node(); if (cn) { PnPollFd *q = fds; for (uint64_t i = 0; i < n; i++) if (q[i].fd >= COOP_FD_BASE && coop_vnet_is(cn, q[i].fd)) return coop_mixed_poll(cn, q, n, ms); } }
     PnPollFd *p = fds; int any = 0;
     pthread_mutex_lock(&g_efd_mu);

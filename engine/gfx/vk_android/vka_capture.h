@@ -21,8 +21,7 @@ void vcap_hbuf_free(vcap_hbuf *h);
 // An image's subresources as a capture stores them (plane 0 colour or depth, 1 stencil; rows packed): the table (malloc'd) and the bytes in all; 0 = not readable
 // (multisampled, a format without a known block size)
 uint32_t vcap_subs(const vka_img *im, cap_tsub **subs, uint64_t *total);
-// Copies between an image (in GENERAL) and h, each subresource at a 16-byte aligned offset (vcap_sub_off): recorded into cb
-VkDeviceSize vcap_sub_off(const cap_tsub *subs, uint32_t i);
+// Copies between an image (in GENERAL) and h, each subresource at a 16-byte aligned offset (pn_vkb_cap_staging_bytes): recorded into cb
 void vcap_img_copy(VkCommandBuffer cb, vka_img *im, const cap_tsub *subs, uint32_t nsub, VkBuffer b, int to_image);
 // Level 0, layer 0, plane 0 of im, rows packed, into a malloc'd buffer; *n its size. NULL = not readable
 uint8_t *vcap_img_level0(vka_img *im, size_t *n);
@@ -35,7 +34,7 @@ void vcap_iface(const prog_t *p, uint64_t out[6]);
 // The shader library the replay loads (vka_shader.c lib_load's path)
 void vcap_shlib_path(char *out, size_t n);
 
-// Accessors of the replay's own tables (vka_tex.c, vka_mem.c) and the NVN layer's side tables (nvn_pool.c, nvn_dpool.c)
+// Accessors of the replay's own tables (vka_tex.c, vka_mem.c) and the NVN layer's side tables (rt-nvn host/pools.rs, rt-nvn host/desc_pools.rs)
 int vka_cap_treg(int index, tex_t *t, view_t *v, uint8_t *has_v, uint8_t *img, int *n, int *host_id);
 int vka_cap_sreg(int id, samp_par *p, int *n);
 int vka_cap_cpuw(uint64_t serial);

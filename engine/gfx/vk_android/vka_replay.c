@@ -1,6 +1,6 @@
 // The frame replayer on the phone: replays a frame captured with DM_NVN_CAPTURE on Android (vka_capture.c) against this build's Vulkan replay, without the game, and compares the
 // presented frame with the live one. It walks the capture as the removed Apple replayer did: the same chunk walk and record relocation (rt-nvn capture.rs), the replay's own
-// gpb_* entry points (vka_*.c) and the NVN layer's side tables (nvn_pool.c, nvn_dpool.c) through two setters. It lives in libnxhost.so (nxhost_replay); app/host/nxreplay.c is the executable that runs it
+// gpb_* entry points (vka_*.c) and the NVN layer's side tables (rt-nvn host/pools.rs, rt-nvn host/desc_pools.rs) through two setters. It lives in libnxhost.so (nxhost_replay); app/host/nxreplay.c is the executable that runs it
 // from adb shell (peanuts-docs/development/android/TESTING.md "Frame capture and replay"):
 //   nxreplay <capture> [--warm n] [--repeat n] [--max-pixels n] [--png path | --no-png] [--list] [--dump serial,...] [--dump-rt] [--dump-gpu] [--out dir] [--no-flip] [--sync]
 // --warm n: n replays in one process, each after the one before (pipelines and images made by the first are kept: the steady-state time); --repeat n: n fresh processes.
@@ -13,7 +13,7 @@
 #include "../nvn/nvn_gpu.h"
 #include "../nvn/nvn_dirty.h"
 #include "../nvn/nvn_hmap.h"
-void nvn_pool_note(const void *pool);   // nvn_pool.c: the replay reads pools only through the live pool table
+void nvn_pool_note(const void *pool);   // rt-nvn host/pools.rs: the replay reads pools only through the live pool table
 #include "../nvn/dmsh_chain.h"
 #include <fcntl.h>
 #include <spawn.h>
@@ -133,7 +133,7 @@ static void map_region(uint32_t idx, const cap_regn *h, const uint8_t *bytes) {
 }
 static int rp_pools_added;
 static nvn_hmap g_seen_pool = {.klen = 8};
-static void add_pools(const uint8_t *d, size_t n) {   // the replay's pool list, as nvn_pool.c registers a pool (MemoryPoolInitialize)
+static void add_pools(const uint8_t *d, size_t n) {   // the replay's pool list, as rt-nvn host/pools.rs registers a pool (MemoryPoolInitialize)
     for (size_t o = 0; o + sizeof(cap_padd) <= n; o += sizeof(cap_padd)) {
         cap_padd a; memcpy(&a, d + o, sizeof a);
         if (!dec_addr(NULL, &a.mem, 0, 0) || !a.mem) RFAIL("a pool lies in no captured region");
@@ -163,7 +163,7 @@ static void fill_tex(const uint8_t *d, size_t n) {
         RFAIL("texture ser=%llu: captured as %ux%u VkFormat %u, %u levels, %u layers; this build makes it %ux%u VkFormat %d, %u levels, %u layers (the replay's image creation changed)",
               (unsigned long long)h.t.serial, h.width, h.height, h.pixfmt, h.levels, h.slices, im->w, im->h, im->f.vk, im->levels, im->layers);
     }
-    vcap_hbuf hb; if (!vcap_hbuf_make(&hb, vcap_sub_off(subs, ns) + 16)) { vcap_cb_run(cb); RFAIL("no staging buffer for texture ser=%llu", (unsigned long long)h.t.serial); }
+    vcap_hbuf hb; if (!vcap_hbuf_make(&hb, pn_vkb_cap_staging_bytes((const PnVkbCapSub *)subs, ns) + 16)) { vcap_cb_run(cb); RFAIL("no staging buffer for texture ser=%llu", (unsigned long long)h.t.serial); }
     VkDeviceSize off = 0; const uint8_t *src = px;
     for (uint32_t i = 0; i < ns; i++) {
         cap_tsub c; memcpy(&c, cs + (size_t)i * sizeof c, sizeof c);
@@ -198,14 +198,6 @@ static int copy_file(const char *from, const char *to) {
 static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 extern uint64_t vka_n_rp;
 
-static int dbl_cmp(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-static double dbl_med(double *a, int n) {
-    qsort(a, (size_t)n, sizeof *a, dbl_cmp);
-    return (n & 1) ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
-}
 __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) {
     const char *path = NULL, *png = NULL, *maxpx_arg = "0", *dump = NULL, *outdir = NULL, *prof_arg = NULL; int repeat = 1, warm = 1, index = 1, nopng = 0, list = 0, dump_rt = 0, dump_gpu = 0, flip = -1, sync = 0;
     setvbuf(stdout, NULL, _IOLBF, 0); crash_install();
@@ -564,7 +556,7 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
     vka_pso_save(1);
     if (warm > 1) {
         printf("best of the warm replays: submits CPU %.2f ms, GPU %.2f ms, wall %.2f ms\n", best_cpu, best_gpu < 1e29 ? best_gpu : -1.0, best_wall);
-        printf("median of the warm replays: submits CPU %.2f ms, GPU %.2f ms, wall %.2f ms\n", n_wcpu ? dbl_med(w_cpu, n_wcpu) : -1.0, n_wgpu ? dbl_med(w_gpu, n_wgpu) : -1.0, n_wwall ? dbl_med(w_wall, n_wwall) : -1.0);
+        printf("median of the warm replays: submits CPU %.2f ms, GPU %.2f ms, wall %.2f ms\n", pn_vkb_replay_median(w_cpu, n_wcpu), pn_vkb_replay_median(w_gpu, n_wgpu), pn_vkb_replay_median(w_wall, n_wwall));
     }
     vka_rg_log_summary();   // the pass planner's shadow over this process's replays (DM_VK_RG_SHADOW), the line testlab corpus reports per frame
     if (same_all) printf("MATCH: the replayed frame equals the live frame\n");

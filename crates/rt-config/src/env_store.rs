@@ -9,7 +9,7 @@
 //! `setenv()` or repeatedly scanning `environ`.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_int, c_ulonglong};
+use std::ffi::{CStr, c_char, c_int, c_longlong, c_ulonglong};
 use std::ptr;
 use std::sync::{OnceLock, RwLock};
 
@@ -206,6 +206,12 @@ pub fn ue_texture_pool() -> Option<i32> {
     get_var("DM_UE_TEXTURE_POOL").map(|value| atoi(&value))
 }
 
+/// Whether the player's RAM saver is on: the launcher's switch lets texture memory go to storage too. The shader kind alone is the
+/// default on a phone with little RAM.
+pub fn ram_saver() -> bool {
+    get_var("DM_MEM_FILEBACK_KINDS").is_some_and(|kinds| kinds.contains("texture"))
+}
+
 #[test]
 fn a_number_as_c_reads_it() {
     for (text, number) in [
@@ -312,7 +318,7 @@ pub fn guest_spawn_test() -> Option<i32> {
 }
 
 /// C's `atoi`.
-fn atoi(value: &str) -> i32 {
+pub(crate) fn atoi(value: &str) -> i32 {
     let blank = |c| matches!(c, '\t'..='\r' | ' ');
     let value = value.trim_start_matches(blank);
     let (sign, digits) = match value.strip_prefix('-') {
@@ -358,7 +364,7 @@ pub fn hle_count() -> Option<&'static HleCount> {
 }
 
 /// The C side's `pn_env_get`: the value as it is, valid for the whole run.
-fn pn_env_get(key: &str) -> Option<&'static CStr> {
+pub(crate) fn pn_env_get(key: &str) -> Option<&'static CStr> {
     let value = global_store().read().ok()?.get_ptr(key);
     // SAFETY: the store never moves or frees a string.
     (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) })
@@ -407,6 +413,58 @@ pub fn opus_dump() -> Option<String> {
     get_var("DM_OPUS_DUMP")
 }
 
+/// What the start says of local wireless over IP (`rt-multiplayer` `local/node/env.rs`).
+pub struct CoopEnv {
+    /// `DM_COOP`: `auto[:<port>]`, `join:<IPv4>[:<port>]`, `host:<port>` or off.
+    pub coop: Option<&'static CStr>,
+    /// `DM_UID`: this device's player, 32 hex digits.
+    pub uid: Option<&'static CStr>,
+    /// `DM_COOP_JOIN`: the launcher's Join address.
+    pub join: Option<&'static CStr>,
+    /// `DM_COOP_INTERNET`, `DM_COOP_ROOM` and `DM_COOP_RELAY`: internet play, its room code and its relay.
+    pub internet: Option<&'static CStr>,
+    pub room: Option<&'static CStr>,
+    pub relay: Option<&'static CStr>,
+    /// `DM_COOP_TCP`: game datagrams over the control link.
+    pub tcp: Option<&'static CStr>,
+    /// `DM_COOP_DISCOVERY`: 0 dials no found hosts.
+    pub discovery: Option<&'static CStr>,
+}
+
+pub fn coop_env() -> CoopEnv {
+    CoopEnv {
+        coop: pn_env_get("DM_COOP"),
+        uid: pn_env_get("DM_UID"),
+        join: pn_env_get("DM_COOP_JOIN"),
+        internet: pn_env_get("DM_COOP_INTERNET"),
+        room: pn_env_get("DM_COOP_ROOM"),
+        relay: pn_env_get("DM_COOP_RELAY"),
+        tcp: pn_env_get("DM_COOP_TCP"),
+        discovery: pn_env_get("DM_COOP_DISCOVERY"),
+    }
+}
+
+/// What the start says of the servers online play may trust (`rt-multiplayer` `online/trust/tls.rs`).
+pub struct TrustEnv {
+    /// `PN_ONLINE_CA_FILE`: the provider's root certificate, a PEM file.
+    pub ca_file: Option<&'static CStr>,
+    /// `PN_ONLINE_PROVIDER`: the provider's name.
+    pub provider: Option<&'static CStr>,
+    /// `PN_ONLINE_PIN`: `host=key` pairs.
+    pub pin: Option<&'static CStr>,
+    /// `PN_NEXTENDO_PIN`: more of them, the tests' own.
+    pub nextendo_pin: Option<&'static CStr>,
+}
+
+pub fn trust_env() -> TrustEnv {
+    TrustEnv {
+        ca_file: pn_env_get("PN_ONLINE_CA_FILE"),
+        provider: pn_env_get("PN_ONLINE_PROVIDER"),
+        pin: pn_env_get("PN_ONLINE_PIN"),
+        nextendo_pin: pn_env_get("PN_NEXTENDO_PIN"),
+    }
+}
+
 /// `DM_ALLOC_BIG_ALIGN` (`rt-memory` `sa_align`).
 pub fn alloc_big_align() -> Option<&'static CStr> {
     pn_env_get("DM_ALLOC_BIG_ALIGN")
@@ -429,6 +487,86 @@ pub fn ue_free_check() -> bool {
 /// `DM_MII_DB`: the file with the player's own Miis (`rt-horizon` `host_os/mii.rs`).
 pub fn mii_db() -> Option<&'static CStr> {
     pn_env_get("DM_MII_DB")
+}
+
+/// `DM_TOUCH_LOG`, set to anything and read once: the touch reads and gestures are logged (`rt-horizon` `host_os/touch.rs`).
+pub fn touch_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pn_env_get("DM_TOUCH_LOG").is_some())
+}
+
+/// `DM_COOP`: local wireless over IP, `None` while it is off (unset, empty, `off` or `0`; `rt-horizon` `host_os/coop.rs`).
+pub fn coop() -> Option<&'static CStr> {
+    pn_env_get("DM_COOP").filter(|v| !matches!(v.to_bytes(), b"" | b"off" | b"0"))
+}
+
+/// `DM_COOP_MODS=<16 hex digits>`: the fingerprint of the active gameplay mods and cheats, 0 for none and for anything else.
+pub fn coop_mods() -> u64 {
+    let digits = pn_env_get("DM_COOP_MODS").map_or(&b""[..], CStr::to_bytes);
+    if digits.len() != 16 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return 0;
+    }
+    std::str::from_utf8(digits).map_or(0, |d| u64::from_str_radix(d, 16).unwrap_or(0))
+}
+
+/// `DM_SF_TRACE=1`, read once: every request on a host service session is logged (`rt-horizon` `host_os/sf.rs`).
+pub fn sf_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("DM_SF_TRACE") == Some(true))
+}
+
+/// `DM_USERS` and `DM_USER`: the console's users and the one the game starts with (`rt-horizon` `host_os/account.rs`).
+pub fn users() -> (Option<&'static CStr>, Option<&'static CStr>) {
+    (pn_env_get("DM_USERS"), pn_env_get("DM_USER"))
+}
+
+/// `DM_USER_IMAGES`: the folder of the users' pictures.
+pub fn user_images() -> Option<&'static CStr> {
+    pn_env_get("DM_USER_IMAGES").filter(|v| !v.is_empty())
+}
+
+/// A number as C's `strtoll` reads it with base 0.
+fn strtoll(value: &CStr) -> i64 {
+    unsafe extern "C" {
+        fn strtoll(text: *const c_char, end: *mut *mut c_char, base: c_int) -> c_longlong;
+    }
+    // SAFETY: a C string; no end is asked for.
+    unsafe { strtoll(value.as_ptr(), ptr::null_mut(), 0) }
+}
+
+/// `DM_FIXED_TIME=<seconds>`: the user clock stands there (`rt-horizon` `host_os/time.rs`).
+pub fn fixed_time() -> Option<i64> {
+    pn_env_get("DM_FIXED_TIME").map(strtoll)
+}
+
+/// `DM_TIME_OFFSET=<seconds>`: how far the user clock is off the host's.
+pub fn time_offset() -> Option<i64> {
+    pn_env_get("DM_TIME_OFFSET").filter(|v| !v.is_empty()).map(strtoll)
+}
+
+/// `DM_TIME=YYYY-MM-DDTHH:MM[:SS]`: where the user clock starts.
+pub fn start_time() -> Option<&'static CStr> {
+    pn_env_get("DM_TIME").filter(|v| !v.is_empty())
+}
+
+/// `DM_KBD`: the text the software keyboard answers without a box (`rt-horizon` `host_os/swkbd.rs`).
+pub fn keyboard_text() -> Option<&'static CStr> {
+    pn_env_get("DM_KBD")
+}
+
+/// `DM_TEST_SWKBD_HOLD_MS`: how long the keyboard stays up before it answers with `DM_KBD`'s text, as while a player types.
+pub fn keyboard_hold_ms() -> i32 {
+    get_var("DM_TEST_SWKBD_HOLD_MS").map_or(0, |v| atoi(&v))
+}
+
+/// `DM_TEST_SWKBD_LAG_MS`: how long the keyboard's answer takes to reach the game.
+pub fn keyboard_lag_ms() -> i32 {
+    get_var("DM_TEST_SWKBD_LAG_MS").map_or(0, |v| atoi(&v))
+}
+
+/// `DM_SWKBD_INLINE_DELAY`: the `Calc`s from the inline keyboard's `Appear` to its text, over the profile's `ikb_appear_delay`.
+pub fn inline_keyboard_delay() -> Option<i32> {
+    get_var("DM_SWKBD_INLINE_DELAY").filter(|v| !v.is_empty()).map(|v| atoi(&v))
 }
 
 /// `DM_FPS_AUTO_RATES`, read once: the rates below 60 at which the game runs right, as the profile has them ("30,40" or

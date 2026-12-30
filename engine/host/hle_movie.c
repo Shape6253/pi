@@ -1,6 +1,6 @@
 // The SDK's movie library (subsdk0 = NintendoSDK_movie, Engage): Extractor demuxes, Decoder uses NVIDIA's hardware decoder (NVOMX → NvRmChannelOpen opens the nvdrv device).
 // The host has no nvdrv: the SDK aborts when the decoder thread opens the device. Extractor::SetDataSource returns 0x1000 (the same code the SDK returns when it has no implementation object); Engage's Unity demuxes WebM itself and does not use it.
-// The host takes over Decoder (below; VP8 / VP9 are decoded with libvpx, H.264 with VideoToolbox in hle_movie_avc.c, Vorbis audio with stb_vorbis): Engage's movies are 103 VP9 WebM files under RomFS/Data/StreamingAssets/Movie (2.7 GB, no audio track), and the game does not go on until the opening movie S01F has played.
+// The host takes over Decoder (below; VP8 / VP9 are decoded with libvpx, H.264 with MediaCodec in rt-horizon movie_avc, Vorbis audio with stb_vorbis): Engage's movies are 103 VP9 WebM files under RomFS/Data/StreamingAssets/Movie (2.7 GB, no audio track), and the game does not go on until the opening movie S01F has played.
 #include "hle.h"
 #include "../include/pn_rt_env.h"
 #include "../include/pn_horizon.h"   // pn_hz_movie_*: picture sizes and Ogg pages (crates/rt-horizon/src/movie_stream.rs); pn_hz_aac_*: AAC on AMediaCodec (movie_aac.rs)
@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include "vpx/vpx_decoder.h"
 #include "vpx/vp8dx.h"
-#include "hle_movie_avc.h"   // H.264 on VideoToolbox
+#include "hle_movie_avc.h"   // H.264 (rt-horizon movie_avc)
 #include "hle_movie_yuv.h"   // md_nv12 / md_rgba, shared with hle_codec_video.c
 // Vorbis (movie audio tracks, Link's Awakening): stb_vorbis, built into this file (third_party/stb_vorbis); only its push-data API, floats out
 #define STB_VORBIS_NO_STDIO
@@ -82,13 +82,14 @@ typedef struct {
     pthread_mutex_t dmu, wmu; pthread_cond_t wcv; pthread_t wk;
     pthread_mutex_t pkm; pthread_cond_t pkc; pthread_t pk; int pk_go, pk_quit, pk_on; // nxnative 75c1a8cf (video decoder on its own thread); // the decoder's own thread: the SDK decodes on a codec thread, not on the caller's
     int job; const uint8_t *jp; int jn, jslot, jgot; int64_t jpts, jpts_out; int jflush;
-    mavc *avc; int avc_drain; int64_t drain_pts; // H.264 (hle_movie_avc.c); avc_drain: the end-of-stream packet's output had a picture; the pictures still queued leave one per free slot, then an empty output with the
+    mavc *avc; int avc_drain; int64_t drain_pts; // H.264 (rt-horizon movie_avc); avc_drain: the end-of-stream packet's output had a picture; the pictures still queued leave one per free slot, then an empty output with the
                                                  // end-of-stream flag and the packet's time (drain_pts)
     vpx_codec_ctx_t vpx; int vpx_on, red_dec, red_img;
     _Atomic int cs, cs_said;                     // cs: the nv12-colorspace key the stream declares, 0 while none is read; written holding dmu, read by any thread (md_format); cs_said: the key last logged
     uint8_t *bgra; size_t bgra_cap;              // native-texture mode: the picture with red and blue swapped, for a BGRA8 / BGRX8 client texture (md_out_tex)
     // Vorbis: the identification and setup headers from Configure's MediaData ("csd-0", "csd-1", as with Android's MediaCodec), the decoder (opened at the first packet), channels / rate, Ogg page sequence
     uint8_t *vhdr[2]; int vhdr_n[2]; stb_vorbis *vb; int ch, rate; uint32_t ogg_seq; int64_t ogg_gran; int red_vb;
+    uint64_t vb_long;   // bit i: mode i selects the long Vorbis block
     int16_t *hold; size_t hold_n, hold_cap; int vb_prev;   // decoded samples (interleaved values) not handed out yet, and the last packet's blocksize, 0 at a stream's start (md_vorbis)
     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
     PnAac *aac;   // AMediaCodec (crates/rt-horizon/src/movie_aac.rs), opened at the first packet as on the Mac
@@ -351,6 +352,8 @@ static int md_vorbis_open(mdec_t *d) {
     n += ogg_page(d, buf + n, cap - n, d->vhdr[1], d->vhdr_n[1], 0);
     int used = 0, err = 0; d->vb = stb_vorbis_open_pushdata(buf, (int)n, &used, &err, NULL); free(buf);
     if (!d->vb) { if (!d->red_vb++) LOG("[RED] movie: Vorbis headers cannot be decoded (stb_vorbis error %d), outputting silence", err); return 0; }
+    d->vb_long = 0;
+    for (int i = 0; i < d->vb->mode_count; i++) if (d->vb->mode_config[i].blockflag) d->vb_long |= UINT64_C(1) << i;
     stb_vorbis_info in = stb_vorbis_get_info(d->vb); d->ch = in.channels; d->rate = (int)in.sample_rate;
     LOG("[movie] Vorbis: %d channels %d Hz", d->ch, d->rate);
     return 1;
@@ -366,12 +369,6 @@ static int md_vorbis_emit(mdec_t *d, int slot, size_t vals) {
     if (d->hold_n) memmove(d->hold, d->hold + vals, d->hold_n * sizeof *d->hold);
     return 1;
 }
-// A packet's blocksize, from the mode number after its type bit (at most 6 bits, so within the first byte); 0 for a mode the stream does not have
-static int md_vorbis_blocksize(const stb_vorbis *f, const uint8_t *p, int n) {
-    if (n < 1) return 0;
-    int mode = p[0] >> 1 & ((1 << ilog(f->mode_count - 1)) - 1);
-    return mode < f->mode_count ? f->blocksize[f->mode_config[mode].blockflag] : 0;
-}
 // one packet → PCM16 interleaved in the slot; returns 1 when there are samples (the first packet of a stream only primes the overlap and gives none)
 // stb_vorbis ends a packet's samples at its window's right_start, which depends on the next window, while the specification ends them at the window's centre. With blocksizes 256 / 2048, a long window
 // before a short one gives 1,472 samples, not 1,024, and the short one 128, not 576. The total is the same, but an output no longer matches the time of the next packet, and Smash's movie player played
@@ -384,8 +381,8 @@ static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
     uint8_t *page = malloc(room);
     if (!page) return 0;
     size_t len = ogg_page(d, page, room, p, n, 0);
-    int cur = md_vorbis_blocksize(d->vb, p, n), prev = d->vb_prev;
-    if (cur) d->vb_prev = cur;
+    size_t samples = pn_hz_movie_vorbis_window(n > 0 ? p[0] : -1, d->vb->mode_count, d->vb_long,
+                                                d->vb->blocksize[0], d->vb->blocksize[1], &d->vb_prev);
     int ch = 0, ns = 0; float **pcm = NULL;
     stb_vorbis_decode_frame_pushdata(d->vb, page, (int)len, &ch, &pcm, &ns); free(page);
     if (ns <= 0 || ch <= 0 || !pcm) return 0;
@@ -394,7 +391,7 @@ static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
     if (d->hold_cap < d->hold_n + vals) { int16_t *h = realloc(d->hold, (d->hold_n + vals) * sizeof *h); if (!h) return 0; d->hold = h; d->hold_cap = d->hold_n + vals; }
     pn_hz_movie_vorbis_pcm(d->hold + d->hold_n, (const float *const *)pcm, (size_t)ns, (size_t)ch);
     d->hold_n += vals;
-    return md_vorbis_emit(d, slot, (size_t)((prev + cur) / 4) * ch);
+    return md_vorbis_emit(d, slot, samples * ch);
 }
 // ---------- AAC ----------
 // The demuxer hands over raw AAC frames (1024 samples each) and the AudioSpecificConfig in csd-0. AudioToolbox takes the configuration as an MPEG-4 ES descriptor (the magic cookie built
@@ -563,7 +560,7 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     md_syms();
     self[0] = vt; self[1] = NULL;
     // Only video (AVC / VP8 / VP9 = 1..3): NV12 output (Engage's Unity, CPU buffers), or RGBA output into the client's NVN texture (mode 2: Metroid Dread's VP9, Monster Hunter Rise's AVC);
-    // anything else (audio) keeps a null impl and every method returns the SDK's failure code. VP8 / VP9 use libvpx, AVC uses VideoToolbox (hle_movie_avc.c)
+    // anything else (audio) keeps a null impl and every method returns the SDK's failure code. VP8 / VP9 use libvpx, AVC uses MediaCodec (rt-horizon movie_avc)
     // Audio: Vorbis to PCM16 (Link's Awakening's movies carry a Vorbis track; without a decoder the SDK's player plays them silent), AAC to PCM16 with AudioToolbox (Monster Hunter Rise)
     int audio = (type == MD_TYPE_VORBIS || type == MD_TYPE_AAC) && fmt == MD_FMT_PCM16;
     if (!audio && (type < 1 || type > 3 || (fmt != MD_FMT_NV12 && !(fmt == MD_FMT_ABGR && mode == MD_MODE_TEX)))) { LOG("[RED] movie: decoder type %d output %d mode %d not supported by the host, every method returns failure", type, fmt, mode); return; }

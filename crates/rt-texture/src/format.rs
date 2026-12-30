@@ -304,6 +304,7 @@ pub fn srgb_twin(f: i32) -> i32 {
     match f {
         R8G8B8A8_UNORM => R8G8B8A8_SRGB,
         B8G8R8A8_UNORM => B8G8R8A8_SRGB,
+        A8B8G8R8_UNORM_PACK32 => A8B8G8R8_SRGB_PACK32,
         BC1_RGB_UNORM_BLOCK => BC1_RGB_SRGB_BLOCK,
         BC1_RGBA_UNORM_BLOCK => BC1_RGBA_SRGB_BLOCK,
         BC2_UNORM_BLOCK => BC2_SRGB_BLOCK,
@@ -325,6 +326,11 @@ pub fn raw_unorm_twin(f: i32) -> i32 {
         R8G8B8A8_SRGB => R8G8B8A8_UNORM,
         B8G8R8A8_SRGB => B8G8R8A8_UNORM,
         A8B8G8R8_SRGB_PACK32 => A8B8G8R8_UNORM_PACK32,
+        BC1_RGB_SRGB_BLOCK => BC1_RGB_UNORM_BLOCK,
+        BC1_RGBA_SRGB_BLOCK => BC1_RGBA_UNORM_BLOCK,
+        BC2_SRGB_BLOCK => BC2_UNORM_BLOCK,
+        BC3_SRGB_BLOCK => BC3_UNORM_BLOCK,
+        BC7_SRGB_BLOCK => BC7_UNORM_BLOCK,
         _ if (ASTC_4X4_UNORM_BLOCK..=ASTC_12X12_SRGB_BLOCK).contains(&f)
             && ((f - ASTC_4X4_UNORM_BLOCK) & 1) == 1 =>
         {
@@ -820,6 +826,16 @@ pub const fn astc_compose_swizzle(nvn_fmt: i32, guest_swz: [u8; 4]) -> [u8; 4] {
         c += 1;
     }
     out
+}
+
+/// Whether an ASTC-transcoded image of the format has a channel in another one's place, which a copy or a blit into an
+/// image of the format's own channels would leave there: `BC5_UNORM` alone, whose G is in alpha.
+pub fn astc_moves_channels(nvn_fmt: i32) -> bool {
+    const R: u8 = 3;
+    let own = astc_compose_swizzle(nvn_fmt, [0; 4]);
+    (R..)
+        .zip(own)
+        .any(|(place, from)| from >= R && from != place)
 }
 
 /// Returns `true` when viewing an ASTC-transcoded BC4/BC5 image crosses UNORM/SNORM signedness,

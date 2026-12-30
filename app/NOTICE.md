@@ -52,16 +52,16 @@ permissive licences (the library links those its Android target needs: the proc-
 | MIT OR Zlib OR Apache-2.0 | miniz_oxide 0.8.9 |
 | Unlicense OR MIT | aho-corasick 1.1.5, memchr 2.8.4 |
 
-Local wireless play between devices runs on pokopia-native's co-op module (`engine/peanuts/coop`, its `windows/src/coop` at
+Local wireless play between devices runs on pokopia-native's co-op module (ported to `crates/rt-multiplayer/src/local`, its `windows/src/coop` at
 commit 035bd9c, MIT: "Copyright (c) 2026 the pokopia-native contributors" with the MIT permission notice in
-[`LICENSE`](../engine/peanuts/coop/LICENSE); its room code, handshake and message tags are now `crates/rt-multiplayer/src/local/auth.rs`, its DNS-SD TXT, address ranking and name rules are now `crates/rt-multiplayer/src/local/disc.rs`, its address classes, config parsing, passphrase hash, `NetworkInfo` build/check and scan filter are now `crates/rt-multiplayer/src/local/ldn.rs`, its framing, rate-limit buckets and relay wire helpers are now `crates/rt-multiplayer/src/local/mpnet.rs`, and its virtual UDP socket table is now `crates/rt-multiplayer/src/local/vnet.rs`), as [Recompia](https://github.com/Dittobyte/Recompia) carries it at 75dae2f2. Recompia's relay UDP
+[`LICENSE`](../engine/peanuts/coop/LICENSE)), as [Recompia](https://github.com/Dittobyte/Recompia) carries it at 75dae2f2. Recompia's relay UDP
 extension in it (marked "relay UDP extension") comes from a GPL-3.0 repository, which the GPL-3.0 APK already covers. What was left out and the
 local changes are in the module's [README](../engine/peanuts/coop/README.md). Thanks to them.
 
 File-backed memory pools (the launcher's per-game **RAM saver (uses storage)**, `DM_MEM_FILEBACK`) come from [Anka Native](https://github.com/EddizEge/AnkaNative)
 v0.2.2 by EddizEge (MIT, "Copyright (c) 2026 EddizEge" with the MIT permission notice in [LICENSE](../LICENSE)): `engine/gfx/vk_android/vka_fileback.h` and its test
-`engine/host/tests/t_android_fileback.c`, `crates/rt-memory/src/file_pieces.rs` (the table of pieces, once in that header), the "File-backed pools" part of `engine/gfx/vk_android/vka_mem.c` with its hook in `engine/gfx/nvn/nvn_pool.c`, and the
-"Shader-code pools" part of `engine/gfx/nvn/nvn_shpool.c` (`DM_VK_PLACE_SHADER_POOLS`, `DM_VK_SHPOOL_LOG`, `nvn_shader_code_readable`) with its hooks in the same file, fitted to
+`engine/host/tests/t_android_fileback.c`, `crates/rt-memory/src/file_pieces.rs` (the table of pieces, once in that header), the "File-backed pools" part of `engine/gfx/vk_android/vka_mem.c` with its hook in `crates/rt-nvn/src/host/pools.rs`, and the
+"Shader-code pools" part of `crates/rt-nvn/src/host/shader_pools.rs` (`DM_VK_PLACE_SHADER_POOLS`, `DM_VK_SHPOOL_LOG`, `code_readable`) with its hooks in the same file, fitted to
 this host (here the default for every game on Android). Thanks to them.
 
 Some fixes follow other projects' findings without copying their code: [kartnative](https://github.com/pahorema/kartnative) by pahorema (MIT) for

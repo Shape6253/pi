@@ -120,7 +120,7 @@ HLE_FORCE("_ZNK2nn2ec19ShopServiceAccessor13AsyncResponse12GetErrorCodeEv", "sho
 HLE_FORCE_BIG("_ZN2nn3aoc25ShowAddOnContentLostErrorEPKii", "add-on content lost error applet; the host only logs it", void, h_aoc_LostErr, const int *idx, int n) { DM_APPLET("error"); (void)idx; LOG("aoc::ShowAddOnContentLostError (%d entries) (cut)", n); }   // big stack (DM_APPLET logs; a game thread's small stack overflowed in AppendMii)
 
 // ---------- err error applet: printed by the host ----------
-// on the host's big stack, as the other nn::err stand-ins (hle_offline.c): games call it from small thread stacks
+// on the host's big stack, as the other nn::err stand-ins (host_os/offline.rs): games call it from small thread stacks
 HLE_FORCE_BIG("_ZN2nn3err9ShowErrorENS_6ResultE", "error display applet; the host prints the module / description number", void, h_err_ShowError, Result r) { DM_APPLET("error");
     LOG("err::ShowError Result=%#x (module %u, description %u)", r, r & 0x1ff, (r >> 9) & 0x1fff);
 }
@@ -185,7 +185,7 @@ HLE_FORCE("_ZN2nn3nsd7ResolveEPNS0_4FqdnERKS1_", "server name resolution, networ
 HLE_FORCE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", "server name resolution, networking out of scope; cut", Result, h_nsd_ResolveEx, void *out, const void *in) { (void)out; (void)in; return RES_FAIL; }
 // bool arguments only look at the low 8 bits; returns bool
 // The permission query answers as TryBegin / IsFreeCommunicationAvailable do: the SDK's version calls the pctl service (pctl::detail::ipc::GetService), which the host never opens (DRAGON QUEST XI S imports it; from PR #38)
-// With a co-op node (DM_COOP set, hle_coop.c): communication with others is allowed, as on a console without parental controls, or a game does not open its local-wireless
+// With a co-op node (DM_COOP set, host_os/coop.rs): communication with others is allowed, as on a console without parental controls, or a game does not open its local-wireless
 // menu at all; without one: never, as before
 static unsigned pctl_coop_on(void) { return dm_coop_node() != NULL; }
 HLE_FORCE("_ZN2nn4pctl32CheckFreeCommunicationPermissionEb", "parental controls · permission to communicate with others, networking out of scope; never, no system UI", unsigned, h_pctl_CheckFree, unsigned show_ui) { (void)show_ui; return pctl_coop_on(); }
@@ -203,7 +203,7 @@ HLE_FORCE("_ZN2nn4pctl28IsFreeCommunicationAvailableEv", "parental controls · w
 HLE_FORCE("_ZN2nn4pctl33CheckAgcPermissionUnderMinimumAgeERKNS_7account3UidE", "parental controls · a user's permission under the minimum age (SDK 22), networking out of scope; never", unsigned, h_pctl_CheckAgc, const void *uid) { (void)uid; return 0; }
 HLE_FORCE("_ZN2nn4pctl27CheckStereoVisionPermissionEb", "parental controls · stereoscopic 3D permission; the host has no VR display, not permitted", unsigned, h_pctl_Stereo, unsigned show_ui) { (void)show_ui; return 0; }
 
-// swkbd software keyboard: see hle_swkbd.c
+// swkbd software keyboard: see host_os/swkbd.rs
 
 // ---------- streamplay: GameShare / GameChat streaming (Switch 2 SDKs) ----------
 // Donkey Kong Bananza initializes it at boot (main+0x5471c0) through the stpl:u service, which the host does not serve. The host streams to nobody: the library is ready, no session is open
@@ -288,7 +288,7 @@ HLE_FORCE("_ZN2nn4chat34GetVirtualCameraNativeWindowHandleEPKNS0_17VirtualCamera
 // Camera videos: no camera. Mario Kart World 1.8.0 sets up its local and remote camera storage at boot whatever the chat state (main+0xd32270, main+0xd31b20: 384 x 216, 3 pictures),
 // makes a texture of each picture (nn::gs::NativeImageHandle → nvnNativeImage → nvnTextureInitializeFromNativeImage) and aborts if one fails; the SDK's own CalculateLocal-
 // CameraVideoBufferSize aborts first (sdk+0x6bf2c8) because Initialize above never counted GameChat initialized. The host keeps each storage's pictures in the game's buffer as
-// linear RGBA8 (black), which nvn_texture.c's native images make textures over (dm_chat_camera_image), and no picture ever comes: streaming starts nothing and the sync handle a
+// linear RGBA8 (black), which rt-nvn host/native_images.rs's native images make textures over (dm_chat_camera_image), and no picture ever comes: streaming starts nothing and the sync handle a
 // RequestNext*CameraImage gives back never signals (DM_SYNC_NEVER), so the game keeps polling and shows no camera
 static PnChatCameraStore g_cam;
 static pthread_mutex_t g_cam_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -319,7 +319,7 @@ static uint32_t cam_handle(const void *type, int i) {
     if (!r) LOG("[RED] GameChat camera image handle %d of a storage the host does not hold (%p)", i, type);
     return r;
 }
-// A camera handle's picture for nvn_texture.c's native images: 1 and its memory, size and layout; 0 for a handle that is not a camera picture
+// A camera handle's picture for rt-nvn host/native_images.rs's native images: 1 and its memory, size and layout; 0 for a handle that is not a camera picture
 int dm_chat_camera_image(uint32_t handle, uint8_t **mem, uint64_t *size, uint32_t *w, uint32_t *h, uint32_t *stride) {
     if ((handle & 0xffff0000u) != PN_CHAT_CAMERA_TAG) return 0;
     pthread_mutex_lock(&g_cam_mu);
