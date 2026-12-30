@@ -25,7 +25,7 @@ use rt_texture::write_texels::{PnTexStored, pn_tex_mirror_copy};
 use rt_texture::writeback::{PnMirrorMipIn, mirror_mip_ok};
 use std::ffi::{c_int, c_void};
 use std::ptr::{null_mut, with_exposed_provenance_mut};
-use std::sync::atomic::{AtomicU32, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Acquire, Ordering::Relaxed};
 
 /// `NVN_TEXTURE_FLAGS_SPARSE`.
 const SPARSE: i32 = 0x20;
@@ -221,6 +221,7 @@ impl Tex {
 
     unsafe fn write_region(&self, c: *mut PnTexCache, w: &PnVkbRegionWrite) {
         static MANY: AtomicU32 = AtomicU32::new(0);
+        static OVER_GPU: AtomicU32 = AtomicU32::new(0);
         // SAFETY: as the methods say, here to the end.
         unsafe {
             let im = Self::image_of(c, w.serial).unwrap_or(null_mut());
@@ -229,35 +230,59 @@ impl Tex {
                 return;
             }
             let whole = owner(im);
-            if (*im).gpu_owned != 0 || (*whole).gpu_owned != 0 || self.pool_gone(im) {
+            let over_gpu = (*im).gpu_owned != 0 || (*whole).gpu_owned != 0;
+            let into_gpu = self.live().is_some_and(|l| l.tex_write_owned.load(Relaxed));
+            if (over_gpu && !into_gpu) || self.pool_gone(im) {
                 return;
             }
-            // A texture the game updates through WriteTexels gets its content from those writes: it stops following its pages.
-            // Tracking it write-protected the pool memory around it, which is shared with command memory, and a large atlas
-            // faulted tens of thousands of times (Splatoon Raiders: 57,000 faults, texture prepare 65 to 79 ms; untracked 5,900
-            // and 1 ms). Its protected pages fault once each and are not protected again. A game that also fills the texture with
-            // plain stores is not followed from here on: if one exists, this is where it shows.
-            if (*im).track != 0 || (*im).mode == PnTexContent::Track as u8 {
-                ((*im).track, (*im).mode) = (0, PnTexContent::Fill as u8);
-            }
-            ((*im).tf, (*im).tf_key, (*im).wt) = (0, 0, 1);
-            if (*whole).cpu_dirty != 0 {
-                // its storage, which has these texels, is read again anyway
-                self.cancel_regions(c, whole);
-                if im != whole {
-                    self.cancel_regions(c, im);
+            if !over_gpu {
+                // A texture the game updates through WriteTexels gets its content from those writes: it stops following its pages.
+                // Tracking it write-protected the pool memory around it, which is shared with command memory, and a large atlas
+                // faulted tens of thousands of times (Splatoon Raiders: 57,000 faults, texture prepare 65 to 79 ms; untracked 5,900
+                // and 1 ms). Its protected pages fault once each and are not protected again. A game that also fills the texture with
+                // plain stores is not followed from here on: if one exists, this is where it shows.
+                if (*im).track != 0 || (*im).mode == PnTexContent::Track as u8 {
+                    ((*im).track, (*im).mode) = (0, PnTexContent::Fill as u8);
                 }
-                return;
+                ((*im).tf, (*im).tf_key, (*im).wt) = (0, 0, 1);
+                if (*whole).cpu_dirty != 0 {
+                    // its storage, which has these texels, is read again anyway
+                    self.cancel_regions(c, whole);
+                    if im != whole {
+                        self.cancel_regions(c, im);
+                    }
+                    return;
+                }
             }
-            let i = PnRwValidateIn::new(&*im, [w.level, w.layer], w.at, w.extent, [w.row, w.image]);
+            let i = PnRwValidateIn {
+                over_gpu,
+                ..PnRwValidateIn::new(&*im, [w.level, w.layer], w.at, w.extent, [w.row, w.image])
+            };
             let [key, whole_key] = [im, whole].map(|im| im.expose_provenance() as u64);
             let done = (*c)
                 .regions()
                 .push(key, whole_key, &i, w.texels, usize::MAX);
             if done.enqueued != 0 {
                 (*im).refs += done.enqueued as i32;
-                (*im).rw_pend += done.enqueued;
+                (*im).rw_pend = ((*im).rw_pend + done.enqueued).saturating_sub(done.dropped_for_im);
+                for _ in 0..done.dropped_for_im {
+                    self.unref(c, im); // the waiting ones it replaced
+                }
                 (*im).sb_ok = 0;
+                if over_gpu && some(&OVER_GPU, 8) {
+                    self.log(format!(
+                        "region write serial {} ({}x{}): into GPU content, copied into the image (DM_VK_TEX_WRITE_OWNED)",
+                        (*im).serial, (*im).w, (*im).h
+                    ));
+                }
+                return;
+            }
+            if done.dropped {
+                self.lost(
+                    &*im,
+                    [w.level, w.layer],
+                    "it cannot be queued as a region copy",
+                );
                 return;
             }
             if done.coalesced && some(&MANY, 8) {
@@ -285,6 +310,17 @@ impl Tex {
                 }
             }
         }
+    }
+
+    /// A write into GPU content that never reaches its image (`DM_VK_TEX_WRITE_OWNED`): the storage cannot stand in for it.
+    fn lost(&self, im: &PnTexImg, [level, layer]: [u32; 2], why: &str) {
+        static LOST: AtomicI32 = AtomicI32::new(0);
+        self.red(&LOST, 8, || {
+            format!(
+                "region write serial {} ({}x{}) level {level} layer {layer}: into GPU content, dropped: {why} ({} waiting)",
+                im.serial, im.w, im.h, im.rw_pend
+            )
+        });
     }
 
     fn write_barrier(&self, cmd: Handle, line: u32) {
@@ -320,7 +356,7 @@ impl Tex {
             unsafe {
                 (*im).rw_pend = (*im).rw_pend.saturating_sub(1);
                 // (a region is in the texture's texels: never into a scaled image, which the GPU wrote anyway)
-                if (*im).gpu_owned == 0 && !self.pool_gone(im) && (*im).rsc == 0 {
+                if ((*im).gpu_owned == 0 || it.over_gpu) && !self.pool_gone(im) && (*im).rsc == 0 {
                     if let Some(s) = self.scratch(it.data_len, 16) {
                         if it.overlaps_prev {
                             self.write_barrier(cmd, line!());
@@ -350,6 +386,8 @@ impl Tex {
                                 (*im).serial, it.w, it.h, it.x, it.y, it.level, it.layer, it.data_len
                             ));
                         }
+                    } else if it.over_gpu {
+                        self.lost(&*im, [it.level, it.layer], "no scratch memory for the copy");
                     } else {
                         // the storage holds the write: it is read again at the next submission
                         (*c).read_again(im);

@@ -62,6 +62,48 @@ jobs:
       - name: rustfmt, cargo test, clippy, vendor check, Rust core unit tests
         run: python3 scripts/rust_core_gate.py --ci rust
 
+  # its own runner: these three take as long as all the other Python tests of the Rust job together
+  parity:
+    name: Rust against the C it replaced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CI: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates -> target
+          save-if: ${{ github.event_name == 'push' }}
+      - name: The old C and the Rust with the same inputs
+        run: python3 scripts/rust_core_gate.py --ci parity
+
+  host-tests:
+    name: C host tests (arm64)
+    runs-on: ubuntu-24.04-arm   # the host's inline assembly is arm64's: on x86_64 a third of the tests cannot be built (engine/host/tests/Makefile, ARM64_T)
+    timeout-minutes: 15
+    env:
+      GAME: '0100152000022000'   # any profile of games/: the tests bring their own data
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build (side by side; what fails here fails again below)
+        run: |
+          test "$(uname -m)" = aarch64   # elsewhere the Makefile leaves a third of the tests out
+          make -C engine/host/tests -k -j4 run > /dev/null 2>&1 || true
+      - name: The host's tests, one after the other (some measure time)
+        run: make -C engine/host/tests -k run
+      - name: The graphics layer's tests
+        if: ${{ !cancelled() }}
+        run: make -C engine/gfx/tests -k run
+
   c-headers:
     name: C headers under NDK clang
     runs-on: ubuntu-24.04

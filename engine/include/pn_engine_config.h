@@ -975,7 +975,7 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) gpu_floor_pct;
     /**
-     * `DM_VK_GPU_FLOOR_AUTO`: `-1` = auto (`!perf_hint && kg_host ? 1 : 0`), `0` = fixed, `1` = auto, `2` = tail.
+     * `DM_VK_GPU_FLOOR_AUTO`: `-1` = the default (`!perf_hint && kg_host ? 1 : 0`), `0` = fixed, `1` = auto, `2` = tail.
      */
     PN_ATOMIC(int32_t) gpu_floor_auto;
     /**
@@ -1885,6 +1885,10 @@ typedef struct PnLiveControls {
      * `DM_VK_GAR_MEMO`: memoize the replay thread's GPU address range translations (default `true`).
      */
     PN_ATOMIC(bool) gar_memo;
+    /**
+     * `DM_VK_TEX_WRITE_OWNED`: a `WriteTexels` into a texture whose content is the GPU's reaches its image too, the written region only (default `false`).
+     */
+    PN_ATOMIC(bool) tex_write_owned;
     /**
      * `DM_VK_WATCHDOG`: IEEE-754 f32 bits for the stall watchdog's threshold in seconds; `0` = off (default `0.0`).
      */
