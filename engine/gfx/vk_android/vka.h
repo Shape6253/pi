@@ -133,6 +133,7 @@ typedef struct {
     int placed, placed_range, unmap_reserve, fd_alias, bda, uab, display_timing, has_android_surface;
     int fd_ahb;   // the exported alias's memory comes from AHardwareBuffers (DM_VK_AHB_ALIAS, vka_fd_alias.h vka_ahb_create)
     int mem_budget;                                 // VK_EXT_memory_budget: the texture cache's limit reads the image heap's budget and usage (vka_tex.c, crates/rt-memory texlimit.rs)
+    int astc_4x4, astc_block_texel;                 // ASTC 4x4 LDR support and Path B block-texel storage image view support (vka_dev.c, vka_tex.c)
     void *perf_hint;                                // vkQueueSetPerfHintQCOM (VK_QCOM_queue_perf_hint), NULL without it: vka_gpu_floor
     // The draw path's device facts: push descriptors (and how many a set may hold), vertex input dynamic state, robustness2's null descriptors, 8-bit indices,
     // instance-rate divisors, logic operations, dual-source blending, geometry and tessellation stages, depth clamp, fill mode lines, wide lines
@@ -241,6 +242,24 @@ void vka_qtrace(int kind, uint64_t q, uint64_t fence, uint64_t x, uint32_t a, ui
 int vka_qtrace_on(void);
 void vka_qtrace_dump(void);
 void vka_after(uint64_t fence, void (*fn)(void *), void *arg);   // deferred destruction: fn(arg) once fence is done
+void vka_after_drain(void);                                      // drain ready g_after entries outside g_fmu (vka_dev.c)
+int vka_hal_bcn_astc(void);                                      // HAL decision for GPU BCn -> ASTC 4x4 transcoding (vka_hal.c)
+int vka_bcn_astc_init(void);                                     // GPU BCn -> ASTC 4x4 transcoder (vka_bcn_fallback.c)
+void vka_bcn_astc_destroy(void);
+int vka_bcn_astc_dispatch(
+    VkCommandBuffer cb,
+    int nvn_format,
+    VkBuffer src_buf,
+    VkDeviceSize src_off,
+    VkDeviceSize src_size,
+    VkBuffer dst_buf,
+    VkDeviceSize dst_off,
+    VkImageView dst_img_view,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_blocks,
+    uint32_t layer,
+    int emit_barrier);
 #include "vka_retire.h"
 uint64_t vka_retire_fence(void);   // (vka_exec.c) the fence to retire an object at while the replay records: the recording submission's (vka_retire.h)
 
@@ -248,6 +267,7 @@ uint64_t vka_retire_fence(void);   // (vka_exec.c) the fence to retire an object
 typedef struct { VkBuffer buf; uint8_t *ptr; VkDeviceSize off; } vka_span;
 int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out);
 void vka_scratch_retire(uint64_t fence);            // everything handed out since the last call belongs to fence
+void vka_scratch_trim_urgent(uint64_t idle_cap_bytes);   // trim idle staging blocks down to idle_cap_bytes (vka_dev.c)
 // Upload batches (vka_dev.c): a new image's first content recorded into a command buffer of its own, whose staging retires on its own completion. Replay thread only.
 // vka_up_begin: the open batch (begun when none; NULL = none, record into the submission), and vka_scratch on this thread takes the batch's staging until vka_up_end.
 // vka_up_point: in an upload's loop, cb itself, or, when cb is the batch and its staging has passed the batch budget, the batch sent and the next one (NULL: none could
@@ -330,6 +350,7 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max);   // the
 uint64_t vka_mem_sink(void);   // raw global memory's sink for accesses in no pool (entry 0 of its table); 0 if none
 void vka_mem_set_gmem_active(int active);   // raw global memory table used: addressed texture-only pools may now materialize (vka_mem.c)
 uint64_t vka_mem_placed_bytes(uint64_t *peak);     // bytes of placed Vulkan memory now (and the peak)
+uint64_t vka_fileback_bytes(void);                 // file-backed pool bytes for texlimit (vka_mem.c)
 void vka_mem_unmap_stats(uint64_t *total, uint64_t *kept);   // total vkUnmapMemory checks and how many kept the CPU mapping
 
 // ---------- Textures (vka_tex.c, vka_tex_*.c) ----------
@@ -352,6 +373,7 @@ int vka_imem_fam_use(const vka_imem *m, VkBuffer *zb, uint64_t *zn);   // an ima
 uint64_t vka_imem_zbytes(void); uint64_t vka_imem_zbytes_nolock(void);   // bytes of the zero-shared and image family allocations
 void vka_imem_zowned(void);   // a zero-shared image got memory of its own (vka_tex.c img_own): counted for the stats line
 void vka_imem_free(vka_imem *m);   // after vkDestroyImage, once the GPU is done with the image
+void vka_imem_trim(int drop_all_empty);   // free parked empty 64 MiB blocks (vka_imgmem.c)
 void vka_imem_stats(char *b, size_t n);
 uint64_t vka_imem_allocations(void);   // VkDeviceMemory objects the images hold (blocks + dedicated)
 typedef struct vka_img {
@@ -409,7 +431,7 @@ typedef struct vka_img {
     // Large images (DM_VK_BIGIMG_MB, vka_tex.c "Large images"): draws that bound it for sampling, other textures found over its storage (the first serials)
     uint32_t nsamp, novl; uint64_t ovl[4];
     // A soft texture's image (vka_soft.h, profile tex_soft): base 1, its finest level left out; soft_saved: the storage bytes that level takes (the stats' soft line)
-    uint8_t soft; uint64_t soft_saved;
+    uint8_t soft, astc_transcode, retiring; uint64_t soft_saved;
     // The texture cache's own bookkeeping (vka_tex.c "Live images"): its place in the live list + 1 (0: not in it), the next live image in its storage address's chain,
     // and the video pool registrations count (dm_codec_video_epoch) at which it was last checked for lying in a video pool
     int live_ix; struct vka_img *mnext; uint64_t vep;
@@ -427,10 +449,11 @@ typedef struct vka_img {
     uint32_t smap_n;   // its entries in the serial map (vka_smap.h vksm_del_im), under g_tmu
     uint64_t *sb_ph; uint32_t sb_np; uint8_t sb_ok; uint16_t cap_gen;   // DM_VK_REUP_SAME (vka_tex_upload.c same_skip): a hash per 4 KiB page of its storage as the image holds it (0 = not known), sb_np pages; sb_ok: the hashes stand
     uint32_t dg_n, dg_same; uint64_t dg_bytes, dg_hash;   // DM_VK_REUP_LOG (vka_tex_upload.c reup_note): re-uploads since the last line, those whose bytes matched the previous one, bytes, that hash
+    uint64_t rec_fence;   // highest recording fence that actually used this image (fast-retire, vka_tex.c)
 } vka_img;
 // The image family and texel buffer switches (DM_VK_IMG_FAMILY, DM_VK_TBUF_STATIC) leave these as they were: the sizes and the offset below are
 // the ones before them on 64-bit Android (arm64-v8a). A change of either struct for another reason updates the numbers (848 with wr_last, wr_run and the re-upload fields)
-_Static_assert(sizeof(void *) != 8 || (sizeof(vka_imem) == 40 && sizeof(vka_img) == 848 && __builtin_offsetof(vka_img, gl_ahb) == 268), "vka_imem / vka_img layout");
+_Static_assert(sizeof(void *) != 8 || (sizeof(vka_imem) == 40 && sizeof(vka_img) == 856 && __builtin_offsetof(vka_img, gl_ahb) == 268), "vka_imem / vka_img layout");   // 856 with rec_fence
 // resolution scale (DM_RES_SCALE, restart only): vka_resscale.h the arithmetic, vka_resscale.inc (in vka_tex.c) the images and what the rest is for
 #include "vka_resscale.h"
 #include "vka_imgdecl.h"   // the formats its shader images declare (vka_shader.c, vka_draw.c)
@@ -480,6 +503,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb);   // the texture's ima
 vka_img *vka_tex_get_src(const tex_t *t, VkCommandBuffer cb);   // PEANUTS: as vka_tex_get for a copy source (copy_t2t / texture → buffer): tracks CPU writes on first use under tex_dirty_upload
 int vka_tex_rt_extent(const tex_t *t, const view_t *v, int has_v, uint32_t *w, uint32_t *h, uint32_t *nl);   // PEANUTS: a render target's level extent and layers from its image, made nothing (1; 0 no image yet; -1 none)
 int vka_tex_mirror_mip(const p_copy_t2t *c, vka_img *s, vka_img *d);   // PEANUTS(upstream-candidate): a whole mip copied into both the image and its CPU backing
+int vka_tex_demote_astc(vka_img *im, VkCommandBuffer cb, const char *why);   // demote an ASTC-transcoded image to its uncompressed fallback format and re-initialize it in cb (caller must be outside a render pass)
 uint64_t vka_tex_mem(int *n, uint64_t *gpu_written);   // bytes of image memory now: n images, of which gpu_written bytes the GPU wrote (the rest copies pool storage)
 void vka_tex_alias_stats(char *b, size_t n);        // image bytes by content (cleared, filled once, tracked) and how many of them could live on their pool storage
 void vka_tex_join_mem(uint64_t *avail, uint64_t *reserve, int *pressed);   // MemAvailable, the texture cache's RAM reserve and memory pressure as it reads it, for the pool join cap (vka_mem.c join_cap)
@@ -810,6 +834,7 @@ typedef struct { int ci; vka_img *im; VkFormat fmt; VkImageAspectFlags asp; uint
 int vka_rg_quiet(void);   // vka_rg_facts.c: rule B3, a pass begun at the record replayed may overlap the passes before it
 int vka_rg_fold(const vka_pclear *c, int n, uint32_t w, uint32_t h);   // vka_rg_facts.c: DM_VK_RG_RULES L2, the queued clears the plan folds into the begin at this record, -1: none planned
 void vka_rg_ds(VkRenderingAttachmentInfo *d, VkRenderingAttachmentInfo *s, uint32_t kept);   // vka_rg_facts.c: DM_VK_RG_RULES L7, depth / stencil storeOp NONE where the plan sees no write
+void vka_rg_dead_store(VkRenderingAttachmentInfo *ca, int n, uint8_t *c_dc, VkRenderingAttachmentInfo *d, VkRenderingAttachmentInfo *s);   // vka_rg_facts.c: DM_VK_RG_RULES L8, dead storeOp DONT_CARE
 void vka_clear_outside(const vka_pclear *c);         // the clear on the image, outside any pass, then a barrier
 // A clear of bound target c->ci (< 0: depth / stencil) into the render pass over those targets: an open one takes it as vkCmdClearAttachments; with none open it waits for
 // the next draw's pass (loadOp CLEAR), or is done outside when anything else comes first (vka_rp_end). 0 = not taken: the caller ends the pass and clears outside
@@ -861,14 +886,14 @@ int vka_texstats_table_new(int tid);   // 1 = scan this texture (DM_VK_TEX_STATS
 vka_img *vka_tex_id_img(int id, VkCommandBuffer cb);
 void vka_tex_id_dump(int id);
 void vka_tex_id_check(int id);                      // DM_VK_NANSCAN: has texture ID id's storage changed since its upload, and does the tracker know
-// GPU writes into guest memory, as recorded (vka_tex_gw.c; gw_t in vka_tex_int.h): textures over them are uploaded with their bytes, or again once they are done
-void vka_tex_gw_copy(uint64_t src, uint64_t dst, uint64_t n);
+void vka_tex_gw_copy(uint64_t src, uint64_t dst, uint64_t n);   // GPU writes into guest memory (gw_t in vka_tex_int.h), tracked for texture uploads
 void vka_tex_gw_fill(uint64_t dst, uint64_t n, uint32_t value);
 void vka_tex_gw_update(uint64_t dst, uint64_t n, const void *data);
 void vka_tex_gw_opaque(uint64_t dst, uint64_t n);   // bytes the host does not know at recording (shader stores, texture → buffer copies)
 void vka_tex_gw_tbuf(uint64_t dst, uint64_t n);   // an opaque write made by stores through a storage texel buffer (vka_tbuf.h)
 uint64_t vka_tex_gw_other(void);   // how many writes besides inline updates g_gw has taken (uniform buffer shadows are reused only while it holds)
 int vka_tex_gw_has(void);   // lock-free check whether any pending GPU writes are tracked
+int vka_tex_gw_tbuf_has(void);   // any tracked storage texel buffer stores. For a particular range use vka_tex_gw_tbuf_pending
 uint64_t vka_tex_gw_seq(void);   // the newest GPU write's sequence number
 int vka_tex_gw_since(uint64_t addr, uint64_t n, uint64_t seq);   // a GPU write recorded after seq overlaps the range
 int vka_tex_gw_tbuf_pending(uint64_t addr, uint64_t n);   // 1 = such a write over [addr, addr + n) is not done yet: the CPU does not have its bytes
