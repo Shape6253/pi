@@ -920,4 +920,71 @@ void vka_shadow_cost(uint64_t *bytes, uint64_t *ns) {
     *ns = g_stat_sync_ns;
     pthread_mutex_unlock(&g_shmu);
 }
+
+void vka_shadow_cap_prepare(void) {
+    if (!vka_shadow_on()) return;
+    vka_shadow_sync_pre();
+    pthread_mutex_lock(&g_shmu);
+    for (int i = 0; i < g_nslabs; i++) {
+        if (!g_slabs[i].noncoh) continue;
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = g_slabs[i].mem,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        VkResult res = vk.vkInvalidateMappedMemoryRanges(V.dev, 1, &r);
+        if (res != VK_SUCCESS) VRED("shadow pool: vkInvalidateMappedMemoryRanges %d", res);
+    }
+    pthread_mutex_unlock(&g_shmu);
+}
+
+// Precondition: caller holds the guest world stopped (or GPU idle after vka_shadow_cap_prepare)
+// and queries a range that does not cross a 4096-byte guest page boundary.
+const uint8_t *vka_shadow_cap_page(uintptr_t addr, size_t len) {
+    if (!vka_shadow_on() || !len) return NULL;
+    pthread_mutex_lock(&g_shmu);
+    int lo = 0, hi = g_nslabs - 1;
+    const uint8_t *ret = NULL;
+    while (lo <= hi) {
+        int m = (lo + hi) / 2;
+        sh_slab_t *s = &g_slabs[m];
+        if (addr < s->lo) hi = m - 1;
+        else if (addr >= s->hi) lo = m + 1;
+        else {
+            if (len <= s->hi - addr) {
+                uint32_t p0 = (uint32_t)((addr - s->lo) >> 12);
+                uint32_t p1 = (uint32_t)(((addr - s->lo) + (len - 1)) >> 12);
+                uint32_t ci = p0 >> SH_CHUNK_SHIFT;
+                if (p0 == p1 && ci < s->nchunks && ((s->chunks[ci].synced_mask >> (p0 & 63u)) & 1ull))
+                    ret = s->shadow + (addr - s->lo);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_shmu);
+    return ret;
+}
+
+// Caller must have already drained g_nfly/g_nrec via gpb_finish().
+void vka_shadow_replay_reset(void) {
+    if (!vka_shadow_on()) return;
+    pthread_mutex_lock(&g_shmu);
+    for (int i = 0; i < g_nslabs; i++) {
+        sh_slab_t *s = &g_slabs[i];
+        s->all_prot = 0;
+        s->last_clean_clock = 0;
+        s->has_new_active = s->has_active;
+        memset(s->gpu_fence, 0, (size_t)(s->npages ? s->npages : 1u) * sizeof(uint64_t));
+        for (uint32_t ci = 0; ci < s->nchunks; ci++) {
+            sh_chunk_t *c = &s->chunks[ci];
+            c->synced_mask = 0;
+            c->synced_all = 0;
+            c->prot_ok = 0;
+            c->has_new_active = (c->active_mask != 0);
+            c->max_gpu_fence = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_shmu);
+}
 #endif

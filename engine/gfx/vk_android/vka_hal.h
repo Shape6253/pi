@@ -249,6 +249,9 @@ int vka_shadow_commit(uint64_t fence);
 void vka_shadow_discard(void);
 void vka_shadow_sync_post(uint64_t fence);
 void vka_shadow_stats(uint64_t *slabs, uint64_t *sync_calls, uint64_t *fast_skips, uint64_t *pages_copied, uint64_t *hot_chunks);
+void vka_shadow_cap_prepare(void);
+const uint8_t *vka_shadow_cap_page(uintptr_t addr, size_t len);
+void vka_shadow_replay_reset(void);
 #endif
 
 #ifdef __cplusplus

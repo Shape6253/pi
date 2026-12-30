@@ -13,7 +13,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// `out_nw` must be null or point to a writable `usize`.
-unsafe fn to_c(words: &[u32], out_nw: *mut usize) -> *mut u32 {
+pub(crate) unsafe fn to_c(words: &[u32], out_nw: *mut usize) -> *mut u32 {
     if words.is_empty() {
         return core::ptr::null_mut();
     }
@@ -35,7 +35,7 @@ unsafe fn to_c(words: &[u32], out_nw: *mut usize) -> *mut u32 {
 ///
 /// # Safety
 /// `p` must be null or point to `n` readable words.
-unsafe fn c_words<'a>(p: *const u32, n: usize) -> &'a [u32] {
+pub(crate) unsafe fn c_words<'a>(p: *const u32, n: usize) -> &'a [u32] {
     if p.is_null() {
         &[]
     } else {
@@ -48,7 +48,7 @@ unsafe fn c_words<'a>(p: *const u32, n: usize) -> &'a [u32] {
 ///
 /// # Safety
 /// `err` must be null or point to `errn` writable bytes.
-unsafe fn put_text(err: *mut c_char, errn: usize, why: &str) {
+pub(crate) unsafe fn put_text(err: *mut c_char, errn: usize, why: &str) {
     if err.is_null() || errn == 0 {
         return;
     }
@@ -258,5 +258,37 @@ pub unsafe extern "C" fn pn_pso_vin_retype_alloc(
             unsafe { put_text(err, errn, "rt-pso panicked") };
             core::ptr::null_mut()
         }
+    }
+}
+
+/// Add transform feedback to a vertex module. Free the result with free.
+/// # Safety
+/// w holds nw words, layout is readable, and non-null outputs are writable for their stated sizes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_pso_xfb_alloc(
+    w: *const u32,
+    nw: usize,
+    layout: *const crate::tf::PnTfLayout,
+    max_loc: u32,
+    out_nw: *mut usize,
+    err: *mut c_char,
+    errn: usize,
+) -> *mut u32 {
+    // SAFETY: inputs and output buffers are valid per contract.
+    unsafe {
+        put_text(err, errn, "");
+        let result = std::panic::catch_unwind(|| crate::tf::xfb(c_words(w, nw), &*layout, max_loc));
+        match result {
+            Ok(Ok(words)) => {
+                let p = to_c(&words, out_nw);
+                if !p.is_null() {
+                    return p;
+                }
+                put_text(err, errn, "no memory");
+            }
+            Ok(Err(why)) => put_text(err, errn, &why),
+            Err(_) => put_text(err, errn, "transform feedback rewrite failed"),
+        }
+        core::ptr::null_mut()
     }
 }

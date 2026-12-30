@@ -93,6 +93,56 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
 #define PN_MEM_GS_HOLE 2
 
 /**
+ * 4 KiB page shift (`1 << 12 = 4096`).
+ */
+#define PN_MEM_RADIX_PAGE_SHIFT 12
+
+/**
+ * 4 KiB page size in bytes.
+ */
+#define PN_MEM_RADIX_PAGE_SIZE (1ull << PN_MEM_RADIX_PAGE_SHIFT)
+
+/**
+ * Mask for the sub-page offset bits (`0xfff`).
+ */
+#define PN_MEM_RADIX_PAGE_MASK (PN_MEM_RADIX_PAGE_SIZE - 1)
+
+/**
+ * Bits indexed per radix level (`9`).
+ */
+#define PN_MEM_RADIX_LEVEL_BITS 9
+
+/**
+ * Entries per radix table level (`1 << 9 = 512`).
+ */
+#define PN_MEM_RADIX_ENTRIES (1 << PN_MEM_RADIX_LEVEL_BITS)
+
+/**
+ * Index mask for one radix level (`0x1ff`).
+ */
+#define PN_MEM_RADIX_LEVEL_MASK ((uint64_t)PN_MEM_RADIX_ENTRIES - 1)
+
+/**
+ * Total guest virtual address width covered (`12 + 9 + 9 + 9 = 39`).
+ */
+#define PN_MEM_RADIX_VA_BITS (PN_MEM_RADIX_PAGE_SHIFT + (3 * PN_MEM_RADIX_LEVEL_BITS))
+
+/**
+ * Exclusive upper bound of the covered 39-bit VA space (`512 GiB`).
+ */
+#define PN_MEM_RADIX_VA_LIMIT (1ull << PN_MEM_RADIX_VA_BITS)
+
+/**
+ * Default maximum gap in bytes bridged when coalescing adjacent ranges (`0` = touching only).
+ */
+#define PN_MEM_GML_DEFAULT_MAX_GAP 0
+
+/**
+ * Default maximum merged interval span in bytes (`16 MiB`). Pass `0` for unlimited.
+ */
+#define PN_MEM_GML_DEFAULT_MAX_MERGED (16 << 20)
+
+/**
  * Devices below 6 GiB of total RAM use the low-memory zero-slack tier.
  */
 #define LOW_MEM_CEIL_MB (6 * 1024)
@@ -289,6 +339,25 @@ typedef enum PnBssDecision {
      */
     PnBssDecision_DiskUnknown = 4,
 } PnBssDecision;
+
+/**
+ * Result of [`decide_alias_flush`].
+ */
+typedef enum PnFlushDecision {
+    /**
+     * Perform an explicit flush / sync (conservative safe default).
+     */
+    PnFlushDecision_Flush = 0,
+    /**
+     * Skip the redundant alias flush for this single-tenant coherent buffer.
+     */
+    PnFlushDecision_Skip = 1,
+} PnFlushDecision;
+
+/**
+ * Opaque handle behind `PnGmemRadix *`.
+ */
+typedef struct PnGmemRadix PnGmemRadix;
 
 /**
  * The holes: ranges sorted by start, disjoint and not touching (two that touch or overlap are
@@ -616,6 +685,102 @@ typedef struct PnPunchRange {
      */
     uint64_t len;
 } PnPunchRange;
+
+/**
+ * One contiguous mapped guest-to-BDA run emitted by [`GmemRadix::export_flat_runs`].
+ */
+typedef struct PnRadixRun {
+    /**
+     * Page-aligned inclusive guest start address.
+     */
+    uint64_t guest_lo;
+    /**
+     * Page-aligned exclusive guest end address (`> guest_lo`).
+     */
+    uint64_t guest_hi;
+    /**
+     * Page-aligned non-zero Vulkan buffer device address at `guest_lo`.
+     */
+    uint64_t bda_base;
+} PnRadixRun;
+
+/**
+ * Memory usage and occupancy counters returned by [`GmemRadix::stats`].
+ */
+typedef struct PnRadixStats {
+    /**
+     * Number of currently mapped 4 KiB pages.
+     */
+    uint64_t mapped_pages;
+    /**
+     * Number of allocated level-1 (mid) tables.
+     */
+    uint64_t mid_tables;
+    /**
+     * Number of allocated level-2 (leaf) tables.
+     */
+    uint64_t leaf_tables;
+    /**
+     * Estimated heap bytes held by root, mid, and leaf table arrays.
+     */
+    uint64_t memory_bytes;
+} PnRadixStats;
+
+/**
+ * Half-open guest-memory byte interval `[lo, hi)`.
+ */
+typedef struct PnGmlRange {
+    /**
+     * Inclusive start byte offset or guest address.
+     */
+    uint64_t lo;
+    /**
+     * Exclusive end byte offset or guest address (`> lo` for valid intervals).
+     */
+    uint64_t hi;
+} PnGmlRange;
+
+/**
+ * Limits controlling [`coalesce_ranges`].
+ */
+typedef struct PnGmlCoalesceCfg {
+    /**
+     * Maximum gap between two intervals that may be bridged into one merged range.
+     * `0` merges only touching or overlapping intervals.
+     */
+    uint64_t max_gap_bytes;
+    /**
+     * Maximum byte length allowed for a merged interval. `0` disables this cap.
+     * Single input intervals already longer than this limit are kept intact without truncation.
+     */
+    uint64_t max_merged_bytes;
+} PnGmlCoalesceCfg;
+
+/**
+ * Inputs to [`decide_alias_flush`].
+ */
+typedef struct PnAliasFlushIn {
+    /**
+     * Number of active tenants sharing the underlying alias mapping.
+     */
+    uint32_t active_tenants;
+    /**
+     * Generation stamp of the active tenant snapshot (`0` = unknown/uninitialized).
+     */
+    uint64_t tenant_gen;
+    /**
+     * Generation stamp recorded on the buffer at last sync (`0` = unknown/uninitialized).
+     */
+    uint64_t buffer_gen;
+    /**
+     * True when any dirty range overlaps another tenant's live range.
+     */
+    bool cross_tenant_dirty_overlap;
+    /**
+     * Active guest memory strategy chosen by [`crate::strategy::choose`].
+     */
+    enum PnMemChoice strategy;
+} PnAliasFlushIn;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1391,6 +1556,159 @@ uint64_t pn_mem_bss_pending_bytes(void);
  * Updates the idle age threshold (in milliseconds) before pending holes are punched.
  */
 void pn_mem_bss_set_age_ms(uint64_t age_ms);
+
+/**
+ * Allocates a new 3-level (`9+9+9`) radix page table with fallback address `sink_addr`.
+ * Free it with `pn_mem_radix_free`.
+ */
+struct PnGmemRadix *pn_mem_radix_new(uint64_t sink_addr);
+
+/**
+ * Frees a radix page table created by `pn_mem_radix_new`. Safe on null.
+ *
+ * # Safety
+ * `r` is null or from `pn_mem_radix_new`, and not used afterwards.
+ */
+void pn_mem_radix_free(struct PnGmemRadix *r);
+
+/**
+ * Returns the configured sink address, or `0` for a null handle.
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+uint64_t pn_mem_radix_sink(const struct PnGmemRadix *r);
+
+/**
+ * Updates the sink address returned by `*_or_sink` lookups. No-op on null.
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+void pn_mem_radix_set_sink(struct PnGmemRadix *r, uint64_t sink_addr);
+
+/**
+ * Maps page-aligned `[guest_lo, guest_hi)` linearly starting at `bda_base`.
+ * Returns `false` on null handle or malformed/out-of-range arguments.
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+bool pn_mem_radix_map(struct PnGmemRadix *r,
+                      uint64_t guest_lo,
+                      uint64_t guest_hi,
+                      uint64_t bda_base);
+
+/**
+ * Unmaps page-aligned `[guest_lo, guest_hi)` and prunes empty tables.
+ * Returns the count of pages removed (`0` on null or malformed input).
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+uint64_t pn_mem_radix_unmap(struct PnGmemRadix *r, uint64_t guest_lo, uint64_t guest_hi);
+
+/**
+ * Page-aligned guest-to-BDA lookup; writes the BDA to `*out_bda` when non-null and mapped.
+ * Returns `false` on null handle, unmapped, misaligned, or out-of-range addresses.
+ *
+ * # Safety
+ * `r` is null or a live handle; `out_bda` is null or valid writable storage.
+ */
+bool pn_mem_radix_lookup(const struct PnGmemRadix *r, uint64_t guest_addr, uint64_t *out_bda);
+
+/**
+ * Page-aligned lookup returning the configured sink address on miss or invalid input (`0` on null handle).
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+uint64_t pn_mem_radix_lookup_or_sink(const struct PnGmemRadix *r,
+                                     uint64_t guest_addr);
+
+/**
+ * Byte-granular guest-to-BDA lookup; writes the BDA to `*out_bda` when non-null and mapped.
+ *
+ * # Safety
+ * `r` is null or a live handle; `out_bda` is null or valid writable storage.
+ */
+bool pn_mem_radix_lookup_byte(const struct PnGmemRadix *r, uint64_t guest_addr, uint64_t *out_bda);
+
+/**
+ * Byte-granular lookup returning the configured sink address on miss or invalid input (`0` on null handle).
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+uint64_t pn_mem_radix_lookup_byte_or_sink(const struct PnGmemRadix *r,
+                                          uint64_t guest_addr);
+
+/**
+ * Exports sorted contiguous mapped runs into `out` (up to `out_cap` slots).
+ * Writes the total run count into `*total_out` when non-null; returns the number of runs written.
+ * Passing `out == NULL` or `out_cap == 0` queries the total count without copying.
+ *
+ * # Safety
+ * `r` is null or a live handle; `out` is null or holds `out_cap` slots; `total_out` is null or valid.
+ */
+size_t pn_mem_radix_export_runs(const struct PnGmemRadix *r,
+                                struct PnRadixRun *out,
+                                size_t out_cap,
+                                size_t *total_out);
+
+/**
+ * Writes radix occupancy and memory counters into `*out`. Returns `false` on null handle or `out`.
+ *
+ * # Safety
+ * `r` is null or a live handle; `out` is null or valid writable storage.
+ */
+bool pn_mem_radix_stats(const struct PnGmemRadix *r, struct PnRadixStats *out);
+
+/**
+ * Clears all mappings and frees every allocated mid and leaf table. No-op on null.
+ *
+ * # Safety
+ * `r` is null or a live handle.
+ */
+void pn_mem_radix_clear(struct PnGmemRadix *r);
+
+/**
+ * Sorts, deduplicates, and coalesces `n` intervals from `input` into `out` (up to `out_cap`).
+ * A null `cfg` uses [`PnGmlCoalesceCfg::default`]. Writes the total coalesced count into
+ * `*total_out` when non-null; passing `out == NULL` or `out_cap == 0` queries the total without
+ * copying. Returns the number of ranges written (`0` on null `input` or panic).
+ *
+ * # Safety
+ * `input` holds `n` ranges (or is null when `n == 0`); `cfg` and `total_out` are null or valid;
+ * `out` holds `out_cap` slots (or is null when `out_cap == 0`).
+ */
+size_t pn_mem_gml_coalesce(const struct PnGmlRange *input,
+                           size_t n,
+                           const struct PnGmlCoalesceCfg *cfg,
+                           struct PnGmlRange *out,
+                           size_t out_cap,
+                           size_t *total_out);
+
+/**
+ * Saturating total byte count across `n` intervals in `ranges` (`0` on null or `n == 0`).
+ *
+ * # Safety
+ * `ranges` holds `n` values (or is null when `n == 0`).
+ */
+uint64_t pn_mem_gml_total_bytes(const struct PnGmlRange *ranges, size_t n);
+
+/**
+ * Returns true when `strategy` backs guest memory coherently and supports alias flush skipping.
+ */
+bool pn_mem_gml_strategy_supports_flush_skip(enum PnMemChoice strategy);
+
+/**
+ * Decides whether an alias flush can be skipped safely (`Flush` on null input or panic).
+ *
+ * # Safety
+ * `input` is null or a valid pointer.
+ */
+enum PnFlushDecision pn_mem_gml_decide_alias_flush(const struct PnAliasFlushIn *input);
 
 #ifdef __cplusplus
 }  // extern "C"

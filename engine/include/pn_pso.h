@@ -80,6 +80,21 @@
  */
 #define PN_PSO_INIT_DEMOTE_KILL 16
 
+typedef struct PnAddr64 {
+    size_t nwords;
+    int32_t lowered;
+    char why[160];
+} PnAddr64;
+
+typedef struct PnCsImgSite {
+    uint32_t binding;
+    uint32_t orig_bind;
+    int16_t ubo_reg;
+    uint16_t ubo_off;
+    uint8_t writes;
+    uint8_t reserved[3];
+} PnCsImgSite;
+
 /**
  * A pixel shader's facts for the pass planner.
  */
@@ -136,9 +151,25 @@ typedef struct PnPsoStageInfo {
     const void *p_spec;
 } PnPsoStageInfo;
 
+/**
+ * Also stored verbatim in PNSWTF01. Unused slots must be zero for byte comparisons.
+ */
+typedef struct PnTfLayout {
+    uint16_t stride[4];
+    uint8_t n[4];
+    uint8_t loc[4][32];
+    uint8_t comp[4][32];
+} PnTfLayout;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * # Safety
+ * lo is writable and spv holds nspv words. Free the returned module with free.
+ */
+uint32_t *pn_pso_lower_addr64(struct PnAddr64 *lo, const uint32_t *spv, size_t nspv);
 
 /**
  * C ABI of [`clip_dist_scan`]: 0 when unused or invalid.
@@ -169,6 +200,27 @@ uint32_t *pn_pso_clip_dist_fragment_alloc(const uint32_t *w,
                                           size_t nw,
                                           uint32_t in_loc,
                                           size_t *out_nw);
+
+/**
+ * A null out_nw requests only site records and returns null.
+ * # Safety
+ * All buffers must be disjoint and valid for the supplied counts. Free the result with free.
+ */
+uint32_t *pn_pso_cs_img_ubo(const uint32_t *w,
+                            size_t nw,
+                            const uint32_t *binds,
+                            const int16_t *regs,
+                            int32_t n,
+                            uint32_t c0,
+                            const uint32_t *arrays,
+                            int32_t na,
+                            uint64_t used,
+                            struct PnCsImgSite *sites,
+                            int32_t limit,
+                            int32_t *nsites,
+                            size_t *out_nw,
+                            char *err,
+                            size_t errn);
 
 /**
  * C ABI of [`demote_early_kill`]: returns a `malloc`'d buffer when rewritten (caller releases
@@ -583,6 +635,19 @@ uint32_t *pn_pso_vin_retype_alloc(const uint32_t *w,
                                   size_t errn);
 
 /**
+ * Add transform feedback to a vertex module. Free the result with free.
+ * # Safety
+ * w holds nw words, layout is readable, and non-null outputs are writable for their stated sizes.
+ */
+uint32_t *pn_pso_xfb_alloc(const uint32_t *w,
+                           size_t nw,
+                           const struct PnTfLayout *layout,
+                           uint32_t max_loc,
+                           size_t *out_nw,
+                           char *err,
+                           size_t errn);
+
+/**
  * C ABI of [`spec_freeze`]. Writes the rewritten module into `out` (room for `out_cap` words; the result is never
  * longer than the input, so `nw` words are always enough) and its length into `*out_nw`.
  * Returns 1 when rewritten, 0 when there is nothing to do, -1 on a null pointer, too little room or a panic.
@@ -605,6 +670,19 @@ int32_t pn_pso_spec_freeze(const uint32_t *w,
  * `w` must be null or point to `nw` readable words.
  */
 int32_t pn_pso_subgroup_rows(const uint32_t *w, size_t nw);
+
+/**
+ * 1 for a capture, 0 for none, -1 for an unsupported layout.
+ * # Safety
+ * ctl is null or readable for n bytes. out is writable and disjoint from ctl.
+ */
+int32_t pn_pso_tf_layout_read(const uint8_t *ctl, size_t n, struct PnTfLayout *out);
+
+/**
+ * # Safety
+ * layout points to a readable capture layout.
+ */
+bool pn_pso_tf_layout_valid(const struct PnTfLayout *layout);
 
 /**
  * C ABI of [`vin_format`]: returns the numeric `VkFormat` value (`0` = `VK_FORMAT_UNDEFINED`).
