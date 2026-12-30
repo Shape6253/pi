@@ -154,27 +154,8 @@ static void evaluate_and_store(const vka_hal_caps_in_t *caps, int force_shadow, 
         .has_occlusion_query_precise = caps->has_occlusion_precise != 0,
     };
     struct PnHalProfile prof = {0};
-    if (!pn_hal_evaluate(&in, &prof)) {
-        uint8_t eff_mask = force_bcn_fb ? 0u
-                         : caps->bcn_mask_probed ? (uint8_t)(caps->bcn_native_mask & VKA_BCN_MASK_ALL)
-                         : caps->bcn_native ? VKA_BCN_MASK_ALL : 0u;
-        prof.backend = pn_hal_classify_backend((int32_t)caps->driver_id, caps->vendor_id, caps->api_version);
-        int prefer_fd = prof.backend == PnGpuBackend_QualcommStock && caps->fd_alias;
-        prof.mem_strategy = force_shadow ? PnMemStrategy_ShadowBufferPool
-                          : prefer_fd    ? PnMemStrategy_ExportedAlias
-                          : caps->placed ? PnMemStrategy_PlacedMap
-                          : caps->fd_alias ? PnMemStrategy_ExportedAlias
-                                           : PnMemStrategy_ShadowBufferPool;
-        prof.bcn_native = eff_mask != 0u;
-        prof.bcn_fallback = eff_mask != VKA_BCN_MASK_ALL;
-        prof.bcn_native_mask = eff_mask;
-        prof.lsfg_defaults = pn_hal_lsfg_defaults(prof.backend, has_null_desc != 0, false);
-        prof.device_tier = PnDeviceTier_MidRange;
-        prof.tex_cache_budget_mb = 512u;
-        prof.staging_budget_mb = 64u;
-        prof.packer_recommended_workers = 2u;
-        prof.packer_mem_budget_mb = 1536u;
-    }
+    // pn_hal_evaluate only rejects null pointers. Both arguments are local addresses.
+    pn_hal_evaluate(&in, &prof);
     g_hal_info = (vka_hal_info_t){
         .backend = (vka_backend_class_t)prof.backend,
         .mem_strategy = (vka_mem_strategy_t)prof.mem_strategy,
@@ -491,12 +472,16 @@ const char *vka_hal_backend_name_of(int driver_id, uint32_t vendor_id) {
     return pn_hal_backend_name(pn_hal_classify_backend((int32_t)driver_id, vendor_id, 0u));
 }
 
-// The memory strategy readiness reports, without a device: as evaluate_hal (hal.rs) decides it, the exported alias first on Qualcomm's own driver; a device below
-// Vulkan 1.3 is the generic backend there (hal_select_backend), so it gets no such preference
 const char *vka_hal_mem_strategy_name_of(int driver_id, uint32_t vendor_id, uint32_t api_version, int placed, int fd_alias) {
-    int qcom = pn_hal_classify_backend((int32_t)driver_id, vendor_id, 0u) == PnGpuBackend_QualcommStock;
-    if (api_version >= VK_API_VERSION_1_3 && qcom && fd_alias) return "ExportedAlias";
-    return placed ? "PlacedMap" : fd_alias ? "ExportedAlias" : "ShadowBufferPool";
+    // Match hal_select_backend: readiness treats pre-1.3 devices as generic.
+    const int generic = api_version < VK_API_VERSION_1_3;
+    struct PnHalProbeInput in = {
+        .driver_id = generic ? 0 : driver_id, .vendor_id = generic ? 0 : vendor_id,
+        .api_version = api_version, .has_placed = placed != 0, .has_fd_alias = fd_alias != 0,
+    };
+    struct PnHalProfile prof = {0};
+    pn_hal_evaluate(&in, &prof);
+    return pn_hal_mem_strategy_name(prof.mem_strategy);
 }
 
 // The Vulkan implementation a driver ID is, for the conformance report: a Mesa driver by name, else the vendor's own ("native")

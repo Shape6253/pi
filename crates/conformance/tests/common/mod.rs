@@ -39,7 +39,10 @@ pub fn load_scenarios_default(repo: &Path) -> Scenarios {
 
 pub fn scenario_count(repo: &Path) -> usize {
     // the scenarios every checked-in report has (`new = true` ones are judged only where a report or baseline has them)
-    load_scenarios_default(repo).iter().filter(|(_, s)| !s.new).count()
+    load_scenarios_default(repo)
+        .iter()
+        .filter(|(_, s)| !s.new)
+        .count()
 }
 
 pub fn baseline_path(repo: &Path, key: &str) -> PathBuf {
@@ -214,9 +217,13 @@ fn to_result(output: Output) -> CmdResult {
 }
 
 pub fn run_cli(args: &[String]) -> CmdResult {
+    run_cli_in(&repo_root(), args)
+}
+
+pub fn run_cli_in(cwd: &Path, args: &[String]) -> CmdResult {
     let output = Command::new(env!("CARGO_BIN_EXE_conformance-judge"))
         .args(args)
-        .current_dir(repo_root())
+        .current_dir(cwd)
         .output()
         .expect("run conformance-judge");
     to_result(output)

@@ -21,6 +21,8 @@ fn report_info_metadata_and_injected() {
     assert_eq!(proc.code, 0, "{}", proc.stderr);
     let info: Value = serde_json::from_str(&proc.stdout).expect("json");
     assert_eq!(info["device_key"], "qualcommstock");
+    assert_eq!(info["platform"], "android");
+    assert_eq!(info["is_desktop"], false);
     assert_eq!(info["simulated"], false);
     assert_eq!(info["force_flags"], false);
     assert_eq!(info["legacy"], false);
@@ -51,9 +53,54 @@ fn report_info_metadata_and_injected() {
 }
 
 #[test]
+fn batch_metadata_keeps_input_order_and_sidecars_across_invalid_reports() {
+    let dir = TempDir::new("batch-info");
+    let first = dir.path().join("first.json");
+    let last = dir.path().join("last.json");
+    let report = base_report(&repo_root());
+    write_json(&first, report.value());
+    write_json(&last, report.value());
+    write_state_sidecar(&last, &json!({"performance_mode": 2})).unwrap();
+    let result = run_cli(&[
+        "report-info".into(),
+        "--batch".into(),
+        path_string(&first),
+        path_string(&dir.path().join("missing.json")),
+        path_string(&last),
+    ]);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    let rows: Vec<Value> = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["device_key"], "qualcommstock");
+    assert!(rows[0]["state"].is_null());
+    assert!(rows[1]["error"].is_string());
+    assert_eq!(rows[2]["state"]["performance_mode"], 2);
+}
+
+#[test]
+fn report_info_for_desktop_report_shows_platform_and_device_key() {
+    let repo = repo_root();
+    let temp = TempDir::new("report-info-desktop");
+    let mut value = base_report(&repo).value().clone();
+    value["platform"] = json!("desktop");
+    value["vulkan_impl"] = json!("software:llvmpipe");
+    value["device"]["gpu_renderer"] = json!("llvmpipe (LLVM 20.1.2, 256 bits)");
+    value["device"]["driver_name"] = json!("llvmpipe");
+    value["device"]["selected_backend"] = json!("GenericFallback");
+    let path = temp.path().join("desktop.json");
+    write_json(&path, &value);
+    let proc = run_cli(&["report-info".into(), path_string(&path)]);
+    assert_eq!(proc.code, 0, "{}", proc.stderr);
+    let info: Value = serde_json::from_str(&proc.stdout).expect("json");
+    assert_eq!(info["platform"], "desktop");
+    assert_eq!(info["is_desktop"], true);
+    assert_eq!(info["device_key"], "llvmpipe");
+}
+
+#[test]
 fn scenario_list_preserves_toml_order_and_sources() {
     let repo = repo_root();
-    let count = common::load_scenarios_default(&repo).len();   // (every entry, `new` ones included)
+    let count = common::load_scenarios_default(&repo).len(); // (every entry, `new` ones included)
     let proc = run_cli(&["scenario-list".into()]);
     assert_eq!(proc.code, 0, "{}", proc.stderr);
     let data: Value = serde_json::from_str(&proc.stdout).expect("json");
@@ -83,7 +130,10 @@ fn validate_reports_counts_and_warnings() {
     let proc = run_cli(&["validate".into()]);
     assert_eq!(proc.code, 0, "{}", proc.stderr);
     let data: Value = serde_json::from_str(&proc.stdout).expect("json");
-    assert_eq!(data["scenarios"], common::load_scenarios_default(&repo).len());
+    assert_eq!(
+        data["scenarios"],
+        common::load_scenarios_default(&repo).len()
+    );
     assert_eq!(data["known_files"], 1);
     assert_eq!(data["known_rows"], 0);
 
@@ -248,4 +298,49 @@ fn judge_run_single_repeated_and_injected() {
             .contains("device was thermally throttled")
     );
     assert_eq!(thermal_soak["verdict"], "REGRESSION?");
+}
+
+#[test]
+fn compare_and_judge_run_reject_the_same_baselines() {
+    let dir = TempDir::new("baseline-check");
+    let report = repo_root().join("tests/conformance/baselines/malistock.json");
+    let simulated = report.with_file_name("malistock-sim.json");
+    let injected = dir.path().join("injected.json");
+    fs::copy(&report, &injected).unwrap();
+    write_state_sidecar(&injected, &json!({"injected": "slow"})).unwrap();
+    for (baseline, reason) in [
+        (simulated, "device_key mismatch"),
+        (injected, "injected reports cannot"),
+    ] {
+        for command in ["compare", "judge-run"] {
+            let proc = run_cli(&[
+                command.into(),
+                path_string(&report),
+                "--baseline".into(),
+                path_string(&baseline),
+            ]);
+            assert_eq!(proc.code, 2, "{}", proc.stderr);
+            assert!(proc.stderr.contains(reason), "{}", proc.stderr);
+        }
+    }
+}
+
+#[test]
+fn rejects_mixed_repeats_before_combining_or_judging() {
+    let path = repo_root().join("tests/conformance/baselines/malistock.json");
+    let sim = path.with_file_name("malistock-sim.json");
+    for command in ["combine", "judge-run"] {
+        let mut args = vec![command.into(), path_string(&path), path_string(&sim)];
+        if command == "judge-run" {
+            args.extend([
+                "--combined".into(),
+                path_string(&path),
+                "--baseline".into(),
+                path_string(&path),
+            ]);
+        }
+        let proc = run_cli(&args);
+        assert_eq!(proc.code, 2, "{}", proc.stderr);
+        assert!(proc.stderr.contains("runs disagreed on device_key"));
+    }
 }

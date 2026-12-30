@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod corpus;
+mod matrix;
+
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -8,18 +11,21 @@ use std::process;
 
 use serde_json::{Value, json};
 
+use conformance::judge::{ACTIONABLE, VERDICTS, VerdictRow, format_counts, format_row};
 use conformance::value::quote_str;
 use conformance::{
     InputError, JudgeOptions, Report, WarningSink, baseline_spread_warnings, combine_reports,
     compare_device_states, exit_code, format_json, format_report_json, format_state_warn,
-    format_text, injected_tag, judge_repeated_reports, judge_report, load_known, load_scenarios,
-    load_state_sidecar, parse_known_file, report_injected, row_is_legacy, spread_lines_for,
-    state_thermal_throttled,
+    format_text, injected_tag, is_device_baseline_path, judge_repeated_reports, judge_report,
+    load_known, load_scenarios, load_state_sidecar, parse_known_file, report_injected,
+    row_is_legacy, spread_lines_for, state_thermal_throttled,
 };
 
-const USAGE: &str = "usage: conformance-judge <compare|rejudge|combine|judge-run|report-info|scenario-list|validate> ...\nSee crates/conformance/README.md for the commands, verdicts and exit codes.";
+const USAGE: &str = "usage: conformance-judge <corpus|corpus-times|compare|rejudge|combine|judge-run|report-info|matrix|scenario-list|device-crash|validate> ...\nSee crates/conformance/README.md for the commands, verdicts and exit codes.";
 
 enum Command {
+    Corpus,
+    CorpusTimes,
     Compare {
         report: String,
         baseline: Option<String>,
@@ -49,11 +55,17 @@ enum Command {
         known_dir: Option<String>,
     },
     ReportInfo {
-        report: String,
+        reports: Vec<String>,
+        batch: bool,
+    },
+    Matrix {
+        reports: Vec<String>,
+        scenarios: Option<String>,
     },
     ScenarioList {
         scenarios: Option<String>,
     },
+    DeviceCrash(String),
     Validate {
         scenarios: Option<String>,
         known_dir: Option<String>,
@@ -104,6 +116,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     let rest = &args[1..];
     match subcommand.as_str() {
+        "corpus" if rest.is_empty() => Ok(Command::Corpus),
+        "corpus-times" if rest.is_empty() => Ok(Command::CorpusTimes),
         "compare" => {
             let mut report: Option<String> = None;
             let mut baseline = None;
@@ -309,30 +323,50 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 known_dir,
             })
         }
-        "report-info" => {
-            let mut report = None;
-            let mut index = 0usize;
+        "report-info" | "matrix" => {
+            let matrix = subcommand == "matrix";
+            let mut reports = Vec::new();
+            let mut batch = false;
+            let mut stdin = false;
+            let mut scenarios = None;
+            let mut index = 0;
             while index < rest.len() {
-                let (name, _inline) = split_long_option(&rest[index]);
+                let (name, inline) = split_long_option(&rest[index]);
                 match name.as_str() {
-                    "--json" => {}
+                    "--json" if !matrix => {}
+                    "--batch" if !matrix => batch = true,
+                    "--paths-stdin" => stdin = true,
+                    "--scenarios" if matrix => {
+                        scenarios = Some(match inline {
+                            Some(value) => value,
+                            None => take_value(rest, &mut index, "--scenarios")?,
+                        })
+                    }
                     "-h" | "--help" => return Ok(Command::Help),
                     _ if rest[index].starts_with('-') => {
                         return Err(format!("unexpected argument {}", quote_str(&rest[index])));
                     }
-                    _ => {
-                        if report.is_some() {
-                            return Err(format!("unexpected argument {}", quote_str(&rest[index])));
-                        }
-                        report = Some(rest[index].clone());
-                    }
+                    _ => reports.push(rest[index].clone()),
                 }
                 index += 1;
             }
-            let Some(report) = report else {
+            if stdin {
+                if !reports.is_empty() || !(matrix || batch) {
+                    return Err("--paths-stdin requires matrix or report-info --batch without positional paths".into());
+                }
+                reports = serde_json::from_reader(std::io::stdin().lock())
+                    .map_err(|e| format!("invalid report path list: {e}"))?;
+            }
+            if reports.is_empty() {
                 return Err("missing required argument: report".to_string());
-            };
-            Ok(Command::ReportInfo { report })
+            }
+            if matrix {
+                return Ok(Command::Matrix { reports, scenarios });
+            }
+            if !batch && reports.len() > 1 {
+                return Err(format!("unexpected argument {}", quote_str(&reports[1])));
+            }
+            Ok(Command::ReportInfo { reports, batch })
         }
         "scenario-list" => {
             let mut scenarios = None;
@@ -353,6 +387,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::ScenarioList { scenarios })
         }
+        "device-crash" if rest.len() == 1 => Ok(Command::DeviceCrash(rest[0].clone())),
         "validate" => {
             let mut scenarios = None;
             let mut known_dir = None;
@@ -393,6 +428,52 @@ fn write_stdout(text: &str) -> Result<(), InputError> {
         .map_err(|err| InputError::new(err.to_string()))
 }
 
+// Write a temporary file beside the target and rename it into place, so an
+// existing target (including a hard link to a baseline) is replaced rather
+// than written through.
+fn write_output_atomically(path: &Path, text: &str) -> Result<(), InputError> {
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fail =
+        |err: std::io::Error| InputError::new(format!("cannot write {}: {}", path.display(), err));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(file_name) = path.file_name() else {
+        return Err(InputError::new(format!(
+            "cannot write {}: not a file path",
+            path.display()
+        )));
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}-{}",
+        file_name.to_string_lossy(),
+        process::id(),
+        stamp,
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(fail(err));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(fail(err));
+    }
+    Ok(())
+}
+
 fn print_immediate_warnings(warnings: &WarningSink) {
     for warning in warnings.immediate() {
         eprintln!("testlab: warning: {}", warning);
@@ -423,6 +504,61 @@ fn write_json_stdout(value: &Value) -> Result<(), InputError> {
     let text =
         serde_json::to_string_pretty(value).map_err(|err| InputError::new(err.to_string()))?;
     write_stdout(&format!("{}\n", text))
+}
+
+fn platform_kind(report: &Report) -> &'static str {
+    if report.is_desktop() {
+        "desktop/software"
+    } else {
+        "device"
+    }
+}
+
+fn ensure_baseline_compatible(
+    report: &Report,
+    report_path: &Path,
+    baseline: &Report,
+    baseline_path: &Path,
+) -> Result<(), InputError> {
+    if report.is_desktop() == baseline.is_desktop() {
+        return Ok(());
+    }
+    Err(InputError::new(format!(
+        "platform mismatch: report {} is {} (platform {}), baseline {} is {} (platform {}); desktop/software reports are correctness-only and never mix with device baselines",
+        conformance::error::display_path(report_path),
+        platform_kind(report),
+        quote_str(report.platform_label()),
+        conformance::error::display_path(baseline_path),
+        platform_kind(baseline),
+        quote_str(baseline.platform_label())
+    )))
+}
+
+fn ensure_same_platform<'a>(
+    reports: impl IntoIterator<Item = (&'a Report, &'a Path)>,
+    action: &str,
+) -> Result<(), InputError> {
+    let mut desktop: Option<(&Report, &Path)> = None;
+    let mut device: Option<(&Report, &Path)> = None;
+    for (report, path) in reports {
+        if report.is_desktop() {
+            desktop.get_or_insert((report, path));
+        } else {
+            device.get_or_insert((report, path));
+        }
+    }
+    let (Some((desktop_report, desktop_path)), Some((device_report, device_path))) =
+        (desktop, device)
+    else {
+        return Ok(());
+    };
+    Err(InputError::new(format!(
+        "cannot {action} desktop/software report {} (platform {}) together with device report {} (platform {}); desktop reports are correctness-only and never mix with device runs",
+        conformance::error::display_path(desktop_path),
+        quote_str(desktop_report.platform_label()),
+        conformance::error::display_path(device_path),
+        quote_str(device_report.platform_label())
+    )))
 }
 
 fn build_report_info(path: &Path) -> Result<Value, InputError> {
@@ -456,6 +592,9 @@ fn build_report_info(path: &Path) -> Result<Value, InputError> {
         .collect();
     Ok(json!({
         "device_key": key,
+        "state": state,
+        "platform": report.platform_label(),
+        "is_desktop": report.is_desktop(),
         "simulated": report.has_simulated(),
         "force_flags": report.has_force_flags(),
         "legacy": legacy,
@@ -465,6 +604,12 @@ fn build_report_info(path: &Path) -> Result<Value, InputError> {
         "ram_total_mb": ram_total_mb,
         "results": results,
     }))
+}
+
+// Device runs historically omit NOT-RUN from the counts line.
+fn device_counts(rows: &[VerdictRow]) -> String {
+    let names = VERDICTS.strip_suffix(&["NOT-RUN"]).unwrap_or(VERDICTS);
+    format_counts(rows, names)
 }
 
 fn run_validate(scenarios_path: &Path, known_dir: &Path) -> Result<Value, InputError> {
@@ -550,6 +695,62 @@ fn run_scenario_list(scenarios_path: &Path) -> Result<Value, InputError> {
     Ok(json!({"ids": ids, "sources": sources}))
 }
 
+fn checked_baseline(
+    report: &Report,
+    report_path: &Path,
+    baseline_path: &Path,
+) -> Result<(Report, Option<Value>), InputError> {
+    let baseline_loaded = Report::load(baseline_path)?;
+    ensure_baseline_compatible(report, report_path, &baseline_loaded, baseline_path)?;
+    let baseline_state = load_state_sidecar(baseline_path)?;
+    let baseline_injected = report_injected(&baseline_loaded, baseline_state.as_ref());
+    if !baseline_injected.is_empty() {
+        return Err(InputError::new(format!(
+            "baseline {} is an injected report (injected={}); injected reports cannot be used as baselines",
+            conformance::error::display_path(baseline_path),
+            baseline_injected
+        )));
+    }
+    let current_key = report.device_key()?;
+    let baseline_key = baseline_loaded.device_key()?;
+    if current_key != baseline_key {
+        return Err(InputError::new(format!(
+            "baseline device_key mismatch: report {} is {}, baseline {} is {}; a simulated report never compares against a real one",
+            conformance::error::display_path(report_path),
+            quote_str(&current_key),
+            conformance::error::display_path(baseline_path),
+            quote_str(&baseline_key)
+        )));
+    }
+    Ok((baseline_loaded, baseline_state))
+}
+
+fn load_reports(paths: &[String]) -> Result<Vec<Report>, InputError> {
+    paths
+        .iter()
+        .map(|path| Report::load(Path::new(path)))
+        .collect()
+}
+
+fn ensure_same_device_key(
+    reports: &[Report],
+    mut expected: Option<String>,
+) -> Result<(), InputError> {
+    for report in reports {
+        let key = report.device_key()?;
+        if let Some(first) = &expected {
+            if first != &key {
+                return Err(InputError::new(format!(
+                    "runs disagreed on device_key: {first}, {key}"
+                )));
+            }
+        } else {
+            expected = Some(key);
+        }
+    }
+    Ok(())
+}
+
 fn run_judge_run(
     reports: &[String],
     combined: Option<&str>,
@@ -561,22 +762,28 @@ fn run_judge_run(
     let combined_path_text = combined.unwrap_or(&reports[0]);
     let combined_path = PathBuf::from(combined_path_text);
     let combined_report = Report::load(&combined_path)?;
-    let mut raw_reports = Vec::new();
-    for path in reports {
-        raw_reports.push(Report::load(Path::new(path))?);
-    }
-    let scenarios = load_scenarios(scenarios_path)?;
     let key = combined_report.device_key()?;
+    let raw_reports = load_reports(reports)?;
+    let (baseline_report, baseline_state) = if let Some(path) = baseline {
+        let (report, state) = checked_baseline(&combined_report, &combined_path, Path::new(path))?;
+        (Some(report), state)
+    } else {
+        (None, None)
+    };
+    let mut platform_reports: Vec<(&Report, &Path)> = raw_reports
+        .iter()
+        .zip(reports.iter())
+        .map(|(report, path)| (report, Path::new(path)))
+        .collect();
+    platform_reports.push((&combined_report, combined_path.as_path()));
+    if let (Some(loaded), Some(path)) = (baseline_report.as_ref(), baseline.map(Path::new)) {
+        platform_reports.push((loaded, path));
+    }
+    ensure_same_platform(platform_reports, "judge-run")?;
+    ensure_same_device_key(&raw_reports, Some(key.clone()))?;
+    let scenarios = load_scenarios(scenarios_path)?;
     let known = load_known(known_dir, &key)?;
-    let baseline_report = match baseline {
-        Some(path) => Some(Report::load(Path::new(path))?),
-        None => None,
-    };
     let current_state = load_state_sidecar(&combined_path)?;
-    let baseline_state = match baseline {
-        Some(path) => load_state_sidecar(Path::new(path))?,
-        None => None,
-    };
     let state_diffs = match (current_state.as_ref(), baseline_state.as_ref()) {
         (Some(current), Some(base)) => compare_device_states(Some(current), Some(base)),
         _ => Vec::new(),
@@ -631,8 +838,28 @@ fn run_judge_run(
     for (id, scenario) in scenarios.iter() {
         sources.insert(id.to_string(), Value::String(scenario.source.clone()));
     }
+    let lines: Vec<_> = verdicts
+        .iter()
+        .map(|row| {
+            let mut line = format_row(row);
+            if ACTIONABLE.contains(&row.verdict.as_str())
+                || matches!(row.verdict.as_str(), "KNOWN" | "REGRESSION?")
+            {
+                let source = scenarios
+                    .get(&row.id)
+                    .map(|s| s.source.as_str())
+                    .unwrap_or("tests/conformance/scenarios.toml");
+                line.push_str("; source: ");
+                line.push_str(source);
+            }
+            line
+        })
+        .collect();
     let code = exit_code(&verdicts);
     Ok(json!({
+        "lines": lines,
+        "counts": device_counts(&verdicts),
+        "run_tag": injected_tag(&options.injected),
         "verdicts": serde_json::to_value(&verdicts).map_err(|err| InputError::new(err.to_string()))?,
         "warnings": warnings.deferred(),
         "state_warn": format_state_warn(&state_diffs),
@@ -645,8 +872,21 @@ fn run_judge_run(
 
 fn run_command(command: Command) -> Result<i32, InputError> {
     match command {
+        Command::Corpus | Command::CorpusTimes => {
+            let input = std::io::stdin().lock();
+            let invalid =
+                |e: serde_json::Error| InputError::new(format!("invalid corpus input: {e}"));
+            let value = if matches!(command, Command::Corpus) {
+                corpus::judge(serde_json::from_reader(input).map_err(invalid)?)?
+            } else {
+                corpus::timings(serde_json::from_reader(input).map_err(invalid)?)
+            };
+            write_json_stdout(&value)?;
+            Ok(0)
+        }
         Command::Help => {
             println!("{}", USAGE);
+            println!("Device runner helper: conformance-judge device-crash <reason>");
             Ok(0)
         }
         Command::Compare {
@@ -666,27 +906,8 @@ fn run_command(command: Command) -> Result<i32, InputError> {
             let mut thermal_throttled = false;
             if let Some(baseline_path_text) = baseline {
                 let baseline_path = PathBuf::from(&baseline_path_text);
-                let baseline_loaded = Report::load(&baseline_path)?;
-                let baseline_state = load_state_sidecar(&baseline_path)?;
-                let baseline_injected = report_injected(&baseline_loaded, baseline_state.as_ref());
-                if !baseline_injected.is_empty() {
-                    return Err(InputError::new(format!(
-                        "baseline {} is an injected report (injected={}); injected reports cannot be used as baselines",
-                        conformance::error::display_path(&baseline_path),
-                        baseline_injected
-                    )));
-                }
-                let current_key = report.device_key()?;
-                let baseline_key = baseline_loaded.device_key()?;
-                if current_key != baseline_key {
-                    return Err(InputError::new(format!(
-                        "baseline device_key mismatch: report {} is {}, baseline {} is {}; a simulated report never compares against a real one",
-                        conformance::error::display_path(&report_path),
-                        quote_str(&current_key),
-                        conformance::error::display_path(&baseline_path),
-                        quote_str(&baseline_key)
-                    )));
-                }
+                let (baseline_loaded, baseline_state) =
+                    checked_baseline(&report, &report_path, &baseline_path)?;
                 if current_state.is_some() && baseline_state.is_some() {
                     state_diffs =
                         compare_device_states(current_state.as_ref(), baseline_state.as_ref());
@@ -750,6 +971,10 @@ fn run_command(command: Command) -> Result<i32, InputError> {
                 let report = Report::load(&report_path)?;
                 loaded.push((report_path, report));
             }
+            ensure_same_platform(
+                loaded.iter().map(|(path, report)| (report, path.as_path())),
+                "rejudge",
+            )?;
             let scenarios_path = scenarios
                 .map(PathBuf::from)
                 .unwrap_or_else(default_scenarios);
@@ -815,21 +1040,32 @@ fn run_command(command: Command) -> Result<i32, InputError> {
             scenarios,
             output,
         } => {
-            let mut loaded = Vec::new();
-            for path in &reports {
-                loaded.push(Report::load(Path::new(path))?);
-            }
+            let loaded = load_reports(&reports)?;
+            ensure_same_platform(
+                reports
+                    .iter()
+                    .zip(loaded.iter())
+                    .map(|(path, report)| (report, Path::new(path))),
+                "combine",
+            )?;
+            ensure_same_device_key(&loaded, None)?;
             let scenarios_path = scenarios
                 .map(PathBuf::from)
                 .unwrap_or_else(default_scenarios);
             let scenarios = load_scenarios(&scenarios_path)?;
             let combined = combine_reports(&loaded, &scenarios)?;
             let text = format_report_json(combined.value());
+            if let Some(output) = output.as_deref() {
+                if combined.is_desktop() && is_device_baseline_path(Path::new(output)) {
+                    return Err(InputError::new(format!(
+                        "refusing to write desktop/software report to device baseline path {}; desktop reports are correctness-only and never device baselines",
+                        conformance::error::display_path(Path::new(output))
+                    )));
+                }
+            }
             match output {
                 Some(output) => {
-                    fs::write(&output, text).map_err(|err| {
-                        InputError::new(format!("cannot write {}: {}", output, err))
-                    })?;
+                    write_output_atomically(Path::new(&output), &text)?;
                 }
                 None => write_stdout(&text)?,
             }
@@ -860,8 +1096,33 @@ fn run_command(command: Command) -> Result<i32, InputError> {
             write_json_stdout(&result)?;
             Ok(0)
         }
-        Command::ReportInfo { report } => {
-            let info = build_report_info(Path::new(&report))?;
+        Command::Matrix { reports, scenarios } => {
+            let scenarios = load_scenarios(
+                &scenarios
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_scenarios),
+            )?;
+            let mut rows = Vec::new();
+            for path in reports {
+                rows.push(build_report_info(Path::new(&path))?);
+            }
+            write_stdout(&matrix::render(&rows, scenarios.ids()))?;
+            Ok(0)
+        }
+        Command::ReportInfo { reports, batch } => {
+            let info = if batch {
+                Value::Array(
+                    reports
+                        .iter()
+                        .map(|path| {
+                            build_report_info(Path::new(path))
+                                .unwrap_or_else(|err| json!({"error": err.to_string()}))
+                        })
+                        .collect(),
+                )
+            } else {
+                build_report_info(Path::new(&reports[0]))?
+            };
             write_json_stdout(&info)?;
             Ok(0)
         }
@@ -871,6 +1132,20 @@ fn run_command(command: Command) -> Result<i32, InputError> {
                 .unwrap_or_else(default_scenarios);
             let result = run_scenario_list(&scenarios_path)?;
             write_json_stdout(&result)?;
+            Ok(0)
+        }
+        Command::DeviceCrash(reason) => {
+            let row = VerdictRow {
+                verdict: "NEW-FAIL".into(),
+                id: "nxconformance".into(),
+                path: "device".into(),
+                simulated: false,
+                injected: String::new(),
+                reason: format!("{reason}; source: app/host/nxconformance.c"),
+            };
+            write_json_stdout(
+                &json!({"lines": [format_row(&row)], "counts": device_counts(&[row])}),
+            )?;
             Ok(0)
         }
         Command::Validate {
@@ -902,9 +1177,59 @@ fn main() {
         },
         Err(err) => {
             eprintln!("{}", USAGE);
+            println!("Device runner helper: conformance-judge device-crash <reason>");
             eprintln!("error: {}", err);
             2
         }
     };
     process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage_commands() -> Vec<String> {
+        let start = USAGE.find('<').expect("usage opens <") + 1;
+        let end = USAGE[start..].find('>').expect("usage closes >") + start;
+        USAGE[start..end]
+            .split('|')
+            .map(|name| name.trim().to_string())
+            .collect()
+    }
+
+    // Every top-level `match subcommand.as_str()` arm in parse_args, including
+    // alternates such as `"combine" | "merge2"`, must appear in USAGE and the
+    // other way round.
+    fn parse_args_commands() -> Vec<String> {
+        let source = include_str!("main.rs");
+        let marker = "match subcommand.as_str() {";
+        let start = source.find(marker).expect("parse_args match") + marker.len();
+        let mut commands = Vec::new();
+        for line in source[start..].lines() {
+            if line == "    }" {
+                break;
+            }
+            let Some(rest) = line.strip_prefix("        ") else {
+                continue;
+            };
+            if !rest.starts_with('"') {
+                continue;
+            }
+            let Some((arms, _)) = rest.split_once("=>") else {
+                continue;
+            };
+            for part in arms.split('"').skip(1).step_by(2) {
+                commands.push(part.to_string());
+            }
+        }
+        commands
+    }
+
+    #[test]
+    fn usage_lists_exactly_the_parse_args_subcommands() {
+        let usage = usage_commands();
+        assert!(!usage.is_empty(), "no commands in USAGE");
+        assert_eq!(parse_args_commands(), usage);
+    }
 }

@@ -26,7 +26,10 @@ conformance-judge judge-run <report.json>... --combined <combined.json>
                           [--baseline <report.json>] [--pre-state <json>]
                           [--scenarios <scenarios.toml>] [--known-dir <known-dir>]
 conformance-judge report-info <report.json>
+conformance-judge report-info --batch <report.json>...
+conformance-judge matrix [--scenarios <file>] <report.json>...
 conformance-judge scenario-list [--scenarios <scenarios.toml>]
+conformance-judge device-crash <reason>
 conformance-judge validate [--scenarios <scenarios.toml>] [--known-dir <known-dir>]
 ```
 
@@ -65,7 +68,9 @@ only a `performance_mode` mismatch with the baseline or thermal throttling
 turns a tracked regression into `REGRESSION?`. An `injected=<name>` field in
 the report's state sidecar (or the report itself) labels every verdict and
 counts line with `[injected=<name>]` and is carried in `--json`; an injected
-report passed as `--baseline` exits 2.
+report passed as `--baseline` exits 2. Both `compare` and `judge-run` reject
+mismatched baseline device keys. `combine` and `judge-run` also reject repeats
+from different device keys.
 
 `scripts/testlab.py` builds the binary on demand with
 `cargo build -p conformance --release --locked` (in the `crates` workspace,
@@ -75,7 +80,20 @@ unchanged, `combine` writes the combined report for `run --device --repeat N`,
 for a device run, and `report-info`, `scenario-list` and `validate` serve the
 runner's metadata and input checks.
 
+For large directories, `matrix` and `report-info --batch` accept `--paths-stdin`
+in place of positional paths, reading a JSON array of filenames.
+The matrix accepts files in chronological order. The last report per device,
+RAM class, simulation mode and injection wins. Testlab expands directories and
+orders files by modification time and name before calling the judge.
+
+`report-info` includes the optional state sidecar as `state`. Batch mode returns
+one object per input in order, with an `error` field for unreadable reports.
+Single-file mode still exits 2 on invalid input.
+
 ## Library
+
+The device runner uses the formatted `lines` and `counts` returned by
+`judge-run` or, for a crash without a report, by `device-crash`.
 
 The library exposes the report model, scenario and known-failure loaders,
 state sidecar helpers, `judge_report`, `judge_repeated_reports`,
@@ -101,3 +119,17 @@ stay reviewable. `c_limits_match_scenarios_toml` in `tests/judging.rs` extracts
 each numeric C limit from `vka_conformance.c` and compares it with the matching
 `scenarios.toml` budget, so a drift between the device checks and the off-device
 budgets fails the test.
+
+## Replay corpus
+
+`corpus-times` reads JSON pairs of CPU and GPU milliseconds on stdin, one
+pair per fresh process. Nonpositive GPU readings are unavailable.
+`corpus` reads a `peanuts-corpus/1` report on stdin and returns JSON with
+`verdicts`, `markdown` and the gate's `exit_code`. Invalid or incomplete
+reports exit with code 2. Older reports without a frame list can only be
+checked against the frames present in their results.
+
+`testlab.py corpus judge` uses the saved baseline, spread limit and expected
+failures. Missing settings default to `old`, 3 percent and no expected failures.
+Use `--baseline`, `--max-spread` or repeated `--expect-fail` to replace a setting.
+Use `--no-expect-fail` to clear the saved list.
