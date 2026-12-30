@@ -1577,6 +1577,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) gpu_floor_smooth;
     /**
+     * `DM_VK_GPU_FLOOR_CPU_GUARD`: raise host-DCVS busy bar to 60 %, skip stepped late jumps on CPU-bound frames, and cap GPU floor while main CPU cores are thermally held (default `true`).
+     */
+    PN_ATOMIC(bool) gpu_floor_cpu_guard;
+    /**
      * `DM_VK_GPL_PROBE`: probe refused pre-rasterization GPLs (default `false`).
      */
     PN_ATOMIC(bool) gpl_probe;
@@ -1669,6 +1673,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) drv_stamp;
     /**
+     * `DM_VK_BIND_REUSE`: stage-level descriptor reuse cache (default `true`).
+     */
+    PN_ATOMIC(bool) bind_reuse;
+    /**
      * `DM_VK_TBUF_GW`: track storage texel buffer writes across reads (default `true`).
      */
     PN_ATOMIC(bool) tbuf_gw;
@@ -1696,6 +1704,10 @@ typedef struct PnLiveControls {
      * `DM_VK_VEGETATION`: full vegetation (`true`) vs profile cut (`false`; default `true`).
      */
     PN_ATOMIC(bool) vegetation;
+    /**
+     * `DM_VK_ARM_RES_ATOMIC`: on Arm's driver, suppress mid-submission chunk splitting after a `res scale: down` target swap (default `true`).
+     */
+    PN_ATOMIC(bool) arm_res_atomic;
     /**
      * `DM_VK_MESH_PREPASS_DEPTH`: draw cut mesh prepass depth in colour pass (default `true`).
      */

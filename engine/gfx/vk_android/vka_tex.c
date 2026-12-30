@@ -725,7 +725,7 @@ static int img_rebase(vka_img *im, uint32_t base, VkCommandBuffer cb) {
         return 0;
     }
     uint32_t ob = im->base, ol = im->levels; uint64_t obytes = im->bytes;   // (the old image's address space, still counted, goes back when it is destroyed: a finer start is tried again once enough is free)
-    unsigned nid = img_take(im, n);
+    unsigned nid = pn_vkb_tex_image_take_late(im, n);   // (what the GPU has not run yet reads the pool's slots too: they name the old image until this one is filled)
     vka_img_barrier(cb, im->img, im->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     if (g_rebase++ < 32) VLOG("sparse texture serial %llu %ux%u format %#x: levels %u+%u → %u+%u (%.1f → %.1f MiB of image memory, %u texture IDs written again)", (unsigned long long)im->serial, im->d.width, im->d.height,
                               im->d.format, ob, ol, im->base, im->levels, obytes / 1048576.0, im->bytes / 1048576.0, nid);
@@ -743,7 +743,7 @@ static void sparse_refresh(vka_img *im, VkCommandBuffer cb) {
         atomic_fetch_add_explicit(&g_tc.views, 1, memory_order_release);   // PEANUTS: views now start at another level (view_of cuts at im->vmin): the memo's views of the old range expire
     }
     // A new image (rebase): its barrier and its whole upload in the upload batch when cb is the replay's (nothing recorded before reads the new image)
-    if (im->d.target != NVN_TEXTURE_TARGET_3D && (b < im->base || b >= im->base + 2)) {
+    if (pn_tex_starts_elsewhere(im, b)) {
         VkCommandBuffer ucb = cb && cb == vka_rp_cb() ? vka_up_begin() : VK_NULL_HANDLE;
         int made = img_rebase(im, b, ucb ? ucb : cb);
         if (made) upload_sparse(im, ucb ? ucb : cb, 1);
@@ -839,16 +839,24 @@ static int img_own(vka_img *im, VkCommandBuffer cb) {   // caller holds g_tmu; 1
     return 2;
 }
 static void rewrite_pool_slots_now(vka_img *im);
+// The pool's slots name im's new image, whose content cb brings: after what still reads the old one. cb NULL: at once (a zero-shared image's own memory: what still runs may read it uncleared, but waiting would cost every target)
+static VkCommandBuffer pool_follow(vka_img *im, VkCommandBuffer cb) {   // returns what to go on recording in: another one after a GPU hang (vka_rp_flush_wait)
+    int rec = cb && cb == vka_rp_cb();
+    if (rec && !vka_rp_is_open()) pn_vkb_pool_settle(im, false);
+    rewrite_pool_slots_now(im);
+    return rec ? vka_rp_cb() : cb;
+}
+static void follow_unlock(vka_img *im, VkCommandBuffer cb, int made) {   // made: im has a new image, which its slots follow. The caller holds g_tmu, and no longer after it
+    if (made) im->holds++;
+    pthread_mutex_unlock(&g_tmu);
+    if (!made) return;
+    pool_follow(im, cb);
+    pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu);
+}
 void vka_tex_own(vka_img *im, VkCommandBuffer cb) {
     if (!im || !im->m.z) return;   // (m.z changes on the recording thread only)
     pthread_mutex_lock(&g_tmu);
-    int r = img_own(im, cb);
-    if (r == 2) im->holds++;
-    pthread_mutex_unlock(&g_tmu);
-    if (r == 2) {
-        rewrite_pool_slots_now(im);
-        pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu);
-    }
+    follow_unlock(im, NULL, img_own(im, cb) == 2);
 }
 
 // PEANUTS begin: Adreno's low-resolution depth (LRZ) across depth buffers, after nx2android's Vulkan backend (gfx_vk_exec.c lrz_touch / pass_commit, commits
@@ -1425,7 +1433,9 @@ static int astc_demote_locked(vka_img *im, VkCommandBuffer cb, const char *why, 
     if (old_vk_out) *old_vk_out = im->f.vk;
     if (old_usage_out) *old_usage_out = im->usage;
     if (old_inited_out) *old_inited_out = im->inited;
-    img_take(im, n);
+    if (will_reupload && !old_img_out)   // (the caller uploads all of it; else it copies what the old one holds)
+        pn_vkb_tex_image_take_late(im, n);
+    else img_take(im, n);
     if (!will_reupload) {
         im->inited = 0;
         if (!im->gpu_owned) pn_vkb_tex_read_again(im);
@@ -1460,15 +1470,8 @@ int vka_tex_demote_astc(vka_img *im, VkCommandBuffer cb, const char *why) {
     VkImage oi = VK_NULL_HANDLE; VkFormat ovk = VK_FORMAT_UNDEFINED; VkImageUsageFlags ou = 0; int oin = 0;
     int ok = astc_demote_locked(im, cb, why, cb != VK_NULL_HANDLE, 0, 0, &oi, &ovk, &ou, &oin);
     if (ok && cb) astc_demote_fill_locked(im, cb, why, oi, ovk, ou, oin);
-    if (ok) im->holds++;
-    pthread_mutex_unlock(&g_tmu);
     nvn_pool_use(0);
-    if (ok) {
-        rewrite_pool_slots_now(im);
-        pthread_mutex_lock(&g_tmu);
-        pn_vkb_tex_unhold(im);
-        pthread_mutex_unlock(&g_tmu);
-    }
+    follow_unlock(im, cb, ok);
     return ok;
 }
 static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *nbytes) {
@@ -1675,14 +1678,6 @@ static int tex_kept_memory(uint64_t n, uint64_t align, PnVkbKeptMemory *out) {
 static void tex_lock(int on) { if (on) pthread_mutex_lock(&g_tmu); else pthread_mutex_unlock(&g_tmu); }
 static void tex_written(vka_img *im) { if (atomic_load_explicit(&vka_rb_track, memory_order_relaxed)) rb_written_locked(im); }   // PEANUTS: once a companion has asked for a texture
 static int tex_may_wait(void) { return !vka_shadow_on() && !vka_gate_pending(); }
-static int tex_uncompress(vka_img *im, void *cmd) {
-    VkCommandBuffer cb = cmd;
-    int fill = cb && im->gpu_owned;
-    VkImage oi = VK_NULL_HANDLE; VkFormat ovk = VK_FORMAT_UNDEFINED; VkImageUsageFlags ou = 0; int oin = 0;
-    int ok = astc_demote_locked(im, cb, "bc_alias", fill, 0, 0, &oi, &ovk, &ou, &oin);
-    if (ok && fill) astc_demote_fill_locked(im, cb, "bc_alias", oi, ovk, ou, oin);
-    return ok;
-}
 static void limit_heap(uint64_t *size, uint64_t *budget, uint64_t *used) {   // the heap images are allocated from
     static PFN_vkGetPhysicalDeviceMemoryProperties2 ask;
     uint32_t heap = V.local_type < V.memp.memoryTypeCount ? V.memp.memoryTypes[V.local_type].heapIndex : 0;
@@ -1740,7 +1735,7 @@ void vka_tex_init(void) {   // vka_dev.c, once every wrapper of a Vulkan functio
             .decoded = testlab_inject_bcn_corrupt,
 #endif
         },
-        .writes = {.uncompress = tex_uncompress, .unmapped = dm_guest_unmapped},
+        .writes = {.unmapped = dm_guest_unmapped},
         .write_back = {
             .lock = tex_lock, .written = tex_written, .placed_run = (uint64_t (*)(uint64_t, uint64_t, uint64_t *, uint64_t *))vka_addr_run, .place = gpb_pool_need, .may_wait = tex_may_wait,
             .recording = (void *(*)(void))vka_rp_cb, .lost = &vka_swbcn_n[VKA_WB_LEVELS_LOST],
@@ -1766,7 +1761,7 @@ void vka_tex_init(void) {   // vka_dev.c, once every wrapper of a Vulkan functio
         .msaa_down = TEX_CFG_I32(shader.msaa_down, 0), .target_samples = l->framebufferColorSampleCounts & l->framebufferDepthSampleCounts,
         .update_after_bind = V.uab != 0, .pool_images = LIMIT(SampledImages), .pool_samplers = LIMIT(Samplers), .pool_storage_images = LIMIT(StorageImages), .pool_buffers = LIMIT(StorageBuffers),
         .sampler_slots = TEX_CFG_U32(tex.samp_slots, 4096u * 8u), .max_sets = l->maxBoundDescriptorSets, .pool_reads = TEX_CFG_BOOL(tex.pool_fb, 1) != 0, .fragment_stores = V.fstores != 0,
-        .vertex_stores = V.vstores != 0, .plain_d16 = vka_hal_defaults()->d16_array_uncompressed, .scratch_depth = vka_hal_defaults()->scratch_depth, .plain_rgba8ui = vka_hal_defaults()->rgba8ui_uncompressed,
+        .vertex_stores = V.vstores != 0, .plain_d16 = vka_hal_defaults()->d16_array_uncompressed, .scratch_depth = vka_hal_defaults()->scratch_depth, .arm_driver = V.driver_id == 9, .plain_rgba8ui = vka_hal_defaults()->rgba8ui_uncompressed,
         .sample_counts = l->framebufferColorSampleCounts & l->framebufferDepthSampleCounts,
         .fns = {
             .format_properties = FN(vkGetPhysicalDeviceFormatProperties), .image_format_properties = FN(vkGetPhysicalDeviceImageFormatProperties),
@@ -2121,15 +2116,16 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     }
     // (nvn_pool_use is taken before g_tmu so an ASTC demote can safely re-upload from guest storage)
     if (im && e->img && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
+    int up = 0;   // (2: im has another image now)
     if (im && e->img && (im->astc_transcode || !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
         nvn_pool_use(1);
         pthread_mutex_lock(&g_tmu);
-        int up = img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED);
+        up = img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED);
         pthread_mutex_unlock(&g_tmu);
         nvn_pool_use(0);
-        if (up == 2) rewrite_pool_slots_now(im);
     }
-    if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
+    if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); up |= img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
+    if (up & 2) { pn_vkb_pool_settle(im, true); rewrite_pool_slots_now(im); }
     VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL, NULL) : VK_NULL_HANDLE;   // PEANUTS
     int null = !view; const view_t *v = &e->v; VkImageView vka_placeholder_made(uint8_t dim);   // null: no image (evicted, not made yet, its pool finalized). Zeros of the registration's shape, so that the slot stops naming an evicted image's view (rendering.md)
     if (null) view = vka_placeholder_made(pn_tex_pool_placeholder_dim(e->img, e->has_v && v->set_target ? v->target : e->t.d.target, e->has_v && v->set_format ? v->format : e->t.d.format, e->has_v && v->set_layers ? v->nlayers : 0, (uint32_t)e->t.d.depth));
@@ -2432,6 +2428,7 @@ VkImageView vka_tex_alias_copy(int id, VkCommandBuffer cb, uint8_t dim, uint32_t
     if (dem) vka_tex_demote_astc(im, cb, "alias_copy");
     pthread_mutex_lock(&g_tmu);
     if (dem) {
+        cb = vka_rp_cb();   // (the caller's: another one after a GPU hang, pool_follow)
         smap_ent *se = map_get(e.t.serial);
         im = se ? se->im : NULL;
         if (!im || im->astc_transcode || !im->inited) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
@@ -2565,7 +2562,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
         int ok = img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED);
         pthread_mutex_unlock(&g_tmu);
         nvn_pool_use(0);
-        if (ok == 2) rewrite_pool_slots_now(im);
+        if (ok == 2) cb = pool_follow(im, cb);
         if (!ok) {
             pthread_mutex_lock(&g_tmu);
             pn_vkb_tex_unhold(im);
@@ -2603,7 +2600,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     VkFormat need = storage ? img_view_learn_fmt(ovr ? ovr : vf.vk, im) : VK_FORMAT_UNDEFINED;   // (a storage view in a format the image's list lacks: learned, the image remade below)
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); int owned = img_own(im, cb); pthread_mutex_unlock(&g_tmu); if (owned == 2) rewrite_pool_slots_now(im); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)
     if (!storage && im->m.size >= big_min()) { pthread_mutex_lock(&g_tmu); im->nsamp++; pthread_mutex_unlock(&g_tmu); }   // (DM_VK_BIGIMG_MB: bound for sampling)
-    if (storage && (!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || need)) { pthread_mutex_lock(&g_tmu); int ok = img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); if (!ok && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; } if (ok == 2) rewrite_pool_slots_now(im); }
+    if (storage && (!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || need)) { pthread_mutex_lock(&g_tmu); int ok = img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); if (!ok && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; } if (ok == 2) cb = pool_follow(im, cb); }
     // Mark GPU-written storage images as owned so stale CPU writes do not overwrite them; read-only image views skip this (pn_tex_wbf_view_writes).
     if (writes && !im->is_video) vka_img_written(im);
     if (!storage && !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { pthread_mutex_lock(&g_tmu); pn_vkb_tex_unhold(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
@@ -2611,11 +2608,13 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     // Strict (unbound rather than the image's own format) for a class reinterpretation, and for a shader image in another format than the image's: the shader declares
     // its image format, and the image's own bits in another one are not what it reads or writes
     int strict = source || ovr != VK_FORMAT_UNDEFINED || (storage && vf.vk != im->f.vk);
+    VkImage was = im->img;
     {   // a sampled view in a format the image's list lacks: the image remade with it first (img_relist); the lock only when such a view is asked or a remake waits
         VkFormat rv = storage ? VK_FORMAT_UNDEFINED : ovr ? ovr : e.img ? vf.vk : vf.view;
         if (rv == im->f.vk || rv == pn_tex_raw_unorm_twin(im->f.vk)) rv = VK_FORMAT_UNDEFINED;
         if ((rv != VK_FORMAT_UNDEFINED || atomic_load_explicit(&g_tc.relist_pending, memory_order_relaxed)) && relist_on()) { pthread_mutex_lock(&g_tmu); relist_step(im, cb, rv); pthread_mutex_unlock(&g_tmu); }
     }
+    if (im->img != was) pool_follow(im, cb);
     VkImageView vw = view_of(&e, im, vt, storage, ovr, strict, actual, source);   // PEANUTS
     if (source && vw) source->image = im->img;
     // The pool table's slot: the texture's own view ("What each slot of the pool tables holds"), written only when it changes

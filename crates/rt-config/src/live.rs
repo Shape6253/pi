@@ -421,6 +421,8 @@ pub struct PnLiveControls {
     pub gpu_floor_adpf: AtomicBool,
     /// `DM_VK_GPU_FLOOR_SMOOTH`: smooth 60 Hz host-DCVS hysteresis (default `false`).
     pub gpu_floor_smooth: AtomicBool,
+    /// `DM_VK_GPU_FLOOR_CPU_GUARD`: raise host-DCVS busy bar to 60 %, skip stepped late jumps on CPU-bound frames, and cap GPU floor while main CPU cores are thermally held (default `true`).
+    pub gpu_floor_cpu_guard: AtomicBool,
     /// `DM_VK_GPL_PROBE`: probe refused pre-rasterization GPLs (default `false`).
     pub gpl_probe: AtomicBool,
     /// `DM_VK_GPL_OPT`: build optimized pipelines in background for linked GPLs (default `true`).
@@ -467,6 +469,8 @@ pub struct PnLiveControls {
     pub drv_memo: AtomicBool,
     /// `DM_VK_DRV_STAMP`: skip driver segment refill via stamp comparison (default `true`).
     pub drv_stamp: AtomicBool,
+    /// `DM_VK_BIND_REUSE`: stage-level descriptor reuse cache (default `true`).
+    pub bind_reuse: AtomicBool,
     /// `DM_VK_TBUF_GW`: track storage texel buffer writes across reads (default `true`).
     pub tbuf_gw: AtomicBool,
     /// `DM_VK_SB_GW`: track sized storage buffer writes as texel-buffer writes (default `true`).
@@ -481,6 +485,8 @@ pub struct PnLiveControls {
     pub tbuf_keep_pass: AtomicBool,
     /// `DM_VK_VEGETATION`: full vegetation (`true`) vs profile cut (`false`; default `true`).
     pub vegetation: AtomicBool,
+    /// `DM_VK_ARM_RES_ATOMIC`: on Arm's driver, suppress mid-submission chunk splitting after a `res scale: down` target swap (default `true`).
+    pub arm_res_atomic: AtomicBool,
     /// `DM_VK_MESH_PREPASS_DEPTH`: draw cut mesh prepass depth in colour pass (default `true`).
     pub mesh_prepass_depth: AtomicBool,
     /// `DM_VK_MESH_PREPASS_SIDE`: run cut mesh prepass with rasterizer discard when writing memory (default `true`).
@@ -810,6 +816,7 @@ impl PnLiveControls {
             done_last: AtomicBool::new(false),
             gpu_floor_adpf: AtomicBool::new(true),
             gpu_floor_smooth: AtomicBool::new(false),
+            gpu_floor_cpu_guard: AtomicBool::new(true),
             gpl_probe: AtomicBool::new(false),
             gpl_opt: AtomicBool::new(true),
             pso_prefetch: AtomicBool::new(true),
@@ -833,6 +840,7 @@ impl PnLiveControls {
             rd_gw: AtomicBool::new(true),
             drv_memo: AtomicBool::new(true),
             drv_stamp: AtomicBool::new(true),
+            bind_reuse: AtomicBool::new(true),
             tbuf_gw: AtomicBool::new(true),
             sb_gw: AtomicBool::new(true),
             texu_elem: AtomicBool::new(true),
@@ -840,6 +848,7 @@ impl PnLiveControls {
             table_premake: AtomicBool::new(true),
             tbuf_keep_pass: AtomicBool::new(false),
             vegetation: AtomicBool::new(true),
+            arm_res_atomic: AtomicBool::new(true),
             mesh_prepass_depth: AtomicBool::new(true),
             mesh_prepass_side: AtomicBool::new(true),
             mdi_gpu: AtomicBool::new(true),
@@ -1196,6 +1205,9 @@ impl PnLiveControls {
             "DM_VK_GPU_FLOOR_SMOOTH" => {
                 self.gpu_floor_smooth.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
             }
+            "DM_VK_GPU_FLOOR_CPU_GUARD" => {
+                self.gpu_floor_cpu_guard.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
+            }
             "DM_VK_GPU_FLOOR_LOG" => {
                 let lv = v.and_then(parse_c_u32).unwrap_or(0);
                 self.gpu_floor_log.store(lv, Ordering::Release);
@@ -1322,6 +1334,9 @@ impl PnLiveControls {
             "DM_VK_DRV_STAMP" => {
                 self.drv_stamp.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
             }
+            "DM_VK_BIND_REUSE" => {
+                self.bind_reuse.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
+            }
             "DM_VK_TBUF" => {
                 self.tbuf_mode.store(v.and_then(parse_c_i32).unwrap_or(1), Ordering::Release);
             }
@@ -1369,6 +1384,9 @@ impl PnLiveControls {
             }
             "DM_VK_VEGETATION" => {
                 self.vegetation.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
+            }
+            "DM_VK_ARM_RES_ATOMIC" => {
+                self.arm_res_atomic.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
             }
             "DM_VK_MESH_PREPASS_SKIP" => {
                 self.mesh_prepass_skip.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
@@ -2020,6 +2038,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_GPU_FLOOR_LO",
     "DM_VK_GPU_FLOOR_OVER",
     "DM_VK_GPU_FLOOR_SMOOTH",
+    "DM_VK_GPU_FLOOR_CPU_GUARD",
     "DM_VK_GPU_FLOOR_LOG",
     "PN_GPU_FLOOR_BEAT",
     "PN_GPU_FLOOR_BEAT_MS",
@@ -2058,6 +2077,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_RD_GW",
     "DM_VK_DRV_MEMO",
     "DM_VK_DRV_STAMP",
+    "DM_VK_BIND_REUSE",
     "DM_VK_TBUF",
     "DM_VK_TBUF_GW",
     "DM_VK_TBUF_COPY",
@@ -2072,6 +2092,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_TABLE_PREMAKE",
     "DM_VK_TBUF_KEEP_PASS",
     "DM_VK_VEGETATION",
+    "DM_VK_ARM_RES_ATOMIC",
     "DM_VK_MESH_PREPASS_SKIP",
     "DM_VK_MESH_PREPASS_DEPTH",
     "DM_VK_MESH_PREPASS_SIDE",

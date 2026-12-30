@@ -212,7 +212,8 @@ class CoreRtStructuralTests(unittest.TestCase):
             "pn_vkb_part_wait(r, sync_fence_step, vka_done, vka_hung, vka_queue_idle, vka_gpu_stuck)",
             'VRED_ONCE("mid-submission sync wait failed: %d", r);',
             "g_sync_fence = VK_NULL_HANDLE;",
-            "g_cb = VK_NULL_HANDLE;\n        vka_draw_cb_switch(VK_NULL_HANDLE);",
+            # after a failed wait the caller goes on in another command buffer, or in none
+            "if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_cb)) {\n            g_cb = VK_NULL_HANDLE;\n            vka_draw_cb_switch(VK_NULL_HANDLE);",
             "vka_enc_start(g_cb);",
             "vka_gbar_cb(g_cb);",
             "vka_draw_cb_switch(g_cb);",
@@ -532,7 +533,7 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertIsNotNone(m_sweep)
         sweep = m_sweep.group(0)
         self.assertIn("(host.budget_mb)()", sweep)
-        self.assertIn("(cap, budget) => cap.min(budget)", sweep)
+        self.assertIn("(limit, budget) => limit.min(budget)", sweep)
         self.assertIn("DM_VK_IMG_DEAD={}", sweep)
 
         m_disc = re.search(r'HLE_FORCE\("_ZN2nn3hid14DisconnectNpadERKj".*?\n\}', hid_c, re.DOTALL)

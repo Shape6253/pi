@@ -42,6 +42,7 @@ pub use first_use::*;
 pub use follow::*;
 pub use formats::*;
 pub use images::*;
+pub(crate) use lifetime::image_epoch;
 pub use lifetime::*;
 pub use limit::*;
 pub(crate) use pool::tail_begins;
@@ -208,6 +209,8 @@ pub struct PnVkbTexDevice {
     pub sample_counts: u32,
     /// Passes into one image of some formats without a depth buffer get one of ours (`PnBackendDefaults::scratch_depth`).
     pub scratch_depth: bool,
+    /// Arm's proprietary Mali driver (`VK_DRIVER_ID_ARM_PROPRIETARY`).
+    pub arm_driver: bool,
     pub fns: PnVkbTexFns,
 }
 

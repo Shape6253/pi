@@ -7,7 +7,7 @@
 //! [`pn_vkb_reg_elements`]).
 
 use super::lifetime::cache;
-use super::pool::pn_vkb_pool_again;
+use super::pool::{pn_vkb_pool_again, slot_lost};
 use super::{Tex, tex, write_text};
 use crate::diag::cfmt::{Hex, Ptr};
 use rt_ir::objects::{PnNvnTexture, PnNvnTextureView};
@@ -86,6 +86,19 @@ impl Tex {
             let now = (self.host.images.pool_live)(r.t.pool.cast(), null_mut(), null_mut());
             let kept = || pn_mem_pool_registration_live(r.t.pool, r.pgen, mem, r.t.off, r.t.L.size);
             now != r.pgen && (now == 0 || !kept())
+        }
+    }
+
+    /// Whether a slot of a texture that has the image `im` holds a view that is gone, as `im` has another `VkImage` now.
+    pub(super) fn leaves_slots(&self, im: *const PnTexImg) -> bool {
+        // SAFETY: the lock is held in between.
+        unsafe {
+            (self.host.write_back.lock)(1);
+            let any = registry().registered().any(|(id, r)| {
+                image_of(r.t.serial) == (true, im.cast_mut()) && slot_lost(r.img, id as u32)
+            });
+            (self.host.write_back.lock)(0);
+            any
         }
     }
 
@@ -209,6 +222,8 @@ pub unsafe extern "C" fn pn_vkb_reg_set(
     if (id as usize) < PN_TEX_GPU_IDS {
         END.fetch_max(id as u32 + 1, Relaxed);
         registered(id, &r);
+    } else {
+        rt_texture::registry::bump_epoch();
     }
     true
 }
@@ -259,6 +274,7 @@ pub unsafe extern "C" fn pn_vkb_reg_at(place: c_int, id: *mut c_int) -> *const P
 pub unsafe extern "C" fn pn_vkb_reg_linear(serial: u64, stride: u32) {
     // SAFETY: the caller's contract.
     unsafe { &mut *REGISTRY.0.get() }.make_linear(serial, stride);
+    rt_texture::registry::bump_epoch();
 }
 
 /// How often each of the `PN_TEX_GPU_IDS` texture IDs was registered, as atomics: what was found for an ID holds while its
@@ -325,6 +341,7 @@ pub extern "C" fn pn_vkb_reg_pool_went(id: c_int) -> bool {
 /// The caller holds the cache's lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pn_vkb_reg_again(im: *const PnTexImg) -> u32 {
+    super::lifetime::bump_image_epoch();
     let mut n = 0;
     // SAFETY: the caller's contract, here and below.
     for (id, r) in unsafe { registry() }.registered() {

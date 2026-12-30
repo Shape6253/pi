@@ -481,9 +481,13 @@ int vka_rp_flush_wait(void) {
     if (r) {
         VRED_ONCE("mid-submission sync wait failed: %d", r);
         g_sync_fence = VK_NULL_HANDLE;
-        g_cb = VK_NULL_HANDLE;
-        vka_draw_cb_switch(VK_NULL_HANDLE);
-        return 0;
+        // The caller is in the middle of a draw or a copy: that goes on in another command buffer, as after a hang another thread finds. A hung GPU is not given it (vka_dev.c submit_x)
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_cb)) {
+            g_cb = VK_NULL_HANDLE;
+            vka_draw_cb_switch(VK_NULL_HANDLE);
+            return 0;
+        }
     }
     vk.vkBeginCommandBuffer(g_cb, &g_once);
     vka_enc_start(g_cb);
@@ -491,7 +495,7 @@ int vka_rp_flush_wait(void) {
     vka_draw_cb_switch(g_cb);
     vka_dyn_invalidate();
     g_n_fw++;   // a command buffer switch for the wait (the statistics' flush waits)
-    return 1;
+    return !r;
 }
 // DM_VK_CHUNK_PASS overrides the HAL default, including on drivers that avoid mid-pass splits.
 static int chunk_pass_eff(int set) { return set >= 0 ? set : g_chunks.pass_default; }
@@ -529,7 +533,7 @@ static inline void chunk_check(void) {
         vka_ub_flush_before(OP_DRAW_IDX, NULL);   // (after a cut the updates stay)
         return;
     }
-    if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
+    if (!g_cb || g_nx >= NCHUNK || pn_vkb_arm_res_swapped()) return;   // no part left, or Arm res-scale-down atomic submission
     uint64_t in = g_stat_draws - g_chunk_d0;
     if (g_chunks.draws && in >= g_chunks.limit && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end_why(PN_RG_END_SPLIT_BETWEEN); chunk(); return; }
     int cp_set = SUB_LIVE(chunk_pass_draws, -1), cp = chunk_pass_eff(cp_set);
