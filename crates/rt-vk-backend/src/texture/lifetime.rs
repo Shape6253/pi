@@ -17,7 +17,9 @@ use crate::diag::cfmt::Ptr;
 use rt_memory::{pn_mem_sh_destroyed, pn_mem_sh_move, pn_mem_sh_release};
 use rt_texture::cache::PnTexCache;
 use rt_texture::image::{PnTexImg, PnTexMemory, vks_img};
-use rt_texture::serial_map::{pn_tex_map_del, pn_tex_map_del_stamped, pn_tex_map_get};
+use rt_texture::serial_map::{
+    pn_tex_map_del, pn_tex_map_del_stamped, pn_tex_map_get, pn_tex_map_put,
+};
 use rt_texture::views::pn_tex_linger_keep;
 use rt_texture::{PnTexHoldsFn, pn_tex_own_release};
 use std::ffi::{c_int, c_void};
@@ -237,17 +239,53 @@ impl Tex {
         }
     }
 
+    /// Marks a CPU-written image's serial as early-written again before eviction, so recreating
+    /// it reloads from guest memory instead of starting empty or adopting a stale GPU image.
+    ///
+    /// # Safety
+    /// Caller holds the cache's lock; `c` and `im` are valid.
+    unsafe fn restore_early(c: *mut PnTexCache, im: *mut PnTexImg) {
+        // SAFETY: caller's contract.
+        unsafe {
+            let image = &*im;
+            if image.gpu_owned != 0
+                || !image.par.is_null()
+                || image.serial == 0
+                || image.pdead != 0
+                || (image.from_mem == 0 && image.track == 0 && image.wt == 0)
+            {
+                return;
+            }
+            let e = pn_tex_map_get(&raw mut (*c).images, image.serial);
+            if !e.is_null() && (*e).im == im {
+                pn_tex_map_put(&raw mut (*c).early, image.serial, null_mut());
+                pn_tex_map_del(&raw mut (*c).early_followed, image.serial);
+            }
+        }
+    }
+
     /// Lets go of `im` whatever refers to it. A texture that had it gets another one when it is used again.
     pub(super) unsafe fn give_up(&self, c: *mut PnTexCache, im: *mut PnTexImg) {
         // SAFETY: as the methods say.
+        unsafe { self.give_up_impl(c, im, true) };
+    }
+
+    /// Shared eviction path. `restore_early` is false for finalized pools so `pdead` stays untouched
+    /// for `PnTexCache::unfollowed()` (which must still unprotect tracked pool pages) while `early`
+    /// is not re-marked.
+    unsafe fn give_up_impl(&self, c: *mut PnTexCache, im: *mut PnTexImg, restore_early: bool) {
+        // SAFETY: as the methods say.
         unsafe {
+            if restore_early {
+                Self::restore_early(c, im);
+            }
             (*c).cancel(im);
             (*im).refs = 1;
             self.unref(c, im);
         }
     }
 
-    unsafe fn linger_prune(&self, c: *mut PnTexCache) {
+    pub(super) unsafe fn linger_prune(&self, c: *mut PnTexCache) {
         // SAFETY: the cache, and the reference each image lingered with.
         unsafe {
             while let Some(im) = (*c).linger_over(self.frame()) {
@@ -416,7 +454,7 @@ pub unsafe extern "C" fn pn_vkb_tex_drop_pool(pool: *const c_void) {
             }
             bytes += (*im).m.size;
             n += 1;
-            t.give_up(c, im);
+            t.give_up_impl(c, im, false);
         }
         // also when every image is held: the recording memo does not ask whether a registration's pool is there
         (*c).views_change();
@@ -486,7 +524,7 @@ pub unsafe extern "C" fn pn_vkb_tex_end(
         ) != 0
         {
             t.linger_prune(c);
-            if let Some(oldest) = (*c).linger_room() {
+            while let Some(oldest) = (*c).linger_room(frame, image.bytes) {
                 t.unref(c, oldest);
             }
             (*c).linger(im, frame);
@@ -495,4 +533,77 @@ pub unsafe extern "C" fn pn_vkb_tex_end(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rt_texture::serial_map::{PnTexMap, PnTexMapEnt};
+    use std::alloc::{Layout, dealloc};
+
+    unsafe fn free_map(map: &mut PnTexMap) {
+        if map.cap != 0 && !map.e.is_null() {
+            if let Ok(layout) = Layout::array::<PnTexMapEnt>(map.cap) {
+                // SAFETY: allocated by `PnTexMap::put` with `Layout::array::<PnTexMapEnt>(cap)`.
+                unsafe { dealloc(map.e.cast(), layout) };
+            }
+            map.e = null_mut();
+            map.cap = 0;
+            map.live = 0;
+            map.tomb = 0;
+        }
+    }
+
+    #[test]
+    fn restore_early_marks_evicted_cpu_written_texture_only() {
+        let mut cache = PnTexCache::new();
+        let make = |serial, gpu_owned, from_mem, track, wt, pdead| -> Box<PnTexImg> {
+            // SAFETY: all-zero is valid for PnTexImg.
+            let mut im: Box<PnTexImg> = Box::new(unsafe { std::mem::zeroed() });
+            im.serial = serial;
+            im.gpu_owned = gpu_owned;
+            im.from_mem = from_mem;
+            im.track = track;
+            im.wt = wt;
+            im.pdead = pdead;
+            im
+        };
+        let mut cpu_fill = make(10, 0, 1, 0, 0, 0);
+        let mut cpu_track = make(11, 0, 0, 1, 0, 0);
+        let mut cpu_wt = make(12, 0, 0, 0, 1, 0);
+        let mut gpu_img = make(13, 1, 1, 0, 0, 0);
+        let mut zero_img = make(14, 0, 0, 0, 0, 0);
+        let mut dead_pool = make(15, 0, 1, 0, 0, 1);
+
+        // SAFETY: local cache and pinned boxes outlive the calls.
+        unsafe {
+            let c = &raw mut cache;
+            for im in [
+                &mut *cpu_fill,
+                &mut *cpu_track,
+                &mut *cpu_wt,
+                &mut *gpu_img,
+                &mut *zero_img,
+                &mut *dead_pool,
+            ] {
+                assert!(pn_tex_map_put(&raw mut (*c).images, im.serial, im));
+                Tex::restore_early(c, im);
+            }
+            // Also ensure a stale early_followed mark is cleared when restored from real CPU content.
+            pn_tex_map_put(&raw mut (*c).early_followed, 10, null_mut());
+            Tex::restore_early(c, &mut *cpu_fill);
+
+            assert!(!pn_tex_map_get(&raw mut (*c).early, 10).is_null());
+            assert!(pn_tex_map_get(&raw mut (*c).early_followed, 10).is_null());
+            assert!(!pn_tex_map_get(&raw mut (*c).early, 11).is_null());
+            assert!(!pn_tex_map_get(&raw mut (*c).early, 12).is_null());
+            assert!(pn_tex_map_get(&raw mut (*c).early, 13).is_null());
+            assert!(pn_tex_map_get(&raw mut (*c).early, 14).is_null());
+            assert!(pn_tex_map_get(&raw mut (*c).early, 15).is_null());
+
+            free_map(&mut (*c).images);
+            free_map(&mut (*c).early);
+            free_map(&mut (*c).early_followed);
+        }
+    }
 }

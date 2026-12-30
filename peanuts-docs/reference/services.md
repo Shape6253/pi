@@ -622,6 +622,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the console six-axis sensor (`hid::*SevenSixAxisSensor*`) reports zero states; more `nfp` calls are hooked: `AttachActivateEvent` / `AttachDeactivateEvent`, the two-argument `Mount`, `Unmount`, `GetCommonInfo`, `GetRegisterInfo`, `GetState`, `Finalize`. The host answers as a console with no amiibo.
 - **Found on:** [The Legend of Zelda: Breath of the Wild](../../games/01007EF00011E000/README.md) (1.9.0, SDK 20.5.22). [Super Mario Bros. Wonder](../../games/010015100B514000/README.md) 1.2.1 already initialized `nn::nfp` at boot ([A game update imports SDK calls the base game did not](#a-game-update-imports-sdk-calls-the-base-game-did-not)).
 
+### The console's own six-axis sensor on an old SDK
+
+- **Symptom:** `[RED] sf: the game connects to service hid itself, which the host does not serve`, then `Break#1 reason=0` in `nn::diag::detail::AbortImpl` under `hid::InitializeConsoleSixAxisSensor`, at boot, before the first frame.
+- **Cause:** SDK 4 has older calls for the console's own sensor than `hid::*SevenSixAxisSensor*`: `InitializeConsoleSixAxisSensor`, and `GetSixAxisSensorHandle`, `StartSixAxisSensor` and `StopSixAxisSensor` on a `ConsoleSixAxisSensorHandle`. Only the newer ones were taken over, so the older ones went to the `hid` service.
+- **Fix:** `hle_hid.c` takes over these four as well: they succeed, the handle is the constant the SDK itself gives (`0x13`), and the sensor has no states, as with the newer calls ([SDK 20 six-axis sensor and amiibo (`nfp`) calls](#sdk-20-six-axis-sensor-and-amiibo-nfp-calls)).
+- **Open:** the calls that read this sensor on SDK 4 (`hid::tmp::GetConsoleSixAxisSensorCountStates` and `GetConsoleSixAxisSensorCalibrationValues`) are not taken over; the game this was found on does not import them.
+- **Found on:** Super Mario Party 1.0.0 (SDK 4.5.0, no profile yet).
+
 ### NFC initialization beside the amiibo library
 
 - **Symptom:** selecting amiibo initializes `nfp`, then the game connects to the unserved `nfc:user` service and aborts in `nn::nfc::Initialize`.
@@ -657,6 +665,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** the SDK's own call opens the hid service, which sm refuses (0xe15), and reads the null service object. Games ask only for handles `GetVibrationDeviceHandles` returned, which it returns none of with rumble off.
 - **Fix:** `hle_hid.c` answers it. On Horizon a device is mounted when the npad's connected controller has the handle's style and an actuator on that side; the host reports it mounted when the channel has an output, as `GetVibrationDeviceInfo` reports the device.
 - **Found on:** [Super Mario Odyssey](../../games/0100000000010000/README.md) 1.4.1, entering a Sand Kingdom pipe (`main+0x5d3150` asks for each handle of a controller whether any is mounted; GitHub issue #715). No other local game imports it.
+
+### Forced vibration sessions
+
+- **Symptom:** `[RED] sf: the game connects to service hid itself, which the host does not serve`, then `CRASH sig=11 addr=0` in `hid::detail::EndPermitVibrationSession` (`sdk+0x22779c` in SDK 4.5.0), under `hid::EndForcedVibrationSession`, at boot, before the first frame.
+- **Cause:** `BeginForcedVibrationSession` and `EndForcedVibrationSession` go to the `hid` service, which sm refuses, and the SDK reads the null service object. A session lets a game vibrate the controllers although the console's vibration setting is off.
+- **Fix:** `hle_hid.c` takes over both, and they do nothing: whether controllers vibrate stays with the player's own rumble setting.
+- **Found on:** Super Mario Party 1.0.0 (SDK 4.5.0, no profile yet), which ends a session at boot (`main+0x5510c8`).
 
 ### Whether an Ounce vibration device is mounted
 

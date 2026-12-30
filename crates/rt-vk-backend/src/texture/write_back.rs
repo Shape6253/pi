@@ -75,7 +75,7 @@ fn some(said: &AtomicU32, times: u32) -> bool {
 }
 
 /// Whether an image is a linear texture whose content goes back whole.
-fn is_linear_back(im: &PnTexImg) -> bool {
+pub(super) fn is_linear_back(im: &PnTexImg) -> bool {
     img_wb_kind(
         im.d.flags as u32,
         !im.mem.is_null(),
@@ -90,7 +90,7 @@ fn is_linear_back(im: &PnTexImg) -> bool {
 impl Tex {
     /// Whether rendered levels of `im` can go back into block-linear storage. The pool, behind a lock, is asked only for an
     /// image that could.
-    unsafe fn is_tiled_back(&self, im: &PnTexImg) -> bool {
+    pub(super) unsafe fn is_tiled_back(&self, im: &PnTexImg) -> bool {
         let mut kind = PnTiledWbKindIn {
             track: im.track != 0,
             tf: im.tf != 0,
@@ -421,15 +421,18 @@ impl Tex {
         unsafe {
             let levels = std::mem::take(&mut (*im).tiled_wb_levels);
             let (mut done, missed) = self.levels_back(cmd, &*im, levels, false);
-            let (mem, len, serial) = ((*im).mem, (*im).L.size, (*im).serial);
+            let (mem, len, serial, last_frame) =
+                ((*im).mem, (*im).L.size, (*im).serial, (*im).last_frame);
             let at = mem.addr() as u64;
+            let mut still = true;
             if missed != 0 && !mem.is_null() && len != 0 && !self.is_placed(at, len) {
                 (*im).holds += 1;
                 (host.lock)(0);
                 (host.place)(mem.cast(), len, c"block-linear texture writeback".as_ptr());
                 (host.lock)(1);
                 self.unhold(&mut *im);
-                if self.is_still(c, im, serial, (mem, len)) {
+                still = self.is_still(c, im, serial, (mem, len));
+                if still {
                     done |= self.levels_back(cmd, &*im, levels & !done, true).0;
                     if levels & !done != 0
                         && self.live().is_some_and(|l| l.tiled_wb.load(Relaxed) > 1)
@@ -442,8 +445,22 @@ impl Tex {
                         cmd = (host.recording)();
                         (host.lock)(1);
                         self.unhold(&mut *im);
+                        still = self.is_still(c, im, serial, (mem, len));
                     }
                 }
+            }
+            if done != 0 && still {
+                let wb_fence = (*c)
+                    .recorded
+                    .load(Relaxed)
+                    .max((self.host.images.fence_last)());
+                super::limit::note_idle_wb_tiled_done(
+                    serial,
+                    im.addr(),
+                    last_frame,
+                    done,
+                    wb_fence,
+                );
             }
             if levels & !done != 0 {
                 super::tiled_wb::tiled_wb_lost(im, levels & !done, host.lost);
