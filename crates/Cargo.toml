@@ -6,6 +6,8 @@ members = [
     "rewriter",
     "spv-passes",
     "golden",
+    "android-pack-jni",
+    "peanuts-pack",
     "rt-config",
     "rt-gpu-hal",
     "rt-framegen",
