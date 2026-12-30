@@ -33,15 +33,13 @@
 #include "game_profile.h"
 #include "vka_presentpin.h"   // PEANUTS(upstream-candidate): the present's pin only on a serial miss (engine/host/tests/t_android_presentpin.c)
 #include "vka_tbuf.h"   // PEANUTS: which GPU writes keep a texel buffer from being read through the CPU's copy
-#include "vka_texfollow.h"   // the follow rule: CPU-written textures for every game, kept off GPU-written storage (engine/host/tests/t_android_texfollow.c)
 #include "vka_gwrows.h"   // DM_VK_GW_ROWS (upload_gw_rows)
 #include "vka_relist.h"   // a sampled view in a format the image's list lacks: the image remade with it (img_relist; engine/host/tests/t_android_relist.c)
 #include "vka_sparse_plain.h"   // PEANUTS: profile sparse_plain_all, on by default (storage_mode, mirror_mip_storage, vka_tex_mirror_mip)
 #include "vka_block_linear_spv.h"   // PEANUTS: the block-linear write-back shader (block_linear.comp)
 #include "../nvn/nvn_tex.h"
-#include "vka_imgfam.h"   // image families: live resolution variants share one allocation (DM_VK_IMG_FAMILY)
-_Static_assert(VKIF_NVN_TARGET_2D == NVN_TEXTURE_TARGET_2D && VKIF_NVN_FLAGS == (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)
-               && VKIF_NVN_POOL_CPU_NO_ACCESS == NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS, "vka_imgfam.h's NVN values");
+_Static_assert(PN_MEM_IF_NVN_TARGET_2D == NVN_TEXTURE_TARGET_2D && PN_MEM_IF_NVN_FLAGS == (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)
+               && PN_MEM_IF_NVN_POOL_CPU_NO_ACCESS == NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS, "pn_memory.h's imgfam NVN values");
 
 __attribute__((weak)) int dm_codec_is_video_mem(const void *mem, uint64_t size, uint32_t *stride) { (void)mem; (void)size; (void)stride; return 0; }
 __attribute__((weak)) uint64_t dm_codec_video_gen(const void *mem) { (void)mem; return 0; }
@@ -231,14 +229,14 @@ static vka_img *live_first(const uint8_t *mem, int *k) { return vkl_first(g_live
 static vka_img *live_next(const vka_img *im, const uint8_t *mem, int *k) { return vkl_next(g_live, g_nlive, &g_lvx, im, mem, k); }
 static vksm g_cpuw;   // (under g_tmu) serials the CPU wrote before their image existed (a set: vksm with no images)
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
-// Texture follow (vka_texfollow.h): DM_VK_TEX_FOLLOW, the GPU-written ranges, the GPU-write epoch and the rule's counters. g_tfcpuw: serials g_cpuw holds through the
+// Texture follow (pn_texture.h / rt-texture::texfollow): DM_VK_TEX_FOLLOW, GPU-written ranges, epoch and counters. g_tfcpuw: serials g_cpuw holds through the
 // follow rule's flush mark (their image follows with the rule's checks: vka_img.tf). All under g_tmu except the mode
-static vksm g_tfcpuw; static vka_gwr g_tfgw; static uint64_t g_tf_epoch, g_tf_n[VKA_TF_N];
+static vksm g_tfcpuw; static PnTexGwr *g_tfgw; static uint64_t g_tf_epoch, g_tf_n[PN_TF_N];
 static _Thread_local int g_tf_first, g_tf_empty, g_tf_rule, g_tf_rkey;   // storage_mode's answer for the texture it decided: tracked by the follow rule's first-use path / its storage all zero then /
-                                                                         // tracked by the rule alone (vka_tf_takes: vka_img.tf) / the profile key the rule stood in for is set (vka_img.tf_key)
-int nvn_tex_follow(void) { return vka_tf_mode((int)TEX_LIVE_U32(tex_follow_mode, 1u)); }   // on for every game (0: the old path, the profile keys alone; hle_nvn.c reads it too: its weak default says 0 on the other hosts)
+                                                                         // tracked by the rule alone (pn_tex_tf_takes: vka_img.tf) / the profile key the rule stood in for is set (vka_img.tf_key)
+int nvn_tex_follow(void) { return pn_tex_tf_mode((int)TEX_LIVE_U32(tex_follow_mode, 1u)); }   // on for every game (0: the old path, the profile keys alone; hle_nvn.c reads it too: its weak default says 0 on the other hosts)
 // Mode 0's own paths (a key's or WriteTexels' CPU-write mark, a CPU write over a live image, WriteTexels ending its tracking) take a texture back from the rule: from then on it
-// is mode 0's, so the rule decides neither its uploads nor its write-back (vka_tf_wb_tracked). Caller holds g_tmu
+// is mode 0's, so the rule decides neither its uploads nor its write-back (pn_tex_tf_wb_tracked). Caller holds g_tmu
 static void tf_mark_mode0(uint64_t serial) { vksm_del(&g_tfcpuw, serial); }   // a mark in g_cpuw of mode 0's own: no longer the rule's alone
 static void tf_img_mode0(vka_img *im) { if (im->par) im = im->par; im->tf = 0; }   // tracked through mode 0's path from now on (vka_img.tf_key no longer needed)
 static void tf_img_untracked(vka_img *im) { im->tf = im->tf_key = 0; }   // no longer tracked, as in mode 0
@@ -382,7 +380,7 @@ static void unref_locked(vka_img *im) {
         pn_tex_retire_fence(vka_retire_fence(), vka_fence_last()));
     uint64_t f = pn_tex_retire_fence(im->last_fence, rec_f);
     MEM_SH(uint64_t rf = pn_mem_sh_release((uint64_t)(uintptr_t)im, rec_f, f); if (pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime) && rf > f) f = rf);   // PEANUTS: cover recorded uses not represented by the image's last draw
-    if (im->tf_in) { vka_gwr_drop(&g_tfgw, im); im->tf_in = 0; }   // (texture follow: no longer GPU content over its storage)
+    if (im->tf_in) { pn_tex_gwr_drop(g_tfgw, im); im->tf_in = 0; }   // (texture follow: no longer GPU content over its storage)
     if (im->par) {   // a level child: destroyed after its last use, then its reference on the parent let go (the parent's image outlives the child's views' use)
         vka_img *p = im->par;   // PEANUTS: image retirement covers the recording submission
         p->nkids--; if (f > p->last_fence) p->last_fence = f;
@@ -497,15 +495,15 @@ uint64_t nvn_pool_live(const void *pool, unsigned *flags, int *sparse); void nvn
 uint64_t nvn_pool_fin(void);
 static int pool_sparse(const void *pool) { int sp = 0; return pool && nvn_pool_live(pool, NULL, &sp) && sp; }
 static unsigned pool_flags(const void *pool) { unsigned f = 0; nvn_pool_live(pool, &f, NULL); return f; }
-// Image families (vka_imgfam.h): DM_VK_IMG_FAMILY=1 (read once, restart; default 1 for every game since the owner decision of 2026-12-07, 0 each image its own memory) records the live descriptions of the family's shape (gpb_tex_init) and binds a
+// Image families (pn_memory.h): DM_VK_IMG_FAMILY=1 (read once, restart; default 1 for every game since the owner decision of 2026-12-07, 0 each image its own memory) records the live descriptions of the family's shape (gpb_tex_init) and binds a
 // family's images to one allocation (img_create_). g_ifam: under g_tmu
-static vkif_census g_ifam;
+static PnMemIfCensus *g_ifam;
 static int ifam_on(void) { return TEX_CFG_BOOL(tex.img_family, 1); }
 static int ifam_shape(const tex_t *t) {
     const nvn_texdesc *d = &t->d;
-    if (!t->pool || !vkif_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, 1, 0xffffffffu, 0)) return 0;   // (the cheap checks first)
+    if (!t->pool || !pn_mem_if_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, 1, 0xffffffffu, 0)) return 0;   // (the cheap checks first)
     int sp = 0; unsigned fl = 0; if (!nvn_pool_live(t->pool, &fl, &sp)) return 0;
-    return vkif_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, 1, fl, sp);
+    return pn_mem_if_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, 1, fl, sp);
 }
 uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);   // hle_nvn.c: sparse virtual pools
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
@@ -798,13 +796,13 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
     if (g_rswant) { im->w = vkrs_dim(im->w, vka_rs_q); im->h = vkrs_dim(im->h, vka_rs_q); im->rsc = 1; zs = 0; fl &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_ALIAS_BIT; }   // PEANUTS: a scaled render target (vka_resscale.inc): its format list above is the texture's own size's, so it shares as before
     VkImageType it = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-    // Image families (vka_imgfam.h, DM_VK_IMG_FAMILY): an image of the shape whose (pool, offset, format) holds live descriptions of other sizes may be bound to the family's
+    // Image families (pn_memory.h, DM_VK_IMG_FAMILY): an image of the shape whose (pool, offset, format) holds live descriptions of other sizes may be bound to the family's
     // allocation (below). Colour formats only, and only where VK_EXT_image_compression_control is on: such an image is made uncompressed, so its aliases of other sizes read
     // and write the same plain bytes. A compressed alias would read the metadata (Adreno's UBWC flags) another size left at those bytes, and re-initializing an alias when
     // another one wrote last would need every use of every image followed; without the extension each image keeps memory of its own, as before
     uint32_t flw = 0, flh = 0;
-    int fcand = !no_alias && !zs && !res && !g_rswant && !tbuf && !is_vid && f->kind <= 2 && V.comp_ctl && ifam_on() && g_ifam.n && im->levels == 1 && im->layers == 1 && im->samples == 1 && !base && ifam_shape(t)
-                && vkif_family(&g_ifam, (uint64_t)(uintptr_t)t->pool, t->off, d->format, im->w, im->h, &flw, &flh);
+    int fcand = !no_alias && !zs && !res && !g_rswant && !tbuf && !is_vid && f->kind <= 2 && V.comp_ctl && ifam_on() && pn_mem_if_census_len(g_ifam) && im->levels == 1 && im->layers == 1 && im->samples == 1 && !base && ifam_shape(t)
+                && pn_mem_if_family(g_ifam, (uint64_t)(uintptr_t)t->pool, t->off, d->format, im->w, im->h, &flw, &flh);
     VkImageCompressionControlEXT ficc = {VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, .flags = VK_IMAGE_COMPRESSION_DISABLED_EXT};
     if (fcand && !(no_comp && V.comp_ctl)) fli.pNext = &ficc;   // (a raw-view or RGB9E5-guarded image is uncompressed already: icc)
     VkImageFormatProperties ip;
@@ -951,7 +949,7 @@ static int gpu_image_over(const uint8_t *mem) {   // caller holds g_tmu; images 
     int k; for (vka_img *im = mem ? live_first(mem, &k) : NULL; im; im = live_next(im, mem, &k)) if (im->mem == mem && im->gpu_owned && !img_pool_dead(im)) return 1;
     return 0;
 }
-// Texture follow (vka_texfollow.h): an image the GPU wrote is in g_tfgw with its storage range (added at its first GPU write while the rule is on: tf_gpu_wrote_locked);
+// Texture follow (pn_texture.h): an image the GPU wrote is in g_tfgw with its storage range (added at its first GPU write while the rule is on: tf_gpu_wrote_locked);
 // tf_gpu_over is the newest GPU-write epoch of those over [mem, mem + n), self and its level parent / children left out, and images of finalized pools not counted
 static uint64_t tf_epoch_cb(const void *owner, void *ctx) {   // caller holds g_tmu
     vka_img *o = (vka_img *)owner, *q = ctx;
@@ -960,20 +958,20 @@ static uint64_t tf_epoch_cb(const void *owner, void *ctx) {   // caller holds g_
     return o->tf_gpu ? o->tf_gpu : 1;
 }
 static uint64_t tf_gpu_over(const uint8_t *mem, uint64_t n, vka_img *self) {   // caller holds g_tmu
-    if (!mem || !n) return 0;
-    return vka_gwr_max(&g_tfgw, (uint64_t)(uintptr_t)mem, (uint64_t)(uintptr_t)mem + n, tf_epoch_cb, self);
+    if (!mem || !n || !g_tfgw) return 0;
+    return pn_tex_gwr_max(g_tfgw, (uint64_t)(uintptr_t)mem, (uint64_t)(uintptr_t)mem + n, tf_epoch_cb, self);
 }
 static void tf_gpu_wrote_locked(vka_img *im) {   // caller holds g_tmu: a GPU write into im (draw, copy, clear, shader store)
     im->tf_gpu = ++g_tf_epoch;
-    if (!im->tf_in && im->mem && im->L.size && nvn_tex_follow()) im->tf_in = (uint8_t)vka_gwr_add(&g_tfgw, (uint64_t)(uintptr_t)im->mem, (uint64_t)(uintptr_t)im->mem + im->L.size, im);
+    if (!im->tf_in && im->mem && im->L.size && nvn_tex_follow() && (g_tfgw || (g_tfgw = pn_tex_gwr_new()))) im->tf_in = (uint8_t)pn_tex_gwr_add(g_tfgw, (uint64_t)(uintptr_t)im->mem, (uint64_t)(uintptr_t)im->mem + im->L.size, im);
 }
-// A followed image (vka_img.tf) whose storage the CPU wrote again: uploaded unless a GPU-written image over its storage was written after its last upload (vka_tf_reupload_ok).
+// A followed image (vka_img.tf) whose storage the CPU wrote again: uploaded unless a GPU-written image over its storage was written after its last upload (pn_tex_tf_reupload_ok).
 // Declined, it stops following with no upload: the GPU's content there is newer than anything the storage can say (1 = declined). Caller holds g_tmu
 static int tf_skip_locked(vka_img *im) {
     uint64_t g = tf_gpu_over(im->mem, im->L.size, im);
-    if (vka_tf_reupload_ok(g, im->tf_up)) { g_tf_n[VKA_TF_REUP]++; return 0; }
+    if (pn_tex_tf_reupload_ok(g, im->tf_up)) { g_tf_n[PN_TF_REUP]++; return 0; }
     im->track = 0; im->tf = 0;
-    uint64_t k = g_tf_n[VKA_TF_SKIP_GPU]++;
+    uint64_t k = g_tf_n[PN_TF_SKIP_GPU]++;
     if (k < 8) VLOG("texture follow: serial %llu %ux%u format %#x: the CPU wrote its storage after a GPU write over it (epoch %llu, its upload %llu): not uploaded, no longer follows its storage (%llu so far)",
                     (unsigned long long)im->serial, im->w, im->h, im->d.format, (unsigned long long)g, (unsigned long long)im->tf_up, (unsigned long long)k + 1);
     return 1;
@@ -1005,13 +1003,13 @@ static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int 
     // A texture first used as a GPU write (target, copy destination, shader image) is GPU content, as nvn_ft_poll left it (gpb_tex_gpu_owned). ST_FILL keeps its place:
     // taking a CPU_UNCACHED or flushed texture into tracking here as well cost Tears of the Kingdom 1.8 million faults and 11,000 re-uploads on a walk in the Depths (AYN Thor).
     // Tears of the Kingdom standing still: about 4,000 faults instead of 102,000, 0.4 GB less memory, the same frame rate
-    // Texture follow (vka_texfollow.h): with DM_VK_TEX_FOLLOW the same shape is tracked for every game whose profile key is not in force (follow_first), unless a GPU-written
+    // Texture follow (pn_texture.h): with DM_VK_TEX_FOLLOW the same shape is tracked for every game whose profile key is not in force (follow_first), unless a GPU-written
     // image of a live pool lies anywhere over the storage (not only at its start, as gpu_image_over asks)
-    int tfm = nvn_tex_follow(), shape = vka_tf_first_shape(d->flags, pf, t->pool != NULL, t->has_layout, sampled, copy_src);
-    int dirty_first = vka_tf_key(tfm, DM_GAME_TEX_DIRTY_UPLOAD) && shape && !gpu_image_over(t->mem);
+    int tfm = nvn_tex_follow(), shape = pn_tex_tf_first_shape(d->flags, pf, t->pool != NULL, t->has_layout, sampled, copy_src);
+    int dirty_first = pn_tex_tf_key(tfm, DM_GAME_TEX_DIRTY_UPLOAD) && shape && !gpu_image_over(t->mem);
     int follow_first = 0;
-    if (vka_tf_follow(tfm, DM_GAME_TEX_DIRTY_UPLOAD) && shape) {
-        if (gpu_image_over(t->mem) || tf_gpu_over(t->mem, t->L.size, NULL)) g_tf_n[VKA_TF_FIRST_GPU]++;
+    if (pn_tex_tf_follow(tfm, DM_GAME_TEX_DIRTY_UPLOAD) && shape) {
+        if (gpu_image_over(t->mem) || tf_gpu_over(t->mem, t->L.size, NULL)) g_tf_n[PN_TF_FIRST_GPU]++;
         else follow_first = 1;
     }
     int by_df = 0;   // the first-use path decided the mode (not data in the storage)
@@ -1044,13 +1042,13 @@ static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int 
              && mem_any_mapped(c, t)) want = ST_FILL;
     else if (dirty_first || follow_first) { want = ST_TRACK; by_df = 1; }   // PEANUTS: tex_dirty_upload, tracked from its first use (above)
     if (by_df && want == ST_TRACK) {   // which path took it, for the counters and vka_img.tf (vka_tex_get); a following refused below (no tracked range) stays a fill
-        if (follow_first) { g_tf_first = 1; g_tf_empty = !mem_any_mapped(c, t); } else g_tf_n[VKA_TF_FIRST_KEY]++;
+        if (follow_first) { g_tf_first = 1; g_tf_empty = !mem_any_mapped(c, t); } else g_tf_n[PN_TF_FIRST_KEY]++;
     }
     // Texture follow: the rule's flush mark tracks it whatever the decisions above said (as tex_flush_upload's mark did); the image is the rule's alone only where
-    // the mode-0 decisions (above, without the rule's first-use path) would not track it, and only then does the rule decide its write-back (vka_tf_wb_tracked)
+    // the mode-0 decisions (above, without the rule's first-use path) would not track it, and only then does the rule decide its write-back (pn_tex_tf_wb_tracked)
     int rule_first = by_df && follow_first && want == ST_TRACK, base_track = want == ST_TRACK && !rule_first, rule_mark = rule_cpuw && want != ST_TRACK;
     if (rule_mark) want = ST_TRACK;
-    g_tf_rule = vka_tf_takes(want == ST_TRACK, base_track, rule_first, rule_mark);
+    g_tf_rule = pn_tex_tf_takes(want == ST_TRACK, base_track, rule_first, rule_mark);
     g_tf_rkey = g_tf_rule && ((rule_first && DM_GAME_TEX_DIRTY_UPLOAD) || (rule_mark && DM_GAME_TEX_FLUSH_UPLOAD));
     // No later CPU writes to follow: a pool the CPU cannot access, a virtual pool (its pages are not the storage's), storage outside every tracked pool, or tracking off
     int trk = TEX_LIVE_BOOL(tex_track, 1);   // live: textures made from now on
@@ -1331,7 +1329,7 @@ static int img_edges_clean(vka_img *im) {
 }
 static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // stamp, protect, then read (nvn_mtl.m pkg_upload): a write during the copy is seen at the next check
     im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);
-    im->tf_up = g_tf_epoch;   // (texture follow: GPU writes over the storage after this one win over a later CPU write, vka_tf_reupload_ok)
+    im->tf_up = g_tf_epoch;   // (texture follow: GPU writes over the storage after this one win over a later CPU write, pn_tex_tf_reupload_ok)
     img_edges_take(im);
     if (vka_nan_on()) im->hash = mem_hash(t->mem, t->L.size);
     size_t cn = 0;
@@ -2269,13 +2267,13 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
     vka_img_barrier(cb, im->img, im->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     im->inited = 1;
     if (im->gl_ahb) return;   // PEANUTS: GL interop: GL draws its content (a linear buffer: the layout change keeps its bytes); nothing to clear or upload
-    // Image family allocation (vka_imgfam.h vkif_heap_use): zeroed whole on first use of any image in it so no later image wipes what another drew (a new descriptor clears nothing on console).
+    // Image family allocation (pn_memory.h pn_mem_if_heap_use): zeroed whole on first use of any image in it so no later image wipes what another drew (a new descriptor clears nothing on console).
     // First-use image skips its own clear (already zero; family images are uncompressed); later images keep family bytes (GPU-only pools skip clear/fill). Without a buffer to fill, clear the new extent past cleared bytes.
     // (ST_TRACK / ST_SPARSE storage-tracked content still uploads after zeroing on first use.)
     if (im->m.fam && cb) {
         VkBuffer zb; uint64_t zn; int fuse = vka_imem_fam_use(&im->m, &zb, &zn);
-        if (fuse == VKIF_USE_ALL) { vk.vkCmdFillBuffer(cb, zb, 0, zn, 0); vka_barrier(cb); }
-        if ((fuse == VKIF_USE_KEEP && (mode == ST_ZERO || mode == ST_FILL)) || (fuse == VKIF_USE_ALL && mode == ST_ZERO)) { im->mode = (uint8_t)mode; g_st_up[mode]++; vka_barrier(cb); return; }
+        if (fuse == PN_MEM_IF_USE_ALL) { vk.vkCmdFillBuffer(cb, zb, 0, zn, 0); vka_barrier(cb); }
+        if ((fuse == PN_MEM_IF_USE_KEEP && (mode == ST_ZERO || mode == ST_FILL)) || (fuse == PN_MEM_IF_USE_ALL && mode == ST_ZERO)) { im->mode = (uint8_t)mode; g_st_up[mode]++; vka_barrier(cb); return; }
     }
     if (mode != ST_ZERO) im->from_mem = 1;
     im->mode = (uint8_t)mode;
@@ -2690,7 +2688,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             vka_tex_prune_locked();
             int cw = cpuw_take(t->serial, 0), tfcw = vksm_del(&g_tfcpuw, t->serial);   // (tfcw: the follow rule's flush mark put it in g_cpuw)
             mode = first_mode(t, &f, cw, tfcw);
-            tf_new = mode == ST_TRACK && g_tf_rule;   // (the rule alone tracks it: vka_tf_takes)
+            tf_new = mode == ST_TRACK && g_tf_rule;   // (the rule alone tracks it: pn_tex_tf_takes)
             soft = !base && soft_want(t, &f, mode);
             g_zwant = mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: vkz_candidate)
             im = img_create_gl(t, &f);   // PEANUTS: GL interop
@@ -2729,10 +2727,10 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                     if (o->gpu_owned && bc_alias_match(o, im)) bc_sync_queue_locked(o);
             }
             big_note(im, t);
-            if (tf_new) {   // texture follow: it follows its storage through the rule (the checks of the prepare's scan, vka_tf_reupload_ok)
+            if (tf_new) {   // texture follow: it follows its storage through the rule (the checks of the prepare's scan, pn_tex_tf_reupload_ok)
                 im->tf = 1; im->tf_key = (uint8_t)g_tf_rkey;
                 if (g_tf_first) {
-                    uint64_t k = g_tf_n[VKA_TF_FIRST]++; g_tf_n[VKA_TF_FIRST_EMPTY] += (uint64_t)g_tf_empty;
+                    uint64_t k = g_tf_n[PN_TF_FIRST]++; g_tf_n[PN_TF_FIRST_EMPTY] += (uint64_t)g_tf_empty;
                     if (k < 8) VLOG("texture follow: serial %llu %ux%ux%u format %#x flags %#x: first use a %s, storage %s: tracked from its storage (%llu so far)", (unsigned long long)t->serial,
                                     t->d.width, t->d.height, t->d.depth, t->d.format, t->d.flags, g_first_copy_src ? "copy source" : "sample", g_tf_empty ? "all zero" : "with data", (unsigned long long)k + 1);
                 }
@@ -2832,7 +2830,7 @@ void vka_tex_drop_pool(const void *pool) {
             i++;
         }
     }
-    if (g_ifam.n) vkif_drop_pool(&g_ifam, (uint64_t)(uintptr_t)pool);   // image families: the pool's descriptions
+    if (pn_mem_if_census_len(g_ifam)) pn_mem_if_drop_pool(g_ifam, (uint64_t)(uintptr_t)pool);   // image families: the pool's descriptions
     // PEANUTS: once per finalized pool, also when every image in it is held and nothing was evicted: a memo hit skips treg_dead, so a registration in the dead pool
     // would keep its cached view instead of the null view
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
@@ -3442,8 +3440,9 @@ void gpb_tex_init(const tex_t *t) {
     if (!g_tex_own) g_tex_own = pn_tex_own_new();
     pn_tex_own_set(g_tex_own, t->serial, (size_t)(uintptr_t)t);
     if (ifam_on()) {   // image families: the description recorded, or a texture initialized again out of the shape forgotten
-        if (fam) { vkif_desc dd = {t->serial, (uint64_t)(uintptr_t)t->pool, t->off, t->d.format, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1}; vkif_add(&g_ifam, &dd); }
-        else vkif_del(&g_ifam, t->serial);
+        if (fam && !g_ifam) g_ifam = pn_mem_if_census_new();
+        if (fam) { PnMemIfDesc dd = {t->serial, (uint64_t)(uintptr_t)t->pool, t->off, t->d.format, t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1}; pn_mem_if_add(g_ifam, &dd); }
+        else pn_mem_if_del(g_ifam, t->serial);
     }
     pthread_mutex_unlock(&g_tmu);
 }
@@ -3468,7 +3467,7 @@ void gpb_tex_release(tex_t *t) {
         if (k <= 4 || !(k & (k - 1))) VLOG("texture serial %llu: Finalize of a copy of its texture object, the original still holds it: its image stays (%llu so far)", (unsigned long long)t->serial, (unsigned long long)k);
         pthread_mutex_unlock(&g_tmu); return;
     }
-    if (g_ifam.n) vkif_del(&g_ifam, t->serial);   // image families: its description goes (its image keeps the allocation until it goes)
+    if (pn_mem_if_census_len(g_ifam)) pn_mem_if_del(g_ifam, t->serial);   // image families: its description goes (its image keeps the allocation until it goes)
     smap_ent *e = map_get(t->serial); vka_img *im = e ? e->im : NULL;
     if (e) map_del(t->serial);
     cpuw_take(t->serial, 0); vksm_del(&g_tfcpuw, t->serial);
@@ -3892,19 +3891,19 @@ void vka_tex_writeback(VkCommandBuffer cb) {
 int gpb_tex_gpu_owned(uint64_t serial) {   // hle_nvn.c nvn_ft_poll: the GPU has written the image (render target, copy or clear destination)
     pthread_mutex_lock(&g_tmu); smap_ent *e = map_get(serial); int r = e && e->im && (e->im->gpu_owned || (e->im->par && e->im->par->gpu_owned)); pthread_mutex_unlock(&g_tmu); return r;
 }
-// Texture follow's counters (vka_texfollow.h VKA_TF_*), cumulative: the frame table's @tf_* columns (hle_nvn.c) and the line below
-_Static_assert(VKA_TF_N == NVN_TF_N, "nvn_obj.h NVN_TF_N counts the VKA_TF_* decisions");
+// Texture follow's counters (pn_texture.h PN_TF_*), cumulative: the frame table's @tf_* columns (hle_nvn.c) and the line below
+_Static_assert(PN_TF_N == NVN_TF_N, "nvn_obj.h NVN_TF_N counts the PN_TF_* decisions");
 void nvn_tex_follow_counts(uint64_t *c) { pthread_mutex_lock(&g_tmu); memcpy(c, g_tf_n, sizeof g_tf_n); pthread_mutex_unlock(&g_tmu); }
 // One line per summary window (hle_nvn.c tsummary) while the rule is on or a profile key is: the decisions per frame, with the costs they bring (the dirty tracker's write
 // faults and mprotect work, upload bytes), so the A/B arms (a key in force, DM_VK_TEX_FOLLOW=2 with the key ignored) compare line by line
 void vka_tex_follow_line(unsigned long long frame) {
     int m = nvn_tex_follow(), kf = DM_GAME_TEX_FLUSH_UPLOAD != 0, kd = DM_GAME_TEX_DIRTY_UPLOAD != 0;
     if (!m && !kf && !kd) return;
-    static uint64_t pc[VKA_TF_N], pfa, pmc, pmp, pmn, pub, pfm; static unsigned long long pf;
-    uint64_t c[VKA_TF_N], fa, pr, mc, mp, mn, ub = gpb_upload_bytes(), fl = 0, fm = 0; int ngw, ntrk = 0, ntf = 0;
+    static uint64_t pc[PN_TF_N], pfa, pmc, pmp, pmn, pub, pfm; static unsigned long long pf;
+    uint64_t c[PN_TF_N], fa, pr, mc, mp, mn, ub = gpb_upload_bytes(), fl = 0, fm = 0; int ngw, ntrk = 0, ntf = 0;
     nvn_dirty_stats(&fa, &pr); nvn_dirty_mp_stats(&mc, &mp, &mn); nvn_ft_stats(&fl, &fm);
     pthread_mutex_lock(&g_tmu);
-    memcpy(c, g_tf_n, sizeof c); ngw = g_tfgw.n;
+    memcpy(c, g_tf_n, sizeof c); ngw = (int)pn_tex_gwr_len(g_tfgw);
     for (int i = 0; i < g_nlive; i++) if (g_live[i]->track && !g_live[i]->gpu_owned) { ntrk++; ntf += g_live[i]->tf; }
     pthread_mutex_unlock(&g_tmu);
     if (pf && frame > pf) {
@@ -3913,8 +3912,8 @@ void vka_tex_follow_line(unsigned long long frame) {
         VLOG("texture follow up to frame %llu: mode %d (profile keys flush %d dirty %d, in force %d / %d); per frame: first uses tracked %.2f by a key, %.2f by the rule (%.2f empty), declined over GPU content %.2f; "
             "flushes marked %.2f (registered %llu; rule: before first use %.2f, after %.2f, declined %.2f); rule re-uploads %.2f, declined after a GPU write %.2f; write faults %.1f, mprotect calls %.1f pages %.1f ms %.3f; uploads %.2f MB; "
             "tracked images %d (%d by the rule), GPU-written ranges %d",
-            frame, m, kf, kd, vka_tf_key(m, kf), vka_tf_key(m, kd), D(VKA_TF_FIRST_KEY), D(VKA_TF_FIRST), D(VKA_TF_FIRST_EMPTY), D(VKA_TF_FIRST_GPU),
-            (fm - pfm) / nf, (unsigned long long)fl, D(VKA_TF_FLUSH_NEW), D(VKA_TF_FLUSH_REDO), D(VKA_TF_FLUSH_GPU), D(VKA_TF_REUP), D(VKA_TF_SKIP_GPU),
+            frame, m, kf, kd, pn_tex_tf_key(m, kf), pn_tex_tf_key(m, kd), D(PN_TF_FIRST_KEY), D(PN_TF_FIRST), D(PN_TF_FIRST_EMPTY), D(PN_TF_FIRST_GPU),
+            (fm - pfm) / nf, (unsigned long long)fl, D(PN_TF_FLUSH_NEW), D(PN_TF_FLUSH_REDO), D(PN_TF_FLUSH_GPU), D(PN_TF_REUP), D(PN_TF_SKIP_GPU),
             (fa - pfa) / nf, (mc - pmc) / nf, (mp - pmp) / nf, (mn - pmn) / 1e6 / nf, (ub - pub) / 1048576.0 / nf, ntrk, ntf, ngw);
         #undef D
     }
@@ -4004,7 +4003,7 @@ out:
     return ok;
 }
 
-// Texture follow (vka_texfollow.h): a flush over a registered texture (hle_nvn.c ft_flush, with no tex_flush_upload in force). As gpb_tex_cpu_written, except that a texture
+// Texture follow (pn_texture.h): a flush over a registered texture (hle_nvn.c ft_flush, with no tex_flush_upload in force). As gpb_tex_cpu_written, except that a texture
 // whose image is GPU content, or over whose storage a GPU-written image lies, is left as it is: the flush published CPU bytes beside it, not its content
 void gpb_tex_flushed(const tex_t *t) {
     pthread_mutex_lock(&g_tmu);
@@ -4014,13 +4013,13 @@ void gpb_tex_flushed(const tex_t *t) {
     else if (gpu_image_over(t->mem)) why = "a GPU-written image starts at its storage";   // (another image: its own is not GPU content here)
     else if (tf_gpu_over(t->mem, t->L.size, top)) why = "a GPU-written image lies over its storage";
     if (why) {
-        uint64_t k = g_tf_n[VKA_TF_FLUSH_GPU]++;
+        uint64_t k = g_tf_n[PN_TF_FLUSH_GPU]++;
         if (k < 8) VLOG("texture follow: serial %llu %ux%u format %#x flushed by the CPU, not uploaded: %s (%llu so far)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, why, (unsigned long long)k + 1);
-    } else if (!e) { cpuw_take(t->serial, 1); vksm_put(&g_tfcpuw, t->serial, NULL); g_tf_n[VKA_TF_FLUSH_NEW]++; }
+    } else if (!e) { cpuw_take(t->serial, 1); vksm_put(&g_tfcpuw, t->serial, NULL); g_tf_n[PN_TF_FLUSH_NEW]++; }
     else if (im) {
-        if (vka_tf_flush_takes(top->track)) top->tf = 1;   // (an image mode 0 tracks already stays mode 0's: vka_tf_flush_takes)
+        if (pn_tex_tf_flush_takes(top->track)) top->tf = 1;   // (an image mode 0 tracks already stays mode 0's: pn_tex_tf_flush_takes)
         if (top->tf && DM_GAME_TEX_FLUSH_UPLOAD) top->tf_key = 1;   // (mode 2: in place of tex_flush_upload's mark, which mode 0 tracks it with)
-        rw_fallback_whole_locked(im); uint64_t k = g_tf_n[VKA_TF_FLUSH_REDO]++;
+        rw_fallback_whole_locked(im); uint64_t k = g_tf_n[PN_TF_FLUSH_REDO]++;
         if (k < 8) VLOG("texture follow: serial %llu %ux%u format %#x flushed by the CPU after its first use: uploaded again, then follows its storage (%llu so far)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long long)k + 1);
     }
     pthread_mutex_unlock(&g_tmu);

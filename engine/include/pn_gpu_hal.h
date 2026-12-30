@@ -65,6 +65,66 @@
 #define PN_HAL_NO_QUEUE UINT32_MAX
 
 /**
+ * `EGL_NONE`.
+ */
+#define PN_GLATTR_NONE 12344
+
+/**
+ * `EGL_RENDERABLE_TYPE`.
+ */
+#define PN_GLATTR_RENDERABLE_TYPE 12352
+
+/**
+ * `EGL_CONFORMANT`.
+ */
+#define PN_GLATTR_CONFORMANT 12354
+
+/**
+ * `EGL_OPENGL_BIT`.
+ */
+#define PN_GLATTR_OPENGL_BIT 8
+
+/**
+ * `EGL_OPENGL_ES3_BIT`.
+ */
+#define PN_GLATTR_OPENGL_ES3_BIT 64
+
+/**
+ * `EGL_OPENGL_API`.
+ */
+#define PN_GLATTR_OPENGL_API 12450
+
+/**
+ * `EGL_OPENGL_ES_API`.
+ */
+#define PN_GLATTR_OPENGL_ES_API 12448
+
+/**
+ * `EGL_CONTEXT_FLAGS_KHR`.
+ */
+#define PN_GLATTR_CONTEXT_FLAGS 12540
+
+/**
+ * `EGL_CONTEXT_OPENGL_PROFILE_MASK`.
+ */
+#define PN_GLATTR_CONTEXT_PROFILE_MASK 12541
+
+/**
+ * `EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR`.
+ */
+#define PN_GLATTR_FORWARD_COMPATIBLE_BIT 2
+
+/**
+ * Number of entries in [`WIDE_WRAPPED`].
+ */
+#define PN_GLATTR_WIDE_WRAPPED_COUNT 7
+
+/**
+ * Number of entries in [`WIDE_REFUSED`].
+ */
+#define PN_GLATTR_WIDE_REFUSED_COUNT 6
+
+/**
  * The startup pipeline prewarm (`vka_pso.c` `pw_start`).
  */
 #define PN_GUARD_PREWARM 0
@@ -203,6 +263,46 @@
 #define PN_BCN_MASK_NONE 0
 
 /**
+ * Maximum tracked present interval in 60 Hz vsync units (`1..=6`; `0` = other).
+ */
+#define PN_HAL_PACE_MAX_ITV 6
+
+/**
+ * Maximum number of GPU and span samples buffered per pace window.
+ */
+#define PN_HAL_PACE_N 1024
+
+/**
+ * Minimum believable refresh period in nanoseconds (5 ms, 200 Hz).
+ */
+#define PN_HAL_PANEL_MIN_NS 5000000
+
+/**
+ * Maximum believable refresh period in nanoseconds (25 ms, 40 Hz).
+ */
+#define PN_HAL_PANEL_MAX_NS 25000000
+
+/**
+ * Unbroken refresh readings required before the first period estimate is exposed.
+ */
+#define PN_HAL_PANEL_FIRST 32
+
+/**
+ * Refreshes spanned by each estimation block.
+ */
+#define PN_HAL_PANEL_BLOCK 256
+
+/**
+ * Consecutive off-grid readings that trigger a reset of the current estimate.
+ */
+#define PN_HAL_PANEL_BAD 8
+
+/**
+ * Maximum refresh count between two samples before treating the interval as a pause.
+ */
+#define PN_HAL_PANEL_GAP 8
+
+/**
  * The step's threads at most (`PP_MAXT`).
  */
 #define PN_PREP_SLOTS 8
@@ -233,6 +333,26 @@
  * Consecutive `VK_TIMEOUT` acquire results before recreating the swapchain.
  */
 #define PN_HAL_ACQ_TIMEOUTS 3
+
+/**
+ * `VkPresentModeKHR` value for `VK_PRESENT_MODE_MAILBOX_KHR`.
+ */
+#define PN_VK_PRESENT_MODE_MAILBOX_KHR 1
+
+/**
+ * `VkPresentModeKHR` value for `VK_PRESENT_MODE_FIFO_KHR`.
+ */
+#define PN_VK_PRESENT_MODE_FIFO_KHR 2
+
+/**
+ * Maximum number of queued `(semaphore, value, fence)` entries in the ring.
+ */
+#define PN_HAL_TLSIG_N 256
+
+/**
+ * Maximum number of distinct timeline semaphores tracked for monotonicity.
+ */
+#define PN_HAL_TLSIG_SEMS 4
 
 enum PnThermalLevel
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -430,6 +550,16 @@ typedef struct PnAdaptiveAdvice {
     uint32_t gpu_floor_cap_pct;
     bool pause_lsfg;
 } PnAdaptiveAdvice;
+
+typedef struct PnHalAdpfPolicy {
+    int64_t target_ns;
+    bool skip_update;
+} PnHalAdpfPolicy;
+
+typedef struct PnHalThreadSample {
+    int32_t tid;
+    uint64_t ns;
+} PnHalThreadSample;
 
 typedef struct PnBcnFormatInfo {
     PnBcnTargetFormat target_format;
@@ -791,6 +921,123 @@ typedef struct PnAdpfPlan {
 } PnAdpfPlan;
 
 /**
+ * Per-window accumulator for frame present intervals and GPU timing samples.
+ */
+typedef struct PnHalPace {
+    /**
+     * Window start timestamp in nanoseconds (`0` = not started).
+     */
+    uint64_t t0;
+    /**
+     * Frame counts at each present interval in 60 Hz vsyncs (`[0]` = other).
+     */
+    uint32_t itv[7];
+    /**
+     * Recorded GPU busy times in microseconds.
+     */
+    uint32_t gpu_us[PN_HAL_PACE_N];
+    /**
+     * Recorded frame span times (recording start to GPU end) in microseconds.
+     */
+    uint32_t span_us[PN_HAL_PACE_N];
+    /**
+     * Number of valid entries in `gpu_us`.
+     */
+    int32_t ng;
+    /**
+     * Number of valid entries in `span_us`.
+     */
+    int32_t ns;
+    /**
+     * Frame count at window start.
+     */
+    uint64_t f0;
+    /**
+     * Draw count at window start.
+     */
+    uint64_t draws0;
+    /**
+     * Replay recording time (ns) at window start.
+     */
+    uint64_t rec0;
+    /**
+     * Replay CPU time (ns) at window start.
+     */
+    uint64_t cpu0;
+} PnHalPace;
+
+/**
+ * Thread scheduling counters parsed from `/proc/<pid>/task/<tid>/{schedstat,status}`.
+ */
+typedef struct PnHalPaceThr {
+    /**
+     * Time spent running on a CPU core (ns).
+     */
+    uint64_t run_ns;
+    /**
+     * Time spent runnable, waiting for a core (ns).
+     */
+    uint64_t wait_ns;
+    /**
+     * Voluntary context switches (blocked on a lock, futex, or fence).
+     */
+    uint64_t vol;
+    /**
+     * Nonvoluntary context switches (preempted).
+     */
+    uint64_t invol;
+} PnHalPaceThr;
+
+/**
+ * State for estimating the display panel's actual refresh period and phase from
+ * `VK_GOOGLE_display_timing` present timestamps.
+ */
+typedef struct PnHalPanel {
+    /**
+     * Driver-reported refresh period (`vkGetRefreshCycleDurationGOOGLE`), in ns.
+     */
+    uint64_t seed;
+    /**
+     * Estimated panel refresh period in ns (`0` = no estimate yet).
+     */
+    uint64_t period;
+    /**
+     * Newest on-grid actual present timestamp (the grid's phase).
+     */
+    uint64_t last;
+    /**
+     * First present timestamp of the current measurement block.
+     */
+    uint64_t t0;
+    /**
+     * Refreshes accumulated since `t0`.
+     */
+    uint32_t n;
+    /**
+     * Completed blocks measured since the last reset.
+     */
+    uint32_t blocks;
+    /**
+     * Consecutive readings that fell off the grid.
+     */
+    uint32_t bad;
+    /**
+     * Number of times an active estimate was dropped.
+     */
+    uint32_t resets;
+} PnHalPanel;
+
+/**
+ * State for chaining desired present timestamps on the measured panel grid.
+ */
+typedef struct PnHalPanelGrid {
+    /**
+     * Most recently assigned desired present timestamp on the grid.
+     */
+    uint64_t last;
+} PnHalPanelGrid;
+
+/**
  * Decision returned by [`prep_budget_step`] and [`pn_prep_budget_step`].
  */
 typedef struct PnPrepBudgetDecision {
@@ -821,6 +1068,65 @@ typedef struct PnPrepBudgetInput {
     uint8_t pad;
 } PnPrepBudgetInput;
 
+/**
+ * One queued host-signalled timeline submission awaiting its fence.
+ */
+typedef struct PnHalTlsigEnt {
+    /**
+     * Opaque timeline semaphore handle.
+     */
+    void *sem;
+    /**
+     * Timeline value to signal once `fence` completes.
+     */
+    uint64_t v;
+    /**
+     * Opaque fence handle signalled by the submission.
+     */
+    void *fence;
+} PnHalTlsigEnt;
+
+/**
+ * Last value already signalled (or claimed) on a single timeline semaphore.
+ */
+typedef struct PnHalTlsigSeen {
+    /**
+     * Opaque timeline semaphore handle.
+     */
+    void *sem;
+    /**
+     * Highest value recorded as signalled on `sem`.
+     */
+    uint64_t last;
+} PnHalTlsigSeen;
+
+/**
+ * Fixed-size FIFO ring buffer and per-timeline monotonicity guard shared
+ * between submitting threads (under the queue lock) and the signal thread.
+ */
+typedef struct PnHalTlsigRing {
+    /**
+     * Ring storage; `e[head % PN_HAL_TLSIG_N]` is oldest, `tail - head` entries live.
+     */
+    struct PnHalTlsigEnt e[PN_HAL_TLSIG_N];
+    /**
+     * Consumer index (wrapping modulo `2^32`).
+     */
+    uint32_t head;
+    /**
+     * Producer index (wrapping modulo `2^32`).
+     */
+    uint32_t tail;
+    /**
+     * Per-timeline last signalled value slots.
+     */
+    struct PnHalTlsigSeen seen[PN_HAL_TLSIG_SEMS];
+    /**
+     * Number of populated entries in `seen`.
+     */
+    int32_t nseen;
+} PnHalTlsigRing;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -842,6 +1148,77 @@ void pn_hal_adapt_init(struct PnAdaptiveState *state, uint32_t base_flow_pct);
 bool pn_hal_adapt_step(struct PnAdaptiveState *state,
                        const struct PnAdaptiveSample *sample,
                        struct PnAdaptiveAdvice *out);
+
+/**
+ * C ABI of [`adpf_session_policy`].
+ */
+struct PnHalAdpfPolicy pn_hal_adpf_session_policy(int32_t fail_count,
+                                                  bool has_session,
+                                                  bool has_close,
+                                                  bool has_threads,
+                                                  int64_t target_ns);
+
+/**
+ * C ABI of [`thermal_scale`].
+ */
+double pn_hal_thermal_scale(int32_t status);
+
+/**
+ * Formats an ADPF session creation failure into `out` (null-safe, truncation-safe, always
+ * NUL-terminated when `cap > 0`, unwind-safe). Returns bytes written excluding the NUL byte.
+ *
+ * # Safety
+ * `out` must be null or writable for `cap` bytes. `soc` and `err_str` must be null or
+ * NUL-terminated. When `tids` is non-null and `nt > 0`, `tids` must point to at least
+ * `min(nt, 64)` readable `i32` entries.
+ */
+uintptr_t pn_hal_adpf_format_fail(char *out,
+                                  uintptr_t cap,
+                                  int32_t api,
+                                  const char *soc,
+                                  const int32_t *tids,
+                                  int32_t nt,
+                                  int64_t target_ns,
+                                  int32_t err,
+                                  const char *err_str,
+                                  bool has_threads,
+                                  bool has_report2,
+                                  bool has_create_cfg,
+                                  bool has_close);
+
+/**
+ * Selects up to 3 busiest threads between `base` and `now` snapshots and writes their thread IDs
+ * and CPU deltas (ns) into `out_tids` and `out_deltas_ns`. Returns the count written (`0..=3`).
+ *
+ * # Safety
+ * When `base_n > 0` (`now_n > 0`), `base` (`now`) must point to that many readable
+ * `PnHalThreadSample` entries. Non-null `out_tids` and `out_deltas_ns` must each have room for
+ * at least 3 elements.
+ */
+uintptr_t pn_hal_top3_busiest(const struct PnHalThreadSample *base,
+                              uintptr_t base_n,
+                              const struct PnHalThreadSample *now,
+                              uintptr_t now_n,
+                              int32_t *out_tids,
+                              uint64_t *out_deltas_ns);
+
+/**
+ * Formats `"now/cap"` MHz of each readable cpufreq policy (`policy0..policy15`) into `out`.
+ * Writes `"not readable"` when none is available.
+ *
+ * # Safety
+ * `out` must be null or writable for `cap` bytes.
+ */
+void pn_hal_pace_cpu(char *out, uintptr_t cap);
+
+/**
+ * Formats `"now/cap"` MHz of the GPU from KGSL or devfreq sysfs nodes into `out`.
+ * Writes `"not readable"` when neither is available.
+ *
+ * # Safety
+ * `out` must be null or writable for `cap` bytes.
+ */
+void pn_hal_pace_gpu(char *out, uintptr_t cap);
 
 bool pn_bcn_is_nvn_format(int32_t nvn_format);
 
@@ -1091,6 +1468,66 @@ bool pn_hal_list_complete(int32_t count_result,
 struct PnHalDevExts pn_hal_dev_exts(const void *props, uint32_t n);
 
 /**
+ * Map `EGL_OPENGL_API` to `EGL_OPENGL_ES_API`; pass every other API value through.
+ */
+uint32_t pn_hal_glattr_api(uint32_t api);
+
+/**
+ * Copy EGL config attributes from `in_attrs` (null: none) into `out_attrs`
+ * (`cap` ints, at least 1), replacing `EGL_OPENGL_BIT` with `EGL_OPENGL_ES3_BIT`
+ * in `EGL_RENDERABLE_TYPE` and `EGL_CONFORMANT`. Pairs that do not fit are
+ * omitted. Always terminates `out_attrs` with `PN_GLATTR_NONE` when non-null
+ * and `cap > 0`, and returns the number of pairs written.
+ *
+ * # Safety
+ * When non-null, `in_attrs` must point to a `PN_GLATTR_NONE`-terminated array
+ * of attribute key/value pairs. When non-null and `cap > 0`, `out_attrs` must
+ * point to at least `cap` writable `i32` elements.
+ */
+int32_t pn_hal_glattr_config_attrs(const int32_t *in_attrs, int32_t *out_attrs, int32_t cap);
+
+/**
+ * Copy EGL context attributes from `in_attrs` (null: none) into `out_attrs`
+ * (`cap` ints, at least 1), dropping `EGL_CONTEXT_OPENGL_PROFILE_MASK` and
+ * clearing `EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR` from
+ * `EGL_CONTEXT_FLAGS_KHR`. Always terminates `out_attrs` with `PN_GLATTR_NONE`
+ * when non-null and `cap > 0`, and returns the number of pairs written.
+ *
+ * # Safety
+ * When non-null, `in_attrs` must point to a `PN_GLATTR_NONE`-terminated array
+ * of attribute key/value pairs. When non-null and `cap > 0`, `out_attrs` must
+ * point to at least `cap` writable `i32` elements.
+ */
+int32_t pn_hal_glattr_context_attrs(const int32_t *in_attrs, int32_t *out_attrs, int32_t cap);
+
+/**
+ * Return `1` when `name` matches any of the `n` NUL-terminated strings in `list`,
+ * or `0` otherwise (including when `list` or `name` is null).
+ *
+ * # Safety
+ * When `list` is non-null, it must point to at least `n` readable pointers, each
+ * null or pointing to a valid NUL-terminated C string. When `name` is non-null,
+ * it must point to a valid NUL-terminated C string.
+ */
+int32_t pn_hal_glattr_name_in(const char *const *list, uintptr_t n, const char *name);
+
+/**
+ * Return `1` when `name` is in [`WIDE_WRAPPED`], or `0` otherwise.
+ *
+ * # Safety
+ * When non-null, `name` must point to a valid NUL-terminated C string.
+ */
+int32_t pn_hal_glattr_wide_is_wrapped(const char *name);
+
+/**
+ * Return `1` when `name` is in [`WIDE_REFUSED`], or `0` otherwise.
+ *
+ * # Safety
+ * When non-null, `name` must point to a valid NUL-terminated C string.
+ */
+int32_t pn_hal_glattr_wide_is_refused(const char *name);
+
+/**
  * The log line of this thread's last guard, budget or preparing-step call that returned true; valid until the
  * thread's next such call.
  */
@@ -1254,6 +1691,215 @@ struct PnAdpfPlan pn_hal_adpf_plan(int64_t shortest_period_ns,
                                    bool has_gpu_report);
 
 /**
+ * Convert a present period (seconds) to a 60 Hz vsync interval (`1..=PN_HAL_PACE_MAX_ITV`),
+ * or `0` when out of range or NaN.
+ */
+int32_t pn_hal_pace_interval(double period_s);
+
+/**
+ * Record one presented frame's period into `p->itv`.
+ *
+ * # Safety
+ * `p` must be null or point to a valid, writable [`PnHalPace`].
+ */
+void pn_hal_pace_frame(struct PnHalPace *p, double period_s);
+
+/**
+ * Convert a duration in milliseconds to whole microseconds, clamped to `0..=1_000_000_000`.
+ */
+uint32_t pn_hal_pace_us(double ms);
+
+/**
+ * Record a frame's GPU busy time and span time (ms). Values `<= 0` or NaN are ignored,
+ * and each buffer stops recording once it reaches [`PN_HAL_PACE_N`].
+ *
+ * # Safety
+ * `p` must be null or point to a valid, writable [`PnHalPace`].
+ */
+void pn_hal_pace_gpu_sample(struct PnHalPace *p, double gpu_ms, double span_ms);
+
+/**
+ * Compute the `pct`-th percentile (0..=100) of `v[0..n)` in milliseconds, sorting `v` in place.
+ * Returns `-1.0` when `v` is null or `n <= 0`.
+ *
+ * # Safety
+ * When `v` is non-null and `n > 0`, `v` must point to at least `n` initialized, writable `u32` values.
+ */
+double pn_hal_pace_pct(uint32_t *v,
+                       int32_t n,
+                       int32_t pct);
+
+/**
+ * Format interval shares as `"1 40 %, 2 60 %"` (or `"none"` when empty) into `b[..n]`.
+ * Output is always NUL-terminated when `b` is non-null and `n > 0`.
+ *
+ * # Safety
+ * `p` must be null or point to a valid [`PnHalPace`].
+ * When `b` is non-null and `n > 0`, `b` must point to `n` writable bytes.
+ */
+void pn_hal_pace_intervals(const struct PnHalPace *p, char *b, uintptr_t n);
+
+/**
+ * Parse `<run_ns> <wait_ns>` from `/proc/<pid>/task/<tid>/schedstat`.
+ * Returns `1` on success (leaving `vol`/`invol` untouched) or `0` on failure.
+ *
+ * # Safety
+ * `t` must be null or a valid NUL-terminated C string.
+ * `o` must be null or point to a valid, writable [`PnHalPaceThr`].
+ */
+int32_t pn_hal_pace_schedstat(const char *t, struct PnHalPaceThr *o);
+
+/**
+ * Parse `voluntary_ctxt_switches:` and `nonvoluntary_ctxt_switches:` from
+ * `/proc/<pid>/task/<tid>/status`. Returns `1` on success (leaving `run_ns`/`wait_ns`
+ * untouched) or `0` on failure.
+ *
+ * # Safety
+ * `t` must be null or a valid NUL-terminated C string.
+ * `o` must be null or point to a valid, writable [`PnHalPaceThr`].
+ */
+int32_t pn_hal_pace_status(const char *t, struct PnHalPaceThr *o);
+
+/**
+ * Compute per-field counter delta from `a` to `b`; counters that went backwards clamp to `0`.
+ * Returns zeros if either pointer is null.
+ *
+ * # Safety
+ * `a` and `b` must each be null or point to a valid [`PnHalPaceThr`].
+ */
+struct PnHalPaceThr pn_hal_pace_thr_delta(const struct PnHalPaceThr *a,
+                                          const struct PnHalPaceThr *b);
+
+/**
+ * Reset `p` to start the next pace window with the given baseline counters.
+ *
+ * # Safety
+ * `p` must be null or point to a valid, writable [`PnHalPace`].
+ */
+void pn_hal_pace_reset(struct PnHalPace *p,
+                       uint64_t now,
+                       uint64_t f,
+                       uint64_t draws,
+                       uint64_t rec,
+                       uint64_t cpu);
+
+/**
+ * Return the absolute difference `|a - b|`.
+ */
+uint64_t pn_hal_panel_absdiff(uint64_t a, uint64_t b);
+
+/**
+ * Clear the estimated period and current block state, setting `last` and `t0` to `t`.
+ * Does nothing if `p` is null.
+ *
+ * # Safety
+ * `p` must be null or point to a valid, writable [`PnHalPanel`].
+ */
+void pn_hal_panel_reset(struct PnHalPanel *p, uint64_t t);
+
+/**
+ * Return `1` when two driver-reported refresh periods belong to the same panel mode
+ * (within 3% of the earlier reading), or `0` otherwise.
+ */
+int32_t pn_hal_panel_same_mode(uint64_t was_ns, uint64_t now_ns);
+
+/**
+ * Update the panel estimator with a driver-reported refresh period in ns.
+ *
+ * Readings outside [`PN_HAL_PANEL_MIN_NS`]..=[`PN_HAL_PANEL_MAX_NS`] clear the seed and
+ * reset the estimate. Same-mode readings keep an existing estimate; when no estimate
+ * exists yet, the newer same-mode reading replaces the seed. A mode change resets state.
+ * Does nothing if `p` is null.
+ *
+ * # Safety
+ * `p` must be null or point to a valid, writable [`PnHalPanel`].
+ */
+void pn_hal_panel_seed(struct PnHalPanel *p, uint64_t refresh_ns);
+
+/**
+ * Feed one actual present timestamp (in ns, display report order) into the panel estimator.
+ *
+ * Returns `1` when an estimate was dropped at this reading (signaling the caller to poll
+ * the driver's refresh period again), or `0` otherwise. Returns `0` if `p` is null.
+ *
+ * # Safety
+ * `p` must be null or point to a valid, writable [`PnHalPanel`].
+ */
+int32_t pn_hal_panel_sample(struct PnHalPanel *p, uint64_t t);
+
+/**
+ * Fit `period_ns` to the nearest whole number of `panel_ns` refreshes when within 2%,
+ * otherwise return `period_ns` unchanged.
+ */
+uint64_t pn_hal_panel_fit(uint64_t period_ns, uint64_t panel_ns);
+
+/**
+ * Return the pacing clock period in ns: whole panel refreshes via [`pn_hal_panel_fit`]
+ * when `panel_ns != 0`, `on != 0`, and `local_play == 0`; otherwise `period_ns`.
+ */
+uint64_t pn_hal_panel_tick(uint64_t period_ns, uint64_t panel_ns, int32_t on, int32_t local_play);
+
+/**
+ * Return the grid point `anchor + i * r` nearest to `t` (returns `anchor` when `r == 0`).
+ */
+uint64_t pn_hal_panel_near(uint64_t anchor, uint64_t r, uint64_t t);
+
+/**
+ * Return the first grid point `anchor + i * r` at or after `t` (returns `anchor` when `r == 0`).
+ */
+uint64_t pn_hal_panel_up(uint64_t anchor, uint64_t r, uint64_t t);
+
+/**
+ * Return the frame-rate period to vote for a game capped at `lim` fps on a panel
+ * refreshing every `refresh_ns` ns (`0` = unknown).
+ *
+ * When the game runs at its cap (`period * lim < 1.05`) and the cap's period is not
+ * within 0.02 refresh of a whole number of refreshes, votes `1.0 / 120.0` (120 Hz).
+ */
+double pn_hal_panel_cap_vote(double period, int32_t lim, uint64_t refresh_ns);
+
+/**
+ * Return how many refreshes `period_ns` holds an image when within 0.15 refresh of a
+ * whole number in `1..=64`, or `0` otherwise.
+ */
+uint32_t pn_hal_panel_hold(uint64_t period_ns, uint64_t r);
+
+/**
+ * Advance the desired-present-time chain using the compositor's queue deadline.
+ *
+ * Sets `*late` (when non-null) to `1` if an active chain missed its deadline or drifted
+ * more than eight holds ahead and had to restart from `now + max(deadline_ns, r / 2)`,
+ * or `0` otherwise. Returns `0` and clears `g->last` when no whole hold fits, `anchor`
+ * is `0`, or `g` is null.
+ *
+ * # Safety
+ * `g` must be null or point to a valid, writable [`PnHalPanelGrid`].
+ * `late` must be null or point to a valid, writable `i32`.
+ */
+uint64_t pn_hal_panel_grid_next_deadline(struct PnHalPanelGrid *g,
+                                         uint64_t anchor,
+                                         uint64_t r,
+                                         uint64_t period_ns,
+                                         uint64_t now,
+                                         uint64_t deadline_ns,
+                                         int32_t *late);
+
+/**
+ * Advance the desired-present-time chain using the half-refresh fallback lead
+ * (`deadline_ns = 0`).
+ *
+ * # Safety
+ * `g` must be null or point to a valid, writable [`PnHalPanelGrid`].
+ * `late` must be null or point to a valid, writable `i32`.
+ */
+uint64_t pn_hal_panel_grid_next(struct PnHalPanelGrid *g,
+                                uint64_t anchor,
+                                uint64_t r,
+                                uint64_t period_ns,
+                                uint64_t now,
+                                int32_t *late);
+
+/**
  * Opens the guard beside the parts cache `base` (`on` = `DM_VK_PSO_PREP_GUARD`): reads the programs left out, adds those
  * the last run ended inside, and clears the slots; `stuck_ms` (`DM_VK_PSO_PREP_STUCK_S` in ms, 0: never) is how long
  * a thread may stay in one program before [`pn_prep_gone`] gives it up. Returns true when the last run ended inside
@@ -1307,6 +1953,14 @@ bool pn_prep_skip(uint64_t h);
 struct PnPrepBudgetDecision pn_prep_budget_step(const struct PnPrepBudgetInput *in_ptr);
 
 /**
+ * Select the swapchain present mode (`VkPresentModeKHR`).
+ *
+ * Returns [`PN_VK_PRESENT_MODE_MAILBOX_KHR`] (`1`) only when both requested
+ * and supported by the surface; otherwise returns [`PN_VK_PRESENT_MODE_FIFO_KHR`] (`2`).
+ */
+uint32_t pn_hal_pick_present_mode(bool want_mailbox, bool has_mailbox);
+
+/**
  * Track consecutive `VK_TIMEOUT` results from `vkAcquireNextImageKHR`.
  *
  * Resets `*n` to `0` when `timed_out` is `false`. Otherwise increments `*n`
@@ -1349,6 +2003,65 @@ void pn_hal_fit_rect(int32_t ew,
                      int32_t place_x,
                      int32_t place_y,
                      int32_t *out_r);
+
+/**
+ * Returns `1` if `r` holds [`PN_HAL_TLSIG_N`] or more entries, else `0`.
+ * Returns `0` when `r` is null.
+ *
+ * # Safety
+ * `r` must be null or point to a readable [`PnHalTlsigRing`].
+ */
+int32_t pn_hal_tlsig_full(const struct PnHalTlsigRing *r);
+
+/**
+ * Returns `1` if `r` holds no entries (or is null), else `0`.
+ *
+ * # Safety
+ * `r` must be null or point to a readable [`PnHalTlsigRing`].
+ */
+int32_t pn_hal_tlsig_empty(const struct PnHalTlsigRing *r);
+
+/**
+ * Enqueues `(sem, v, fence)` in queue order. Returns `1` on success, `0` if
+ * `r` is null or full.
+ *
+ * # Safety
+ * `r` must be null or point to a uniquely writable [`PnHalTlsigRing`].
+ */
+int32_t pn_hal_tlsig_push(struct PnHalTlsigRing *r, void *sem, uint64_t v, void *fence);
+
+/**
+ * Dequeues the oldest entry into `out`. Returns `1` on success, `0` if `r` or
+ * `out` is null or the ring is empty.
+ *
+ * # Safety
+ * `r` must be null or point to a uniquely writable [`PnHalTlsigRing`].
+ * `out` must be null or point to a writable [`PnHalTlsigEnt`].
+ */
+int32_t pn_hal_tlsig_pop(struct PnHalTlsigRing *r, struct PnHalTlsigEnt *out);
+
+/**
+ * Records `v` as the last value signalled on `sem` when strictly greater than
+ * any value recorded previously for `sem`. Returns `1` if `v` should be
+ * signalled now, `0` if `r` is null or an equal or higher value was already
+ * recorded for `sem`.
+ *
+ * When more than [`PN_HAL_TLSIG_SEMS`] distinct semaphores are seen, extra
+ * semaphores are not stored and always return `1`.
+ *
+ * # Safety
+ * `r` must be null or point to a uniquely writable [`PnHalTlsigRing`].
+ */
+int32_t pn_hal_tlsig_take(struct PnHalTlsigRing *r, void *sem, uint64_t v);
+
+/**
+ * Notes that the host signalled `v` on `sem` directly (outside the ring, e.g.
+ * for a failed submission) so later ring entries at or below `v` are skipped.
+ *
+ * # Safety
+ * `r` must be null or point to a uniquely writable [`PnHalTlsigRing`].
+ */
+void pn_hal_tlsig_note(struct PnHalTlsigRing *r, void *sem, uint64_t v);
 
 #ifdef __cplusplus
 }  // extern "C"

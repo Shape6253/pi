@@ -668,13 +668,13 @@ $(B)/t_android_texown: t_android_texown.c ../../include/pn_texture.h $(RT_LIB) |
 # which texture first used as a sample takes its content from its storage (pn_tex_sampled_content; vka_tex.c storage_sampled_content)
 $(B)/t_android_texcontent: t_android_texcontent.c ../../include/pn_texture.h $(RT_LIB) ../../gfx/nvn/include/nvn.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_texcontent.c $(call RT_LINK,texture)
-# Texture follow: the modes, the first-use shape, the GPU-written range set and the re-upload decision (vka_texfollow.h; vka_tex.c)
-$(B)/t_android_texfollow: t_android_texfollow.c $(VKA)/vka_texfollow.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_texfollow.c
+# Texture follow: the modes, the first-use shape, the GPU-written range set and the re-upload decision (pn_tex_* in rt-texture; vka_tex.c)
+$(B)/t_android_texfollow: t_android_texfollow.c ../../include/pn_texture.h $(RT_LIB) ../../gfx/nvn/include/nvn.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_texfollow.c $(call RT_LINK,texture)
 run: $(B)/t_android_texfollow
-# The memory maps budget: the dirty tracker's block size by share of vm.max_map_count, compaction's picks, the lines of /proc/self/maps (vka_mapbudget.h; vka_mem.c maps_tick)
-$(B)/t_android_mapbudget: t_android_mapbudget.c $(VKA)/vka_mapbudget.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_mapbudget.c
+# The memory maps budget: the dirty tracker's block size by share of vm.max_map_count, compaction's picks, the lines of /proc/self/maps (crates/rt-memory/src/mapbudget.rs; vka_mem.c maps_tick)
+$(B)/t_android_mapbudget: t_android_mapbudget.c ../../include/pn_memory.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_mapbudget.c $(call RT_LINK,memory)
 # PEANUTS: the preparing step guard (vka_psoguard.h)
 # The preparing step's MemAvailable floor (rt-pso/src/pso_gate.rs; vka_pso.c pp_prepare); the programs a killed run ended in: crates/rt-gpu-hal prep_guard.rs
 $(B)/t_android_psoguard: t_android_psoguard.c ../../include/pn_pso.h $(RT_LIB) | $(B)
@@ -683,10 +683,10 @@ $(B)/t_android_psoguard: t_android_psoguard.c ../../include/pn_pso.h $(RT_LIB) |
 $(B)/t_android_pwquiesce: t_android_pwquiesce.c $(VKA)/vka_pwquiesce.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pwquiesce.c -lpthread
 run: $(B)/t_android_pwquiesce
-# the pixel-input cover pairs (vka_ppcover.h)
-# The preparing step's pairs without the pixel-input cover pairs (vka_ppcover.h; vka_pso.c pcl_open)
-$(B)/t_android_ppcover: t_android_ppcover.c $(VKA)/vka_ppcover.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ppcover.c
+# the pixel-input cover pairs (crates/rt-pso/src/ppcover.rs)
+# The preparing step's pairs without the pixel-input cover pairs (rt-pso/src/ppcover.rs; vka_pso.c pcl_open)
+$(B)/t_android_ppcover: t_android_ppcover.c ../../include/pn_pso.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ppcover.c $(call RT_LINK,pso)
 # The descriptor pools' ranges: a finalized pool's range is used again (nvn_dpool.h; nvn_dpool.c "Descriptor pools")
 $(B)/t_nvn_dpool: t_nvn_dpool.c ../../gfx/nvn/nvn_dpool.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_nvn_dpool.c
@@ -749,8 +749,8 @@ $(B)/t_android_psogate: t_android_psogate.c ../../include/pn_pso.h $(RT_LIB) | $
 # Automatic defaults by driver: the rules and the "[auto]" log line (vka_auto.h; vka_dev.c auto_log)
 $(B)/t_android_auto: t_android_auto.c $(VKA)/vka_auto.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_auto.c
-$(B)/t_android_dgate: t_android_dgate.c $(VKA)/vka_dgate.h $(VKA)/vka_dgates.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_dgate.c
+$(B)/t_android_dgate: t_android_dgate.c ../../include/pn_engine_config.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_dgate.c $(call RT_LINK,config)
 $(B)/t_android_presentpin: t_android_presentpin.c $(VKA)/vka_presentpin.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_presentpin.c
 # the storage image formats a module declares, by set 0 binding (vka_imgdecl.h vkid_spv_scan)
@@ -848,27 +848,27 @@ $(B)/t_android_tf: t_android_tf.c $(RT_LIB) ../../include/pn_pso.h $(VKA)/vka_tf
 .PHONY: android-tf
 android-tf: $(B)/t_android_tf
 	$(B)/t_android_tf
-# frame-generation pacing loop (vka_fg_pace.h + rt-framegen): closed-loop FIFO + display-timing recovery from temporary slowdowns.
+# frame-generation pacing loop (rt-framegen pn_fg_pacer_step and pn_fg_wait_bounded): closed-loop FIFO + display-timing recovery from temporary slowdowns.
 # Built with run; android-fgpace builds and runs it
 run: $(B)/t_android_fgpace
-$(B)/t_android_fgpace: t_android_fgpace.c $(VKA)/vka_fg_pace.h ../../include/pn_framegen.h $(RT_LIB) | $(B)
+$(B)/t_android_fgpace: t_android_fgpace.c ../../include/pn_framegen.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fgpace.c $(call RT_LINK,framegen)
 .PHONY: android-fgpace
 android-fgpace: $(B)/t_android_fgpace
 	$(B)/t_android_fgpace
-# the panel's refresh grid (vka_panel.h): the period estimate from actual present times, a pacing period as whole refreshes, the chain of desired
+# the panel's refresh grid (crates/rt-gpu-hal/src/panel.rs): the period estimate from actual present times, a pacing period as whole refreshes, the chain of desired
 # present times (DM_VK_PACE_PANEL, DM_VK_PRESENT_GRID). Built with run; android-panel builds and runs it
 run: $(B)/t_android_panel
-$(B)/t_android_panel: t_android_panel.c $(VKA)/vka_panel.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_panel.c
+$(B)/t_android_panel: t_android_panel.c ../../include/pn_gpu_hal.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_panel.c $(call RT_LINK,gpu_hal)
 .PHONY: android-panel
 android-panel: $(B)/t_android_panel
 	$(B)/t_android_panel
 # frame generation backend choice (vka_fg_backend.h): DM_FG_BACKEND and the order backends are tried in, and ZeroFG's frame contexts, phases, ring and
 # sequences. Built with run; android-fgbackend builds and runs it
 run: $(B)/t_android_fgbackend
-$(B)/t_android_fgbackend: t_android_fgbackend.c $(VKA)/vka_fg_backend.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fgbackend.c
+$(B)/t_android_fgbackend: t_android_fgbackend.c $(VKA)/vka_fg_backend.h ../../include/pn_framegen.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fgbackend.c $(call RT_LINK,framegen)
 .PHONY: android-fgbackend
 android-fgbackend: $(B)/t_android_fgbackend
 	$(B)/t_android_fgbackend
@@ -907,8 +907,8 @@ nvn-ftix: $(B)/t_nvn_ftix
 # Image families (vka_imgfam.h; vka_tex.c img_create_, DM_VK_IMG_FAMILY): live resolution variants share one allocation, sized by the largest live description.
 # Built with run; android-imgfam builds and runs it
 run: $(B)/t_android_imgfam
-$(B)/t_android_imgfam: t_android_imgfam.c $(VKA)/vka_imgfam.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_imgfam.c
+$(B)/t_android_imgfam: t_android_imgfam.c ../../include/pn_memory.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_imgfam.c $(call RT_LINK,memory)
 .PHONY: android-imgfam
 android-imgfam: $(B)/t_android_imgfam
 	$(B)/t_android_imgfam
@@ -964,9 +964,9 @@ $(B)/t_android_ovl: t_android_ovl.c $(VKA)/vka_ovl.h | $(B)
 # Raw global memory's pool table: the lookup hints and the sink (vka_gmem.h; vka_draw.c gmem_map, vka_mem.c vka_mem_sink)
 $(B)/t_android_gmem: t_android_gmem.c $(VKA)/vka_gmem.h ../../gfx/nvn/dmsh_abi.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_gmem.c
-# The pace line's parts (vka_pace.h)
-$(B)/t_android_pace: t_android_pace.c $(VKA)/vka_pace.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pace.c -lm
+# The pace line's parts (crates/rt-gpu-hal/src/pace.rs)
+$(B)/t_android_pace: t_android_pace.c ../../include/pn_gpu_hal.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pace.c $(call RT_LINK,gpu_hal) -lm
 # The skipped-work warning's window logic (vka_skipwarn.h)
 $(B)/t_android_skipwarn: t_android_skipwarn.c $(VKA)/vka_skipwarn.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_skipwarn.c
@@ -979,9 +979,9 @@ android-warmnote: $(B)/t_android_warmnote
 	$(B)/t_android_warmnote
 $(B)/t_android_fpenv: t_android_fpenv.c $(VKA)/vka_fpenv.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_fpenv.c
-# the EGL attribute lists of the Android GL layer (vka_glattr.h; vka_gl.c)
-$(B)/t_android_glattr: t_android_glattr.c $(VKA)/vka_glattr.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_glattr.c
+# the EGL attribute lists of the Android GL layer (pn_gpu_hal.h; vka_gl.c)
+$(B)/t_android_glattr: t_android_glattr.c ../../include/pn_gpu_hal.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_glattr.c $(call RT_LINK,gpu_hal)
 # GPU waits across NVN queues on the Android replay (engine/gfx/vk_android/vka_qsched.h): parks, producers, the SDK's predicates, syncs, timeline signals, safety valves
 $(B)/t_android_qsched: t_android_qsched.c $(VKA)/vka_qsched.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_qsched.c
@@ -991,9 +991,9 @@ $(B)/t_android_poolslot: t_android_poolslot.c $(VKA)/vka_poolslot.h | $(B)
 # mesh_prepass_cut's depth-image rule on the Android replay (engine/gfx/vk_android/vka_prepass.h): by the depth target's shape, a shadow image not cut
 $(B)/t_android_prepass: t_android_prepass.c $(VKA)/vka_prepass.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_prepass.c
-# Host-signalled timelines on the Android replay (engine/gfx/vk_android/vka_tlsig.h): queue order, the ring's bound, strictly increasing signals per timeline
-$(B)/t_android_tlsig: t_android_tlsig.c $(VKA)/vka_tlsig.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_tlsig.c
+# Host-signalled timelines on the Android replay (crates/rt-gpu-hal/src/tlsig.rs): queue order, the ring's bound, strictly increasing signals per timeline
+$(B)/t_android_tlsig: t_android_tlsig.c ../../include/pn_gpu_hal.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_tlsig.c $(call RT_LINK,gpu_hal)
 $(B)/t_android_compwake: t_android_compwake.c $(VKA)/vka_compwake.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_compwake.c -lpthread
 

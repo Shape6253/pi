@@ -143,6 +143,107 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
 #define PN_MEM_GML_DEFAULT_MAX_MERGED (16 << 20)
 
 /**
+ * NVN `NVN_TEXTURE_TARGET_2D`.
+ */
+#define PN_MEM_IF_NVN_TARGET_2D 1
+
+/**
+ * NVN `NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE`.
+ */
+#define PN_MEM_IF_NVN_FLAGS (4 | 8)
+
+/**
+ * NVN `NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS`.
+ */
+#define PN_MEM_IF_NVN_POOL_CPU_NO_ACCESS 1
+
+/**
+ * Maximum byte length of a shared-allocation family key.
+ */
+#define PN_MEM_IF_KEY_MAX 96
+
+/**
+ * Maximum number of tracked shared family allocations in [`PnMemIfHeaps`].
+ */
+#define PN_MEM_IF_HEAPS_MAX 256
+
+/**
+ * Bind plan: image joins an existing allocation at index `*out_i` (ref already taken).
+ */
+#define PN_MEM_IF_JOIN 0
+
+/**
+ * Bind plan: caller allocates a new allocation of `*out_size` bytes and registers it via
+ * [`pn_mem_if_heap_add`].
+ */
+#define PN_MEM_IF_NEW 1
+
+/**
+ * Bind plan: key is too long or the table is full; image keeps memory of its own.
+ */
+#define PN_MEM_IF_FULL 2
+
+/**
+ * First-use decision: zero the whole allocation, then apply the image's content without clearing.
+ */
+#define PN_MEM_IF_USE_ALL 0
+
+/**
+ * First-use decision: clear or fill the image over its own extent.
+ */
+#define PN_MEM_IF_USE_OWN 1
+
+/**
+ * First-use decision: keep the bytes already drawn or zeroed by the family.
+ */
+#define PN_MEM_IF_USE_KEEP 2
+
+/**
+ * Share of `vm.max_map_count` (%) where the tracker switches to base-sized blocks.
+ */
+#define PN_MEM_MB_FIRST_PCT 40
+
+/**
+ * Percentage step between consecutive 4x block-size increases.
+ */
+#define PN_MEM_MB_STEP_PCT 10
+
+/**
+ * Maximum number of 4x block-size steps above the base size.
+ */
+#define PN_MEM_MB_STEPS 3
+
+/**
+ * Default share of `vm.max_map_count` (%) where compaction begins.
+ */
+#define PN_MEM_MB_BUDGET_PCT 75
+
+/**
+ * Share of `vm.max_map_count` (%) that compaction aims to bring the count down to.
+ */
+#define PN_MEM_MB_TARGET_PCT 55
+
+/**
+ * Minimum pieces a segment must have before compaction is worthwhile.
+ */
+#define PN_MEM_MB_MIN_PIECES 16
+
+/**
+ * Buffer length (including trailing NUL) for a normalized mapping name.
+ */
+#define PN_MEM_MB_NAME 64
+
+/**
+ * Fixed slot capacity of [`PnMemMbHist`] (no heap allocation near the map limit).
+ */
+#define PN_MEM_MB_HCAP 1024
+
+/**
+ * Number of mapping size buckets.
+ */
+#define PN_MEM_MB_NBUCKET 6
+
+/**
  * Devices below 6 GiB of total RAM use the low-memory zero-slack tier.
  */
 #define LOW_MEM_CEIL_MB (6 * 1024)
@@ -467,6 +568,13 @@ typedef struct PnLifetimes PnLifetimes;
  * Opaque sorted list of free extents `[start, start + len)` in units.
  */
 typedef struct PnMemExtents PnMemExtents;
+
+/**
+ * Opaque census of live image-family texture descriptions keyed by serial.
+ *
+ * The caller must serialize all access externally (under `g_tmu` in `vka_tex.c`).
+ */
+typedef struct PnMemIfCensus PnMemIfCensus;
 
 /**
  * Opaque zero-shared image memory table.
@@ -1052,6 +1160,67 @@ typedef struct PnSegLingerCfg {
      */
     bool enabled;
 } PnSegLingerCfg;
+
+/**
+ * One live texture description matching the image-family shape.
+ */
+typedef struct PnMemIfDesc {
+    uint64_t serial;
+    uint64_t pool;
+    int64_t off;
+    uint32_t format;
+    uint32_t w;
+    uint32_t h;
+} PnMemIfDesc;
+
+/**
+ * One shared family allocation entry inside [`PnMemIfHeaps`].
+ */
+typedef struct PnMemIfHeap {
+    uint8_t key[PN_MEM_IF_KEY_MAX];
+    uint32_t klen;
+    uint64_t h;
+    uint64_t size;
+    uint64_t cleared;
+    uint64_t zb;
+    int32_t refs;
+} PnMemIfHeap;
+
+/**
+ * Fixed-capacity table of shared image-family allocations.
+ *
+ * The caller must serialize all access externally (under `g_imu` in `vka_imgmem.c`).
+ */
+typedef struct PnMemIfHeaps {
+    struct PnMemIfHeap e[PN_MEM_IF_HEAPS_MAX];
+    int32_t n;
+    uint64_t bytes;
+} PnMemIfHeaps;
+
+/**
+ * One fixed-size group entry in [`PnMemMbHist`].
+ */
+typedef struct PnMemMbHent {
+    char name[PN_MEM_MB_NAME];
+    char perms[5];
+    uint8_t bucket;
+    uint8_t used;
+    int64_t n;
+    uint64_t bytes;
+} PnMemMbHent;
+
+/**
+ * Fixed-size, zero-allocation histogram of `/proc/self/maps` lines outside the guest block.
+ *
+ * Kept entirely inline so diagnostics never allocate when the process is close to
+ * `vm.max_map_count`.
+ */
+typedef struct PnMemMbHist {
+    struct PnMemMbHent e[PN_MEM_MB_HCAP];
+    int64_t lines;
+    int64_t dropped;
+    uint64_t bytes;
+} PnMemMbHist;
 
 #ifdef __cplusplus
 extern "C" {
@@ -2296,6 +2465,276 @@ size_t pn_mem_linger_sweep(uint64_t now_ns,
  * Each pointer is null or valid writable storage.
  */
 void pn_mem_linger_stats(uint64_t *hits, uint64_t *misses, uint64_t *bytes, uint32_t *count);
+
+/**
+ * Pure shape predicate: returns `1` if a texture may share an allocation with its resolution
+ * variants, or `0` otherwise.
+ */
+int32_t pn_mem_if_shape(uint32_t target,
+                        uint32_t flags,
+                        uint32_t depth,
+                        uint32_t levels,
+                        uint32_t samples,
+                        uint32_t stride,
+                        int32_t has_layout,
+                        int32_t has_pool,
+                        uint32_t pool_flags,
+                        int32_t pool_sparse);
+
+/**
+ * Allocates a new opaque [`PnMemIfCensus`], returning null on allocation panic.
+ */
+struct PnMemIfCensus *pn_mem_if_census_new(void);
+
+/**
+ * Frees a [`PnMemIfCensus`] returned by [`pn_mem_if_census_new`] (null-safe).
+ *
+ * # Safety
+ * `c` must be null or a unique pointer previously returned by [`pn_mem_if_census_new`].
+ */
+void pn_mem_if_census_free(struct PnMemIfCensus *c);
+
+/**
+ * Returns the number of live descriptions in `c` (`0` when `c` is null).
+ *
+ * # Safety
+ * `c` must be null or a valid pointer to [`PnMemIfCensus`] serialized externally.
+ */
+int32_t pn_mem_if_census_len(const struct PnMemIfCensus *c);
+
+/**
+ * Removes the description for `serial` from `c` (null-safe).
+ *
+ * # Safety
+ * `c` must be null or a valid exclusive pointer to [`PnMemIfCensus`] serialized externally.
+ */
+void pn_mem_if_del(struct PnMemIfCensus *c, uint64_t serial);
+
+/**
+ * Records or replaces `*d` in `c`. Returns `1` on success, `0` on null input or OOM.
+ *
+ * # Safety
+ * `c` and `d` must be null or valid pointers; access to `c` must be serialized externally.
+ */
+int32_t pn_mem_if_add(struct PnMemIfCensus *c, const struct PnMemIfDesc *d);
+
+/**
+ * Drops all descriptions belonging to `pool` from `c` (null-safe).
+ *
+ * # Safety
+ * `c` must be null or a valid exclusive pointer to [`PnMemIfCensus`] serialized externally.
+ */
+void pn_mem_if_drop_pool(struct PnMemIfCensus *c, uint64_t pool);
+
+/**
+ * Queries whether `(pool, off, format)` forms a multi-size family around `(w, h)`.
+ * Returns `1` when another live description has a different size, `0` otherwise.
+ * Always writes `(w, h)` or the largest live dimensions to `*lw`/`*lh` when non-null.
+ *
+ * # Safety
+ * `c`, `lw`, and `lh` must be null or valid pointers; access to `c` must be serialized externally.
+ */
+int32_t pn_mem_if_family(const struct PnMemIfCensus *c,
+                         uint64_t pool,
+                         int64_t off,
+                         uint32_t format,
+                         uint32_t w,
+                         uint32_t h,
+                         uint32_t *lw,
+                         uint32_t *lh);
+
+/**
+ * Finds the smallest allocation matching `key[..klen]` that holds `need` bytes.
+ * Returns its index, or `-1` if none or on invalid arguments.
+ *
+ * # Safety
+ * `t` must be null or valid; `key` must be valid for `klen` bytes when `klen > 0`.
+ */
+int32_t pn_mem_if_heap_find(const struct PnMemIfHeaps *t,
+                            const uint8_t *key,
+                            uint32_t klen,
+                            uint64_t need);
+
+/**
+ * Adds allocation `h` of `size` bytes under `key[..klen]` with `refs = 1`.
+ * Returns its index, or `-1` if the key is too long, the table is full, or `t` is null.
+ *
+ * # Safety
+ * `t` must be null or a valid exclusive pointer; `key` must be valid for `klen` bytes when `klen > 0`.
+ */
+int32_t pn_mem_if_heap_add(struct PnMemIfHeaps *t,
+                           const uint8_t *key,
+                           uint32_t klen,
+                           uint64_t h,
+                           uint64_t size);
+
+/**
+ * Finds the entry index for allocation handle `h`, or `-1` if absent or `t` is null.
+ *
+ * # Safety
+ * `t` must be null or a valid pointer to [`PnMemIfHeaps`].
+ */
+int32_t pn_mem_if_heap_at(const struct PnMemIfHeaps *t, uint64_t h);
+
+/**
+ * Drops one reference to allocation `h`.
+ * Returns `1` when the last image freed it (writing its zeroing buffer to `*zb` if non-null),
+ * `0` when other references remain, or `-1` if absent or `t` is null.
+ *
+ * # Safety
+ * `t` and `zb` must be null or valid pointers.
+ */
+int32_t pn_mem_if_heap_unref(struct PnMemIfHeaps *t, uint64_t h, uint64_t *zb);
+
+/**
+ * Decides how to bind an image requiring `need` bytes (with family max `cap`) under `key[..klen]`.
+ * Returns `PN_MEM_IF_JOIN`, `PN_MEM_IF_NEW`, or `PN_MEM_IF_FULL`.
+ *
+ * # Safety
+ * `t`, `out_i`, and `out_size` must be null or valid pointers; `key` must be valid for `klen`
+ * bytes when `klen > 0`.
+ */
+int32_t pn_mem_if_bind_plan(struct PnMemIfHeaps *t,
+                            const uint8_t *key,
+                            uint32_t klen,
+                            uint64_t need,
+                            uint64_t cap,
+                            int32_t *out_i,
+                            uint64_t *out_size);
+
+/**
+ * Gives back the reference taken by `PN_MEM_IF_JOIN` when the subsequent bind fails (null-safe).
+ *
+ * # Safety
+ * `t` must be null or a valid exclusive pointer to [`PnMemIfHeaps`].
+ */
+void pn_mem_if_bind_fail(struct PnMemIfHeaps *t, uint64_t h);
+
+/**
+ * Decides clearing behavior on first use of an image of `size` bytes bound to allocation `h`.
+ * Returns `PN_MEM_IF_USE_ALL`, `PN_MEM_IF_USE_OWN`, or `PN_MEM_IF_USE_KEEP`.
+ *
+ * # Safety
+ * `t` must be null or a valid exclusive pointer to [`PnMemIfHeaps`].
+ */
+int32_t pn_mem_if_heap_use(struct PnMemIfHeaps *t, uint64_t h, uint64_t size, int32_t can_all);
+
+/**
+ * Tracker block size at `count` maps of `max` (`base`: first block size, 64 KiB on Android).
+ *
+ * Returns `0` when below [`PN_MEM_MB_FIRST_PCT`] or when inputs are unknown/invalid.
+ */
+size_t pn_mem_mb_block(int64_t count, int64_t max, size_t base);
+
+/**
+ * Maps to shed by compaction down to `target_pct` of `max` once at `budget_pct` or over.
+ *
+ * Returns `0` when under the budget or when `max <= 0`.
+ */
+int64_t pn_mem_mb_shed(int64_t count, int64_t max, int32_t budget_pct, int32_t target_pct);
+
+/**
+ * Picks segments to compact, most pieces first, until `shed` maps are covered or `maxpick` taken.
+ *
+ * Segments below [`PN_MEM_MB_MIN_PIECES`] or marked non-zero in `skip` (may be null) are ignored.
+ * Returns the number of segment indexes written to `idx`, and stores the total shed count in
+ * `*covered` if non-null.
+ *
+ * # Safety
+ * When `n > 0` and `maxpick > 0`, `pieces` must point to `n` readable `i32`s, `skip` must be
+ * null or point to `n` readable `i32`s, and `idx` must point to `maxpick` writable `i32`s.
+ * `covered` must be null or writable.
+ */
+int32_t pn_mem_mb_pick(const int32_t *pieces,
+                       const int32_t *skip,
+                       int32_t n,
+                       int64_t shed,
+                       int32_t *idx,
+                       int32_t maxpick,
+                       int64_t *covered);
+
+/**
+ * Parses one `/proc/self/maps` line (without newline) for its start address and `kgsl` marker.
+ *
+ * Returns `1` on a valid line, `0` otherwise.
+ *
+ * # Safety
+ * `ln` must be null or readable for `len` bytes. `start` and `kgsl` must be null or writable.
+ */
+int32_t pn_mem_mb_line(const char *ln, size_t len, uint64_t *start, int32_t *kgsl);
+
+/**
+ * Returns the index of the sorted disjoint segment `[lo[i], hi[i])` holding `a`, or `-1`.
+ *
+ * # Safety
+ * When `n > 0`, `lo` and `hi` must each point to `n` readable `u64`s sorted by ascending `lo`.
+ */
+int32_t pn_mem_mb_seg(const uint64_t *lo, const uint64_t *hi, int32_t n, uint64_t a);
+
+/**
+ * Maps a byte size to its histogram bucket index (`0..PN_MEM_MB_NBUCKET`).
+ */
+int32_t pn_mem_mb_bucket(uint64_t n);
+
+/**
+ * Returns the static display label for a size bucket index (`0..PN_MEM_MB_NBUCKET`).
+ */
+const char *pn_mem_mb_bucket_name(int32_t bucket);
+
+/**
+ * Parses one `/proc/self/maps` line into `lo`, `hi`, NUL-terminated `perms[5]`, and name slice.
+ *
+ * Returns `1` on a valid line, `0` otherwise.
+ *
+ * # Safety
+ * `ln` must be null or readable for `len` bytes. Non-null output pointers must be writable
+ * (`perms` must have room for 5 bytes).
+ */
+int32_t pn_mem_mb_fields(const char *ln,
+                         size_t len,
+                         uint64_t *lo,
+                         uint64_t *hi,
+                         char *perms,
+                         const char **name,
+                         size_t *nlen);
+
+/**
+ * Clears a [`PnMemMbHist`] table in place with zero heap or stack-copy overhead.
+ *
+ * # Safety
+ * `h` must be null or point to a valid writable [`PnMemMbHist`].
+ */
+void pn_mem_mb_hist_reset(struct PnMemMbHist *h);
+
+/**
+ * Folds ASCII digit runs in `s[..n]` into a single `'#'`, truncates to `PN_MEM_MB_NAME - 1`,
+ * and writes a NUL-terminated string (or `"(anonymous)"` if empty) into `out`.
+ *
+ * # Safety
+ * `s` must be null or readable for `n` bytes. `out` must be null or writable for
+ * [`PN_MEM_MB_NAME`] bytes.
+ */
+void pn_mem_mb_norm(const char *s, size_t n, char *out);
+
+/**
+ * Inserts one `/proc/self/maps` line into the fixed-size histogram (zero allocation).
+ *
+ * # Safety
+ * `h` must be null or point to a valid writable [`PnMemMbHist`]. `ln` must be null or readable
+ * for `len` bytes.
+ */
+void pn_mem_mb_hist_add(struct PnMemMbHist *h, const char *ln, size_t len);
+
+/**
+ * Writes the indexes of up to `k` largest histogram groups by mapping count, largest first.
+ *
+ * Zero allocation. Returns how many indexes were written (`0..=k`).
+ *
+ * # Safety
+ * `h` must be null or point to a valid [`PnMemMbHist`]. When `k > 0`, `idx` must be null or
+ * writable for `k` `i32`s.
+ */
+int32_t pn_mem_mb_hist_top(const struct PnMemMbHist *h, int32_t *idx, int32_t k);
 
 /**
  * Updates cumulative give-back stats and formats a log line into `out` when due

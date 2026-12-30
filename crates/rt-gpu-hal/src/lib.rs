@@ -10,15 +10,22 @@ pub mod clear_readback;
 pub mod compat;
 pub mod defaults;
 pub mod device_facts;
+pub mod glattr;
 pub mod guard;
 pub mod hal;
 pub mod live;
+pub mod pace;
+pub mod panel;
 pub mod prep_guard;
 pub mod present_policy;
+pub mod tlsig;
 
 pub use adaptive::{
-    adapt_init, adapt_step, pn_hal_adapt_init, pn_hal_adapt_step, PN_PSI_UNKNOWN, PnAdaptiveAdvice,
-    PnAdaptiveSample, PnAdaptiveState, PnMemPressure, PnThermalLevel,
+    adapt_init, adapt_step, adpf_format_fail, adpf_session_policy, pn_hal_adapt_init,
+    pn_hal_adapt_step, pn_hal_adpf_format_fail, pn_hal_adpf_session_policy, pn_hal_pace_cpu,
+    pn_hal_pace_gpu, pn_hal_thermal_scale, pn_hal_top3_busiest, thermal_scale, top3_busiest,
+    PN_PSI_UNKNOWN, PnAdaptiveAdvice, PnAdaptiveSample, PnAdaptiveState, PnHalAdpfPolicy,
+    PnHalThreadSample, PnMemPressure, PnThermalLevel,
 };
 pub use bcn::{
     bcn_format_info, decode_bc1_block, decode_bc2_block, decode_bc3_block, decode_bc4_snorm_block,
@@ -43,8 +50,27 @@ pub use caps_off::{
     PN_CAP_OFF_LOGIC_OP, PN_CAP_OFF_NULL_DESC,
 };
 pub use budget::{pn_budget_hang, pn_budget_note, pn_budget_tiles};
+pub use pace::{
+    pn_hal_pace_frame, pn_hal_pace_gpu_sample, pn_hal_pace_interval, pn_hal_pace_intervals,
+    pn_hal_pace_pct, pn_hal_pace_reset, pn_hal_pace_schedstat, pn_hal_pace_status,
+    pn_hal_pace_thr_delta, pn_hal_pace_us, PnHalPace, PnHalPaceThr, PN_HAL_PACE_MAX_ITV,
+    PN_HAL_PACE_N,
+};
+pub use panel::{
+    pn_hal_panel_absdiff, pn_hal_panel_cap_vote, pn_hal_panel_fit, pn_hal_panel_grid_next,
+    pn_hal_panel_grid_next_deadline, pn_hal_panel_hold, pn_hal_panel_near, pn_hal_panel_reset,
+    pn_hal_panel_same_mode, pn_hal_panel_sample, pn_hal_panel_seed, pn_hal_panel_tick,
+    pn_hal_panel_up, PnHalPanel, PnHalPanelGrid, PN_HAL_PANEL_BAD, PN_HAL_PANEL_BLOCK,
+    PN_HAL_PANEL_FIRST, PN_HAL_PANEL_GAP, PN_HAL_PANEL_MAX_NS, PN_HAL_PANEL_MIN_NS,
+};
 pub use present_policy::{
-    pn_hal_acq_timeout, pn_hal_fit_rect, pn_hal_fit_size, PN_HAL_ACQ_TIMEOUTS,
+    pn_hal_acq_timeout, pn_hal_fit_rect, pn_hal_fit_size, pn_hal_pick_present_mode,
+    PN_HAL_ACQ_TIMEOUTS, PN_VK_PRESENT_MODE_FIFO_KHR, PN_VK_PRESENT_MODE_MAILBOX_KHR,
+};
+pub use tlsig::{
+    pn_hal_tlsig_empty, pn_hal_tlsig_full, pn_hal_tlsig_note, pn_hal_tlsig_pop, pn_hal_tlsig_push,
+    pn_hal_tlsig_take, PnHalTlsigEnt, PnHalTlsigRing, PnHalTlsigSeen, PN_HAL_TLSIG_N,
+    PN_HAL_TLSIG_SEMS,
 };
 pub use prep_guard::{
     pn_prep_budget_step, pn_prep_gone, pn_prep_gone_any, pn_prep_open, pn_prep_skip, pn_prep_slot,
@@ -55,6 +81,16 @@ pub use prep_guard::{
 };
 pub use device_facts::{
     pn_hal_dev_exts, pn_hal_list_complete, pn_hal_queue_family, PnHalDevExts, PN_HAL_NO_QUEUE,
+};
+pub use glattr::{
+    name_in as glattr_name_in, pn_hal_glattr_api, pn_hal_glattr_config_attrs,
+    pn_hal_glattr_context_attrs, pn_hal_glattr_name_in, pn_hal_glattr_wide_is_refused,
+    pn_hal_glattr_wide_is_wrapped, wide_is_refused as glattr_wide_is_refused,
+    wide_is_wrapped as glattr_wide_is_wrapped, PN_GLATTR_CONFORMANT, PN_GLATTR_CONTEXT_FLAGS,
+    PN_GLATTR_CONTEXT_PROFILE_MASK, PN_GLATTR_FORWARD_COMPATIBLE_BIT, PN_GLATTR_NONE,
+    PN_GLATTR_OPENGL_API, PN_GLATTR_OPENGL_BIT, PN_GLATTR_OPENGL_ES3_BIT, PN_GLATTR_OPENGL_ES_API,
+    PN_GLATTR_RENDERABLE_TYPE, PN_GLATTR_WIDE_REFUSED_COUNT, PN_GLATTR_WIDE_WRAPPED_COUNT,
+    WIDE_REFUSED as GLATTR_WIDE_REFUSED, WIDE_WRAPPED as GLATTR_WIDE_WRAPPED,
 };
 pub use live::{
     due_at, os_trim_snapshot, parse_majflt, parse_psi, pn_hal_floor_top, pn_hal_live_cache_trim,

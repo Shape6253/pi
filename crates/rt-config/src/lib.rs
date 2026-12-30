@@ -15,7 +15,8 @@ pub mod vulkan;
 
 pub use env_store::{pn_rt_env_get, pn_rt_env_init, pn_rt_env_refresh, pn_rt_env_set_override};
 pub use epochs::{
-    epoch_active, pn_epoch_active, pn_epoch_current, pn_epoch_floor, pn_epoch_gate_info, pn_epoch_hold_bit,
+    epoch_active, gate_id_from_env_key, pn_epoch_active, pn_epoch_current, pn_epoch_floor,
+    pn_epoch_gate_info, pn_epoch_hold_bit, pn_epoch_legacy_default, pn_epoch_legacy_log_once,
     pn_epoch_window_status, EPOCH_GATES, PN_EPOCH_CURRENT, PN_EPOCH_FLOOR, PnBaselineWindowStatus,
     PnEpochGateId, PnEpochGateInfo, PnEpochSubsystem,
 };
@@ -233,6 +234,81 @@ mod tests {
     }
 
     #[test]
+    fn epoch_legacy_default_lookup() {
+        use std::ffi::{c_char, CString};
+
+        let cases = [
+            ("DM_VK_IMG_DECL_REMAKE", 1u32, 0.0f64),
+            ("DM_VK_IMG_DEAD", 2u32, 0.0f64),
+            ("DM_VK_TEX_LINGER_FRESH", 2u32, 0.0f64),
+            ("DM_VK_IMG_GPU_ONCE", 3u32, 0.0f64),
+            ("DM_VK_REUP_SAME", 3u32, 0.0f64),
+            ("DM_VK_UB_INC", 3u32, 0.0f64),
+            ("DM_VK_QUAD_DERIV", 4u32, 0.0f64),
+        ];
+
+        for (key, epoch, expected_old) in cases {
+            let ckey = CString::new(key).unwrap();
+            let mut old = -99.0f64;
+            let mut ep = 99u32;
+
+            assert!(unsafe { pn_epoch_legacy_default(ckey.as_ptr(), 0, &mut old, &mut ep) }, "{key} baseline 0");
+            assert_eq!(old, expected_old, "{key} old_default");
+            assert_eq!(ep, epoch, "{key} epoch");
+
+            old = -99.0;
+            ep = 99;
+            assert!(unsafe { pn_epoch_legacy_default(ckey.as_ptr(), epoch - 1, &mut old, &mut ep) }, "{key} below epoch");
+            assert_eq!(old, expected_old);
+            assert_eq!(ep, epoch);
+
+            old = -99.0;
+            ep = 99;
+            assert!(!unsafe { pn_epoch_legacy_default(ckey.as_ptr(), epoch, &mut old, &mut ep) }, "{key} at epoch");
+            assert_eq!(old, -99.0);
+            assert_eq!(ep, 99);
+
+            assert!(!unsafe { pn_epoch_legacy_default(ckey.as_ptr(), epoch + 1, &mut old, &mut ep) }, "{key} above epoch");
+            assert_eq!(old, -99.0);
+            assert_eq!(ep, 99);
+        }
+
+        // Unknown keys and empty string.
+        let mut old = -99.0f64;
+        let mut ep = 99u32;
+        for bad in ["UNKNOWN_GATE_KEY", "DM_VK_", ""] {
+            let cbad = CString::new(bad).unwrap();
+            assert!(!unsafe { pn_epoch_legacy_default(cbad.as_ptr(), 0, &mut old, &mut ep) }, "{bad}");
+            assert_eq!(old, -99.0);
+            assert_eq!(ep, 99);
+        }
+
+        // Null pointer guards.
+        let valid = CString::new("DM_VK_IMG_DEAD").unwrap();
+        assert!(!unsafe { pn_epoch_legacy_default(std::ptr::null(), 0, &mut old, &mut ep) });
+        assert!(!unsafe { pn_epoch_legacy_default(valid.as_ptr(), 0, std::ptr::null_mut(), &mut ep) });
+        assert!(!unsafe { pn_epoch_legacy_default(valid.as_ptr(), 0, &mut old, std::ptr::null_mut()) });
+        assert_eq!(old, -99.0);
+        assert_eq!(ep, 99);
+
+        // Invalid UTF-8 key.
+        let bad_utf8: [c_char; 3] = [0xffu8 as c_char, 0xfeu8 as c_char, 0];
+        assert!(!unsafe { pn_epoch_legacy_default(bad_utf8.as_ptr(), 0, &mut old, &mut ep) });
+        assert_eq!(old, -99.0);
+        assert_eq!(ep, 99);
+
+        // Once-per-gate log deduplication (pure mask helper + invalid-arg guards).
+        let mask = AtomicU64::new(0);
+        assert!(crate::epochs::gate_log_once_bit(&mask, PnEpochGateId::VkImgDead));
+        assert!(!crate::epochs::gate_log_once_bit(&mask, PnEpochGateId::VkImgDead));
+        assert!(crate::epochs::gate_log_once_bit(&mask, PnEpochGateId::VkQuadDeriv));
+        assert!(!unsafe { pn_epoch_legacy_log_once(std::ptr::null()) });
+        assert!(!unsafe { pn_epoch_legacy_log_once(bad_utf8.as_ptr()) });
+        let unknown = CString::new("UNKNOWN_GATE_KEY").unwrap();
+        assert!(!unsafe { pn_epoch_legacy_log_once(unknown.as_ptr()) });
+    }
+
+    #[test]
     fn all_15_core_policies_toml_and_env() {
         let toml = r#"
 format = "pnk-runtime/1"
@@ -402,6 +478,8 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<PnGpuFloorPolicy>(), size_of::<u8>());
         assert_eq!(size_of::<PnConfigStrId>(), size_of::<u32>());
         assert_eq!(size_of::<PnVulkanDevConfig>() % align_of::<PnVulkanDevConfig>(), 0);
+        assert_eq!(size_of::<PnPresentConfig>(), 24);
+        assert_eq!(align_of::<PnPresentConfig>(), 4);
         assert_eq!(size_of::<PnPresentConfig>() % align_of::<PnPresentConfig>(), 0);
         assert_eq!(size_of::<PnPsoConfig>() % align_of::<PnPsoConfig>(), 0);
         assert_eq!(size_of::<PnDrawConfig>() % align_of::<PnDrawConfig>(), 0);
@@ -634,5 +712,25 @@ thermal_cap_30fps = true
         assert_eq!(pso.effective_prefetch_mode(1, 6144, false), 1);
         assert_eq!(pso.effective_prefetch_mode(1, 8192, false), 1);
         assert_eq!(pso.effective_prefetch_mode(1, 4096, true), 1);
+    }
+
+    #[test]
+    fn present_mailbox_config_parsing_and_layout() {
+        let def = PnPresentConfig::default();
+        assert!(!def.mailbox);
+        assert_eq!(size_of::<PnPresentConfig>(), 24);
+        assert_eq!(align_of::<PnPresentConfig>(), 4);
+
+        let parse_mailbox = |val: Option<&str>| {
+            let mut cfg = PnEngineConfig::default();
+            cfg.apply_env_with(|k| (k == "DM_VK_MAILBOX").then(|| val.unwrap_or_default().to_owned()));
+            cfg.present.mailbox
+        };
+
+        assert!(!parse_mailbox(None));
+        assert!(parse_mailbox(Some("1")));
+        assert!(parse_mailbox(Some("true")));
+        assert!(!parse_mailbox(Some("0")));
+        assert!(!parse_mailbox(Some("invalid")));
     }
 }

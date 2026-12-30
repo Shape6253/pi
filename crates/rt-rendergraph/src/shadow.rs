@@ -30,7 +30,7 @@ use crate::lower::{
     Bindings, COND_GPU, Facts, FsFacts, Lowered, MdiGpu, ProgramFacts, QueueState,
     UNCERTAIN_DROPPED, UNCERTAIN_NAMES, UNCERTAIN_RENDER_COND, lower,
 };
-use crate::plan::{AttId, EndBarrier, PlanOp, RtSet, SkeletonConfig, SkeletonPlan};
+use crate::plan::{AttId, EndBarrier, L6Mark, PlanOp, RtSet, SkeletonConfig, SkeletonPlan};
 
 /// Cause codes are below this (`PN_RG_END_*`); larger ones count as `other`.
 pub const PN_RG_CAUSES: usize = 32;
@@ -215,6 +215,8 @@ struct Pending {
     /// Deferred: `plan` holds the marks of rules L7 and B3 from the records before the outcomes
     /// (`ds_marks`, `quiet_breaks`, `quiet_marks`, `l8_marks`), nothing else.
     early: bool,
+    /// Planned with `lowered.marks()` only; no pass list is exposed through `plan_of`.
+    marks_only: bool,
     outcomes: Vec<u8>,
     queue: u64,
     observed: Vec<(u32, u32)>,
@@ -252,8 +254,10 @@ pub(crate) struct ShadowState {
     ds_open: Option<(u32, u32)>,
     /// `PN_RG_RULE_NO_COMPARE` is among the rules: no planning again at done, no comparison.
     no_compare: bool,
-    /// The replay needs only B3 and L7. No pass is exposed to a pass query.
+    /// The replay needs only B3, L7, and L8 (or L2 when a submission contains a clear).
     marks_only: bool,
+    /// `PN_RG_RULE_L2_CLEAR` is among the rules: submissions with a clear need a full plan.
+    l2_clear: bool,
     /// `PN_RG_RULE_RT_SERIAL_KEEP` is among the rules: identify targets by non-zero serial.
     serial_keep: bool,
 }
@@ -659,15 +663,20 @@ impl ShadowState {
             Ok(lowered) => {
                 let ops = u32::try_from(lowered.ops.len()).unwrap_or(u32::MAX);
                 let uncertain = lowered.uncertain_why;
-                let (plan, deferred, replan, early) = if lowered.conds == 0 {
-                    let plan = if self.marks_only {
+                let has_clear = lowered
+                    .ops
+                    .iter()
+                    .any(|o| matches!(o, PlanOp::Clear { .. }));
+                let sub_marks_only = self.marks_only && (!self.l2_clear || !has_clear);
+                let (plan, deferred, replan, early, marks_only) = if lowered.conds == 0 {
+                    let plan = if sub_marks_only {
                         lowered.marks()
                     } else {
                         lowered.plan(cfg)
                     };
                     let replan =
                         (!self.no_compare && plan.ub_in_pass > 0).then(|| Box::new((lowered, cfg)));
-                    (plan, None, replan, false)
+                    (plan, None, replan, false, sub_marks_only)
                 } else {
                     // Rules L7 and B3 before the outcomes: a draw or clear a condition skips
                     // counts as done, which only adds uses and loud draws, and a condition never
@@ -679,7 +688,13 @@ impl ShadowState {
                     } else {
                         SkeletonPlan::default()
                     };
-                    (plan, Some(Box::new((lowered, cfg))), None, early)
+                    (
+                        plan,
+                        Some(Box::new((lowered, cfg))),
+                        None,
+                        early,
+                        self.marks_only,
+                    )
                 };
                 let planned = Current::Planned(Box::new(Pending {
                     plan,
@@ -688,6 +703,7 @@ impl ShadowState {
                     deferred,
                     replan,
                     early,
+                    marks_only,
                     outcomes: Vec::new(),
                     queue,
                     observed: Vec::with_capacity(64),
@@ -890,6 +906,18 @@ impl ShadowState {
         p.plan.l8_dc_at(at)
     }
 
+    /// Rule L6 (`SkeletonPlan::l6_at`) for a pass begun at op `at` of `sub`.
+    /// Requires a certain, non-deferred plan (works in `MARKS_ONLY` mode).
+    pub(crate) fn l6_at(&self, sub: u64, at: u32) -> Option<L6Mark> {
+        let Some(Current::Planned(p)) = self.open.get(&sub) else {
+            return None;
+        };
+        if p.uncertain != 0 || p.deferred.is_some() {
+            return None;
+        }
+        p.plan.l6_at(at)
+    }
+
     /// Rule B3 (`SkeletonPlan::quiet_at`) for a pass begun at op `at` of `sub`; with `early`
     /// (`PN_RG_RULE_B3_EARLY`) also before a deferred plan is made, from the marks; with
     /// `targets` (`PN_RG_RULE_B3_TARGETS`) from the draws on its targets only
@@ -913,11 +941,12 @@ impl ShadowState {
     }
 
     pub(crate) fn plan_of(&self, sub: u64) -> Option<&SkeletonPlan> {
-        if self.marks_only {
-            return None;
-        }
         match self.open.get(&sub) {
-            Some(Current::Planned(p)) if p.uncertain == 0 && p.deferred.is_none() => Some(&p.plan),
+            Some(Current::Planned(p))
+                if !p.marks_only && p.uncertain == 0 && p.deferred.is_none() =>
+            {
+                Some(&p.plan)
+            }
             _ => None,
         }
     }
@@ -982,7 +1011,8 @@ pub unsafe extern "C" fn pn_rg_shadow_submit(
         g.shadow.no_compare = g.rules() & PN_RG_RULE_NO_COMPARE != 0;
         g.shadow.marks_only = g.shadow.no_compare
             && g.rules() & PN_RG_RULE_MARKS_ONLY != 0
-            && g.rules() & (PN_RG_RULE_L1_DISCARD | PN_RG_RULE_L2_CLEAR) == 0;
+            && g.rules() & PN_RG_RULE_L1_DISCARD == 0;
+        g.shadow.l2_clear = g.rules() & PN_RG_RULE_L2_CLEAR != 0;
         g.shadow.serial_keep = g.rules() & PN_RG_RULE_RT_SERIAL_KEEP != 0;
         g.shadow.start(sub);
         match parsed {
@@ -1285,6 +1315,23 @@ unsafe fn shadow_summary(rg: *mut PnRenderGraph, buf: *mut std::ffi::c_char, len
             updates.l6_passes, updates.l6_slots
         );
     }
+    let l6 = crate::overwrite::l6_stats();
+    if l6.candidates != 0 || l6.completed != 0 || l6.refused != 0 || l6.proved != 0 {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "; L6 proofs {} (candidates {}, dont_care {}, measured {}, rechecked {}, completed {}, unavailable {}, refused {}, stale_gen {})",
+            l6.proved,
+            l6.candidates,
+            l6.dont_care,
+            l6.measured,
+            l6.rechecked,
+            l6.completed,
+            l6.unavailable,
+            l6.refused,
+            l6.stale_gen
+        );
+    }
     if updates.l7_asked != 0 {
         use std::fmt::Write;
         let _ = write!(
@@ -1335,8 +1382,9 @@ mod tests {
         PN_RG_END_DEPTH, PN_RG_END_TARGETS, PN_RG_END_UB_HAZARD, PN_RG_END_WORK,
         PN_RG_RULE_B3_EARLY, PN_RG_RULE_B3_END_NARROW, PN_RG_RULE_B3_TARGETS,
         PN_RG_RULE_L7_DS_NONE, PN_RG_RULE_L8_DEAD_STORE, PN_RG_RULE_NO_COMPARE, PnRgConfig,
-        PnRgStatsV1, pn_rg_abi_version, pn_rg_create, pn_rg_destroy, pn_rg_plan_dead_store,
-        pn_rg_plan_ds, pn_rg_plan_pass_count, pn_rg_plan_quiet, pn_rg_stats,
+        PnRgQueuedClear, PnRgStatsV1, pn_rg_abi_version, pn_rg_create, pn_rg_destroy,
+        pn_rg_plan_dead_store, pn_rg_plan_ds, pn_rg_plan_fold, pn_rg_plan_pass_count,
+        pn_rg_plan_quiet, pn_rg_stats,
     };
     use rt_ir::{
         OP_BIND_PROGRAM, OP_BIND_STATE, OP_CLEAR_COLOR, OP_CLEAR_DS, OP_DISCARD, OP_DISPATCH,
@@ -1569,7 +1617,7 @@ mod tests {
             (PN_RG_RULE_NO_COMPARE, 1),
             (PN_RG_RULE_MARKS_ONLY, 1),
             (marks | PN_RG_RULE_L1_DISCARD, 1),
-            (marks | PN_RG_RULE_L2_CLEAR, 1),
+            (marks | PN_RG_RULE_L2_CLEAR, 0),
         ] {
             let cfg = PnRgConfig {
                 abi_version: pn_rg_abi_version(),
@@ -1586,9 +1634,102 @@ mod tests {
                 panic!("submission did not lower");
             };
             assert_eq!(p.plan.passes.len(), passes as usize);
+            assert_eq!(p.marks_only, passes == 0);
             done(rg);
             unsafe { pn_rg_destroy(rg) };
         }
+    }
+
+    #[test]
+    fn marks_only_l2_clear_plans_only_submissions_with_clears() {
+        let clear_c = |index: i32, mask: i32| {
+            let mut p: PClearColor = unsafe { std::mem::zeroed() };
+            p.index = index;
+            p.mask = mask;
+            let b = unsafe {
+                std::slice::from_raw_parts(
+                    (&p as *const PClearColor).cast::<u8>(),
+                    size_of::<PClearColor>(),
+                )
+            };
+            rec(OP_CLEAR_COLOR, b)
+        };
+        let marks = PN_RG_RULE_MARKS_ONLY | PN_RG_RULE_NO_COMPARE;
+        let base = PN_RG_RULE_B3_END_NARROW | PN_RG_RULE_L7_DS_NONE;
+        let whole = PnRgQueuedClear {
+            image: 1,
+            w: 1280,
+            h: 720,
+            ..Default::default()
+        };
+
+        // 1. `marks | L2_CLEAR` with a clear builds a full plan and serves `pn_rg_plan_fold`.
+        let w_clear = world(&[set_rt(1), clear_c(0, 0xf), draw()]);
+        let cfg = PnRgConfig {
+            abi_version: pn_rg_abi_version(),
+            rule_mask: marks | PN_RG_RULE_L2_CLEAR | base,
+            ..Default::default()
+        };
+        let rg = unsafe { pn_rg_create(&cfg) };
+        assert_eq!(submit(rg, 7, &w_clear), 0);
+        assert_eq!(unsafe { pn_rg_plan_pass_count(rg, S1) }, 1);
+        let first_op = {
+            let inner = unsafe { (*rg).enter() }.unwrap();
+            let Current::Planned(p) = &inner.shadow.open[&S1] else {
+                panic!("submission did not lower");
+            };
+            assert!(!p.marks_only);
+            assert!(inner.shadow.plan_of(S1).is_some());
+            p.plan.passes[0].first_op
+        };
+        assert_eq!(
+            unsafe { pn_rg_plan_fold(rg, S1, first_op, &whole, 1, 1280, 720) },
+            1
+        );
+        done(rg);
+        unsafe { pn_rg_destroy(rg) };
+
+        // 2. `marks | L1_DISCARD` still builds a full plan even without a clear.
+        let w_no_clear = world(&[set_rt(1), draw()]);
+        let cfg_l1 = PnRgConfig {
+            abi_version: pn_rg_abi_version(),
+            rule_mask: marks | PN_RG_RULE_L1_DISCARD | base,
+            ..Default::default()
+        };
+        let rg_l1 = unsafe { pn_rg_create(&cfg_l1) };
+        assert_eq!(submit(rg_l1, 7, &w_no_clear), 0);
+        assert_eq!(unsafe { pn_rg_plan_pass_count(rg_l1, S1) }, 1);
+        {
+            let inner = unsafe { (*rg_l1).enter() }.unwrap();
+            let Current::Planned(p) = &inner.shadow.open[&S1] else {
+                panic!("submission did not lower");
+            };
+            assert!(!p.marks_only);
+            assert!(inner.shadow.plan_of(S1).is_some());
+        }
+        done(rg_l1);
+        unsafe { pn_rg_destroy(rg_l1) };
+
+        // 3. With render conditions, `no_compare | L2_CLEAR` + clear stays deferred / no plan.
+        let w_cond = world(&[set_rt(1), render_cond(), clear_c(0, 0xf), draw()]);
+        let rg_cond = unsafe { pn_rg_create(&cfg) };
+        assert_eq!(submit(rg_cond, 7, &w_cond), 0);
+        assert_eq!(unsafe { pn_rg_plan_pass_count(rg_cond, S1) }, 0);
+        assert_eq!(
+            unsafe { pn_rg_plan_fold(rg_cond, S1, 3, &whole, 1, 1280, 720) },
+            -1
+        );
+        {
+            let inner = unsafe { (*rg_cond).enter() }.unwrap();
+            let Current::Planned(p) = &inner.shadow.open[&S1] else {
+                panic!("submission did not lower");
+            };
+            assert!(p.deferred.is_some());
+            assert!(p.marks_only);
+            assert!(inner.shadow.plan_of(S1).is_none());
+        }
+        done(rg_cond);
+        unsafe { pn_rg_destroy(rg_cond) };
     }
 
     #[test]
