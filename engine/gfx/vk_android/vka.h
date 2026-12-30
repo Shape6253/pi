@@ -254,6 +254,23 @@ void vka_up_throttle(void);                         // waits while more than DM_
 void vka_up_stats(uint64_t *batches, uint64_t *waits, double *wait_ms);
 VkCommandBuffer vka_rp_cb(void);                    // the replay's command buffer being recorded (vka_exec.c; NULL: none)
 int vka_rp_flush_wait(void);                        // flush g_cb mid-submission, wait for GPU completion, and reopen g_cb (1 = ready)
+// Stall watchdog and GPU breadcrumbs (vka_dev.c, DM_VK_WATCHDOG): a blocking boundary stamps its thread with the call it waits in (enter returns what to put back)
+enum { VKA_WD_NONE, VKA_WD_SUBMIT, VKA_WD_WAIT_FENCES, VKA_WD_WAIT_SEMAPHORES, VKA_WD_ACQUIRE, VKA_WD_PRESENT, VKA_WD_GRAPHICS_PIPELINES, VKA_WD_COMPUTE_PIPELINES,
+       VKA_WD_GUEST_WAIT, VKA_WD_WORKER_ROOM, VKA_WD_N };
+uint64_t vka_wd_enter(int call);
+void vka_wd_leave(uint64_t was);
+void vka_wd_presented(void);                                     // a frame reached vkQueuePresentKHR
+void vka_wd_pass_done(VkCommandBuffer cb, uint64_t pass);       // breadcrumb after a pass, outside a render pass (vka_draw.c vka_rp_end)
+int vka_wd_crumb(uint32_t out[4]);                               // the last breadcrumb the GPU wrote: frame and pass serial (low 32 bits)
+void vka_wd_test_config(uint64_t thresh_ms, uint64_t period_ms); // conformance test only: threshold and check period (0, 0 = DM_VK_WATCHDOG, 1 s)
+void vka_wd_test_stall(int call, uint32_t ms);                   // conformance test only: the next stamped call of that kind sleeps ms
+uint64_t vka_wd_last(int *call);                                 // the last dump's call and its age in ms
+uint64_t vka_wd_dumps(void);
+// Counters of software-decoded BCn copies and block-linear write-backs (vka_exec.c; one line per summary window, vka_swbcn_line): copies decoded, of them waited for a GPU-written
+// source, refused texture → buffer copies, refused block / texel or block reinterpreting texture copies, rendered levels not written back into their storage,
+// decoded copies not mirrored into storage because their source is not in placed guest RAM
+enum { VKA_SWBCN_COPIES, VKA_SWBCN_WAITS, VKA_SWBCN_T2B_REFUSED, VKA_SWBCN_T2T_REFUSED, VKA_WB_LEVELS_LOST, VKA_SWBCN_MIRROR_SKIPPED, VKA_SWBCN_N };
+extern _Atomic uint64_t vka_swbcn_n[VKA_SWBCN_N];
 VkDescriptorSet vka_aux_desc_alloc(VkDescriptorSetLayout dsl);   // per-slot descriptor set for host utility passes when !V.push_desc (vka_exec.c)
 // One "memory" line each time the replay's own memory (placed pools, images, scratch) has taken DM_VK_MEMLOG MiB more (allocations counted, frees not) (default 512, 0: none; the option img=<s> is the image cache pressure line, vka_tex.c) since the last one: where the memory
 // went in a game that the system stops before its first frame (Mario Kart World 1.8.0 on a 16 GB phone). Values read without the owners' locks (a log line, called under them)

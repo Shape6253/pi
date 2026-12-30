@@ -1,5 +1,5 @@
 // nxhost_vk_conformance: standalone synthetic Multi-GPU & runtime conformance runner (no game data required).
-// Runs a modular scenario registry (hal.probe, hal.adaptive, mem.alias, mem.leak_10k, tex.rgba_bcn, tex.rt_linger, rg.coalesce, perf.soak, fg.chain_smoke, gfx.clear.readback)
+// Runs a modular scenario registry (hal.probe, hal.adaptive, hal.watchdog, mem.alias, mem.leak_10k, tex.rgba_bcn, tex.bcn_copy, tex.rt_linger, rg.coalesce, perf.soak, fg.chain_smoke, gfx.clear.readback)
 // and emits a privacy-safe "peanuts-conformance/2" JSON report embedding hal.probe's driver_profile and memory/thermal context.
 #if defined(__ANDROID__)
 #include "vka.h"
@@ -8,6 +8,9 @@
 #include "vka_selftest_spv.h"
 #if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
 #include "../../include/pn_gpu_hal.h"
+#endif
+#if defined(TESTLAB_INJECT_DEVLOST) && defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
+#include "../../include/pn_engine_config.h"   // (hal.watchdog's injected device loss keeps the host running: hang_exit)
 #endif
 #ifdef NX_LSFG
 #include "lsfg/lsfg.h"
@@ -69,6 +72,12 @@ typedef enum {
 #define CM_FULL_PX_DIFF      (1ull << 32)
 #define CM_SCISSOR_PX_DIFF   (1ull << 33)
 #define CM_READBACK_OK       (1ull << 34)
+#define CM_BCN_COPY_MAX_DIFF (1ull << 35)
+#define CM_SLOW_PATH_WAITS   (1ull << 36)
+#define CM_MIRROR_OK         (1ull << 37)
+#define CM_WD_NAMED          (1ull << 38)
+#define CM_WD_MAX_AGE_MS     (1ull << 39)
+#define CM_WD_CRUMB_OK       (1ull << 40)
 
 typedef struct {
     uint64_t rp_delta;
@@ -112,6 +121,12 @@ typedef struct {
     int full_px_diff;
     int scissor_px_diff;
     int readback_ok;
+    int bcn_copy_max_diff;
+    int slow_path_waits;
+    int mirror_ok;
+    int wd_named;
+    int wd_max_age_ms;
+    int wd_crumb_ok;
     char path[32];
     char detail[256];
 } conf_res_t;
@@ -932,6 +947,307 @@ static conf_status_t run_tex_rgba_bcn(ANativeWindow *w, conf_res_t *out) {
         snprintf(out->detail, sizeof out->detail, "rgba8 %s + BC1-BC7 7/7 supported (bcn_mask=0x%02x sw_fallback=%d BC1 max_diff=%d/255)",
                  (bg_diff == 0 && tri_diff == 0) ? "exact" : "+/-1lsb", (unsigned)vka_hal_bcn_mask(), vka_hal_bcn_fallback(), max_diff);
     }
+    return CONF_PASS;
+}
+
+// tex.bcn_copy: buffer -> texture copies into block-linear BC1 / BC3 textures (the copy path, not the linear upload), each texture then drawn 1:1 through a NEAREST
+// sampler and the drawn texels read back. On a device that decodes BCn in software (path bcn_transcode) this runs vka_exec.c copy_bt_swbcn: the blocks decoded on the CPU,
+// with the game's row stride, a part of the level, a GPU copy into the source before it (recorded transfers) and a texture -> buffer copy into it (an opaque GPU write: the
+// replay waits for it), and a 4x4 region into a 2x2 mip (clamped to the level). Natively the same copies go to Vulkan as blocks
+static uint16_t bc_565(int r5, int b5) { return (uint16_t)((r5 << 11) | b5); }
+static void bc1_fill(uint8_t *p, int nblk, uint16_t c0) {   // solid c0 blocks (c1 = 0 keeps 4-colour mode, every index 0)
+    for (int i = 0; i < nblk; i++) { uint8_t *b = p + 8 * i; memset(b, 0, 8); b[0] = (uint8_t)c0; b[1] = (uint8_t)(c0 >> 8); }
+}
+static uint32_t bc_want(uint16_t c0) {   // the drawn texel: the decoded colour times CONF_TINT (green dropped), alpha 1
+    int r5 = c0 >> 11, b5 = c0 & 31;
+    return (uint32_t)((r5 << 3) | (r5 >> 2)) | ((uint32_t)((b5 << 3) | (b5 >> 2)) << 16) | 0xff000000u;
+}
+void nvn_pool_note(const void *pool);   // hle_nvn.c: the replay reads pools only through the live pool table
+static void conf_make_tex2d_mips(tex_t *t, uint8_t *mem, pool_t *pool, uint32_t w, uint32_t h, int format, uint32_t levels) {
+    memset(t, 0, sizeof *t);
+    t->magic = MAGIC('T', 'E', 'X', 0);
+    t->d.target = NVN_TEXTURE_TARGET_2D;
+    t->d.format = format;
+    t->d.width = w;
+    t->d.height = h;
+    t->d.depth = 1;
+    t->d.levels = levels;
+    nvn_tex_layout(&t->d, &t->L);
+    t->mem = mem;
+    t->pool = pool;
+    t->off = pool ? mem - pool->mem : 0;
+    t->serial = nvn_new_serial();
+    mtl_tex_init(t);
+}
+static conf_status_t run_tex_bcn_copy(ANativeWindow *w, conf_res_t *out) {
+    (void)w;
+    if (!ensure_vka(out)) return CONF_SKIP;
+    vka_fmt f1, f3;
+    if (!vka_fmt_of(0x42, &f1) || !vka_fmt_of(0x44, &f3)) { snprintf(out->detail, sizeof out->detail, "BC1/BC3 not available"); return CONF_SKIP; }
+    int sw = f1.bw == 1;   // software-decoded BC1: the image is in an uncompressed stand-in format
+    snprintf(out->path, sizeof out->path, "%s", sw ? "bcn_transcode" : "native");
+    out->simulated = g_conf_force_bcn_fallback ? 1 : 0;
+    char err[200] = "";
+    prog_t gp, cp;
+    if (!conf_ensure_progs(&gp, &cp, err, sizeof err)) { snprintf(out->detail, sizeof out->detail, "shader lib error: %s", err); return CONF_FAIL; }
+    conf_pool_t pool;
+    if (!conf_pool_create(&pool, 16u << 20, "conformance tex.bcn_copy")) {
+        mtl_prog_release(&gp); mtl_prog_release(&cp);
+        snprintf(out->detail, sizeof out->detail, "pool alloc failed");
+        return CONF_FAIL;
+    }
+    vka_draw_force(1);
+    uint8_t *rt_mem = pool.base, *lin_mem = pool.base + (3u << 20), *src = pool.base + (4u << 20);
+    uint8_t *vbuf = pool.base + (6u << 20), *ubo = pool.base + (7u << 20), *rb = pool.base + (8u << 20);
+    uint8_t *srcA = src, *srcB = src + 0x1000, *srcC = src + 0x2000, *srcC2 = src + 0x3000, *srcD = src + 0x4000, *srcE = src + 0x5000, *srcF = src + 0x6000;
+    const uint16_t RED = bc_565(31, 0), BLUE = bc_565(0, 31), MAG = bc_565(31, 31), HALF = bc_565(16, 31), MIP = bc_565(8, 31), PURP = bc_565(20, 10);
+
+    tex_t rt; conf_make_tex2d(&rt, rt_mem, 64, 64, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 0);
+    // The BCn textures lie in a memory pool object as a game's do (the frame replayer's way, vka_replay.c): the copy mirrors into storage only of a live, CPU-accessible pool
+    static pool_t npool;
+    npool = (pool_t){MAGIC('P', 'O', 'O', 'L'), NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, pool.base, pool.size, NULL, 0};
+    nvn_pool_note(&npool);
+    tex_t t[5];
+    for (int i = 0; i < 4; i++) conf_make_tex2d_mips(&t[i], pool.base + (1u << 20) + (uint32_t)i * (256u << 10), &npool, i == 3 ? 8 : 16, i == 3 ? 8 : 16, 0x42, i == 3 ? 3 : 1);
+    conf_make_tex2d_mips(&t[4], pool.base + (2u << 20), &npool, 16, 16, 0x44, 1);
+    // A linear RGBA8 texture whose bytes are BC1 blocks: copied into srcD by the GPU (texture -> buffer)
+    bc1_fill(lin_mem, 32, HALF);
+    tex_t lin; conf_make_tex2d(&lin, lin_mem, 64, 1, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_LINEAR, 256);
+    mtl_tex_cpu_written(&lin);
+    // A: 16x16 red with 64-byte rows (32 bytes of blocks, 32 of padding), then an 8x8 blue part at 4,4 tightly packed
+    memset(srcA, 0xEE, 256); for (int y = 0; y < 4; y++) bc1_fill(srcA + 64 * y, 4, RED);
+    bc1_fill(srcB, 4, BLUE);
+    // B: srcC holds red on the CPU; a GPU copy puts magenta over it before the texture copy reads it
+    bc1_fill(srcC, 16, RED); bc1_fill(srcC2, 16, MAG);
+    // C: srcD holds red on the CPU; the texture -> buffer copy from lin writes it first
+    bc1_fill(srcD, 16, RED);
+    // D: one block into the 2x2 mip 2 of an 8x8 texture
+    bc1_fill(srcE, 1, MIP);
+    // E: BC3 16x16 with 80-byte rows (alpha 255, colour purple)
+    memset(srcF, 0xEE, 320);
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { uint8_t *b = srcF + 80 * y + 16 * x; memset(b, 0, 16); b[0] = 255; b[1] = 255; bc1_fill(b + 8, 1, PURP); }
+
+    for (int i = 0; i < 5; i++) mtl_reg_tex(404 + i, &t[i], NULL);
+    samp_par sp = {0}; sp.minf = NVN_MIN_FILTER_NEAREST; sp.magf = NVN_MAG_FILTER_NEAREST; sp.ws = sp.wt = sp.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE; sp.lod_max = 1000; sp.aniso = 1;
+    samp_par sm = sp; sm.minf = NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST; sm.lod_min = sm.lod_max = 2.0f;
+    mtl_reg_samp(9, &sp); mtl_reg_samp(10, &sm);
+    conf_status_t st = CONF_FAIL;
+    uint64_t q = 0;
+    if (!vka_samp_id_rec(9, VK_FORMAT_R8G8B8A8_UNORM) || !vka_samp_id_rec(10, VK_FORMAT_R8G8B8A8_UNORM)) { snprintf(out->detail, sizeof out->detail, "sampler registration failed"); goto done; }
+    // One triangle over the whole target: target pixel p samples texel p / 4 of a 16x16 texture (u = (p + 0.5) / 64)
+    static const float tri[3][4] = {{-1.0f, -1.0f, 0.0f, 0.0f}, {3.0f, -1.0f, 2.0f, 0.0f}, {-1.0f, 3.0f, 0.0f, 2.0f}};
+    memcpy(vbuf, tri, sizeof tri);
+    float u[8] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+    memcpy(ubo, u, sizeof u);
+
+    // The checks: texture, sampler, target pixel, expected colour. Texels 1,1 and 6,6 stay outside / inside the 4..11 part whichever way the target's rows run
+    struct { int tex, samp, x, y; uint32_t want; const char *what; } ck[] = {
+        {0, 9, 6, 6, 0, "row stride"}, {0, 9, 26, 26, 0, "part at 4,4"}, {0, 9, 54, 54, 0, "row stride (far corner)"},
+        {1, 9, 30, 30, 0, "GPU-copied source"}, {2, 9, 30, 30, 0, "GPU-written source"}, {3, 10, 30, 30, 0, "4x4 into a 2x2 mip"}, {4, 9, 30, 30, 0, "BC3 row stride"},
+    };
+    ck[0].want = ck[2].want = bc_want(RED); ck[1].want = bc_want(BLUE); ck[3].want = bc_want(MAG); ck[4].want = bc_want(HALF); ck[5].want = bc_want(MIP); ck[6].want = bc_want(PURP);
+    int nck = (int)(sizeof ck / sizeof *ck);
+    if (!sw) nck--, memmove(&ck[5], &ck[6], sizeof ck[0]);   // (natively a 4x4 region into a 2x2 level is no valid Vulkan copy: the clamp is the software path's)
+
+    uint8_t cmd[16384];
+    const uint8_t *cmd_end = cmd + sizeof cmd;
+    p_set_rt srt = {0}; srt.n = 1; srt.color[0] = &rt;
+    p_scissor all = {0, 0, 1 << 16, 1 << 16};
+    p_clear_color cc = {0, 0xf, {0.0f, 1.0f, 0.0f, 1.0f}};
+    p_copy_stride row64 = {64, 0}, row80 = {80, 0}, row0 = {0, 0};
+    p_copy_b2t c1 = {0}; c1.src = (uintptr_t)srcA; c1.tex = &t[0]; c1.r = (NVNcopyRegion){0, 0, 0, 16, 16, 1};
+    p_copy_b2t c2 = c1; c2.src = (uintptr_t)srcB; c2.r = (NVNcopyRegion){4, 4, 0, 8, 8, 1};
+    p_copy_b2t c3 = c1; c3.src = (uintptr_t)srcC; c3.tex = &t[1];
+    p_copy_b2t c4 = c1; c4.src = (uintptr_t)srcD; c4.tex = &t[2];
+    p_copy_b2t c5 = c1; c5.src = (uintptr_t)srcE; c5.tex = &t[3]; c5.r = (NVNcopyRegion){0, 0, 0, 4, 4, 1}; c5.has_view = 1; c5.view.set_levels = 1; c5.view.base_level = 2; c5.view.nlevels = 1;
+    p_copy_b2t c6 = c1; c6.src = (uintptr_t)srcF; c6.tex = &t[4];
+    p_copy_b2t tb = {0}; tb.src = (uintptr_t)srcD; tb.tex = &lin; tb.r = (NVNcopyRegion){0, 0, 0, 32, 1, 1};
+    uint64_t bb[3] = {(uintptr_t)srcC2, (uintptr_t)srcC, 128};
+    uint8_t *p = cmd;
+    p = conf_rec(p, cmd_end, OP_COPY_STRIDE, &row64, sizeof row64);
+    p = conf_rec(p, cmd_end, OP_COPY_B2T, &c1, sizeof c1);
+    p = conf_rec(p, cmd_end, OP_COPY_STRIDE, &row0, sizeof row0);
+    p = conf_rec(p, cmd_end, OP_COPY_B2T, &c2, sizeof c2);
+    p = conf_rec(p, cmd_end, OP_COPY_B2B, bb, sizeof bb);
+    p = conf_rec(p, cmd_end, OP_COPY_B2T, &c3, sizeof c3);
+    p = conf_rec(p, cmd_end, OP_COPY_T2B, &tb, sizeof tb);
+    p = conf_rec(p, cmd_end, OP_COPY_B2T, &c4, sizeof c4);
+    if (sw) p = conf_rec(p, cmd_end, OP_COPY_B2T, &c5, sizeof c5);
+    p = conf_rec(p, cmd_end, OP_COPY_STRIDE, &row80, sizeof row80);
+    p = conf_rec(p, cmd_end, OP_COPY_B2T, &c6, sizeof c6);
+    p = conf_rec(p, cmd_end, OP_COPY_STRIDE, &row0, sizeof row0);
+    for (int i = 0; i < nck; i++) {
+        p_copy_b2t px = {0}; px.src = (uintptr_t)rb + 16u * (unsigned)i; px.tex = &rt; px.r = (NVNcopyRegion){ck[i].x, ck[i].y, 0, 1, 1, 1};
+        p = conf_rec(p, cmd_end, OP_SET_RT, &srt, sizeof srt);
+        p = conf_rec(p, cmd_end, OP_SCISSOR, &all, sizeof all);
+        p = conf_rec(p, cmd_end, OP_CLEAR_COLOR, &cc, sizeof cc);
+        p = rec_tri_draw_state(p, cmd_end, &gp, vbuf, ubo, 404 + ck[i].tex, ck[i].samp, 64, 64);
+        p = conf_rec(p, cmd_end, OP_COPY_T2B, &px, sizeof px);
+    }
+    p = conf_rec(p, cmd_end, OP_END, NULL, 0);
+    if (!p) { snprintf(out->detail, sizeof out->detail, "command buffer overflow"); goto done; }
+
+    uint64_t waits0 = atomic_load(&vka_swbcn_n[VKA_SWBCN_WAITS]);
+    q = nvn_new_serial();
+    mtl_queue_activate(q);
+    mtl_sub_begin(); mtl_exec(cmd);
+    int ok = mtl_wait(mtl_sub_commit(), 2000000000ull);
+    out->slow_path_waits = (int)(atomic_load(&vka_swbcn_n[VKA_SWBCN_WAITS]) - waits0);
+    int md = 0, bad = -1;
+    uint32_t got_bad = 0;
+    for (int i = 0; i < nck; i++) {
+        uint32_t got; memcpy(&got, rb + 16 * i, 4);
+        int d = rgba8_max_diff(got, ck[i].want);
+        if (d > md) md = d;
+        if (d > 1 && bad < 0) { bad = i; got_bad = got; }
+    }
+    out->bcn_copy_max_diff = md;
+    out->metrics_mask |= CM_BCN_COPY_MAX_DIFF | CM_SLOW_PATH_WAITS;
+    // The whole-level copies also wrote the blocks into the textures' block-linear storage (vka_tex_b2t_mirror): block 0,0 sits at its start. Checked where the pool
+    // is placed memory (the mirror needs it); a part of a level (A's 8x8) is not mirrored, so A's first block stays red
+    int mirror_ok = -1;
+    if (pool.placed) {
+        uint8_t a[8], b[8], c[8]; bc1_fill(a, 1, RED); bc1_fill(b, 1, MAG); bc1_fill(c, 1, HALF);
+        mirror_ok = ok && !memcmp(t[0].mem, a, 8) && !memcmp(t[1].mem, b, 8) && !memcmp(t[2].mem, c, 8);
+        out->mirror_ok = mirror_ok; out->metrics_mask |= CM_MIRROR_OK;
+    }
+    if (!ok) snprintf(out->detail, sizeof out->detail, "submission did not finish");
+    else if (mirror_ok == 0) snprintf(out->detail, sizeof out->detail, "storage mirror: first blocks %02x%02x %02x%02x %02x%02x (want red, magenta, half)", t[0].mem[0], t[0].mem[1], t[1].mem[0], t[1].mem[1], t[2].mem[0], t[2].mem[1]);
+    else if (bad >= 0) snprintf(out->detail, sizeof out->detail, "%s: %08x, want %08x (max diff %d, %s, slow waits %d)", ck[bad].what, got_bad, ck[bad].want, md, out->path, out->slow_path_waits);
+    else {
+        snprintf(out->detail, sizeof out->detail, "%d checks, max diff %d/255 (%s, slow waits %d)", nck, md, out->path, out->slow_path_waits);
+        st = CONF_PASS;
+    }
+done:
+    vka_draw_force(0);
+    if (q) mtl_queue_forget(q);
+    for (int i = 0; i < 5; i++) mtl_tex_release(&t[i]);
+    mtl_tex_release(&lin); mtl_tex_release(&rt);
+    mtl_prog_release(&gp); mtl_prog_release(&cp);
+    conf_pool_destroy(&pool);
+    return st;
+}
+
+// hal.watchdog: the stall watchdog (vka_dev.c, DM_VK_WATCHDOG) at a test threshold of 300 ms, checked every 50 ms. For each blocking call kind this runner can reach,
+// a one-shot stall of 800 ms is put into the next such call (inside the stamped call, as a driver's would be), the call is made, and the dump must name that kind with
+// an age within the threshold plus two check periods (the scale of the exit check: 5 s and 1 s give a dump by 7 s). Reached here: a replay submission
+// (vkQueueSubmit), the completion thread's timeline wait (vkWaitSemaphores), a fence wait (vkWaitForFences) and a game thread's wait for a GPU fence (mtl_wait).
+// The stall goes into the next call of that kind on whatever thread makes it, and the dump names the oldest stamp: a check that the call is named, not of which thread.
+// Acquire, present and pipeline creation (no swapchain here) go through the same wrappers
+static int wd_wait_dump(uint64_t dumps0, int ms) {   // waits for a dump after dumps0
+    for (int i = 0; i < ms / 10 && vka_wd_dumps() == dumps0; i++) { struct timespec ts = {0, 10000000L}; nanosleep(&ts, NULL); }
+    return vka_wd_dumps() != dumps0;
+}
+static conf_status_t run_hal_watchdog(ANativeWindow *w, conf_res_t *out) {
+    (void)w;
+    if (!ensure_vka(out)) return CONF_SKIP;
+    enum { THRESH = 300, PERIOD = 50, STALL = 800 };
+    vka_wd_test_config(THRESH, PERIOD);
+    struct timespec settle = {0, 600000000L}; nanosleep(&settle, NULL);   // (the checker, in 500 ms slices while it was off, picks up the period)
+    static const int kinds[] = {VKA_WD_SUBMIT, VKA_WD_WAIT_SEMAPHORES, VKA_WD_WAIT_FENCES, VKA_WD_GUEST_WAIT};
+    static const char *const names[] = {"vkQueueSubmit", "vkWaitSemaphores", "vkWaitForFences", "guest fence wait"};
+    int named = 0, max_age = 0; char bad[160] = "";
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+    if (vk.vkCreateFence(V.dev, &fi, NULL, &fence)) fence = VK_NULL_HANDLE;
+    uint8_t cmd[64]; uint8_t *p;
+    uint64_t q = nvn_new_serial();
+    mtl_queue_activate(q);
+    for (int k = 0; k < (int)(sizeof kinds / sizeof *kinds); k++) {
+        uint64_t d0 = vka_wd_dumps(), f = 0;
+        int got;
+        if (kinds[k] != VKA_WD_GUEST_WAIT) vka_wd_test_stall(kinds[k], STALL);
+        if (kinds[k] == VKA_WD_SUBMIT || kinds[k] == VKA_WD_WAIT_SEMAPHORES) {
+            // An empty submission: its vkQueueSubmit (on the replay thread, or this one inline), or the completion thread's timeline wait for it, takes the stall.
+            // This thread looks for the dump before it waits for the fence itself, so its own wait is no stall of the same age
+            p = conf_rec(cmd, cmd + sizeof cmd, OP_END, NULL, 0);
+            if (!p) { snprintf(bad, sizeof bad, "command buffer overflow"); break; }
+            mtl_sub_begin(); mtl_exec(cmd);
+            f = mtl_sub_commit();
+            got = wd_wait_dump(d0, STALL + 2000);
+            mtl_wait(f, 5000000000ull);
+        } else if (kinds[k] == VKA_WD_GUEST_WAIT) {   // a wait for the next fence, not submitted yet: a real stall of this thread (no injection)
+            vka_wait_done(vka_fence_last() + 1, (uint64_t)STALL * 1000000ull);
+            got = wd_wait_dump(d0, 500);
+        } else {   // vkWaitForFences on a signalled fence, from this thread
+            if (!fence) { snprintf(bad, sizeof bad, "no fence"); break; }
+            vk.vkWaitForFences(V.dev, 1, &fence, VK_TRUE, 1000000000ull);
+            got = wd_wait_dump(d0, 500);
+        }
+        int call = 0; uint64_t age = vka_wd_last(&call);
+        if (!got || call != kinds[k]) {
+            if (!bad[0]) snprintf(bad, sizeof bad, "%s: %s", names[k], got ? "a dump named another call" : "no dump");
+            vka_wd_test_stall(VKA_WD_NONE, 0);
+            continue;
+        }
+        named++; if ((int)age > max_age) max_age = (int)age;
+        if (age > THRESH + 2 * PERIOD + 50 && !bad[0]) snprintf(bad, sizeof bad, "%s named at %llu ms (limit %d)", names[k], (unsigned long long)age, THRESH + 2 * PERIOD + 50);
+        struct timespec gap = {(STALL + 100) / 1000, (long)((STALL + 100) % 1000) * 1000000L}; nanosleep(&gap, NULL);   // (the stalled call returns before the next case)
+    }
+    vka_wd_test_stall(VKA_WD_NONE, 0);   // (a case that broke off leaves no stall armed)
+    // Breadcrumbs: one draw pass, waited for; the record the GPU wrote after it must name that pass (the frame and the replay's pass serial)
+    int crumb_ok = 0; uint32_t crumb[4] = {0}, want_pass = 0, want_frame = 0;
+    if (!bad[0]) {
+        char err[200] = ""; prog_t gp, cp; conf_pool_t pool;
+        if (!conf_ensure_progs(&gp, &cp, err, sizeof err)) snprintf(bad, sizeof bad, "shader lib error: %s", err);
+        else if (!conf_pool_create(&pool, 8u << 20, "conformance hal.watchdog")) { snprintf(bad, sizeof bad, "pool alloc failed"); mtl_prog_release(&gp); mtl_prog_release(&cp); }
+        else {
+            vka_draw_force(1);
+            uint8_t *vbuf = pool.base + (2u << 20), *ubo = pool.base + (3u << 20), *tex_mem = pool.base + (4u << 20);
+            tex_t rt; conf_make_tex2d(&rt, pool.base, 64, 64, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 0);
+            for (int i = 0; i < 64 * 64; i++) { uint32_t v = 0xffffffffu; memcpy(tex_mem + 4 * i, &v, 4); }
+            tex_t ct; conf_make_tex2d(&ct, tex_mem, 64, 64, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_LINEAR, 256);
+            mtl_tex_cpu_written(&ct); mtl_reg_tex(409, &ct, NULL);
+            samp_par sp = {0}; sp.minf = sp.magf = NVN_MIN_FILTER_LINEAR; sp.ws = sp.wt = sp.wr = NVN_WRAP_MODE_REPEAT; sp.lod_max = 1000; sp.aniso = 1;
+            mtl_reg_samp(11, &sp);
+            static const float tri[3][4] = {{-0.8f, -0.8f, 0.5f, 0.5f}, {0.8f, -0.8f, 0.5f, 0.5f}, {0.0f, 0.8f, 0.5f, 0.5f}};
+            memcpy(vbuf, tri, sizeof tri);
+            float u[8] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f}; memcpy(ubo, u, sizeof u);
+            uint8_t dc[2048]; const uint8_t *dend = dc + sizeof dc;
+            p_set_rt srt = {0}; srt.n = 1; srt.color[0] = &rt;
+            p_scissor all = {0, 0, 1 << 16, 1 << 16};
+            uint8_t *dp = dc;
+            dp = conf_rec(dp, dend, OP_SET_RT, &srt, sizeof srt);
+            dp = conf_rec(dp, dend, OP_SCISSOR, &all, sizeof all);
+            dp = vka_samp_id_rec(11, VK_FORMAT_R8G8B8A8_UNORM) ? rec_tri_draw_state(dp, dend, &gp, vbuf, ubo, 409, 11, 64, 64) : NULL;
+            dp = conf_rec(dp, dend, OP_END, NULL, 0);
+            if (!dp) snprintf(bad, sizeof bad, "breadcrumb draw not recorded");
+            else {
+                mtl_sub_begin(); mtl_exec(dc);
+                uint64_t df = mtl_sub_commit();
+                if (!mtl_wait(df, 3000000000ull)) snprintf(bad, sizeof bad, "breadcrumb draw did not finish");
+                extern uint64_t vka_n_rp; uint64_t vka_frame(void);
+                want_pass = (uint32_t)vka_n_rp; want_frame = (uint32_t)vka_frame();
+                crumb_ok = vka_wd_crumb(crumb) && crumb[1] == want_pass && crumb[0] == want_frame;
+                if (!crumb_ok && !bad[0]) snprintf(bad, sizeof bad, "breadcrumb frame %u pass %u, want frame %u pass %u", crumb[0], crumb[1], want_frame, want_pass);
+            }
+            vka_draw_force(0);
+            mtl_tex_release(&ct); mtl_tex_release(&rt);
+            mtl_prog_release(&gp); mtl_prog_release(&cp);
+            conf_pool_destroy(&pool);
+        }
+    }
+    out->wd_crumb_ok = crumb_ok; out->metrics_mask |= CM_WD_CRUMB_OK;
+#ifdef TESTLAB_INJECT_DEVLOST
+    // The exit check of a lost device: declared for real (the replay submits nothing more), with the host kept running so the report is written. The log's
+    // "GPU hang: the last pass the GPU finished (breadcrumb)" line must name the pass in this scenario's detail
+    if (crumb_ok) {
+#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
+        struct PnLiveControls *live = vka_rt_live();
+        if (live) atomic_store_explicit(&live->hang_exit, false, memory_order_release);
+#endif
+        vka_device_lost("an injected device loss (testlab devlost)");
+        snprintf(bad, sizeof bad, "injected device loss after frame %u pass %u", want_frame, want_pass);
+    }
+#endif
+    mtl_queue_forget(q);
+    if (fence) vk.vkDestroyFence(V.dev, fence, NULL);
+    vka_wd_test_config(0, 0);
+    out->wd_named = named; out->wd_max_age_ms = max_age;
+    out->metrics_mask |= CM_WD_NAMED | CM_WD_MAX_AGE_MS;
+    if (bad[0]) { snprintf(out->detail, sizeof out->detail, "%d of 4 named, %s", named, bad); return CONF_FAIL; }
+    snprintf(out->detail, sizeof out->detail, "4 of 4 blocking call kinds named, the latest at %d ms (threshold %d ms, check period %d ms); breadcrumb frame %u pass %u",
+             max_age, THRESH, PERIOD, crumb[0], crumb[1]);
     return CONF_PASS;
 }
 
@@ -1821,11 +2137,13 @@ static const conf_scenario_t k_scenarios[] = {
     {"mem.alias",     1, "memory",      "Placed/ExportedAlias/Mapped guest pool CPU<->GPU coherency and readback",              run_mem_alias},
     {"mem.leak_10k",  1, "memory",      "10,000-cycle pool & texture alloc/free RSS and placed-memory leak check",               run_mem_leak_10k},
     {"tex.rgba_bcn",  1, "textures",    "RGBA8 exact upload/draw/readback + BC1-BC7 capability & transcode/native draw check",   run_tex_rgba_bcn},
+    {"tex.bcn_copy",  1, "textures",    "Buffer -> texture copies of BC1/BC3 blocks: row stride, sub-region, mip clamp, GPU-written sources", run_tex_bcn_copy},
     {"tex.rt_linger", 1, "textures",    "Rapid render-target create/draw/linger/destroy stress without OOM or stale alias",        run_tex_rt_linger},
     {"rg.coalesce",   1, "rendergraph", "Single RenderPass coalescing across 4 draws + 3 in-pass barriers via vka_rp_stats()",   run_rg_coalesce},
     {"perf.soak",     1, "perf",        "Synthetic 1,000-draw-call/frame loop measuring frame ms, FPS, RSS drift, temp delta",   run_perf_soak},
     {"fg.chain_smoke",1, "perf",        "LSFG chain dummy-descriptor 1x1 fallback, slab pooling, pcache reuse & rebuild RSS",    run_fg_chain_smoke},
     {"gfx.clear.readback", 1, "textures", "Full and scissored RGBA8 colour clear with texel readback (self-test clear/readback check)", run_gfx_clear_readback},
+    {"hal.watchdog",  1, "hal",         "Stall watchdog: an injected stall in each blocking call kind is named in its dump within the threshold and one check period", run_hal_watchdog},
 };
 
 static int filter_matches(const char *filter, const char *id) {
@@ -1889,6 +2207,14 @@ static void jmetrics(jbuf_t *b, const char *id, const conf_res_t *r) {
         if (m & CM_BCN_NATIVE_COUNT) JM_ITEM(b, first, "\"bcn_native_count\": %d", r->bcn_native_count);
         if (m & CM_BCN_SW_FALLBACK) JM_ITEM(b, first, "\"bcn_sw_fallback\": %d", r->bcn_sw_fallback);
         if (m & CM_BC1_MAX_DIFF) JM_ITEM(b, first, "\"bc1_max_diff\": %d", r->bc1_max_diff);
+    } else if (!strcmp(id, "tex.bcn_copy")) {
+        if (m & CM_BCN_COPY_MAX_DIFF) JM_ITEM(b, first, "\"bcn_copy_max_diff\": %d", r->bcn_copy_max_diff);
+        if (m & CM_SLOW_PATH_WAITS) JM_ITEM(b, first, "\"slow_path_waits\": %d", r->slow_path_waits);
+        if (m & CM_MIRROR_OK) JM_ITEM(b, first, "\"mirror_ok\": %d", r->mirror_ok);
+    } else if (!strcmp(id, "hal.watchdog")) {
+        if (m & CM_WD_NAMED) JM_ITEM(b, first, "\"wd_named\": %d", r->wd_named);
+        if (m & CM_WD_MAX_AGE_MS) JM_ITEM(b, first, "\"wd_max_age_ms\": %d", r->wd_max_age_ms);
+        if (m & CM_WD_CRUMB_OK) JM_ITEM(b, first, "\"wd_crumb_ok\": %d", r->wd_crumb_ok);
     } else if (!strcmp(id, "tex.rt_linger")) {
         if (m & CM_ITERATIONS) JM_ITEM(b, first, "\"iterations\": %d", r->iterations);
         if (m & CM_BAD_COUNT) JM_ITEM(b, first, "\"bad_count\": %d", r->bad_count);

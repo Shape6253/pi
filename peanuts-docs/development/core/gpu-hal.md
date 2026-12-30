@@ -145,6 +145,28 @@ Once `vka_hal_init_caps()` completes evaluation, `evaluate_and_store()` publishe
 - `vka_hal_device_tier()`, `vka_hal_tex_cache_cap_bytes(mem_avail_bytes, pressed)`
 - `vka_hal_reapply_overrides(force_shadow, force_bcn_fallback)` for runtime conformance mode switching without re-creating `VkDevice`
 
+### Per-backend switch defaults (`PnBackendDefaults`, `defaults.rs`)
+
+Switches whose unset value depends on the driver read a typed field of `PnBackendDefaults` instead of testing the driver ID at their call site. `vka_dev.c` calls `vka_hal_defaults_init()` as soon as the driver's properties are known (before the first such switch), and every reader goes through `vka_hal_defaults()`. A set switch (game option, `env.txt`, profile) still wins at the call site.
+
+| Field | Switch | Default |
+|---|---|---|
+| `subgroup_pin`, `img_decl` | `DM_VK_SUBGROUP_PIN`, `DM_VK_IMG_DECL` | on, off on `QualcommStock` |
+| `subgroup_gs` | `DM_VK_SUBGROUP_GS` | on, off on `TurnipAdreno` |
+| `shuffle_lds`, `quad_shfl`, `cs_warm`, `pso_single_slot`, `oq_sysmem`, `fsr3_wave`, `zshare_big_color` | `DM_VK_SHUFFLE_LDS`, `DM_VK_QUAD_SHFL`, `DM_VK_CS_WARM`, `DM_VK_PSO_SLOTS` (one slot), `DM_VK_OQ_SYSMEM=1`, `DM_VK_FSR3_WAVE`, `DM_VK_ZSHARE_MAX_MB` (no colour cap) | on `TurnipAdreno` only |
+| `d16_depth_split`, `turnip_debug_env` | (a depth-only `D16` pass ends after the profile's `depth_split_after` pixel shader, `games/README.md`; `TU_DEBUG` / `IR3_SHADER_DEBUG` logged) | on `TurnipAdreno` only |
+| `present_gate_wait_ms` | `DM_VK_PRESENT_GATE_WAIT` | 30 on `TurnipAdreno`, 0 elsewhere |
+| `terrain_normal_centroid` | (PR #164 variant) | `TurnipAdreno` on an Adreno 740 |
+| `one_lane_profile`, `gs_fill`, `mesh_through_compute`, `mesh_prepass_skip`, `scaled_formats_missing` | `DM_VK_ONE_LANE`, `DM_VK_GS_FILL`, `DM_VK_MESH`, `DM_VK_MESH_PREPASS_SKIP`, the `DM_VK_VIN_SCALED_CVT` log rule | on `QualcommStock` only |
+| `push_delta` | `DM_VK_PUSH_DELTA` | on `TurnipAdreno` and `QualcommStock` |
+| `prewarm_threads`, `prewarm_startup`, `dyn_filter` | `DM_VK_PREWARM`, `DM_VK_DYN_FILTER` | 4 threads / on; 0 / off on Qualcomm's driver before 512.800 |
+| `depth_only_blend`, `desc_lock`, `vin_dyn_off`, `push_desc_profile_off`, `vin_scaled_cvt` | `DM_VK_DEPTH_ONLY_BLEND`, `DM_VK_DESC_LOCK`, `DM_VK_VIN_DYN`, `DM_VK_PUSH_DESC`, `DM_VK_VIN_SCALED_CVT` | on Qualcomm's driver before 512.800 only |
+| `skip_timeline_probe` | `DM_VK_TL_HOST` probe | Mesa RADV driver ID |
+
+`present_gate_wait_ms`, `zshare_big_color` and `fsr3_wave` are defined for `vka_present.c`, `vka_tex.c` and `vka_fsr3.c`; those call sites still test the driver ID and move to the fields in their own change. `vka_auto.h` builds the `[auto]` log lines from the same fields.
+
+"Qualcomm's driver before 512.800" (`qcom_old`) is driver ID 8 with version 512.x, x below 800 (`qcom_driver_before_512_800`). The table test (`crates/rt-gpu-hal/tests/defaults_tests.rs`) checks every field against the driver-ID expressions the call sites used before, for every backend, Qualcomm driver age and unknown driver ID. `vka_hal_defaults_init` classifies by the driver ID alone, so a driver ID the HAL does not know gets the generic values whatever the vendor, as before. Without `librt_gpu_hal.a` (host tests, `-PnxRust=false`) `vka_hal.c` applies the same rules in C until the Rust HAL is mandatory.
+
 ### Dynamic `USCALED` / `SSCALED` vertex format probing (`vka_dev.c`)
 
 Legacy driver checks forced `PN_QUIRK_SCALED_VERTEX_CVT` unconditionally on `QualcommStock` because pre-`512.800` Qualcomm drivers (such as Adreno 740 `512.676.53`) omitted scaled vertex buffer formats, breaking Scaleform menus and HUD geometry. On newer Qualcomm proprietary drivers such as Adreno 810 (`SM7635`, Android API 36), all six Switch scaled vertex formats are supported in hardware.
@@ -290,6 +312,16 @@ Two targeted device-bootstrap fixes in `engine/gfx/vk_android/vka_dev.c` broaden
 
 1. **Mesa RADV timeline probe skip (`tl_host_init`)**: When `cfg->dev.tl_host < 0` (auto) and `V.driver_id == VK_DRIVER_ID_MESA_RADV`, `tl_host_init()` immediately sets `V.tl_host = 0` and logs `timelines: skipped host-event probe on Mesa RADV: the GPU signals the timelines`, bypassing the 2-second `tl_zero_query_waits` timeout probe on Samsung Xclipse RADV.
 2. **Vulkan 1.2 compatibility tier**: `vka_dev.c` accepts devices reporting `VK_API_VERSION_1_2` (`dev_v13 == 0`) whenever the required promoted KHR/EXT extensions are exposed: `VK_KHR_dynamic_rendering` (plus `VK_KHR_create_renderpass2` and `VK_KHR_depth_stencil_resolve`), `VK_KHR_synchronization2`, `VK_KHR_timeline_semaphore`, `VK_EXT_extended_dynamic_state`, `VK_EXT_extended_dynamic_state2`, `VK_EXT_pipeline_creation_cache_control`, and `VK_EXT_subgroup_size_control`. Device entry points resolve dynamically between core 1.3 and `KHR`/`EXT` suffixes.
+
+## Stall watchdog and GPU breadcrumbs (`vka_dev.c`, `DM_VK_WATCHDOG`)
+
+A freeze in which video and input stop while audio runs on left no `[RED]` line: the GPU hang handling (`DM_VK_HANG_S`) only sees GPU fences that stop. `DM_VK_WATCHDOG=<seconds>` (live, `0` = off, the default) adds a check of the CPU side and the driver calls.
+
+- **Stamps.** Every blocking boundary marks its thread with the call it waits in and since when: `vkQueueSubmit`, `vkWaitForFences`, `vkWaitSemaphores`, `vkAcquireNextImageKHR`, `vkQueuePresentKHR`, `vkCreateGraphicsPipelines` and `vkCreateComputePipelines` (wrapped in the `vk.*` table while the switch is on, so every call site is covered; off, the table holds the driver's own pointers), a game thread's wait for a GPU fence (`vka_wait_done`), and a game thread's wait for room in the replay worker's or the present thread's queue. A stamp is a thread-local atomic word; while the switch is off it costs one relaxed load.
+- **Check.** A thread `vk-watchdog` looks once a second. A stamp older than the threshold, or no present for that long (counted from the first present after the switch went on), gives one dump per stall (a `Stall:` line set): every stamped thread with its call and age, the time since the last present, RSS and the thermal level, then the report a GPU hang prints (how far the GPU got in each slot, the submissions held, the GPU-wait queue trace) and the last breadcrumb. The next stall dumps again once this one has ended; nothing is dumped once a GPU hang is declared. A pause without presents (the app in the background) also gives one dump.
+- **Breadcrumbs.** With the switch on, `vka_wd_pass_done` (called at each pass end, `vka_rp_end`) writes `{frame, pass serial}` into a 16-byte host-coherent buffer (an execution barrier, then `vkCmdUpdateBuffer`, through the command encoder like every other call). A lost device's report (`hang_declare`) prints the last record the GPU wrote: the last pass it finished, also on drivers without `VK_EXT_device_fault`. The op range inside the pass comes with the command IR.
+- **Test.** The conformance scenario `hal.watchdog` lowers the threshold to 300 ms and the check period to 50 ms (`vka_wd_test_config`), puts a one-shot stall into the next call of each kind it can reach (`vka_wd_test_stall`), and checks the dump names that call within the threshold plus two periods, then draws one pass and checks the breadcrumb names it. With the defaults (5 s, checked every second) a stall is named after 5 to 6 s. The `devlost` injection build (`testlab.py run --inject devlost`) then declares a real device loss (the host kept running): the log's breadcrumb line names the scenario's pass.
+- **Limits.** The checker wakes every 50 ms while on and every 500 ms while off. The present path's own pipeline table (`vka_present.c` `rk`) copies `vkCreateGraphicsPipelines` once when it is first set up, with or without the wrapper as the switch stood then. The first 64 threads that make a blocking call get a slot (a log line says when they run out). A long pipeline compile is a stamped call too: a threshold below the compile time names it. On RG406V (`perf.soak`, three runs each) the switch on cost 0.39 ms of CPU frame time (12.20 against 11.81 ms, ranges overlapping).
 
 ## Multi-SoC hardware verification and gameplay proof
 
