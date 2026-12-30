@@ -8,8 +8,32 @@ sys_includes = ["stddef.h", "stdint.h", "stdbool.h"]
 tab_width = 4
 style = "both"
 usize_is_size_t = true
+trailer = """
+/* The texture cache's calls into the lifetime table (DM_VK_MEM_SHADOW, DM_VK_MEM_LIFETIME): PN_MEM_SH_IF(on, statements...) runs them when on is
+ * true, and is nothing in a build without librt_memory.a (PN_HAS_RT_MEMORY unset). */
+#if defined(PN_HAS_RT_MEMORY) && PN_HAS_RT_MEMORY
+#define PN_MEM_SH_IF(on, ...) do { if (on) { __VA_ARGS__; } } while (0)
+#else
+#define PN_MEM_SH_IF(on, ...) do { } while (0)
+#endif"""
 
 [export]
+# texlimit's own constants stay Rust-only: C has them prefixed (PN_MEM_*, PN_MEM_TL_*). (PnResHandle::NULL is left out in
+# lifetime.rs: a compound literal is not C++, and a zero-initialised PnResHandle is the null handle in C.)
+exclude = [
+    "MIB",
+    "KEEP_FRAMES",
+    "WS_FRAMES",
+    "GPU_FRAMES",
+    "FLOOR",
+    "CLASS_12GB",
+    "PSI_HOLD",
+    "PSI_EASE",
+    "PSI_SHRINK",
+    "PSI_STEP",
+    "REDRAW_FRAMES",
+    "REDRAW_RUN",
+]
 include = [
     "PN_MEM_ABI_VERSION",
     "PN_MEM_MIB",
@@ -17,6 +41,9 @@ include = [
     "PN_MEM_TL_WS_FRAMES",
     "PN_MEM_TL_GPU_FRAMES",
     "PN_MEM_TL_FLOOR",
+    "PN_MEM_TL_PSI_HOLD",
+    "PN_MEM_TL_PSI_EASE",
+    "PN_MEM_TL_PSI_SHRINK",
     "PnTexLimitCfg",
     "PnTexLimitIn",
     "PnEvictCand",
@@ -24,6 +51,11 @@ include = [
     "PnLtRelease",
     "PnMemProbe",
     "PnMemChoice",
+    "PnMemShadowStats",
+    "PN_MEM_SH_SHAPE_RANGE",
+    "PN_MEM_SH_SHAPE_1D",
+    "PN_MEM_SH_SHAPE_3D",
+    "PN_MEM_SH_SHAPE_CUBE",
 ]
 
 [enum]

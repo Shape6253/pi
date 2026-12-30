@@ -208,6 +208,97 @@ fn deduplication_conflict_aoc_replacement_and_selected_keys() {
     assert!(matches!(err, Err(SplitError::KeyConflict { .. })));
 }
 
+fn gfpak(entries: &[(u16, Vec<u8>, usize)]) -> Vec<u8> {
+    // GFLXPACK, version 0x1000, 0, file count, folder count, file table offset; 0x18 bytes per file {level, compression, length, stored, 0, offset}
+    let table = 0x30usize;
+    let mut d = vec![0u8; table + 0x18 * entries.len()];
+    d[..8].copy_from_slice(b"GFLXPACK");
+    d[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    d[0x10..0x14].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    d[0x18..0x20].copy_from_slice(&(table as u64).to_le_bytes());
+    for (i, (ct, stored, len)) in entries.iter().enumerate() {
+        let e = table + 0x18 * i;
+        let off = d.len();
+        d[e + 2..e + 4].copy_from_slice(&ct.to_le_bytes());
+        d[e + 4..e + 8].copy_from_slice(&(*len as u32).to_le_bytes());
+        d[e + 8..e + 12].copy_from_slice(&(stored.len() as u32).to_le_bytes());
+        d[e + 0x10..e + 0x18].copy_from_slice(&(off as u64).to_le_bytes());
+        d.extend_from_slice(stored);
+    }
+    d
+}
+
+#[test]
+fn gfpak_members_and_tfxo_streams() {
+    let vs = build_nvn_gfx_code(ShaderStage::Vs, 0, &[0x1111]);
+    let ps = build_nvn_gfx_code(ShaderStage::Ps, 0, &[0x2222]);
+    let g1 = build_glslc_single(&build_nvn_ctl(vs.len() as u32, None, 0, 1), &vs);
+    let g2 = build_glslc_single(&build_nvn_ctl(ps.len() as u32, None, 0, 2), &ps);
+    let pak = gfpak(&[(0, g1.clone(), g1.len()), (1, compress_to_vec_zlib(&g2, 6), g2.len()), (2, compress_lz4_block(&g1), g1.len())]);
+    let mut c = ShaderCollector::new(SplitConfig::default());
+    shader_split::scan_gfpak(&pak, "/bin/archive/a.gfpak", &mut c, DEFAULT_MAX_BLOB_BYTES).unwrap();
+    let out = c.finalize().unwrap();
+    let mut srcs: Vec<_> = out.rows.iter().map(|r| r.source.clone()).collect();
+    srcs.sort();
+    assert_eq!(srcs.len(), 2, "entry 2 repeats entry 0");
+    assert!(srcs[0].starts_with("/bin/archive/a.gfpak#0") && srcs[1].starts_with("/bin/archive/a.gfpak#1"), "{srcs:?}");
+    let oodle = gfpak(&[(3, vec![0; 8], 8)]);
+    let mut c = ShaderCollector::new(SplitConfig::default());
+    assert!(shader_split::scan_gfpak(&oodle, "/x.gfpak", &mut c, DEFAULT_MAX_BLOB_BYTES).is_err(), "Oodle entries go to the CPython split");
+
+    // a YEBIS effect file: the header text, then control section + code area pairs, as a zlib stream somewhere in main
+    let mut tfxo = b".tfxo file\0 hlsl TexUtil_NVN_NX tech_a,vs_a,ps_a\0\0".to_vec();
+    let at_vs = tfxo.len();
+    tfxo.extend(build_nvn_ctl(vs.len() as u32, None, 0, 3));
+    tfxo.extend(&vs);
+    let at_ps = tfxo.len();
+    tfxo.extend(build_nvn_ctl(ps.len() as u32, None, 0, 4));
+    tfxo.extend(&ps);
+    let mut main = vec![0x55u8; 0x103];
+    main.extend([0x78, 0x9c, 0, 0]);   // a zlib header that is no effect file
+    let stream_at = main.len();
+    main.extend(compress_to_vec_zlib(&tfxo, 6));
+    main.extend([0xaa; 0x40]);
+    let mut c = ShaderCollector::new(SplitConfig::default());
+    shader_split::scan_tfxo_streams(&main, "main", &mut c, DEFAULT_MAX_BLOB_BYTES).unwrap();
+    let out = c.finalize().unwrap();
+    let mut srcs: Vec<_> = out.rows.iter().map(|r| r.source.clone()).collect();
+    srcs.sort();
+    let mut want = vec![format!("main@{stream_at:#x}#TFXO@{at_vs:#x}"), format!("main@{stream_at:#x}#TFXO@{at_ps:#x}")];
+    want.sort();
+    assert_eq!(srcs, want);
+}
+
+#[test]
+fn main_keeps_its_last_copy_and_profile_groups() {
+    // main's copies of one shader: the last names it (shader_split.py last_entries); another ExeFS file's or a RomFS copy after main does not
+    let vs_code = build_nvn_gfx_code(ShaderStage::Vs, 0, &[0xBBBB]);
+    let vs_ctl = build_nvn_ctl(vs_code.len() as u32, None, 0, 2);
+    let key = skey(&vs_ctl, &vs_code, (0, 0));
+    let mut c = ShaderCollector::new(SplitConfig::default());
+    for src in ["main#BNSH@0x10#var2", "main#BNSH@0x10#var13", "main/subsdk0#BNSH@0x10#var0", "/Shader/a.bfsha"] {
+        c.push(shader_split::ExtractedShader { source: src.to_string(), stage: ShaderStage::Vs, ctl: vs_ctl.clone(), code: vs_code.clone() }).unwrap();
+    }
+    let out = c.finalize().unwrap();
+    assert_eq!(out.shaders[&key].source, "main#BNSH@0x10#var13");
+
+    // a profile's split settings, read as games/game.py and shader_split.py read them
+    let cfg = SplitConfig::from_game_tsv(
+        "# comment\nshader_note\tMy game shaders\nshader_groups\t/Course/=course  /Common/=common\tbad\nshader_groups\t/X/=x\nshader_key_skip\t0x770+0x78\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.note, "My game shaders");
+    assert_eq!(cfg.groups, vec![("/Course/".to_string(), "course".to_string()), ("/Common/".to_string(), "common".to_string())], "first row only, words without '=' left out");
+    assert_eq!(cfg.key_skip, (0x770, 0x78));
+    assert_eq!(cfg.group("/Course/x.bfres"), "course");
+    assert_eq!(cfg.group("main#BNSH@0x1"), "main");
+    assert_eq!(cfg.group("/Other/y"), "other");
+    let none = SplitConfig::from_game_tsv("shader_note\tn\n").unwrap();
+    assert!(none.groups.is_empty());
+    assert_eq!(none.key_skip, (0, 0));
+    assert!(SplitConfig::from_game_tsv("shader_key_skip\t12\n").is_err());
+}
+
 #[test]
 fn streaming_romfs_pfs0_nup_and_bounded_memory_dedup() {
     // 250 duplicate shaders across RomFS files: total raw shader payload > 2 MB,

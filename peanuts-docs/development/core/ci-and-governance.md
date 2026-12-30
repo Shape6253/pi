@@ -27,7 +27,7 @@ Architectural rules written only in documentation decay rapidly under daily cont
 Peanuts Native transitions from monolithic C and Python subsystems into the Rust `crates/` workspace without stalling `dev` or breaking active titles. Migration follows four strict Strangler-Fig rules:
 
 1. **Carve typed C99 seams before porting:** New Rust runtime crates (`rt-config`, `rt-gpu-hal`, `rt-framegen`, `rt-companion`) publish deterministic headers via `cbindgen` into `engine/include/` (`pn_engine_config.h`, `pn_gpu_hal.h`, `pn_framegen.h`, `pn_core_host_api.h`). These four generated headers are never hand-edited; the fifth header there, `pn_rt_env.h`, is hand-written C and has a normal line ceiling.
-2. **Panic-safe, single-owner FFI:** Every `extern "C"` entry point wraps execution in `std::panic::catch_unwind` and converts failures into explicit C error enums or safe fallback values. Ownership never crosses language boundaries ambiguously: resources created in Rust are freed exclusively by Rust.
+2. **Panic-safe, single-owner FFI:** Every `extern "C"` entry point that can panic wraps execution in `std::panic::catch_unwind` (one that cannot, such as a single comparison rule, does without) and converts failures into explicit C error enums or safe fallback values. Ownership never crosses language boundaries ambiguously: resources created in Rust are freed exclusively by Rust.
 3. **Prove parity before retiring legacy code:** Build-engine replacements must pass `crates/golden` SHA-256 byte-for-byte parity against the Python reference pipeline ([build-engine.md](build-engine.md)). Runtime replacements must pass `vka_conformance` synthetic scenarios ([conformance.md](conformance.md)) plus real-device FPS, thermal, and RAM verification.
 4. **Delete superseded C files rather than maintaining two paths:** Once a subsystem replacement is verified, the retired legacy C file is removed from `scripts/c_subsystem_baseline.json`, shrinking the C baseline monotonically (`scripts/check_no_new_c_subsystems.py`). Every remaining C/C++ file has a line ceiling there, and GPU driver checks outside the HAL have per-file ceilings in `scripts/driver_branch_baseline.json` (`scripts/check_driver_branches.py`, empty today); both only go down.
 
@@ -48,8 +48,8 @@ Eleven workflows under `.github/workflows/` partition verification across fast p
 
 | Workflow | Triggers | Scope & Internal Mechanics |
 |---|---|---|
-| `policy.yml` | PR (`opened`, `reopened`, `synchronize`, `edited`, `labeled`, `unlabeled`) & push to `main`, `dev`, integration branches | Runs `check_copyright_headers.py`, `check_game_ids.py --new`, `check_core_purity.py` (writing a scope table to `GITHUB_STEP_SUMMARY`), `check_no_hotpath_env.py`, `check_no_new_c_subsystems.py --base`, `check_driver_branches.py`, `check_shader_keys.py`, `check_no_working_name.py`, `check_no_internal_reflection.py`, `py_compile`, 9 guardrail `unittest` suites, and `scripts/check-publish.sh` on PR diffs |
-| `rust-core.yml` | PR & push to `main`, `dev`, integration branches | Job `copyright-guard` validates maintainer headers first. Job `rust-core-gate` checks `cargo fmt --edition 2024 --check` on `spv-passes` and changed `crates/**/*.rs`, runs `scripts/rust_core_gate.py`, compiles and executes `engine/host/tests/t_android_texlimit.c` with `gcc -std=c11 -Wall -Wextra -Werror`, and runs Android NDK `aarch64-linux-android31-clang` C11 / `clang++` C++17 syntax checks over the four cbindgen-generated `engine/include/pn_*.h` headers (not the hand-written `pn_rt_env.h`) plus `aarch64-linux-android33-clang` checks over `vka_readiness.c`, `vka_conformance.c`, `vka_hal.c`, `vka_rt_config.c`, `vka_shadow.c`, and `vka_bcn_fallback.c` |
+| `policy.yml` | PR (`opened`, `reopened`, `synchronize`, `edited`, `labeled`, `unlabeled`) & push to `main`, `dev`, integration branches | Runs `check_copyright_headers.py`, `check_game_ids.py --new`, `check_core_purity.py` (writing a scope table to `GITHUB_STEP_SUMMARY`), `check_no_hotpath_env.py`, `check_no_new_c_subsystems.py --base`, `check_driver_branches.py`, `check_shader_keys.py`, `check_crate_layers.py`, `check_no_working_name.py`, `check_knowledge_ledger.py`, `check_no_internal_reflection.py`, `py_compile`, 11 guardrail `unittest` suites, and `scripts/check-publish.sh` on PR diffs |
+| `rust-core.yml` | PR & push to `main`, `dev`, integration branches | Job `copyright-guard` validates maintainer headers first. Job `rust-core-gate` checks `cargo fmt --edition 2024 --check` on `spv-passes` and changed `crates/**/*.rs`, runs `scripts/rust_core_gate.py`, and runs Android NDK `aarch64-linux-android31-clang` C11 / `clang++` C++17 syntax checks over the seven cbindgen-generated `engine/include/pn_*.h` headers (not the hand-written `pn_rt_env.h`) plus `aarch64-linux-android33-clang` checks over `vka_readiness.c`, `vka_conformance.c`, `vka_hal.c`, `vka_rt_config.c`, `vka_shadow.c`, and `vka_bcn_fallback.c` |
 | `conformance-apk.yml` | Path-filtered PR & push (`vka_conformance.c`, `vka_hal.*`, `vka_shadow.c`, `vka_bcn_fallback.c`, `vka_framegen.c`, `lsfg/**`, `app/src/conformance/**`, `ConformanceActivity.java`, `rt-config`, `rt-gpu-hal`, `rt-framegen`, `spv-passes`, `archives`) | Builds `app/out/nxnative-android-conformance.apk` with `aarch64-linux-android` + `cbindgen` (`-PnxApp=conformance -PnxGenericHost=true -PnxPackEngine=fake -PnxLabel="Peanuts Conformance"`), verifies package integrity via `scripts/check-apk-holes.py` and `aapt2 dump badging`, and uploads `nxnative-android-conformance` |
 | `peanuts.yml` | PR & push (`main`) | Job `checks` executes all `tests/test_*.py`, builds and runs `ctest` on `engine/peanuts/import` (including `ncz_test`), runs `check-profiles.sh`, `check-runtime-profile.sh`, `check-runtime-version.sh`, `game_levels.py`, and `check_game_ids.py --new`. Job `pr-checks` runs `scripts/pr_checks.sh` comparing PR head against merge-base on `dev` and `dev-0.1*` PRs |
 | `game-lane.yml` | PR touching `games/**`, `kits/games/**`, `kits/mods/**`; `pull_request_target` on PR events | Job `rules` (`pull_request`, read-only token) runs `scripts/pr_ready.py --base`, per-game `check-profiles.sh`, `scripts/kits.py equivalence --only`, and `packer/tests/test_docs.py`. Job `lane` (`pull_request_target`, zero checkout of PR code) inspects up to 300 changed files via GitHub API, applies the `game-lane` label when only one game's files changed, and mentions authors from `kits/games/<id>.tsv` |
@@ -81,7 +81,7 @@ Three supporting workflows maintain parser hardening, catalog consistency, and s
 
 ### Step-by-step execution of `policy.yml` and `rust-core.yml`
 
-`policy.yml` (`Policy & Architecture Guards`) executes twelve sequential checks inside `ubuntu-24.04` (`timeout-minutes: 5`, `contents: read`):
+`policy.yml` (`Policy & Architecture Guards`) executes fourteen sequential checks inside `ubuntu-24.04` (`timeout-minutes: 5`, `contents: read`):
 
 1. `check_copyright_headers.py` (with `--base` and `--pr-author` on PRs; full tree on push).
 2. `check_game_ids.py --new`.
@@ -90,19 +90,20 @@ Three supporting workflows maintain parser hardening, catalog consistency, and s
 5. `check_no_new_c_subsystems.py` (with `--base` on PRs).
 6. `check_driver_branches.py`.
 7. `check_shader_keys.py` (no 64-bit shader keys compared in engine code; per-file ceilings in `scripts/shader_key_baseline.json`, lower only).
-8. `check_no_working_name.py` (the runtime has no version in its name; only a workflow's `branches:` list may name the git branch).
-9. `check_no_internal_reflection.py`.
-10. `python3 -m py_compile scripts/check_*.py scripts/rust_core_gate.py`.
-11. Unit tests for all nine guardrails (`tests/test_copyright_headers.py`, `test_core_purity.py`, `test_check_no_hotpath_env.py`, `test_no_new_c_subsystems.py`, `test_check_driver_branches.py`, `test_no_working_name.py`, `test_check_shader_keys.py`, `test_no_internal_reflection.py`, `test_protected_files.py`).
-12. `sh scripts/check-publish.sh "${{ github.event.pull_request.base.sha }}..HEAD"` (on pull requests).
+8. `check_crate_layers.py` (crate layers: base, runtime, build, tool; a runtime crate depends on base crates only; every generated `engine/include/pn_*.h` has a cbindgen parity test in its crate).
+9. `check_no_working_name.py` (the runtime has no version in its name; only a workflow's `branches:` list may name the git branch).
+10. `check_no_internal_reflection.py`.
+11. `check_knowledge_ledger.py` (open knowledge-ledger rows stay with their C code; with `--base` on pull requests and pushes).
+12. `python3 -m py_compile scripts/check_*.py scripts/rust_core_gate.py`.
+13. Unit tests for all eleven guardrails (`tests/test_copyright_headers.py`, `test_core_purity.py`, `test_check_no_hotpath_env.py`, `test_no_new_c_subsystems.py`, `test_check_driver_branches.py`, `test_no_working_name.py`, `test_check_shader_keys.py`, `test_check_crate_layers.py`, `test_no_internal_reflection.py`, `test_knowledge_ledger.py`, `test_protected_files.py`).
+14. `sh scripts/check-publish.sh "${{ github.event.pull_request.base.sha }}..HEAD"` (on pull requests).
 
 `rust-core.yml` (`Core Engine & Rust Workspace`) gates `rust-core-gate` (`timeout-minutes: 20`) behind `copyright-guard`:
 
 1. Installs `capstone` and `lz4` Python packages for `crates/golden` rewriter parity tests.
 2. Ensures `clippy`, `rustfmt`, and `cbindgen` are present; runs `cargo fmt --manifest-path crates/Cargo.toml -p spv-passes -- --check` and `--edition 2024 --check` on changed `crates/**/*.rs` files in PRs.
 3. Runs `python3 scripts/rust_core_gate.py` (Rust tests, Clippy `-D warnings`, guardrails, the switch tables (`packer/env_switches.py --check`, `packer/advanced_switches.py --check`), the unit test modules in `UNITTEST_MODULES`, LF check).
-4. Compiles and executes `engine/host/tests/t_android_texlimit.c` natively with `gcc -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE`.
-5. Runs Android NDK `aarch64-linux-android31-clang` (`-x c -std=c11 -Wall -Wextra -Werror -fsyntax-only`) and `clang++` (`-x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only`) across the four cbindgen-generated `engine/include/pn_*.h` headers (not the hand-written `pn_rt_env.h`), plus `aarch64-linux-android33-clang` syntax checks across `vka_readiness.c`, `vka_conformance.c`, `vka_hal.c`, `vka_rt_config.c`, `vka_shadow.c`, and `vka_bcn_fallback.c`.
+4. Runs Android NDK `aarch64-linux-android31-clang` (`-x c -std=c11 -Wall -Wextra -Werror -fsyntax-only`) and `clang++` (`-x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only`) across the seven cbindgen-generated `engine/include/pn_*.h` headers (not the hand-written `pn_rt_env.h`), plus `aarch64-linux-android33-clang` syntax checks across `vka_readiness.c`, `vka_conformance.c`, `vka_hal.c`, `vka_rt_config.c`, `vka_shadow.c`, and `vka_bcn_fallback.c`.
 
 ## Exact guardrail script specifications
 
@@ -227,7 +228,7 @@ The unified local and CI verification command (`python3 scripts/rust_core_gate.p
 |---|---|
 | `1` | `cargo test --manifest-path crates/Cargo.toml --workspace --locked` |
 | `2` | `cargo clippy --manifest-path crates/Cargo.toml --workspace --all-targets -- -D warnings` |
-| `3` - `3f` | `check_no_hotpath_env.py`, `check_no_new_c_subsystems.py`, `check_driver_branches.py` (`check_no_new_c_subsystems.py` with `--base <BASE_REF>` when `--check-publish` is given), the switch tables (`packer/env_switches.py --check`, `packer/advanced_switches.py --check`), `check_no_working_name.py`, `check_shader_keys.py`, `check_no_internal_reflection.py`, `check_copyright_headers.py`, `check_game_ids.py --new`, `check_core_purity.py --check-tree` |
+| `3` - `3f` | `check_no_hotpath_env.py`, `check_no_new_c_subsystems.py`, `check_driver_branches.py` (`check_no_new_c_subsystems.py` with `--base <BASE_REF>` when `--check-publish` is given), the switch tables (`packer/env_switches.py --check`, `packer/advanced_switches.py --check`), `check_no_working_name.py`, `check_shader_keys.py`, `check_crate_layers.py`, `check_no_internal_reflection.py`, `check_copyright_headers.py`, `check_game_ids.py --new`, `check_core_purity.py --check-tree` |
 | `4` | `python3 -m unittest -v` across the `UNITTEST_MODULES` Python and JVM test suites (among them `test_check_no_hotpath_env`, `test_no_new_c_subsystems`, `test_check_driver_branches`, `test_no_internal_reflection`, `test_copyright_headers`, `test_core_purity`, `test_conformance_hal`, `test_pnk_importer`, `test_rust_pack_bridge`, `test_packservice_rust_cutover`, `test_core_rt_fixes`, `test_mali_hal_shadow`, `test_hal_rt_migration`, `test_rust_libs_mandatory`, `test_framegen_ui`, `test_conformance_apk`, `test_ctl`, `test_wp20_companion_and_rewrite`, `test_battle3_env_boundary`, `test_pnk_phase3`, `test_track_e_split`, `test_android_readiness`, `test_android_recommend`) |
 | `5` | `check_lf_only()` verifying zero CR (`\r`) bytes across `LF_CHECK_ROOTS` (`crates/`, `engine/include/pn_*.h`, migrated C files, `app/` core Java/C sources, `scripts/`, `tests/`, `.github/workflows/`, `CODEOWNERS`, `pull_request_template.md`) |
 | `6` | Optional `scripts/check-publish.sh <BASE_REF>` |
@@ -241,7 +242,7 @@ The unified local and CI verification command (`python3 scripts/rust_core_gate.p
 | `/.github/CODEOWNERS`, `/.github/workflows/` | `@igawa6 @davdxpx` |
 | `/LICENSE`, `/VERSION`, `/kits/signing-key.pub` | `@igawa6 @davdxpx` |
 | `/release/game-ids-allowlist.tsv`, `/scripts/c_subsystem_baseline.json`, `/scripts/driver_branch_baseline.json`, `/scripts/shader_key_baseline.json`, `/tools/lint_python_baseline.tsv` | `@igawa6 @davdxpx` |
-| `/scripts/check_copyright_headers.py`, `/scripts/check_core_purity.py`, `/scripts/check_game_ids.py`, `/scripts/check_no_hotpath_env.py`, `/scripts/check_no_new_c_subsystems.py`, `/scripts/check_shader_keys.py`, `/scripts/check_no_working_name.py`, `/scripts/check_core_release.py`, `/scripts/check_driver_branches.py`, `/scripts/check_no_internal_reflection.py`, `/scripts/rust_core_gate.py` | `@igawa6 @davdxpx` |
+| `/scripts/check_copyright_headers.py`, `/scripts/check_core_purity.py`, `/scripts/check_game_ids.py`, `/scripts/check_no_hotpath_env.py`, `/scripts/check_no_new_c_subsystems.py`, `/scripts/check_shader_keys.py`, `/scripts/check_crate_layers.py`, `/scripts/check_no_working_name.py`, `/scripts/check_core_release.py`, `/scripts/check_driver_branches.py`, `/scripts/check_no_internal_reflection.py`, `/scripts/rust_core_gate.py` | `@igawa6 @davdxpx` |
 
 Any pull request from an unlisted account that touches or renames a protected path fails immediately and is closed on `pull_request_target` with a list of the protected paths touched.
 

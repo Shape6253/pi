@@ -9,64 +9,41 @@
 
 #define PN_MEM_ABI_VERSION 1
 
+#define PN_MEM_MIB 1048576
 
+#define PN_MEM_TL_KEEP_FRAMES 2
 
+#define PN_MEM_TL_WS_FRAMES 8
 
+#define PN_MEM_TL_GPU_FRAMES 120
 
+#define PN_MEM_TL_FLOOR 536870912
 
+#define PN_MEM_TL_PSI_HOLD 10.0
 
+#define PN_MEM_TL_PSI_EASE 3.0
 
-
-
-
-#define MIB (1 << 20)
-
-/**
- * An image used in the current or the previous frame stays.
- */
-#define KEEP_FRAMES 2
-
-/**
- * An image used in this frame or the `WS_FRAMES` before it is the scene's working set.
- */
-#define WS_FRAMES 8
+#define PN_MEM_TL_PSI_SHRINK 25.0
 
 /**
- * A GPU-written image goes only after this many unused frames, and only under hard pressure.
+ * No view: its levels or layers are outside the image.
  */
-#define GPU_FRAMES 120
+#define PN_MEM_SH_SHAPE_RANGE 0
 
 /**
- * The limit is never under this.
+ * No view: a 1D view (the cache makes no 1D images).
  */
-#define FLOOR (512 * MIB)
+#define PN_MEM_SH_SHAPE_1D 1
 
 /**
- * The 12 GB class: the reserve rules treat MemTotal at or under this differently.
+ * No view: a 3D view of an image that is not 3D (Vulkan has no such view).
  */
-#define CLASS_12GB ((12 * 1024) * MIB)
-
-#define PSI_HOLD 10.0
-
-#define PSI_EASE 3.0
-
-#define PSI_SHRINK 25.0
+#define PN_MEM_SH_SHAPE_3D 2
 
 /**
- * Under pressure the cache gives back at most an eighth of what is not the working set per update.
+ * No view: a cube view of an image that is not cube-compatible.
  */
-#define PSI_STEP 8
-
-/**
- * The most frames between two GPU writes of one run, and between the last write and the last use,
- * of an image the game redraws.
- */
-#define REDRAW_FRAMES 4
-
-/**
- * The distinct frames a run of GPU writes needs to count as redrawn.
- */
-#define REDRAW_RUN 3
+#define PN_MEM_SH_SHAPE_CUBE 3
 
 typedef enum PnLtRelease {
     PnLtRelease_Ok = 0,
@@ -154,7 +131,6 @@ typedef struct PnResHandle {
     uint32_t index;
     uint32_t generation;
 } PnResHandle;
-#define PnResHandle_NULL (PnResHandle){ .index = 0, .generation = 0 }
 
 /**
  * The probes' results at device setup. The flags are C `bool` (0 or 1 only).
@@ -187,6 +163,30 @@ typedef struct PnMemProbe {
      */
     bool ahb_ok;
 } PnMemProbe;
+
+/**
+ * The counts so far. `stale_uses`, `retire_short` and `destroy_early` are differences; the rest
+ * say how much the shadow saw.
+ */
+typedef struct PnMemShadowStats {
+    uint64_t views;
+    uint64_t uses;
+    /**
+     * Uses of a view the shadow never saw made (made before the switch was on, or by a path it
+     * does not follow).
+     */
+    uint64_t unknown_uses;
+    uint64_t stale_uses;
+    uint64_t releases;
+    uint64_t retire_short;
+    uint64_t destroys;
+    uint64_t destroy_early;
+    /**
+     * Lookups that found no view of the asked shape, by reason (`PN_MEM_SH_SHAPE_*`).
+     */
+    uint64_t shape_misses[4];
+    uint64_t shape_of_released;
+} PnMemShadowStats;
 
 #ifdef __cplusplus
 extern "C" {
@@ -225,7 +225,7 @@ uint64_t pn_mem_tl_target(uint64_t limit,
 
 /**
  * One step of the pressure hysteresis on `*pressed` (`texlimit::psi_update`); returns the new
- * state. `pressed` is a C `bool` (not the `int` of `vktl_psi`). A null pointer leaves it and
+ * state. `pressed` is a C `bool`. A null pointer leaves it and
  * answers `false`.
  *
  * # Safety
@@ -254,6 +254,88 @@ size_t pn_mem_tl_evict_order(const struct PnEvictCand *cands,
                              bool pinned,
                              uint32_t *out,
                              size_t out_cap);
+
+/**
+ * `texlimit::reserve`; a null `cfg` takes the defaults.
+ *
+ * # Safety
+ * `cfg` is null or valid.
+ */
+uint64_t pn_mem_tl_reserve(uint64_t mem_total, const struct PnTexLimitCfg *cfg, bool pressed);
+
+/**
+ * `texlimit::skip_ws`; `false` on a null `cfg`.
+ *
+ * # Safety
+ * `cfg` is null or valid.
+ */
+bool pn_mem_tl_skip_ws(const struct PnTexLimitCfg *cfg,
+                       bool pinned,
+                       uint64_t cur_frame,
+                       uint64_t last_frame);
+
+/**
+ * `texlimit::guard_ws`; `true` (keep the image) on a null `cfg`.
+ *
+ * # Safety
+ * `cfg` is null or valid.
+ */
+bool pn_mem_tl_guard_ws(const struct PnTexLimitCfg *cfg,
+                        bool pinned,
+                        uint64_t total_bytes,
+                        uint64_t evict_bytes,
+                        uint64_t ws_bytes);
+
+bool pn_mem_tl_prune_due(uint64_t total, uint64_t limit, uint64_t target, bool more);
+
+bool pn_mem_tl_budget_spent(uint64_t budget_ns, uint32_t k, uint64_t spent_ns);
+
+bool pn_mem_tl_evictable(uint64_t cur_frame,
+                         uint64_t last_frame,
+                         bool holds,
+                         bool gpu_owned,
+                         bool video_playing,
+                         bool fence_pending,
+                         bool allow_gpu);
+
+/**
+ * 0 live, 1 orphaned, 2 superseded (`texlimit::dead_kind`).
+ */
+uint32_t pn_mem_tl_dead_kind(uint64_t cur_frame,
+                             uint64_t last_frame,
+                             bool gpu_owned,
+                             bool busy,
+                             bool fence_pending,
+                             bool newer_used,
+                             bool owner_gone);
+
+/**
+ * A GPU write in `frame` into `*last` / `*run` (`texlimit::gpu_wrote`); nothing on a null pointer.
+ *
+ * # Safety
+ * `last` and `run` are null or valid.
+ */
+void pn_mem_tl_gpu_wrote(uint64_t *last, uint32_t *run, uint64_t frame);
+
+bool pn_mem_tl_gpu_allow(bool shrink,
+                         bool guard,
+                         uint64_t last_frame,
+                         uint64_t wr_last,
+                         uint32_t wr_run);
+
+/**
+ * Eviction order for `qsort`: < 0 when image a goes first (`texlimit::order`).
+ */
+int32_t pn_mem_tl_order(bool gpu_a, uint64_t last_a, bool gpu_b, uint64_t last_b);
+
+/**
+ * `/proc/pressure/memory`'s avg10 for `key` (`texlimit::psi_field`), -1 when not known or on a
+ * null pointer or text that is not UTF-8.
+ *
+ * # Safety
+ * `text` and `key` are null or NUL-terminated strings.
+ */
+double pn_mem_tl_psi_field(const char *text, const char *key);
 
 struct PnLifetimes *pn_mem_lt_new(void);
 
@@ -345,8 +427,79 @@ enum PnMemChoice pn_mem_choose(const struct PnMemProbe *probe);
  */
 bool pn_mem_ahb_probe_due(const struct PnMemProbe *probe);
 
+/**
+ * A view (`view`, the Vulkan handle) of the image `image` (the cache's pointer) was made.
+ */
+void pn_mem_sh_view(uint64_t view, uint64_t image);
+
+/**
+ * The view was handed out for GPU work in submission `fence`; `false` when its image was released
+ * already (counted).
+ */
+bool pn_mem_sh_use(uint64_t view, uint64_t fence);
+
+/**
+ * The cache let `image` go while `recorded` was being recorded, to be destroyed after `c_fence`.
+ * Returns the table's retire fence (`c_fence` for an image it never saw, or on a failure), which
+ * the cache takes when it is later (`DM_VK_MEM_LIFETIME`).
+ */
+uint64_t pn_mem_sh_release(uint64_t image, uint64_t recorded, uint64_t c_fence);
+
+/**
+ * The cache destroys `image` (and its views) now; `done` is the newest finished submission.
+ */
+void pn_mem_sh_destroyed(uint64_t image, uint64_t done);
+
+/**
+ * The counts into `*out` (when not null); returns the number of differences.
+ *
+ * # Safety
+ * `out` is null or valid.
+ */
+uint64_t pn_mem_sh_stats(struct PnMemShadowStats *out);
+
+/**
+ * The counts as one log line into `buf` (NUL-terminated, cut to `cap`); returns the number of
+ * differences.
+ *
+ * # Safety
+ * `buf` is null or holds `cap` bytes.
+ */
+uint64_t pn_mem_sh_line(char *buf, size_t cap);
+
+/**
+ * A lookup of `image` found no view of the shape a binding asks for (`reason`: `PN_MEM_SH_SHAPE_*`).
+ */
+void pn_mem_sh_shape_miss(uint64_t image,
+                          uint32_t reason);
+
+/**
+ * The views of image `from` went to image `to`, which holds its old storage and is destroyed
+ * after `c_fence` (a swap in place).
+ */
+void pn_mem_sh_move(uint64_t from, uint64_t to, uint64_t c_fence);
+
+/**
+ * Once per texture limit update, whether the switch is on or not. Off: the shadow forgets
+ * everything (made again when next on). On: `true` every 30th call, when the cache logs the line.
+ */
+bool pn_mem_sh_tick(bool on);
+
+/**
+ * Forgets everything the shadow followed and its counts (the switch was turned off).
+ */
+void pn_mem_sh_reset(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
 
 #endif  /* PN_MEMORY_H */
+
+/* The texture cache's calls into the lifetime table (DM_VK_MEM_SHADOW, DM_VK_MEM_LIFETIME): PN_MEM_SH_IF(on, statements...) runs them when on is
+ * true, and is nothing in a build without librt_memory.a (PN_HAS_RT_MEMORY unset). */
+#if defined(PN_HAS_RT_MEMORY) && PN_HAS_RT_MEMORY
+#define PN_MEM_SH_IF(on, ...) do { if (on) { __VA_ARGS__; } } while (0)
+#else
+#define PN_MEM_SH_IF(on, ...) do { } while (0)
+#endif

@@ -122,7 +122,7 @@ typedef struct {
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties memp;
     int placed, placed_range, unmap_reserve, fd_alias, bda, uab, display_timing, has_android_surface;
     int fd_ahb;   // the exported alias's memory comes from AHardwareBuffers (DM_VK_AHB_ALIAS, vka_fd_alias.h vka_ahb_create)
-    int mem_budget;                                 // VK_EXT_memory_budget: the texture cache's limit reads the image heap's budget and usage (vka_tex.c, vka_texlimit.h)
+    int mem_budget;                                 // VK_EXT_memory_budget: the texture cache's limit reads the image heap's budget and usage (vka_tex.c, crates/rt-memory texlimit.rs)
     void *perf_hint;                                // vkQueueSetPerfHintQCOM (VK_QCOM_queue_perf_hint), NULL without it: vka_gpu_floor
     // The draw path's device facts: push descriptors (and how many a set may hold), vertex input dynamic state, robustness2's null descriptors, 8-bit indices,
     // instance-rate divisors, logic operations, dual-source blending, geometry and tessellation stages, depth clamp, fill mode lines, wide lines
@@ -469,7 +469,7 @@ int vka_tex_mirror_mip(const p_copy_t2t *c, vka_img *s, vka_img *d);   // PEANUT
 uint64_t vka_tex_mem(int *n, uint64_t *gpu_written);   // bytes of image memory now: n images, of which gpu_written bytes the GPU wrote (the rest copies pool storage)
 void vka_tex_alias_stats(char *b, size_t n);        // image bytes by content (cleared, filled once, tracked) and how many of them could live on their pool storage
 void vka_tex_join_mem(uint64_t *avail, uint64_t *reserve, int *pressed);   // MemAvailable, the texture cache's RAM reserve and memory pressure as it reads it, for the pool join cap (vka_mem.c join_cap)
-void vka_tex_cache_stats(char *b, size_t n);        // the texture cache's limit, images, working set, MemAvailable, PSI and reserve, and the images it made and evicted (vka_texlimit.h)
+void vka_tex_cache_stats(char *b, size_t n);        // the texture cache's limit, images, working set, MemAvailable, PSI and reserve, and the images it made and evicted (crates/rt-memory texlimit.rs)
 vka_img *vka_tex_acquire_tex(const tex_t *t);       // PEANUTS(upstream-candidate): the present's pin: NULL when the serial has an image, else the image over the same storage and shape
 vka_img *vka_tex_acquire(uint64_t serial);          // a reference that keeps the image alive (the present thread), dropped with vka_tex_drop
 void vka_tex_drop(vka_img *im);
@@ -752,7 +752,7 @@ int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n);  
 void vka_rg_enter(uint64_t sub, uint32_t *count);   // each run of a compared submission (the first and each resume): its record count
 void vka_rg_commit(int parked);                    // before its commit
 void vka_rg_leave(int parked);                     // after its commit: the final one compares
-void vka_rg_end(uint32_t bits); void vka_rg_flush_wait(VkCommandBuffer cb);   // a pass ended (vka_draw.c): its PN_RG_END_* cause and flags; flush-wait barrier
+void vka_rg_end(uint32_t bits); void vka_rg_flush_wait(VkCommandBuffer cb); void vka_rg_cond(uint32_t outcome);   // a pass ended (vka_draw.c): its PN_RG_END_* cause and flags; flush-wait barrier; a render condition decided from memory: bit 0 draws run, bit 1 clears run, bit 2 the GPU decides
 struct PnRgShadowSwitches; int vka_rg_switches(struct PnRgShadowSwitches *s);   // vka_exec.c: the part and pass switches this submission is replayed with; 0 = no command buffer
 uint32_t vka_fmt_chan_mask(VkFormat v);           // vka_exec.c: the channels a colour format has (bit 0 red .. 3 alpha)
 // PEANUTS end

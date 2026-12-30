@@ -56,6 +56,8 @@ pub const PN_RG_END_UB: u32 = 5;
 pub const PN_RG_END_SPLIT_BETWEEN: u32 = 6;
 pub const PN_RG_END_SPLIT_IN_PASS: u32 = 7;
 pub const PN_RG_END_SUBMISSION: u32 = 8;
+/// Rule C1: the written slot of a duplicate colour group changed inside the pass.
+pub const PN_RG_END_DUP_SLOT: u32 = 9;
 /// Decided per draw from state the op stream does not show.
 pub const PN_RG_END_BAR_HAZARD: u32 = 16;
 pub const PN_RG_END_UB_HAZARD: u32 = 17;
@@ -292,7 +294,7 @@ pub struct PnRenderGraph {
     inner: UnsafeCell<Inner>,
     /// The shadow comparison's counters as of the last finished submission, readable from any
     /// thread without touching the owner's state.
-    pub(crate) shadow_snapshot: std::sync::Mutex<crate::shadow::PnRgShadowStats>,
+    pub(crate) shadow_snapshot: std::sync::Mutex<crate::shadow::Snapshot>,
 }
 
 pub(crate) struct Inner {
@@ -314,7 +316,7 @@ impl PnRenderGraph {
         Self {
             owner: std::thread::current().id(),
             foreign_calls: AtomicU64::new(0),
-            shadow_snapshot: std::sync::Mutex::new(crate::shadow::PnRgShadowStats::default()),
+            shadow_snapshot: std::sync::Mutex::new(crate::shadow::Snapshot::default()),
             inner: UnsafeCell::new(Inner {
                 tracker: HazardTracker::new(),
                 config,
@@ -1605,6 +1607,8 @@ mod tests {
             pass_keep: true,
             bar_keep: true,
             pass_clears: true,
+            mdi_kinds: 0,
+            mdi_max_draws: 0,
         };
         let handles = [0x1000u64];
 

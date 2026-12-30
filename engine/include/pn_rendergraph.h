@@ -85,6 +85,11 @@
 #define PN_RG_END_SUBMISSION 8
 
 /**
+ * Rule C1: the written slot of a duplicate colour group changed inside the pass.
+ */
+#define PN_RG_END_DUP_SLOT 9
+
+/**
  * Decided per draw from state the op stream does not show.
  */
 #define PN_RG_END_BAR_HAZARD 16
@@ -589,6 +594,15 @@ typedef struct PnRgShadowSwitches {
     bool pass_keep;
     bool bar_keep;
     bool pass_clears;
+    /**
+     * Indirect-count multi-draws the GPU issues whole (`vka_mdi_gpu`): bit 0 plain, bit 1
+     * indexed; 0 = none. Their later records then record nothing.
+     */
+    uint32_t mdi_kinds;
+    /**
+     * The device's `maxDrawIndirectCount`.
+     */
+    uint32_t mdi_max_draws;
 } PnRgShadowSwitches;
 
 /**
@@ -827,6 +841,17 @@ void pn_rg_shadow_end(struct PnRenderGraph *rg,
                       uint64_t sub,
                       uint32_t op_seq,
                       uint32_t fallback_bits);
+
+/**
+ * The replay decided a render condition of submission `sub` from memory (`OP_RENDER_COND` mode 0
+ * or 1): `outcome` bit 0 = its draws run, bit 1 = its clears run, bit 2 = the GPU decides the
+ * draws (`DM_VK_RC_GPU`; the submission is then not compared). Call once per such record, in
+ * record order, only for a compared submission.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null.
+ */
+void pn_rg_shadow_cond(struct PnRenderGraph *rg, uint64_t sub, uint32_t outcome);
 
 /**
  * Submission `sub` is finally committed (not a partial commit at a park): compare, count and

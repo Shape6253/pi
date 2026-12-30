@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-//! The C ABI (`engine/include/pn_memory.h`). Every function checks its pointers and catches
-//! panics; a failure answers with the safe value named on each function and never aborts the game.
+//! The C ABI (`engine/include/pn_memory.h`). Every function checks its pointers and catches panics,
+//! or cannot panic (the single rules); a failure answers with the safe value named on each function
+//! and never aborts the game.
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
 use crate::lifetime::{Lifetimes, PnResHandle, ReleaseError};
+use crate::shadow::{MemShadow, PnMemShadowStats};
 use crate::strategy::{self, PnMemChoice, PnMemProbe};
 use crate::texlimit::{self, PnEvictCand, PnTexLimitCfg, PnTexLimitIn, PsiState};
 
 pub const PN_MEM_ABI_VERSION: u32 = 1;
-pub const PN_MEM_MIB: u64 = texlimit::MIB;
-pub const PN_MEM_TL_KEEP_FRAMES: u64 = texlimit::KEEP_FRAMES;
-pub const PN_MEM_TL_WS_FRAMES: u64 = texlimit::WS_FRAMES;
-pub const PN_MEM_TL_GPU_FRAMES: u64 = texlimit::GPU_FRAMES;
-pub const PN_MEM_TL_FLOOR: u64 = texlimit::FLOOR;
+// Literal values, so cbindgen writes them into the header; tests/abi_tests.rs checks they are texlimit's.
+pub const PN_MEM_MIB: u64 = 1_048_576;
+pub const PN_MEM_TL_KEEP_FRAMES: u64 = 2;
+pub const PN_MEM_TL_WS_FRAMES: u64 = 8;
+pub const PN_MEM_TL_GPU_FRAMES: u64 = 120;
+pub const PN_MEM_TL_FLOOR: u64 = 536_870_912;
+pub const PN_MEM_TL_PSI_HOLD: f64 = 10.0;
+pub const PN_MEM_TL_PSI_EASE: f64 = 3.0;
+pub const PN_MEM_TL_PSI_SHRINK: f64 = 25.0;
 
 fn guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
@@ -76,7 +82,7 @@ pub unsafe extern "C" fn pn_mem_tl_target(
 }
 
 /// One step of the pressure hysteresis on `*pressed` (`texlimit::psi_update`); returns the new
-/// state. `pressed` is a C `bool` (not the `int` of `vktl_psi`). A null pointer leaves it and
+/// state. `pressed` is a C `bool`. A null pointer leaves it and
 /// answers `false`.
 ///
 /// # Safety
@@ -142,6 +148,160 @@ pub unsafe extern "C" fn pn_mem_tl_evict_order(
         }
         k
     })
+}
+
+// The rules one by one, for the texture cache's own loops (each a few comparisons; no lock).
+
+/// `texlimit::reserve`; a null `cfg` takes the defaults.
+///
+/// # Safety
+/// `cfg` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_tl_reserve(
+    mem_total: u64,
+    cfg: *const PnTexLimitCfg,
+    pressed: bool,
+) -> u64 {
+    // SAFETY: the caller passes null or a valid pointer.
+    let c = unsafe { cfg.as_ref() }.copied().unwrap_or_default();
+    texlimit::reserve(mem_total, &c, pressed)
+}
+
+/// `texlimit::skip_ws`; `false` on a null `cfg`.
+///
+/// # Safety
+/// `cfg` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_tl_skip_ws(
+    cfg: *const PnTexLimitCfg,
+    pinned: bool,
+    cur_frame: u64,
+    last_frame: u64,
+) -> bool {
+    // SAFETY: the caller passes null or a valid pointer.
+    unsafe { cfg.as_ref() }.is_some_and(|c| texlimit::skip_ws(c, pinned, cur_frame, last_frame))
+}
+
+/// `texlimit::guard_ws`; `true` (keep the image) on a null `cfg`.
+///
+/// # Safety
+/// `cfg` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_tl_guard_ws(
+    cfg: *const PnTexLimitCfg,
+    pinned: bool,
+    total_bytes: u64,
+    evict_bytes: u64,
+    ws_bytes: u64,
+) -> bool {
+    // SAFETY: the caller passes null or a valid pointer.
+    unsafe { cfg.as_ref() }
+        .is_none_or(|c| texlimit::guard_ws(c, pinned, total_bytes, evict_bytes, ws_bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tl_prune_due(total: u64, limit: u64, target: u64, more: bool) -> bool {
+    texlimit::prune_due(total, limit, target, more)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tl_budget_spent(budget_ns: u64, k: u32, spent_ns: u64) -> bool {
+    texlimit::budget_spent(budget_ns, k, spent_ns)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tl_evictable(
+    cur_frame: u64,
+    last_frame: u64,
+    holds: bool,
+    gpu_owned: bool,
+    video_playing: bool,
+    fence_pending: bool,
+    allow_gpu: bool,
+) -> bool {
+    texlimit::evictable(
+        cur_frame,
+        last_frame,
+        holds,
+        gpu_owned,
+        video_playing,
+        fence_pending,
+        allow_gpu,
+    )
+}
+
+/// 0 live, 1 orphaned, 2 superseded (`texlimit::dead_kind`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tl_dead_kind(
+    cur_frame: u64,
+    last_frame: u64,
+    gpu_owned: bool,
+    busy: bool,
+    fence_pending: bool,
+    newer_used: bool,
+    owner_gone: bool,
+) -> u32 {
+    texlimit::dead_kind(
+        cur_frame,
+        last_frame,
+        gpu_owned,
+        busy,
+        fence_pending,
+        newer_used,
+        owner_gone,
+    )
+}
+
+/// A GPU write in `frame` into `*last` / `*run` (`texlimit::gpu_wrote`); nothing on a null pointer.
+///
+/// # Safety
+/// `last` and `run` are null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_tl_gpu_wrote(last: *mut u64, run: *mut u32, frame: u64) {
+    // SAFETY: the caller passes null or valid pointers.
+    if let (Some(l), Some(r)) = (unsafe { last.as_mut() }, unsafe { run.as_mut() }) {
+        texlimit::gpu_wrote(l, r, frame);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tl_gpu_allow(
+    shrink: bool,
+    guard: bool,
+    last_frame: u64,
+    wr_last: u64,
+    wr_run: u32,
+) -> bool {
+    texlimit::gpu_allow(shrink, guard, last_frame, wr_last, wr_run)
+}
+
+/// Eviction order for `qsort`: < 0 when image a goes first (`texlimit::order`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_tl_order(gpu_a: bool, last_a: u64, gpu_b: bool, last_b: u64) -> i32 {
+    texlimit::order(gpu_a, last_a, gpu_b, last_b) as i32
+}
+
+/// `/proc/pressure/memory`'s avg10 for `key` (`texlimit::psi_field`), -1 when not known or on a
+/// null pointer or text that is not UTF-8.
+///
+/// # Safety
+/// `text` and `key` are null or NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_tl_psi_field(text: *const c_char, key: *const c_char) -> f64 {
+    if text.is_null() || key.is_null() {
+        return -1.0;
+    }
+    // SAFETY: the caller passes NUL-terminated strings.
+    let (t, k) = unsafe {
+        (
+            core::ffi::CStr::from_ptr(text),
+            core::ffi::CStr::from_ptr(key),
+        )
+    };
+    match (t.to_str(), k.to_str()) {
+        (Ok(t), Ok(k)) if !k.is_empty() => texlimit::psi_field(t, k),
+        _ => -1.0,
+    }
 }
 
 // ---------- image and view lifetime ----------
@@ -329,4 +489,115 @@ pub unsafe extern "C" fn pn_mem_choose(probe: *const PnMemProbe) -> PnMemChoice 
 pub unsafe extern "C" fn pn_mem_ahb_probe_due(probe: *const PnMemProbe) -> bool {
     // SAFETY: the caller passes null or a valid pointer.
     unsafe { probe.as_ref() }.is_some_and(strategy::ahb_probe_due)
+}
+
+// ---------- the texture cache's shadow (DM_VK_MEM_SHADOW) ----------
+
+static SHADOW: Mutex<Option<MemShadow>> = Mutex::new(None);
+
+/// Runs `f` on the process's shadow, made on first use. A panic poisons it: later calls refuse.
+fn shadow<R>(fallback: R, f: impl FnOnce(&mut MemShadow) -> R) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = SHADOW.lock().ok()?;
+        Some(f(g.get_or_insert_with(MemShadow::new)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(fallback)
+}
+
+/// A view (`view`, the Vulkan handle) of the image `image` (the cache's pointer) was made.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_view(view: u64, image: u64) {
+    shadow((), |s| s.view(view, image))
+}
+
+/// The view was handed out for GPU work in submission `fence`; `false` when its image was released
+/// already (counted).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_use(view: u64, fence: u64) -> bool {
+    shadow(true, |s| s.use_view(view, fence))
+}
+
+/// The cache let `image` go while `recorded` was being recorded, to be destroyed after `c_fence`.
+/// Returns the table's retire fence (`c_fence` for an image it never saw, or on a failure), which
+/// the cache takes when it is later (`DM_VK_MEM_LIFETIME`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_release(image: u64, recorded: u64, c_fence: u64) -> u64 {
+    shadow(c_fence, |s| s.release(image, recorded, c_fence))
+}
+
+/// The cache destroys `image` (and its views) now; `done` is the newest finished submission.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_destroyed(image: u64, done: u64) {
+    shadow((), |s| s.destroyed(image, done))
+}
+
+/// The counts into `*out` (when not null); returns the number of differences.
+///
+/// # Safety
+/// `out` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_sh_stats(out: *mut PnMemShadowStats) -> u64 {
+    let st = shadow(PnMemShadowStats::default(), |s| s.stats);
+    // SAFETY: the caller passes null or a valid pointer.
+    if let Some(o) = unsafe { out.as_mut() } {
+        *o = st;
+    }
+    st.differences()
+}
+
+/// The counts as one log line into `buf` (NUL-terminated, cut to `cap`); returns the number of
+/// differences.
+///
+/// # Safety
+/// `buf` is null or holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_sh_line(buf: *mut c_char, cap: usize) -> u64 {
+    let (line, diff) = shadow((String::new(), 0), |s| (s.line(), s.stats.differences()));
+    if !buf.is_null() && cap > 0 {
+        let n = line.len().min(cap - 1);
+        // SAFETY: `buf` holds `cap` > n bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(line.as_ptr(), buf.cast::<u8>(), n);
+            *buf.add(n) = 0;
+        }
+    }
+    diff
+}
+
+/// A lookup of `image` found no view of the shape a binding asks for (`reason`: `PN_MEM_SH_SHAPE_*`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_shape_miss(image: u64, reason: u32) {
+    shadow((), |s| s.shape_miss(image, reason))
+}
+
+/// The views of image `from` went to image `to`, which holds its old storage and is destroyed
+/// after `c_fence` (a swap in place).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_move(from: u64, to: u64, c_fence: u64) {
+    shadow((), |s| s.move_views(from, to, c_fence))
+}
+
+/// Once per texture limit update, whether the switch is on or not. Off: the shadow forgets
+/// everything (made again when next on). On: `true` every 30th call, when the cache logs the line.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_tick(on: bool) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = SHADOW.lock().ok()?;
+        if !on {
+            *g = None;
+            return Some(false);
+        }
+        Some(g.get_or_insert_with(MemShadow::new).tick(true))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Forgets everything the shadow followed and its counts (the switch was turned off).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_sh_reset() {
+    shadow((), |s| *s = MemShadow::new())
 }

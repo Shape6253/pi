@@ -16,13 +16,13 @@ use rt_ir::{
     OP_PUSH_CONST, OP_RAST_DISCARD, OP_RENDER_COND, OP_REPORT_COUNTER, OP_RESET_COUNTER,
     OP_SCISSOR, OP_SET_RT, OP_SET_SAMP_POOL, OP_SET_TEX_POOL, OP_SIGNAL_EVENT, OP_STENCIL,
     OP_TF_BIND, OP_TF_STATE, OP_TILED_CACHE, OP_UPDATE_UB, OP_VIEWPORTS, OP_VP_SWIZZLE,
-    OP_WAIT_EVENT, OP_WAIT_SYNC, PBindProgram, PClearColor, PClearDs, PDiscard, PRastDiscard,
-    PRenderCond, PScissor, PSetRt, PTfState, PUpdateUb, Record,
+    OP_WAIT_EVENT, OP_WAIT_SYNC, PBindProgram, PBindState, PClearColor, PClearDs, PDiscard, PDraw,
+    PDrawIdx, PRastDiscard, PRenderCond, PScissor, PSetRt, PTfState, PUpdateUb, Record,
 };
 
 use crate::plan::{
-    AttId, ClearTarget, DiscardTarget, PlanOp, Rect, RtSet, SkeletonConfig, SkeletonPlan,
-    plan_skeleton,
+    AttId, COLORS_UNKNOWN, ClearTarget, DiscardTarget, PlanOp, Rect, RtSet, SkeletonConfig,
+    SkeletonPlan, plan_skeleton,
 };
 
 /// Stages a program has, by NVN stage bit (vertex 0, fragment 1, geometry 2, tess control 3,
@@ -62,6 +62,35 @@ pub trait Facts {
     /// A program bind for NVN `stages`: the stages it really binds (the replay's rule for programs
     /// without a vertex shader) and the program's facts; `None` unbinds those stages.
     fn bind(&mut self, prog: u64, stages: u32) -> (u32, Option<ProgramFacts>);
+    /// Whether the replay issues an indirect-count multi-draw of `n` records `stride` bytes apart
+    /// as one native multi-draw (`vka_mdi_gpu`); its later records then record nothing.
+    fn mdi_gpu(&self, _indexed: bool, _prim: i32, _n: u32, _stride: u32) -> bool {
+        false
+    }
+}
+
+/// What the replay's `vka_mdi_gpu` depends on, per submission.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MdiGpu {
+    /// Bit 0: plain multi-draws can, bit 1: indexed ones can (0: never, as with the switch off).
+    pub kinds: u32,
+    /// The device's `maxDrawIndirectCount`.
+    pub max_draws: u32,
+}
+
+impl MdiGpu {
+    /// `vka_mdi_gpu`: a native topology (no line loop, quads or unknown primitive, which the
+    /// replay expands one record at a time), a count the device takes and a usable stride.
+    pub fn issues(&self, indexed: bool, prim: i32, n: u32, stride: u32) -> bool {
+        let expanded = !(0..=0xe).contains(&prim) || prim == 2 || prim == 7;
+        let min_stride = if indexed { 20 } else { 16 };
+        self.kinds >> u32::from(indexed) & 1 != 0
+            && !expanded
+            && n != 0
+            && n <= self.max_draws
+            && stride >= min_stride
+            && stride & 3 == 0
+    }
 }
 
 /// The render condition (`OP_RENDER_COND`) as far as the stream decides it.
@@ -83,6 +112,11 @@ pub struct QueueState {
     pub scissor: Option<[i32; 4]>,
     pub programs: [Option<ProgramFacts>; STAGES],
     pub rast_discard: bool,
+    /// The colour write mask (`OP_BIND_STATE` kind 2: 4 bits per target), `None` until bound
+    /// and after a malformed walk.
+    pub chmask: Option<u32>,
+    /// `rast_discard` may be wrong (a malformed walk) until the next `OP_RAST_DISCARD`.
+    pub discard_unsure: bool,
     pub render_cond: RenderCond,
     /// Transform feedback is on (Begin or Resume, until End or Pause).
     pub tf_active: bool,
@@ -91,6 +125,9 @@ pub struct QueueState {
     /// An earlier walk stopped at a malformed record, where the replay may have gone on: the
     /// state is only a prefix of the replay's until the next `OP_SET_RT`.
     pub stale: bool,
+    /// How the replay decided the render condition in force, when the submission that set it
+    /// reported it (`COND_*` bits).
+    pub cond_outcome: Option<u8>,
 }
 
 impl QueueState {
@@ -102,6 +139,29 @@ impl QueueState {
                 *p = None;
             }
         }
+    }
+
+    /// The colour slots a draw may write: those its write mask enables, none with rasterizer
+    /// discard. A superset: the fragment outputs (program facts, task 1.6) would narrow it.
+    /// shortcut: the replay keeps the state of 8 queues (`NQS`) and starts an evicted queue over
+    /// (mask all on, discard off) while this keeps 256; mirror its eviction before C1 is on.
+    fn colors(&self) -> u8 {
+        if self.rast_discard && !self.discard_unsure {
+            return 0;
+        }
+        let Some(m) = self.chmask else {
+            return COLORS_UNKNOWN;
+        };
+        (0..8)
+            .filter(|i| m >> (4 * i) & 0xf != 0)
+            .fold(0, |c, i| c | 1 << i)
+    }
+
+    /// After a malformed walk the replay may have applied records this walk did not see: the
+    /// write mask and the discard state are no longer known.
+    fn forget_draw_state(&mut self) {
+        self.chmask = None;
+        self.discard_unsure = true;
     }
 
     fn draw_writes(&self) -> bool {
@@ -122,10 +182,41 @@ pub struct Lowered {
     pub targets: Vec<RtSet>,
     /// The queue's targets when the submission begins.
     pub initial: Option<u32>,
-    /// Clears and draws under a render condition only memory decides: the comparison with the
-    /// replay is uncertain for this submission when this is not 0.
+    /// Records that make the comparison uncertain (`uncertain_why` says why); 0 = it can compare.
     pub uncertain: u32,
+    /// Why it is uncertain: `UNCERTAIN_*` bits.
+    pub uncertain_why: u32,
+    /// Render conditions from memory met in this submission, in record order; the replay reports
+    /// how it decided each (`resolve`).
+    pub conds: u32,
+    /// Clears and draws under such a condition: (op index, condition, is a clear).
+    pub cond_ops: Vec<(u32, u32, bool)>,
+    /// The condition in force, when this submission set it.
+    cur_cond: Option<u32>,
 }
+
+/// `OP_BIND_STATE` kind of the colour write mask (vka_draw.c `vka_state_op` case 2).
+const BIND_STATE_CHMASK: i32 = 2;
+
+/// How the replay decided one render condition: its draws run, its clears run, and the GPU
+/// decides the draws (`DM_VK_RC_GPU`: the replay may still fall back to the record-time answer
+/// later in the block, so such a condition cannot be planned).
+pub(crate) const COND_DRAWS: u8 = 1 << 0;
+pub(crate) const COND_CLEARS: u8 = 1 << 1;
+pub(crate) const COND_GPU: u8 = 1 << 2;
+
+/// The queue was stale (a malformed walk or a queue reset before this submission).
+pub(crate) const UNCERTAIN_STALE: u32 = 1 << 0;
+/// A clear or draw under a render condition only memory decides, whose outcome the replay did not
+/// report, could not be paired, or left to the GPU.
+pub(crate) const UNCERTAIN_RENDER_COND: u32 = 1 << 1;
+/// A draw with a program whose shaders the replay had not resolved (`ProgramFacts::known`).
+pub(crate) const UNCERTAIN_PROGRAM: u32 = 1 << 2;
+/// More pass ends than the comparison keeps (set by the shadow, not by lowering).
+pub(crate) const UNCERTAIN_DROPPED: u32 = 1 << 3;
+/// Names of the `UNCERTAIN_*` bits, in bit order.
+pub(crate) const UNCERTAIN_NAMES: [&str; 4] = ["stale", "render_cond", "program", "dropped"];
+const _: () = assert!(UNCERTAIN_DROPPED == 1 << (UNCERTAIN_NAMES.len() - 1)); // a new bit needs its name
 
 /// Why a submission could not be lowered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +227,11 @@ pub enum LowerError {
 }
 
 impl Lowered {
+    fn doubt(&mut self, why: u32) {
+        self.uncertain += 1;
+        self.uncertain_why |= why;
+    }
+
     fn intern(&mut self, rt: RtSet) -> u32 {
         let i = self
             .targets
@@ -146,6 +242,26 @@ impl Lowered {
                 self.targets.len() - 1
             });
         u32::try_from(i).unwrap_or(u32::MAX)
+    }
+
+    /// The clears and draws under conditions the replay skipped become state, as the replay calls
+    /// neither path for them. False when the outcomes do not match the conditions met.
+    pub fn resolve(&mut self, outcomes: &[u8]) -> bool {
+        if outcomes.len() != self.conds as usize {
+            return false;
+        }
+        for &(i, c, clear) in &self.cond_ops {
+            let runs = if clear { COND_CLEARS } else { COND_DRAWS };
+            if outcomes[c as usize] & runs == 0 {
+                self.ops[i as usize] = PlanOp::State;
+            }
+        }
+        true
+    }
+
+    /// The condition of this submission still in force at its end, if it set one from memory.
+    pub fn cond_in_force(&self) -> Option<u32> {
+        self.cur_cond
     }
 
     /// The pass skeleton of this submission.
@@ -288,7 +404,25 @@ fn lower_one(
         q.stale = false;
     }
     if q.stale {
-        out.uncertain += 1;
+        out.doubt(UNCERTAIN_STALE);
+    }
+    // the replay's mdi_rest: a later record of a multi-draw the GPU issues whole is skipped
+    // before anything else, so it is no draw at all
+    let mdi = match r.op {
+        OP_DRAW => {
+            let d = r.read::<PDraw>();
+            (d.mdi_cnt != 0 && d.mdi_i > 0)
+                .then(|| facts.mdi_gpu(false, d.prim, d.mdi_n.into(), d.mdi_stride.into()))
+        }
+        OP_DRAW_IDX => {
+            let d = r.read::<PDrawIdx>();
+            (d.mdi_cnt != 0 && d.mdi_i > 0)
+                .then(|| facts.mdi_gpu(true, d.prim, d.mdi_n.into(), d.mdi_stride.into()))
+        }
+        _ => None,
+    };
+    if mdi == Some(true) {
+        return PlanOp::State;
     }
     match r.op {
         OP_SET_RT => {
@@ -313,6 +447,16 @@ fn lower_one(
         }
         OP_RAST_DISCARD => {
             q.rast_discard = r.read::<PRastDiscard>().on != 0;
+            q.discard_unsure = false;
+            PlanOp::State
+        }
+        OP_BIND_STATE => {
+            let b = r.read::<PBindState>();
+            if b.kind == BIND_STATE_CHMASK {
+                q.chmask = Some(u32::from_le_bytes([
+                    b.bytes[0], b.bytes[1], b.bytes[2], b.bytes[3],
+                ]));
+            }
             PlanOp::State
         }
         OP_RENDER_COND => {
@@ -322,6 +466,11 @@ fn lower_one(
                 m if m >= 2 => RenderCond::Draw,
                 _ => RenderCond::Unknown,
             };
+            q.cond_outcome = None;
+            out.cur_cond = (q.render_cond == RenderCond::Unknown).then(|| {
+                out.conds += 1;
+                out.conds - 1
+            });
             PlanOp::State
         }
         OP_TF_STATE => {
@@ -351,14 +500,30 @@ fn lower_one(
             RenderCond::Skip => PlanOp::State,
             cond => {
                 if cond == RenderCond::Unknown {
-                    out.uncertain += 1;
+                    let clear = r.op != OP_DRAW && r.op != OP_DRAW_IDX;
+                    let runs = if clear { COND_CLEARS } else { COND_DRAWS };
+                    match out.cur_cond {
+                        // shortcut: what a skipped draw would have done to the queue state (TF
+                        // capture) stays applied; resolve this when TF games show mismatches
+                        Some(c) => {
+                            let i = u32::try_from(out.ops.len()).unwrap_or(u32::MAX);
+                            out.cond_ops.push((i, c, clear));
+                        }
+                        // set by an earlier submission: its outcome was reported there
+                        None => match q.cond_outcome {
+                            Some(o) if o & COND_GPU != 0 => out.doubt(UNCERTAIN_RENDER_COND),
+                            Some(o) if o & runs == 0 => return PlanOp::State,
+                            Some(_) => {}
+                            None => out.doubt(UNCERTAIN_RENDER_COND),
+                        },
+                    }
                 }
                 match r.op {
                     OP_CLEAR_COLOR => clear_color(q, &r.read::<PClearColor>()),
                     OP_CLEAR_DS => clear_ds(q, &r.read::<PClearDs>()),
                     _ => {
                         if q.programs.iter().flatten().any(|p| !p.known) {
-                            out.uncertain += 1;
+                            out.doubt(UNCERTAIN_PROGRAM);
                         }
                         let vertex = q.programs[0];
                         if q.tf_active && vertex.is_some_and(|p| p.tf_capture) {
@@ -366,6 +531,7 @@ fn lower_one(
                         }
                         PlanOp::Draw {
                             storage_writes: q.draw_writes(),
+                            colors: q.colors(),
                         }
                     }
                 }
@@ -419,10 +585,12 @@ fn lower_capped<'a>(
     for r in records {
         if out.ops.len() >= cap {
             q.stale = true;
+            q.forget_draw_state();
             return Err(LowerError::TooLong);
         }
         let r = r.map_err(|e| {
             q.stale = true;
+            q.forget_draw_state();
             LowerError::Ir(e)
         })?;
         let op = lower_one(&r, q, facts, &mut out);
@@ -753,6 +921,7 @@ mod tests {
         assert!(q.stale);
         let l = lower_seg(&[draw(), set_rt(7, 0), draw()], &mut q).unwrap();
         assert_eq!(l.uncertain, 1, "uncertain until the next OP_SET_RT");
+        assert_eq!(l.uncertain_why, UNCERTAIN_STALE);
         assert!(!q.stale);
     }
 
@@ -761,6 +930,7 @@ mod tests {
         let mut q = QueueState::default();
         let l = lower_seg(&[set_rt(7, 0), bind(UNKNOWN_PROG, 0x1f), draw()], &mut q).unwrap();
         assert_eq!(l.uncertain, 1);
+        assert_eq!(l.uncertain_why, UNCERTAIN_PROGRAM);
         let mut q = QueueState::default();
         let l = lower_seg(&[set_rt(7, 0), bind(STORE_PROG, 0x1f), draw()], &mut q).unwrap();
         assert_eq!(l.uncertain, 0);
@@ -849,19 +1019,164 @@ mod tests {
     }
 
     #[test]
-    fn a_render_condition_from_memory_makes_the_submission_uncertain() {
+    fn a_render_condition_from_memory_waits_for_the_replays_outcome() {
         let mut q = QueueState::default();
-        let l = lower_seg(
+        let mut l = lower_seg(
             &[set_rt(7, 0), render_cond(0), clear_color(0xf), draw()],
             &mut q,
         )
         .unwrap();
-        assert_eq!(l.uncertain, 2);
+        assert_eq!((l.uncertain, l.conds), (0, 1));
+        assert_eq!(l.cond_ops, vec![(2, 0, true), (3, 0, false)]);
         assert_eq!(
             q.render_cond,
             RenderCond::Unknown,
             "it carries into the next submission"
         );
+        assert!(!l.resolve(&[]), "one outcome per condition");
+        let mut skipped = l.clone();
+        assert!(skipped.resolve(&[0]));
+        assert_eq!(skipped.ops[2..], [PlanOp::State, PlanOp::State]);
+        assert!(
+            l.resolve(&[COND_DRAWS]),
+            "the clear is skipped, the draw runs"
+        );
+        assert_eq!(l.ops[2], PlanOp::State);
+        assert!(matches!(l.ops[3], PlanOp::Draw { .. }));
+
+        // set by an earlier submission: its outcome was reported there
+        let l = lower_seg(&[draw()], &mut q).unwrap();
+        assert_eq!((l.uncertain_why, l.conds), (UNCERTAIN_RENDER_COND, 0));
+    }
+
+    #[test]
+    fn a_draw_writes_the_colour_slots_its_write_mask_enables() {
+        let chmask = |m: u32| {
+            let mut b: PBindState = zeroed();
+            b.kind = BIND_STATE_CHMASK;
+            b.bytes[..4].copy_from_slice(&m.to_le_bytes());
+            rec(OP_BIND_STATE, &bytes(&b))
+        };
+        let colors = |l: &Lowered| match l.ops.last() {
+            Some(PlanOp::Draw { colors, .. }) => *colors,
+            o => panic!("not a draw: {o:?}"),
+        };
+        let mut q = QueueState::default();
+        let l = lower_seg(&[set_rt(7, 0), draw()], &mut q).unwrap();
+        assert_eq!(colors(&l), COLORS_UNKNOWN, "no mask bound yet");
+        // targets 0 and 2 (one channel of 2 is enough), not 1
+        let l = lower_seg(&[chmask(0x0000_010f), draw()], &mut q).unwrap();
+        assert_eq!(colors(&l), 0b101);
+        let mut r: PRastDiscard = zeroed();
+        r.on = 1;
+        let l = lower_seg(&[rec(OP_RAST_DISCARD, &bytes(&r)), draw()], &mut q).unwrap();
+        assert_eq!(colors(&l), 0, "rasterizer discard writes no colour");
+        // after a malformed walk neither the mask nor the discard is known
+        q.forget_draw_state();
+        let l = lower_seg(&[set_rt(7, 0), draw()], &mut q).unwrap();
+        assert_eq!(colors(&l), COLORS_UNKNOWN);
+        let l = lower_seg(&[chmask(0), draw()], &mut q).unwrap();
+        assert_eq!(colors(&l), 0, "a mask of 0 writes nothing");
+    }
+
+    #[test]
+    fn mdi_gpu_follows_the_replays_rule() {
+        let m = MdiGpu {
+            kinds: 1,
+            max_draws: 100,
+        };
+        assert!(m.issues(false, 4, 10, 16));
+        assert!(!m.issues(true, 4, 10, 20), "indexed not supported here");
+        assert!(!m.issues(false, 7, 10, 16), "quads are expanded");
+        assert!(!m.issues(false, 2, 10, 16), "line loops are expanded");
+        assert!(
+            !m.issues(false, 0x20, 10, 16),
+            "an unknown primitive is expanded"
+        );
+        assert!(!m.issues(false, 4, 0, 16));
+        assert!(!m.issues(false, 4, 101, 16));
+        assert!(!m.issues(false, 4, 10, 12));
+        assert!(!m.issues(false, 4, 10, 18));
+        assert!(m.issues(false, 4, 100, 16), "up to the device's count");
+        assert!(!m.issues(false, -1, 10, 16));
+        let indexed = MdiGpu {
+            kinds: 2,
+            max_draws: 100,
+        };
+        assert!(indexed.issues(true, 4, 10, 20) && !indexed.issues(false, 4, 10, 16));
+        assert!(MdiGpu::default().kinds == 0 && !MdiGpu::default().issues(false, 4, 1, 16));
+    }
+
+    #[test]
+    fn later_records_of_a_gpu_multi_draw_are_no_draws() {
+        struct Gpu;
+        impl Facts for Gpu {
+            fn targets(&mut self, rt: &PSetRt) -> RtSet {
+                Mock.targets(rt)
+            }
+            fn bind(&mut self, prog: u64, stages: u32) -> (u32, Option<ProgramFacts>) {
+                Mock.bind(prog, stages)
+            }
+            fn mdi_gpu(&self, indexed: bool, prim: i32, n: u32, stride: u32) -> bool {
+                MdiGpu {
+                    kinds: 3,
+                    max_draws: 64,
+                }
+                .issues(indexed, prim, n, stride)
+            }
+        }
+        let rec_i = |i: i32| {
+            let mut d: PDraw = zeroed();
+            d.prim = 4;
+            d.mdi_cnt = 0x9000;
+            d.mdi_i = i;
+            d.mdi_n = 8;
+            d.mdi_stride = 16;
+            rec(OP_DRAW, &bytes(&d))
+        };
+        let mut seg: Vec<u8> = [set_rt(7, 0), rec_i(0), rec_i(1), rec_i(2)].concat();
+        seg.extend(rec(OP_END, &[]));
+        let segs: HashMap<u64, &[u8]> = HashMap::from([(0x1000u64, seg.as_slice())]);
+        let handles = [0x1000u64];
+        let mut q = QueueState::default();
+        let l = lower(SubmissionView::new(&handles, &segs).ops(), &mut Gpu, &mut q).unwrap();
+        assert!(
+            matches!(l.ops[1], PlanOp::Draw { .. }),
+            "the first record draws them all"
+        );
+        assert_eq!(l.ops[2..], [PlanOp::State, PlanOp::State]);
+        // the replay draws each record when the GPU cannot (Mock: never)
+        let l = lower(
+            SubmissionView::new(&handles, &segs).ops(),
+            &mut Mock,
+            &mut q,
+        )
+        .unwrap();
+        assert!(l.ops[1..].iter().all(|o| matches!(o, PlanOp::Draw { .. })));
+    }
+
+    #[test]
+    fn a_carried_render_condition_follows_the_reported_outcome() {
+        let mut q = QueueState::default();
+        let l = lower_seg(&[set_rt(7, 0), render_cond(0)], &mut q).unwrap();
+        assert_eq!(l.cond_in_force(), Some(0));
+        // its submission's done carries this; clears run, draws are skipped
+        q.cond_outcome = Some(COND_CLEARS);
+        let l = lower_seg(&[clear_color(0xf), draw()], &mut q).unwrap();
+        assert_eq!(l.uncertain, 0);
+        assert!(matches!(l.ops[0], PlanOp::Clear { .. }));
+        assert_eq!(l.ops[1], PlanOp::State);
+        // the GPU decided it: the replay may still fall back, so it cannot be planned
+        q.cond_outcome = Some(COND_DRAWS | COND_GPU);
+        let l = lower_seg(&[draw()], &mut q).unwrap();
+        assert_eq!(l.uncertain_why, UNCERTAIN_RENDER_COND);
+        // a condition the stream decides ends the memory one: nothing to report or carry
+        let l = lower_seg(&[render_cond(2), draw()], &mut q).unwrap();
+        assert_eq!(
+            (l.conds, l.cond_in_force(), q.cond_outcome),
+            (0, None, None)
+        );
+        assert_eq!(l.uncertain, 0);
     }
 
     #[test]
