@@ -130,6 +130,7 @@ pub fn as_astc(f: &PnFormatPlan, is_srgb: bool) -> PnFormatPlan {
         bpb: 16,
         bw: 4,
         bh: 4,
+        rb: 0,
         ..*f
     }
 }

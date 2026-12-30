@@ -29,8 +29,21 @@ use host::{Decode, Host};
 use library::{Bind, Entry, Shader};
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, Once, OnceLock};
 use subgroups::Stages;
+
+static MAX_CLIP_CULL: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn max_clip_cull() -> u32 {
+    MAX_CLIP_CULL.load(Relaxed)
+}
+
+/// Records `VkPhysicalDeviceLimits::maxCombinedClipAndCullDistances` before `pn_module_open`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_module_set_max_clip_cull(limit: u32) {
+    MAX_CLIP_CULL.store(limit, Relaxed);
+}
 
 /// Makes the words of one device's modules.
 pub struct Maker {

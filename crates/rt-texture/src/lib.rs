@@ -101,7 +101,8 @@ pub use ffi::*;
 pub use format::{
     PnAstcDispatchIn, PnAstcDispatchPlan, PnFormatPlan, PnTexDecode, astc_compose_swizzle,
     astc_moves_channels, astc_view_sign_mismatch, bcn_astc_format_bpb, bcn_astc_skip_hist_reset,
-    bcn_astc_skip_hist_summary, plan, plan_astc_dispatch,
+    bcn_astc_skip_hist_summary, plan, plan_astc_dispatch, rbswap_color, rbswap_comp,
+    rbswap_fallback, rbswap_mask, rbswap_swizzle,
 };
 pub use gpu_writes::{GwEntry, GwKind, PnGwEntryView, PnGwReadCb, PnTexGw};
 pub use hot_tbuf::{

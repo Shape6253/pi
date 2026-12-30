@@ -15,7 +15,7 @@ use crate::texture::pn_vkb_tex_format;
 use rt_ir::objects::{PnNvnTexture, PnNvnTextureView};
 use rt_ir::{PClearColor, PClearDs, PClearTex, PScissor, PSetRt};
 use rt_rendergraph::{PN_RG_END_CLEAR, pn_rg_clear_load_ops, pn_rg_color_clear_value};
-use rt_texture::format::PnFormatPlan;
+use rt_texture::format::{PnFormatPlan, rbswap_color, rbswap_mask};
 use rt_texture::image::PnTexImg;
 use rt_texture::res_scale::{pn_tex_rs_region, pn_tex_rs_span};
 use rt_texture::soft::pn_tex_image_level;
@@ -183,7 +183,7 @@ fn color_value(f: &PnFormatPlan, srgb: bool, rgba: &[f32; 4]) -> PnVkbClearValue
     let mut out = [0; 4];
     // SAFETY: four values in, four out.
     unsafe { pn_rg_color_clear_value(f.kind, srgb, rgba.as_ptr(), out.as_mut_ptr()) };
-    out
+    if f.rb != 0 { rbswap_color(out) } else { out }
 }
 
 pub(super) fn record_view(words: &[u16; 8], has: u8) -> Option<PnNvnTextureView> {
@@ -766,7 +766,12 @@ impl Clearing<'_> {
         let has = pn_tex_channel_mask(f.view);
         if c.mask as u32 & has != has {
             if self.end_pass().is_some() {
-                self.channels(image, &f, &p, rect, c.mask as u32, &clear.outside);
+                let mask = if f.rb != 0 {
+                    rbswap_mask(c.mask as u32)
+                } else {
+                    c.mask as u32
+                };
+                self.channels(image, &f, &p, rect, mask, &clear.outside);
                 self.barrier(self.cmd(), line!());
             }
             return 0;
@@ -934,7 +939,7 @@ impl Clearing<'_> {
             }
         }
         let value = if c.is_uint != 0 {
-            c.c
+            if f.rb != 0 { rbswap_color(c.c) } else { c.c }
         } else {
             color_value(&f, f.srgb != 0, &c.c.map(f32::from_bits))
         };
@@ -959,6 +964,11 @@ impl Clearing<'_> {
                 return 0;
             }
             let (w, h) = (w as u32, h as u32);
+            let mask = if f.rb != 0 {
+                rbswap_mask(c.mask as u32)
+            } else {
+                c.mask as u32
+            };
             self.channels(
                 image,
                 &f,
@@ -969,7 +979,7 @@ impl Clearing<'_> {
                     width: w,
                     height: h,
                 },
-                c.mask as u32,
+                mask,
                 &value,
             );
             self.written(image, line!());

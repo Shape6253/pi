@@ -158,6 +158,14 @@
 - **Fix:** `nx_nca_set_base` accepts the empty subsection table only when the relocation table starts at zero and all relocations refer to the base. Reads still go through the base section and its hash checks.
 - **Found on:** New Super Mario Bros. U Deluxe 1.0.2 (v131072), during import on Linux.
 
+### A game with a very large compression table stops the import: "compression entries (not supported)"
+
+- **Symptom:** the import of a compressed dump stops with `section 1: 2216718 compression entries (not supported)`; an NSZ is unpacked first.
+- **Cause:** a compressed section's table is a bucket tree. Its root node names up to 2,046 entry sets of 682 entries (1.39 million entries); a larger table has L2 nodes between the root and the sets, and both `nx_nca_parse_comp_info` / `maps_raw::comps` and `Nca::prepare` refused those.
+- **Fix:** the number of L2 nodes follows from the number of sets (Atmosphère's `BucketTree::GetNodeL2Count`), the root's count is checked against it, and the sets are read from after those nodes in both `crates/archives` (`maps_raw.rs`, `nca.rs`) and `crates/rt-host` / `engine/peanuts/import/nx_nca.c`. A table the root can name whole is read as before.
+- **Check:** Rust unit tests `comp_info_handles_l2_nodes` (`crates/rt-host`) and `l2_compression_table_roundtrip` (`crates/archives`).
+- **Found on:** The Witcher 3: Wild Hunt, Hong Kong / Asia (`010019C00E9CC000`, 4.04d): 3,251 sets, one L2 node.
+
 ### A file whose meta NCA does not read as an NCA stops the import with Tap Retry (Android)
 
 - **Symptom:** Build stops at once at "Reading the game files", every time: the build log has `import: the importer returned -1: <id>.cnmt.nca: not an NCA (wrong header key?)` and the card says only `The import stopped. Tap Retry. …`. The base file's `base:` line has no `holds …` (the library's probe failed the same way, logcat `probe <file>: <id>.cnmt.nca: not an NCA (wrong header key?)`), while the update file's `update:` line has `holds update <id> v<n>`: the probe read the update's meta NCA with the same keys. New keys change nothing.

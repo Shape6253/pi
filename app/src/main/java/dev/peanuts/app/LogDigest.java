@@ -32,7 +32,7 @@ final class LogDigest {
     static final String RULES_ASSET = "digest/log_rules.tsv", NOISE_ASSET = "digest/log_noise.tsv";
     /** A rule's doc (a repository path with its anchor) is read on the public repository's android branch */
     static final String DOCS_BASE = "https://github.com/igawa6/peanuts-native/blob/main/";
-    static final int CUT = 200, MAX_GROUPS = 15, TRACK_GROUPS = 4000;
+    static final int CUT = 200, MAX_GROUPS = 15, MAX_GAME_TEXT = 10, TRACK_GROUPS = 4000;
     private static final int FLAGS = "The Android Project".equals(System.getProperty("java.vendor")) ? 0 : Pattern.UNICODE_CHARACTER_CLASS;
 
     // ApplicationExitInfo.REASON_* (as ExitNotice; the tool's R_*)
@@ -158,10 +158,15 @@ final class LogDigest {
     private static final Pattern CRASH_RX = Pattern.compile("^\\[dm\\] CRASH sig=(\\d+)(.*)$", FLAGS);
     private static final Pattern CRASH_FIELD = Pattern.compile("\\b(addr|pc|lr|sp)=(\\S+)", FLAGS);
     private static final Pattern STACK_SCAN = Pattern.compile("\\[[+-]\\d+\\](\\S+)", FLAGS);
+    /** The host's crash instruction line (crash_report.rs): the word at pc of a SIGILL or SIGTRAP; what it says of it (trap, nocode) is the fact's fault */
+    static final String CRASH_INSN = "[dm] crash instruction: ";
+    private static final Pattern INSN_RX = Pattern.compile("^0x[0-9a-f]{8} \\((\\w+):", FLAGS);
     /** The host's crash thread line (crash.c): the guest thread that crashed, its last SVC and the guest code that made it (log_digest.py's GUEST_RX) */
     static final String CRASH_THREAD = "[dm] crash thread: ";
     private static final Pattern GUEST_RX = Pattern.compile("^thread \\S+ '(.*)', last svc (\\S+) from (\\S+), last svcs", FLAGS);
     private static final Pattern GAME_MOD = Pattern.compile("^(main|sdk|subsdk\\d*|rtld)\\+0x[0-9a-f]+$", FLAGS);
+    /** The host's lines with the text a stopped game left in its memory (crash_report.rs) */
+    static final String CRASH_TEXT = "[dm] crash text: ";
     private static final Pattern JAVA_CRASH_RX = Pattern.compile("\\[RED\\] crash: uncaught exception on thread (.+?), the game process ends", FLAGS);
 
     // ---------------------------------------------------------------- the error catalogue's facts (Errors; the tool's crash_fact / end_fact, same words)
@@ -193,6 +198,7 @@ final class LogDigest {
         String fault = "-", access = "-";
         final List<Object[]> before = new ArrayList<>();   // {Integer line, String text}
         List<String> bt = new ArrayList<>(), stackScan = new ArrayList<>();
+        String insn;    // the host's crash instruction line after "[dm] crash instruction: ", or null
         String guest;   // the host's crash thread line after "[dm] crash thread: ", or null
     }
     static final class Java { int line; String thread; final List<String> trace = new ArrayList<>(); }
@@ -226,6 +232,7 @@ final class LogDigest {
     final Map<Integer, Hit> hits = new HashMap<>();
     Crash crash;
     Java java;
+    final List<String> gameText = new ArrayList<>();   // what the crashed game left as text, each with where it was
     /** The player's overrides: the run log's [adv] lines (GameActivity, AdvancedSettings.notes); advSeen without entries means "none" */
     final List<String> adv = new ArrayList<>();
     boolean advSeen;
@@ -244,6 +251,10 @@ final class LogDigest {
         String line = rstripNl(raw);
         if (keyLike(line)) { droppedKeys++; return; }
         if (crashWait > 0) crashMore(line);
+        if (line.startsWith(CRASH_TEXT)) {   // the game's words, not the host's: "FATAL" or "out of memory" in them is no line of this log's rules
+            if (gameText.size() < MAX_GAME_TEXT) gameText.add(redact(line.substring(CRASH_TEXT.length())));
+            return;
+        }
         advLine(line);
         for (int i = 0; i < STAGES.length; i++) if (!stage[i] && STAGES[i].matcher(line).lookingAt()) stage[i] = true;
         if (line.contains("graceful exit")) graceful++;
@@ -344,6 +355,11 @@ final class LogDigest {
         if (line.startsWith("[dm] fault: ") && c.fault.equals("-")) {
             Matcher m = FAULT_RX.matcher(line);
             if (m.lookingAt()) { c.fault = m.group(1).equals("other") ? "-" : m.group(1).toLowerCase(Locale.ROOT); c.access = m.group(2); }
+        }
+        if (line.startsWith(CRASH_INSN) && c.insn == null) {
+            c.insn = line.substring(CRASH_INSN.length());
+            Matcher m = INSN_RX.matcher(c.insn);
+            if (m.lookingAt()) c.fault = m.group(1);
         }
         if (line.startsWith(CRASH_THREAD) && c.guest == null) c.guest = line.substring(CRASH_THREAD.length());
         if (line.startsWith("[dm] bt:") && c.bt.isEmpty()) {
@@ -572,12 +588,14 @@ final class LogDigest {
                 for (int i = Math.max(0, c.before.size() - 3); i < c.before.size(); i++)
                     o.append("  L").append(c.before.get(i)[0]).append(": ").append(redact((String) c.before.get(i)[1])).append('\n');
                 o.append("  L").append(c.line).append(": ").append(redact(c.text)).append(crashN > 1 ? "  (+" + (crashN - 1) + " more CRASH lines)" : "").append('\n');
+                if (c.insn != null) o.append("  instruction: ").append(redact(c.insn)).append('\n');
                 String game = null;
                 List<String> frames = new ArrayList<>();
                 frames.add(c.pc); frames.add(c.lr); frames.addAll(c.bt);
                 for (String f : frames) if (f != null && !f.isEmpty() && GAME_MOD.matcher(f).matches()) { game = f; break; }
                 if (game != null) o.append("  first game frame: ").append(game).append('\n');
                 if (c.guest != null) o.append("  guest: ").append(redact(c.guest)).append('\n');
+                for (String t : gameText) o.append("  text: ").append(t).append('\n');
                 if (!c.bt.isEmpty()) o.append("  bt: ").append(String.join(" ", c.bt)).append('\n');
                 if (!c.stackScan.isEmpty()) o.append("  stack scan: ").append(String.join(" ", c.stackScan)).append('\n');
             }

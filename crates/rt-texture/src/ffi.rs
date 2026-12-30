@@ -94,6 +94,55 @@ pub extern "C" fn pn_tex_astc_view_sign_mismatch(img_nvn_fmt: i32, view_nvn_fmt:
     format::astc_view_sign_mismatch(img_nvn_fmt, view_nvn_fmt)
 }
 
+/// Exchanges red and blue in a 4-component `VkComponentSwizzle` mapping for an image stored with
+/// red and blue reversed (`PnFormatPlan::rb`).
+///
+/// # Safety
+/// `guest_swz` and `out_swz` must be null or valid pointers to 4 `u8` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_tex_rbswap_swizzle(guest_swz: *const u8, out_swz: *mut u8) {
+    if guest_swz.is_null() || out_swz.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees both pointers address 4 bytes.
+    let src = unsafe { core::slice::from_raw_parts(guest_swz, 4) };
+    let out = format::rbswap_swizzle([src[0], src[1], src[2], src[3]]);
+    unsafe {
+        core::ptr::copy_nonoverlapping(out.as_ptr(), out_swz, 4);
+    }
+}
+
+/// Applies ASTC channel remapping and/or RGB5A1 red/blue exchange to a guest `VkComponentSwizzle`.
+/// Returns `true` when `out_swz` was written with a modified mapping.
+///
+/// # Safety
+/// `guest_swz` and `out_swz` must be null or valid pointers to 4 `u8` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_tex_view_swizzle(
+    astc: bool,
+    nvn_fmt: i32,
+    rb_swap: bool,
+    guest_swz: *const u8,
+    out_swz: *mut u8,
+) -> bool {
+    if (!astc && !rb_swap) || guest_swz.is_null() || out_swz.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees both pointers address 4 bytes.
+    let src = unsafe { core::slice::from_raw_parts(guest_swz, 4) };
+    let mut cur = [src[0], src[1], src[2], src[3]];
+    if astc {
+        cur = format::astc_compose_swizzle(nvn_fmt, cur);
+    }
+    if rb_swap {
+        cur = format::rbswap_swizzle(cur);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(cur.as_ptr(), out_swz, 4);
+    }
+    true
+}
+
 fn write_c_buf(text: &str, out: *mut c_char, cap: usize) -> usize {
     if out.is_null() || cap == 0 {
         return 0;

@@ -3104,6 +3104,33 @@ struct PnClockChange pn_clock_user_change(const uint8_t *a, const uint8_t *b);
 void pn_hz_console_six_axis_handle(uint32_t *out);
 
 /**
+ * Writes `[dm] crash text: ...` lines into `out[..cap]` from guest memory only and returns
+ * the number of bytes written.
+ *
+ * # Safety
+ * Must be called while serialized by `crash_gate`; `x` must hold 29 readable words and `out`
+ * must be writable for `cap` bytes.
+ */
+size_t pn_hz_crash_text(int (*read)(uint64_t at, void *to, size_t n),
+                        int (*code)(uint64_t at),
+                        int (*block)(uint64_t at),
+                        const uint64_t *x,
+                        uint64_t pc,
+                        uint64_t fp,
+                        uint64_t sp,
+                        char *out,
+                        size_t cap);
+
+/**
+ * Formats `[dm] crash instruction: 0x<word>` (with optional classification) into `out[..cap]`
+ * and returns the number of bytes written. Zero allocations and signal-handler safe.
+ *
+ * # Safety
+ * `out` must be writable for `cap` bytes.
+ */
+size_t pn_hz_crash_insn(uint32_t w, uint32_t before, int back, char *out, size_t cap);
+
+/**
  * Runs the mode the environment asks for and ends the process; returns when it asks for none. Called on the guest main thread
  * twice: before the SDK starts, and `late`, after nninitStartup and the module constructors. The job runs at the second.
  *
