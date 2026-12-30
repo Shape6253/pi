@@ -1004,6 +1004,16 @@ impl Tex {
         let mut found = [(0u32, 0u64); 2];
         let mut marked = None;
         let mut pooled = (0u32, 0u64);
+        let superseded_frames = if force || pressed {
+            PN_TEX_TL_GPU_SUPERSEDED_PRESSED_FRAMES
+        } else {
+            PN_TEX_TL_GPU_SUPERSEDED_FRAMES
+        };
+        let orphan_frames = if pressed {
+            PN_TEX_TL_GPU_ORPHAN_PRESSED_FRAMES
+        } else {
+            PN_TEX_TL_GPU_FRAMES
+        };
         // SAFETY: the live images.
         for &at in unsafe { (*c).live() } {
             // SAFETY: as above.
@@ -1016,27 +1026,55 @@ impl Tex {
                 || im.cpu_dirty != 0
                 || !im.par.is_null();
             let waits = im.last_fence != 0 && done < im.last_fence;
-            let rest =
-                im.last_frame != 0 && frame.saturating_sub(im.last_frame) >= PN_TEX_TL_GPU_FRAMES;
-            if im.gpu_owned == 0 || busy || waits || !rest {
+            let age = if im.last_frame != 0 {
+                frame.saturating_sub(im.last_frame)
+            } else {
+                0
+            };
+            if im.gpu_owned == 0 || busy || waits || age < superseded_frames {
                 continue;
             }
             // SAFETY: as above, and the cache's own tables.
-            let (newer, gone) = unsafe {
-                let newer = self.newer_over(c, at);
-                (newer, !newer && self.texture_gone(c, im.serial))
+            let (newer_any, newer_fast, gone) = unsafe {
+                if age >= PN_TEX_TL_GPU_FRAMES {
+                    let newer = self.newer_over(c, at);
+                    let gone = !newer && age >= orphan_frames && self.texture_gone(c, im.serial);
+                    (newer, false, gone)
+                } else {
+                    let fast = self.newer_gpu_superseded(c, at);
+                    let gone = !fast && age >= orphan_frames && self.texture_gone(c, im.serial);
+                    (false, fast, gone)
+                }
             };
+            let newer = newer_any || newer_fast;
             let (last, size) = (im.last_frame, im.bytes);
-            // the walk over the pools' textures is made once, at the first image whose object is gone. When the system is short of
+            // the walk over the pools' textures is made once, at the first image whose object is gone (or superseded early). When the system is short of
             // memory or VRAM is full they go as before: Android would close the game next. The cache over its own limit is no such reason
-            let registered = gone && keeps_named_image(pressed, urgent) && {
+            let check_reg = (gone || newer_fast) && keeps_named_image(pressed, urgent);
+            let registered = check_reg && {
                 // SAFETY: the lock is held; it writes the images' `pool_frame`, and `im` is not used after it.
                 unsafe {
                     marked.get_or_insert_with(|| self.mark_registered(frame));
                     (*at).pool_frame == frame
                 }
             };
-            let kind = dead_kind(frame, last, true, busy, waits, newer, gone, registered);
+            if newer_fast && registered {
+                pooled.0 += 1;
+                pooled.1 += size;
+                continue;
+            }
+            let kind = dead_kind_with_age(
+                frame,
+                last,
+                true,
+                busy,
+                waits,
+                newer,
+                gone,
+                registered,
+                superseded_frames,
+                orphan_frames,
+            );
             let (n, bytes) = match kind {
                 0 if registered => &mut pooled,
                 0 => continue,
@@ -1140,6 +1178,43 @@ impl Tex {
             while !other.is_null() {
                 if other != im && (*other).last_frame > (*im).last_frame {
                     return true;
+                }
+                other = pn_tex_live_next(live, other, mem, &mut place);
+            }
+        }
+        false
+    }
+
+    /// Stricter check for early (< 120 frame) superseded GPU-written eviction: requires another
+    /// live GPU-written image over the exact same `mem` pointer with matching format, target,
+    /// mip levels, array layers, and sample count (allowing dynamic-res width/height changes).
+    pub(super) unsafe fn newer_gpu_superseded(
+        &self,
+        c: *mut PnTexCache,
+        im: *mut PnTexImg,
+    ) -> bool {
+        // SAFETY: the live images.
+        unsafe {
+            let cur = &*im;
+            let (mem, mut place) = (cur.mem, 0);
+            if mem.is_null() {
+                return false;
+            }
+            let live = &raw const (*c).live;
+            let mut other = pn_tex_live_first(live, mem, &mut place);
+            while !other.is_null() {
+                if other != im {
+                    let o = &*other;
+                    if o.gpu_owned != 0
+                        && o.last_frame > cur.last_frame
+                        && o.d.format == cur.d.format
+                        && o.d.target == cur.d.target
+                        && o.levels == cur.levels
+                        && o.layers == cur.layers
+                        && o.samples == cur.samples
+                    {
+                        return true;
+                    }
                 }
                 other = pn_tex_live_next(live, other, mem, &mut place);
             }
@@ -1904,7 +1979,11 @@ pub unsafe extern "C" fn pn_vkb_tex_prune(urgent: bool) {
                 }
             }
             t.prune(c, urgent);
-            super::park::park_sweep(t, t.frame(), urgent || lock_free_pressed());
+            let frame = t.frame();
+            let b = &(*c).budget;
+            let trim_or_over = b.state.trim.level >= PN_TEX_TRIM_TIGHT
+                || (b.limit != 0 && t.total_bytes(c, frame) > b.limit);
+            super::park::park_sweep(t, frame, urgent || lock_free_pressed() || trim_or_over);
         }
     }
 }

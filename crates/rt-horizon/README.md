@@ -11,6 +11,7 @@ What Horizon does for a game, part by part as it leaves `engine/host`: what its 
 | Internet play | `coop_auth.rs` has the room code, a link's proofs and keys, the tags of its messages and the replay window (`engine/peanuts/coop/coop_auth.c`, now gone). The links and the random source stay in C (`coop_mpnet.c`, `coop_plat.c`)., and the console's languages of `engine/host/hle_oe.c` and `hle_sdk16.c`: their codes, which one `DM_LANG` asks for, its region and the SDK's comparison (`language.rs`; the switch, the SDK's entry points and the log stay in C) |
 | Internet play | `coop_auth.rs` has the room code, a link's proofs and keys, the tags of its messages and the replay window (`engine/peanuts/coop/coop_auth.c`, now gone). `coop_disc.rs` has DNS-SD LAN discovery's TXT record parsing and encoding, host address ranking, candidate assembly and subnet picking, instance name checks and IPv4 list formatting (the Apple `dns_sd` and Windows `dnsapi.dll` backends and entry table stay in `coop_disc.c`). The links and the random source stay in C (`coop_mpnet.c`, `coop_plat.c`)., and the console's languages of `engine/host/hle_oe.c` and `hle_sdk16.c`: their codes, which one `DM_LANG` asks for, its region and the SDK's comparison (`language.rs`; the switch, the SDK's entry points and the log stay in C) |
 | Internet play and co-op LDN | `coop_auth.rs` has the room code, a link's proofs and keys, the tags of its messages and the replay window (`engine/peanuts/coop/coop_auth.c`, now gone). `coop_ldn.rs` has the pure LDN rules of `engine/peanuts/coop/coop_ldn.c` (address classes and scope policy, FNV-1a passphrase hash and node MAC, name sanitization, UID and config parsing, `0x480` `NetworkInfo` build and check, and `ScanFilter` matching). The state machine, links and random source stay in C (`coop_ldn.c`, `coop_mpnet.c`, `coop_plat.c`). |
+| Shared-folder saves | `save_sync.rs` replaces `engine/host/save_sync.c`. The host supplies filesystem operations through `save_sync.h`. The bundle format and sender live in `save_sync/bundle.rs` and `save_sync/sync.rs`. |
 | Clock snapshots | `clock.rs` compares steady sources, network times and user offsets. `hle_time.c` reads the clocks, builds snapshots and logs comparisons. |
 | More | [audio.md](../../peanuts-docs/reference/audio.md), [cheats.md](../../peanuts-docs/reference/cheats.md), [memory.md](../../peanuts-docs/reference/memory.md), [movies.md](../../peanuts-docs/reference/movies.md) |
 
@@ -22,6 +23,7 @@ The Android host and companion share direct NSP/XCI mounts through `src/nsp/mod.
 cargo test --manifest-path crates/Cargo.toml -p rt-horizon --locked
 python3 -m unittest tests/test_audren_old_c.py   # the audio renderer rules against the C they replaced
 python3 -m unittest tests/test_mii_old_c.py   # the Miis, likewise
+python3 -m unittest tests/test_save_sync_old_c.py   # the saves in a cloud folder, likewise
 python3 -m unittest tests/test_swkbd_old_c.py   # the software keyboard, likewise
 python3 -m unittest tests/test_font_file_old_c.py   # the shared fonts' files, likewise
 python3 -m unittest tests/test_inline_keyboard_old_c.py   # the inline keyboard, likewise
