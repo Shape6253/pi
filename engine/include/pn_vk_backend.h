@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "pn_engine_config.h"
+#include "pn_framegen.h"
 #include "pn_gpu_hal.h"
 #include "pn_memory.h"
 #include "pn_pso.h"
@@ -1559,6 +1560,48 @@ typedef struct PnVkbRcEntry {
 } PnVkbRcEntry;
 
 /**
+ * A Vulkan function without its type (`PFN_vkVoidFunction`).
+ */
+typedef void (*PnVkbFn)(void);
+
+/**
+ * What LSFG 4 needs to know of the device beside what the textures know (`pn_vkb_tex_init`).
+ */
+typedef struct PnVkbFgDevice {
+    /**
+     * `vkGetDeviceProcAddr`
+     */
+    PnVkbFn (*get_proc)(void *device, const char *name);
+    /**
+     * The path of the player's `Lossless.dll`, null = there is none.
+     */
+    const char *dll;
+    /**
+     * `shaderFloat16`: without it LSFG 4 computes with 32 bits.
+     */
+    bool halves;
+    /**
+     * `shaderStorageImageWriteWithoutFormat`, which it cannot do without.
+     */
+    bool any_format_writes;
+    /**
+     * `maxComputeWorkGroupInvocations`, `maxComputeSharedMemorySize`, `maxPerStageDescriptorStorageImages`.
+     */
+    uint32_t group_threads;
+    uint32_t shared_bytes;
+    uint32_t storage_images;
+    /**
+     * `minUniformBufferOffsetAlignment`
+     */
+    uint64_t uniform_align;
+    /**
+     * `timestampPeriod`, and `timestampValidBits` of the replay's queue: 0 = it has none.
+     */
+    float timestamp_ns;
+    uint32_t timestamp_bits;
+} PnVkbFgDevice;
+
+/**
  * The index buffer the command buffer holds: bound again only when it changes (`DM_VK_VB_FILTER`), forgotten with the
  * dynamic state (`vka_dyn_invalidate`).
  */
@@ -2270,11 +2313,6 @@ typedef struct PnVkbTexHost {
     struct PnVkbImageHost images;
     struct PnVkbUploadHost upload;
 } PnVkbTexHost;
-
-/**
- * A Vulkan function without its type (`PFN_vkVoidFunction`).
- */
-typedef void (*PnVkbFn)(void);
 
 /**
  * The Vulkan functions the textures call, from the replay's table once everything that wraps one is in it (the encoder, the
@@ -3122,6 +3160,42 @@ bool pn_vkb_rc_done(uint64_t sub,
  * `out` is valid.
  */
 bool pn_vkb_rc_find(uint64_t addr, struct PnVkbRcEntry *out);
+
+/**
+ * Hands over the device and the path of the DLL before one of the LSFGs is loaded. Both are copied.
+ *
+ * # Safety
+ *
+ * `device` points to what its type says; its path is null or ends in zero.
+ */
+void pn_vkb_fg_device(const struct PnVkbFgDevice *device);
+
+/**
+ * The motion's resolution in percent when the player leaves it open: the highest whose measured time fits a third of the
+ * game's own frame and does not slow the game down. Seconds between two game frames without generated ones and with them
+ * (0: not known yet). Asked once per game frame.
+ */
+uint32_t pn_vkb_fg_auto_flow(double own_s,
+                             double now_s);
+
+/**
+ * Starts to load LSFG 3.1 from the DLL [`super::pn_vkb_fg_device`] named. 0: there is none, `why` says so.
+ *
+ * # Safety
+ *
+ * `why` is null or has `size` writable bytes.
+ */
+int pn_vkb_lsfg31_load(char *why,
+                       int size);
+
+/**
+ * 1: the programs are in `out`, for good. 0: not yet, -1: there are none; `why` says it.
+ *
+ * # Safety
+ *
+ * `out` is writable; `why` is null or has `size` writable bytes.
+ */
+int pn_vkb_lsfg31_ready(PnLsfgShaderArchive *out, char *why, int size);
 
 /**
  * Takes the index buffer of an indexed draw, which the replay found at `at` of `buf`, `run` bytes of it (0 = not placed);

@@ -60,7 +60,7 @@ local changes are in the module's [README](../engine/peanuts/coop/README.md). Th
 
 File-backed memory pools (the launcher's per-game **RAM saver (uses storage)**, `DM_MEM_FILEBACK`) come from [Anka Native](https://github.com/EddizEge/AnkaNative)
 v0.2.2 by EddizEge (MIT, "Copyright (c) 2026 EddizEge" with the MIT permission notice in [LICENSE](../LICENSE)): `engine/gfx/vk_android/vka_fileback.h` and its test
-`engine/host/tests/t_android_fileback.c` as they were there, the "File-backed pools" part of `engine/gfx/vk_android/vka_mem.c` with its hook in `engine/gfx/nvn/nvn_pool.c`, and the
+`engine/host/tests/t_android_fileback.c`, `crates/rt-memory/src/file_pieces.rs` (the table of pieces, once in that header), the "File-backed pools" part of `engine/gfx/vk_android/vka_mem.c` with its hook in `engine/gfx/nvn/nvn_pool.c`, and the
 "Shader-code pools" part of `engine/gfx/nvn/nvn_shpool.c` (`DM_VK_PLACE_SHADER_POOLS`, `DM_VK_SHPOOL_LOG`, `nvn_shader_code_readable`) with its hooks in the same file, fitted to
 this host (here the default for every game on Android). Thanks to them.
 
@@ -200,6 +200,11 @@ Version: 1.3.0 (commit 1e4b887)
 Used under: Apache-2.0
 Local changes: none
 ```
+
+LSFG 4 runs the programs in the player's own `Lossless.dll` (Lossless Scaling, proprietary: nothing of it is part of this repository or of any APK). Which program reads and
+writes what (`crates/rt-framegen/src/lsfg4.rs`) follows [LSFG4-VK](https://github.com/AreChen/LSFG4-VK) by AreChen, GPL-3.0-only, commit f77fa3d. One file is adapted from it: `crates/rt-framegen/shaders/pyramid.comp`
+(LSFG4-VK's `src/pyramid.comp`, changed on 2026-12-23, its header says how) and the SPIR-V made of it, `crates/rt-framegen/src/pyramid_spv.rs`.
+This project has no affiliation with Lossless Scaling.
 
 Thanks to them.
 

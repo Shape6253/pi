@@ -1,10 +1,15 @@
 // Peanuts Native — Lossless Scaling PE & SPIR-V Extractor
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-// Ported from engine/gfx/vk_android/lsfg/lsfg_dll.c (Eden / lsfg-vk).
+// Ported from the former engine/gfx/vk_android/lsfg/lsfg_dll.c (Eden / lsfg-vk).
 
+use crate::dll::{inspect_dll, lsfg31, lsfg31_misfit, resource, Lsfg31};
+use crate::dxbc;
 use core::ffi::{c_char, CStr};
+use std::ffi::CString;
+use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub const PN_LSFG_SH_MIPMAPS: u32 = 255;
 pub const PN_LSFG_SH_GENERATE: u32 = 256;
@@ -43,6 +48,21 @@ pub enum PnPeStatus {
     NotPe = 3,
     MissingShaders = 4,
     TranslationFailed = 5,
+    /// LSFG 3.1 is there, LSFG 4 is not: Steam's branch `lsfg-vk`, or a version before 3.3.
+    OnlyLsfg31 = 6,
+    /// The programs of LSFG 4 are there, but not the ones this build knows.
+    OtherLsfg4 = 7,
+    /// The programs of LSFG 3.1 are there, but not the ones this build knows.
+    OtherLsfg31 = 8,
+}
+
+impl PnPeStatus {
+    /// For the player.
+    pub fn text(self) -> &'static str {
+        // SAFETY: one of the constant texts below, which end in zero.
+        let text = unsafe { CStr::from_ptr(pn_fg_pe_status_name(self)) };
+        text.to_str().unwrap_or_default()
+    }
 }
 
 #[repr(C)]
@@ -144,7 +164,7 @@ fn read_res_dir(data: &[u8], dir_off: usize, max_entries: usize) -> Option<Vec<(
     Some(entries)
 }
 
-fn is_valid_spirv_bytes(bytes: &[u8]) -> bool {
+pub(crate) fn is_valid_spirv_bytes(bytes: &[u8]) -> bool {
     if bytes.len() < 20 || bytes.len() % 4 != 0 {
         return false;
     }
@@ -216,7 +236,7 @@ pub fn renumber_spirv_bindings(words: &mut [u32]) {
     }
 }
 
-fn collect_rcdata(data: &[u8]) -> Result<Vec<(u32, &[u8])>, PnPeStatus> {
+pub(crate) fn collect_rcdata(data: &[u8]) -> Result<Vec<(u32, &[u8])>, PnPeStatus> {
     let dos = rd16(data, 0).ok_or(PnPeStatus::NotPe)?;
     if dos != DOS_MAGIC {
         return Err(PnPeStatus::NotPe);
@@ -324,45 +344,88 @@ fn collect_rcdata(data: &[u8]) -> Result<Vec<(u32, &[u8])>, PnPeStatus> {
                 break;
             }
         }
+        // a DLL has one directory for each type: more of them would only be read again and again
+        break;
     }
     Ok(resources)
 }
 
 pub fn validate_pe_bytes(data: &[u8]) -> PnPeStatus {
-    let resources = match collect_rcdata(data) {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
-    for id in required_shader_ids() {
-        let target = id + PN_LSFG_NATIVE_FP16_OFFSET;
-        let found = resources
-            .iter()
-            .any(|(res_id, slice)| *res_id == target && is_valid_spirv_bytes(slice));
-        if !found {
-            return PnPeStatus::MissingShaders;
-        }
+    match inspect_dll(data) {
+        Ok(found) => match found.lsfg31 {
+            Lsfg31::None => PnPeStatus::MissingShaders,
+            Lsfg31::OtherVersion => PnPeStatus::OtherLsfg31,
+            Lsfg31::Spirv | Lsfg31::Dxbc => PnPeStatus::Ok,
+        },
+        Err(st) => st,
     }
-    PnPeStatus::Ok
 }
 
+/// Why the first program that could not be taken over was not, for [`pn_fg_pe_status_name`].
+static REASON: OnceLock<CString> = OnceLock::new();
+
+/// The chain's layouts are fixed: a program that binds anything else is refused here, not met by the driver.
+fn translated31(id: u32, bytes: &[u8]) -> Result<Vec<u32>, String> {
+    let program = dxbc::tokens(bytes).ok_or("damaged")?;
+    // the chain needs `shaderFloat16` for the branch's own programs already
+    let s = dxbc::translate(&program, true).map_err(|e| e.to_string())?;
+    match lsfg31_misfit(id, &s) {
+        None => Ok(s.words),
+        Some(why) => Err(why),
+    }
+}
+
+/// LSFG 3.1's performance programs as SPIR-V: taken over from Steam's branch `lsfg-vk`, translated from the default one.
+/// Both bind in the order constants, samplers, textures, images.
 pub fn extract_pe_shaders(data: &[u8]) -> Result<Vec<(u32, Vec<u32>)>, PnPeStatus> {
     let resources = collect_rcdata(data)?;
-    let ids = required_shader_ids();
+    let native = match lsfg31(&resources) {
+        Lsfg31::None => return Err(PnPeStatus::MissingShaders),
+        Lsfg31::OtherVersion => return Err(PnPeStatus::OtherLsfg31),
+        found => found == Lsfg31::Spirv,
+    };
     let mut modules = Vec::with_capacity(PN_LSFG_NMODULES);
-    for id in ids {
-        let target = id + PN_LSFG_NATIVE_FP16_OFFSET;
-        let hit = resources
-            .iter()
-            .find(|(res_id, slice)| *res_id == target && is_valid_spirv_bytes(slice))
-            .ok_or(PnPeStatus::MissingShaders)?;
-        let mut words = Vec::with_capacity(hit.1.len() / 4);
-        for chunk in hit.1.chunks_exact(4) {
-            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        renumber_spirv_bindings(&mut words);
+    for id in required_shader_ids() {
+        let offset = if native { PN_LSFG_NATIVE_FP16_OFFSET } else { 0 };
+        let bytes = resource(&resources, id + offset).ok_or(PnPeStatus::MissingShaders)?;
+        let words = if native {
+            let mut words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            renumber_spirv_bindings(&mut words);
+            words
+        } else {
+            translated31(id, bytes).map_err(|why| {
+                let line = format!("program {id} of LSFG 3.1: {why}");
+                // the first reason stays: the status says it
+                let _ = REASON.set(CString::new(line).unwrap_or_default());
+                PnPeStatus::TranslationFailed
+            })?
+        };
         modules.push((id, words));
     }
     Ok(modules)
+}
+
+/// Lossless.dll has 6 MiB: a file ten times that is another one, and is not read.
+const MAX_DLL_BYTES: u64 = 64 << 20;
+
+/// The bytes of the DLL at `path`.
+pub fn read_dll_file(path: &Path) -> Result<Vec<u8>, PnPeStatus> {
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => PnPeStatus::NotInstalled,
+        _ => PnPeStatus::Unreadable,
+    };
+    let file = std::fs::File::open(path).map_err(failed)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DLL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_DLL_BYTES {
+        return Err(PnPeStatus::Unreadable);
+    }
+    Ok(bytes)
 }
 
 fn read_dll_path(path: *const c_char) -> Result<Vec<u8>, PnPeStatus> {
@@ -386,17 +449,19 @@ fn read_dll_path(path: *const c_char) -> Result<Vec<u8>, PnPeStatus> {
         };
         Path::new(s)
     };
-    let bytes = std::fs::read(p).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            PnPeStatus::NotInstalled
-        } else {
-            PnPeStatus::Unreadable
-        }
-    })?;
-    if bytes.is_empty() {
-        return Err(PnPeStatus::Unreadable);
+    read_dll_file(p)
+}
+
+/// The programs as C has them; [`pn_fg_free_shader_archive`] gives them back.
+pub fn archive_shaders(modules: Vec<(u32, Vec<u32>)>) -> PnLsfgShaderArchive {
+    let mut archive = PnLsfgShaderArchive::default();
+    for (slot, (id, words)) in archive.modules.iter_mut().zip(modules) {
+        let nwords = words.len() as u32;
+        let words = Box::into_raw(words.into_boxed_slice()).cast();
+        *slot = PnLsfgShaderModule { id, nwords, words };
+        archive.count += 1;
     }
-    Ok(bytes)
+    archive
 }
 
 unsafe fn extract_into_archive(slice: &[u8], out_archive: *mut PnLsfgShaderArchive) -> PnPeStatus {
@@ -404,21 +469,8 @@ unsafe fn extract_into_archive(slice: &[u8], out_archive: *mut PnLsfgShaderArchi
         Ok(m) => m,
         Err(st) => return st,
     };
-    let mut archive = PnLsfgShaderArchive::default();
-    for (idx, (id, words)) in modules.into_iter().enumerate() {
-        let nwords = words.len() as u32;
-        let mut boxed = words.into_boxed_slice();
-        let ptr = boxed.as_mut_ptr();
-        core::mem::forget(boxed);
-        archive.modules[idx] = PnLsfgShaderModule {
-            id,
-            nwords,
-            words: ptr,
-        };
-        archive.count = (idx + 1) as u32;
-    }
     // SAFETY: Caller guarantees `out_archive` is writable and aligned.
-    unsafe { *out_archive = archive };
+    unsafe { *out_archive = archive_shaders(modules) };
     PnPeStatus::Ok
 }
 
@@ -540,7 +592,19 @@ pub extern "C" fn pn_fg_pe_status_name(status: PnPeStatus) -> *const c_char {
         PnPeStatus::MissingShaders => {
             b"the DLL lacks the frame generation shaders (another Lossless Scaling version?)\0"
         }
-        PnPeStatus::TranslationFailed => b"a shader could not be taken over\0",
+        PnPeStatus::TranslationFailed => match REASON.get() {
+            Some(why) => return why.as_ptr(),
+            None => b"a shader could not be taken over\0",
+        },
+        PnPeStatus::OnlyLsfg31 => {
+            b"the DLL holds LSFG 3.1 but not LSFG 4 (wrong Steam branch: select Lossless Scaling's default branch and update it)\0"
+        }
+        PnPeStatus::OtherLsfg4 => {
+            b"the DLL holds a version of LSFG 4 this build does not know yet\0"
+        }
+        PnPeStatus::OtherLsfg31 => {
+            b"the DLL holds a version of LSFG 3.1 this build does not know yet\0"
+        }
     };
     s.as_ptr().cast()
 }

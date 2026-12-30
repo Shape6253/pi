@@ -963,6 +963,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) present_prewait;
     /**
+     * `DM_VK_PRESENT_QUEUE`: with frame generation, present on a queue of its own (`< 0` = the driver's default, on with Turnip). The queue is made with the device: `0` at the start leaves none to switch on.
+     */
+    PN_ATOMIC(int32_t) present_queue;
+    /**
      * `DM_VK_HANG_S`: IEEE-754 f32 bits for GPU hang timeout in seconds (default `6.0`).
      */
     PN_ATOMIC(uint32_t) hang_s_bits;
@@ -1448,7 +1452,8 @@ typedef struct PnLiveControls {
     PN_ATOMIC(int32_t) nvn_tail_release;
     /**
      * `DM_NVN_RECORD_TWIN`: the replay reads copies of a submission's command records (`0` = off, `1` = on, `2` = on and compared with
-     * the records before the commit, `-1` = on where the CPU does not cache the GPU's memory, default `-1`).
+     * the records before the commit, `3` = as `2`, and measures the ways to read them, `-1` = on where the CPU does not cache the
+     * GPU's memory, default `-1`).
      */
     PN_ATOMIC(int32_t) nvn_record_twin;
     /**

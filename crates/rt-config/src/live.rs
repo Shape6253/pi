@@ -106,6 +106,8 @@ pub struct PnLiveControls {
     pub present_gate_wait_ms_bits: AtomicU32,
     /// `DM_VK_PRESENT_PREWAIT`: `-1` = auto (`prewait || g_fg_on`), `0` = off, `1` = on.
     pub present_prewait: AtomicI32,
+    /// `DM_VK_PRESENT_QUEUE`: with frame generation, present on a queue of its own (`< 0` = the driver's default, on with Turnip). The queue is made with the device: `0` at the start leaves none to switch on.
+    pub present_queue: AtomicI32,
     /// `DM_VK_HANG_S`: IEEE-754 f32 bits for GPU hang timeout in seconds (default `6.0`).
     pub hang_s_bits: AtomicU32,
     /// `DM_VK_UPLOAD_INFLIGHT_MB`: IEEE-754 f32 bits for upload batch inflight cap in MiB (default `256.0`).
@@ -353,7 +355,8 @@ pub struct PnLiveControls {
     /// (`PnDrawConfig::tail_release`), `0` = off, `1` = on, `2` = on and checked, `3` = on with poison, default `-1`).
     pub nvn_tail_release: AtomicI32,
     /// `DM_NVN_RECORD_TWIN`: the replay reads copies of a submission's command records (`0` = off, `1` = on, `2` = on and compared with
-    /// the records before the commit, `-1` = on where the CPU does not cache the GPU's memory, default `-1`).
+    /// the records before the commit, `3` = as `2`, and measures the ways to read them, `-1` = on where the CPU does not cache the
+    /// GPU's memory, default `-1`).
     pub nvn_record_twin: AtomicI32,
     /// `DM_VK_TF_PASS`: transform feedback captures share a pass (`0` = off, `1` = on, `2` = on and checked, default `0`).
     pub tf_pass: AtomicI32,
@@ -662,6 +665,7 @@ impl PnLiveControls {
             present_frame_rate_hold_ms: AtomicU32::new(5000),
             present_gate_wait_ms_bits: AtomicU32::new((-1.0f32).to_bits()),
             present_prewait: AtomicI32::new(-1),
+            present_queue: AtomicI32::new(-1),
             hang_s_bits: AtomicU32::new(6.0f32.to_bits()),
             upload_inflight_mb_bits: AtomicU32::new(256.0f32.to_bits()),
             gpu_floor_pct: AtomicI32::new(100),
@@ -1128,6 +1132,9 @@ impl PnLiveControls {
             }
             "DM_VK_ACQ_CPU_WAIT" => {
                 self.acq_cpu_wait.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
+            }
+            "DM_VK_PRESENT_QUEUE" => {
+                self.present_queue.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
             "DM_VK_PRESENT_TRACE" => {
                 let on = v.and_then(parse_c_bool).unwrap_or(false);
@@ -1992,6 +1999,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_FG_GRID",
     "DM_VK_PRESENT_PREWAIT",
     "DM_VK_ACQ_CPU_WAIT",
+    "DM_VK_PRESENT_QUEUE",
     "DM_VK_PRESENT_TRACE",
     "DM_VK_PRESENT_BY_STORAGE",
     "DM_VK_PACE_PANEL",

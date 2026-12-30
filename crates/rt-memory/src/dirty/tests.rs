@@ -583,3 +583,72 @@ fn a_fault_site_counts_its_faults_and_pages() {
     let site = fault::SITES.iter().find(|s| s.pc.load(Relaxed) == pc);
     assert_eq!(site.map(of), Some((lr, 2, 4)));
 }
+
+#[test]
+fn the_index_finds_the_ranges_a_look_at_each_finds() {
+    start();
+    const PAGE: usize = 0x1000;
+    let base = 0x30_0000_0000usize; // never written: only searched
+    let mut x = 88172645463325252u64;
+    let mut random = move |below: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % below as u64) as usize
+    };
+    let mut pools: Vec<(usize, usize)> = Vec::new();
+    for _ in 0..4000 {
+        if pools.len() < 80 && random(2) == 0 {
+            let size = match random(20) {
+                0 => 1 + random(1 << 26),
+                _ => 1 + random(1 << 17),
+            };
+            let pool = (base + random(1 << 12) * PAGE, size);
+            pn_mem_dirty_add(ptr::without_provenance(pool.0), pool.1);
+            pools.push(pool);
+        } else if !pools.is_empty() {
+            let pool = pools.swap_remove(random(pools.len()));
+            pn_mem_dirty_remove(ptr::without_provenance(pool.0), pool.1);
+        }
+        let lo = base + random(1 << 24);
+        let len = 1 + random(1 << 18);
+        let mut found: Vec<usize> = Vec::new();
+        super::index::over(lo, lo + len, |r| found.push(r.slot.load(Relaxed)));
+        let mut each = Vec::new();
+        for_each_live(|r| {
+            if r.base() < lo + len && r.end() > lo {
+                each.push(r.slot.load(Relaxed));
+            }
+        });
+        assert_eq!(found, each);
+        let first = find_range(|r| r.live.load(Acquire) && r.holds(lo, len));
+        let slot = |r: &Range| r.slot.load(Relaxed);
+        assert_eq!(find(lo, len).map(slot), first.map(slot));
+    }
+    for pool in pools {
+        pn_mem_dirty_remove(ptr::without_provenance(pool.0), pool.1);
+    }
+}
+
+#[test]
+fn a_release_misses_no_page_while_pools_come_and_go() {
+    const ROUNDS: usize = 1000;
+    let memory = Memory::pool(4);
+    thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..ROUNDS {
+                let pool = ptr::without_provenance(0x20_0000_0000 + (i % 3) * 0x100_0000);
+                pn_mem_dirty_add(pool, 0x1000 * (1 + i % 200));
+                pn_mem_dirty_remove(pool, 0x1000 * (1 + i % 200));
+                // Without a rest it would keep the lock from every other thread.
+                thread::sleep(Duration::from_micros(20));
+            }
+        });
+        for i in 0..ROUNDS {
+            memory.protect(0, 4);
+            assert!(!memory.writable(i % 4));
+            pn_mem_dirty_before_write(memory.page(i % 4), page());
+            assert!(memory.writable(i % 4), "round {i}");
+        }
+    });
+}

@@ -11,7 +11,12 @@
 
 #define PN_FG_BACKEND_ZEROFG 1
 
-#define PN_FG_NBACKENDS 2
+/**
+ * LSFG 4, from the same `Lossless.dll` as LSFG 3.1 (`LSFG`).
+ */
+#define PN_FG_BACKEND_LSFG4 2
+
+#define PN_FG_NBACKENDS 3
 
 #define PN_FG_ASK_AUTO 0
 
@@ -21,6 +26,8 @@
 
 #define PN_FG_ASK_UNKNOWN 3
 
+#define PN_FG_ASK_LSFG4 4
+
 #define PN_FG_ZFG_SLOTS 2
 
 #define PN_FG_ZFG_GENS 3
@@ -28,6 +35,20 @@
 #define PN_FG_ZFG_CONTEXTS (PN_FG_ZFG_SLOTS * PN_FG_ZFG_GENS)
 
 #define PN_FG_ZFG_MAX_CONTEXTS 8
+
+/**
+ * The 32 programs of LSFG 4 are the `RCDATA` resources 401 to 432.
+ */
+#define PN_LSFG4_FIRST 401
+
+#define PN_LSFG4_PROGRAMS 32
+
+/**
+ * What LSFG 3.1 asks of the device's compute groups: threads, and bytes of shared memory.
+ */
+#define PN_LSFG31_GROUP_THREADS 1024
+
+#define PN_LSFG31_SHARED_BYTES 12288
 
 #define PN_LSFG_SH_MIPMAPS 255
 
@@ -50,6 +71,18 @@ enum PnPeStatus
     PnPeStatus_NotPe = 3,
     PnPeStatus_MissingShaders = 4,
     PnPeStatus_TranslationFailed = 5,
+    /**
+     * LSFG 3.1 is there, LSFG 4 is not: Steam's branch `lsfg-vk`, or a version before 3.3.
+     */
+    PnPeStatus_OnlyLsfg31 = 6,
+    /**
+     * The programs of LSFG 4 are there, but not the ones this build knows.
+     */
+    PnPeStatus_OtherLsfg4 = 7,
+    /**
+     * The programs of LSFG 3.1 are there, but not the ones this build knows.
+     */
+    PnPeStatus_OtherLsfg31 = 8,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -70,6 +103,10 @@ enum PnLsfgReadiness
     PnLsfgReadiness_MissingStorageFormat = 3,
     PnLsfgReadiness_MissingLinearFilter = 4,
     PnLsfgReadiness_DisabledBuild = 5,
+    /**
+     * Too few threads in a compute group, or too little shared memory.
+     */
+    PnLsfgReadiness_SmallGroups = 6,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -164,6 +201,11 @@ typedef struct PnLsfgReadinessInput {
     bool has_null_descriptor;
     bool force_no_null_desc;
     uint32_t panel_max_hz;
+    /**
+     * `maxComputeWorkGroupInvocations`, `maxComputeSharedMemorySize`.
+     */
+    uint32_t group_threads;
+    uint32_t shared_bytes;
 } PnLsfgReadinessInput;
 
 typedef struct PnLsfgReadinessReport {
@@ -210,7 +252,12 @@ extern "C" {
 #endif // __cplusplus
 
 /**
- * Parses `DM_FG_BACKEND` (`"lsfg"`, `"zerofg"`, or `"auto"`; null/empty -> auto; else unknown).
+ * Whether a backend that fails after it was picked gives way to the next one: only where the player named none.
+ */
+bool pn_fg_backend_gives_way(int32_t ask);
+
+/**
+ * Parses `DM_FG_BACKEND` (`"lsfg"`, `"zerofg"`, `"lsfg4"`, or `"auto"`; null/empty -> auto; else unknown).
  *
  * # Safety
  * `env` must be null or point to a valid NUL-terminated C string.
@@ -229,12 +276,12 @@ int32_t pn_fg_backend_ask(const char *env);
 int32_t pn_fg_backend_order(int32_t ask, const int32_t *built, int32_t *order);
 
 /**
- * Returns the NUL-terminated name for a backend id (`"lsfg"`, `"zerofg"`, or `"none"`).
+ * Returns the NUL-terminated name for a backend id (`"lsfg"`, `"zerofg"`, `"lsfg4"`, or `"none"`).
  */
 const char *pn_fg_backend_name(int32_t backend);
 
 /**
- * Returns the NUL-terminated name for a backend request value (`"lsfg"`, `"zerofg"`, or `"auto"`).
+ * Returns the NUL-terminated name for a backend request value (`"lsfg"`, `"zerofg"`, `"lsfg4"`, or `"auto"`).
  */
 const char *pn_fg_backend_ask_name(int32_t ask);
 
@@ -335,6 +382,15 @@ const char *pn_fg_pe_status_name(PnPeStatus status);
  * `pacer` must be a valid, aligned, non-null pointer.
  */
 void pn_fg_pacer_init(struct PnFgPacer *pacer);
+
+/**
+ * Seconds the game itself takes for a frame, 0 = not known yet. What it took while no frame was generated, unless it has
+ * become faster since: the time measured beside generated frames holds their own cost.
+ *
+ * # Safety
+ * `pacer` is null or points to an initialized `PnFgPacer`.
+ */
+double pn_fg_pacer_own_interval(const struct PnFgPacer *pacer);
 
 /**
  * Resets runtime state of a `PnFgPacer` while preserving caller configuration (`decoupled`, `min_base`).

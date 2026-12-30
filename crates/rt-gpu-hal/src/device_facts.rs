@@ -11,7 +11,7 @@ use core::ffi::{CStr, c_void};
 pub const PN_HAL_NO_QUEUE: u32 = u32::MAX;
 const QUEUE_GRAPHICS: u32 = 0x1;
 const QUEUE_COMPUTE: u32 = 0x2;
-/// `sizeof(VkQueueFamilyProperties)`: queueFlags first.
+/// `sizeof(VkQueueFamilyProperties)`: queueFlags first, then queueCount.
 const QUEUE_PROPS_SIZE: usize = 24;
 /// `sizeof(VkExtensionProperties)`: the name (256 chars), then specVersion.
 const EXT_PROPS_SIZE: usize = 260;
@@ -27,6 +27,24 @@ pub fn queue_family(flags: impl IntoIterator<Item = u32>) -> Option<u32> {
         .map(|i| i as u32)
 }
 
+/// The `queueFlags` and `queueCount` of each family.
+///
+/// # Safety
+/// `props` must point to `n` readable `VkQueueFamilyProperties`, for as long as the iterator lives.
+pub(crate) unsafe fn family_props(
+    props: *const c_void,
+    n: u32,
+) -> impl Iterator<Item = (u32, u32)> {
+    let base = props.cast::<u8>();
+    // SAFETY: `n` structures of QUEUE_PROPS_SIZE bytes per contract; these are the first two u32 of each.
+    (0..n as usize).map(move |i| unsafe {
+        base.add(i * QUEUE_PROPS_SIZE)
+            .cast::<[u32; 2]>()
+            .read_unaligned()
+            .into()
+    })
+}
+
 /// C ABI of [`queue_family`] over a `VkQueueFamilyProperties` array; [`PN_HAL_NO_QUEUE`] for none (also for null).
 ///
 /// # Safety
@@ -36,14 +54,8 @@ pub unsafe extern "C" fn pn_hal_queue_family(props: *const c_void, n: u32) -> u3
     if props.is_null() {
         return PN_HAL_NO_QUEUE;
     }
-    let base = props.cast::<u8>();
-    // SAFETY: `n` structures of QUEUE_PROPS_SIZE bytes per contract; queueFlags is the first u32 of each.
-    let flags = (0..n as usize).map(|i| unsafe {
-        base.add(i * QUEUE_PROPS_SIZE)
-            .cast::<u32>()
-            .read_unaligned()
-    });
-    queue_family(flags).unwrap_or(PN_HAL_NO_QUEUE)
+    // SAFETY: as the caller's.
+    queue_family(unsafe { family_props(props, n) }.map(|f| f.0)).unwrap_or(PN_HAL_NO_QUEUE)
 }
 
 /// A list read with the two-call Vulkan idiom is whole only when both calls returned VK_SUCCESS (VK_INCOMPLETE: it

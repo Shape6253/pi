@@ -23,7 +23,7 @@ public final class FrameGenSheet {
     public static final int[] MULTS = {2, 3, 4};
     public static final int[] TARGETS = {0, 60, 90, 120};
     public static final int[] TARGET_CHOICES = {60, 90, 120};
-    public static final int[] FLOWS = {25, 50, 75, 100};
+    public static final int[] FLOWS = {25, 50, 75, 100}, FLOWS_AUTO = {0, 25, 50, 75, 100};
 
     public enum ReadinessStatus {
         READY,
@@ -64,8 +64,12 @@ public final class FrameGenSheet {
         public boolean enabled;
         public int multiplier = 2;
         public int targetRate = 0;
+        /** 0: Auto, where autoFlow offers it (LSFG 4) */
         public int flowPercent = 50;
+        public boolean autoFlow;
         public boolean dllInstalled;
+        /** The player picked it, and it stays until they take it back */
+        public boolean dllPicked;
         public String dllSummary = "";
         public String backendLabel = "Vulkan";
         public ReadinessInput readiness = new ReadinessInput();
@@ -77,6 +81,7 @@ public final class FrameGenSheet {
         void onTargetRateChanged(int targetRate);
         void onFlowChanged(int flowPercent);
         void onPickDll();
+        void onForgetDll();
         void onDone();
     }
 
@@ -274,13 +279,15 @@ public final class FrameGenSheet {
         PUi.add(opts, targetBox, 0);
 
         PUi.add(opts, PUi.text(c, "Flow quality", 13, R.color.pn_text_2, 600), 12);
-        int flowIdx = indexOf(FLOWS, clampFlow(st.flowPercent), 1);
-        PUi.Segmented flowTabs = Sheet.tabs(c, new String[]{"25%", "50%", "75%", "100%"}, flowIdx, idx -> {
-            st.flowPercent = FLOWS[idx];
+        int[] flows = st.autoFlow ? FLOWS_AUTO : FLOWS;
+        String[] flowNames = st.autoFlow ? new String[]{"Auto", "25%", "50%", "75%", "100%"} : new String[]{"25%", "50%", "75%", "100%"};
+        int flowIdx = indexOf(flows, st.autoFlow && st.flowPercent == 0 ? 0 : clampFlow(st.flowPercent), 1);
+        PUi.Segmented flowTabs = Sheet.tabs(c, flowNames, flowIdx, idx -> {
+            st.flowPercent = flows[idx];
             if (actions != null) actions.onFlowChanged(st.flowPercent);
         });
         PUi.add(opts, flowTabs, 6);
-        PUi.add(opts, PUi.small(c, "Lower flow quality uses less GPU bandwidth on mobile devices."), 6);
+        PUi.add(opts, PUi.small(c, st.autoFlow ? "Auto takes the highest quality your GPU has time for." : "Lower flow quality uses less GPU bandwidth on mobile devices."), 6);
 
         PUi.add(controlsCard, opts, 0);
         syncVisibility.run();
@@ -298,6 +305,10 @@ public final class FrameGenSheet {
             if (actions != null) actions.onPickDll();
         });
         PUi.add(dllCard, pickBtn, 12);
+        if (st.dllPicked) PUi.add(dllCard, PUi.button(c, "Remove the picked file", PUi.Kind.TONAL, v -> {
+            if (dismissSheet != null) dismissSheet.run();
+            if (actions != null) actions.onForgetDll();
+        }), 8);
         PUi.add(dllCard, PUi.small(c, "Ported from Eden (GPL-3.0-or-later). Lossless.dll is yours and is never part of the app."), 10);
         body.group(dllCard);
 

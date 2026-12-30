@@ -267,6 +267,16 @@ fn readiness_allows_missing_null_descriptor_with_dummy_fallback() {
 
     let name = unsafe { CStr::from_ptr(pn_fg_readiness_name(PnLsfgReadiness::ReadyDummyDescFallback)) };
     assert_eq!(name.to_str().unwrap(), "ReadyDummyDescFallback");
+
+    // the largest groups of LSFG 3.1's programs
+    let mut small = PnLsfgReadinessInput {
+        group_threads: 512,
+        ..PnLsfgReadinessInput::default()
+    };
+    assert_eq!(evaluate_readiness(&small).status, PnLsfgReadiness::SmallGroups);
+    assert!(!evaluate_readiness(&small).can_run);
+    small.group_threads = 1024;
+    assert!(evaluate_readiness(&small).can_run);
 }
 
 #[test]
@@ -408,6 +418,25 @@ fn closed_loop_pacer_warmups_caps_and_backpressure() {
         }
     }
     assert!(any_cap, "expected 60 Hz panel cap to report capped");
+}
+
+#[test]
+fn the_games_own_interval_leaves_out_what_generated_frames_cost() {
+    use rt_framegen::pn_fg_pacer_own_interval;
+    let own = |now: f32, unloaded: f32| {
+        let p = PnFgPacer {
+            smoothed_interval: now,
+            unloaded_base_rate: unloaded,
+            ..PnFgPacer::default()
+        };
+        unsafe { pn_fg_pacer_own_interval(&p) }
+    };
+    assert_eq!(unsafe { pn_fg_pacer_own_interval(core::ptr::null()) }, 0.0);
+    assert_eq!(own(0.0, 0.0), 0.0);
+    assert_eq!(own(0.04, 0.0), f64::from(0.04f32));
+    assert!((own(0.04, 30.0) - 1.0 / 30.0).abs() < 1e-6);
+    // a lighter scene since
+    assert!((own(0.02, 30.0) - 0.02).abs() < 1e-6);
 }
 
 #[test]
