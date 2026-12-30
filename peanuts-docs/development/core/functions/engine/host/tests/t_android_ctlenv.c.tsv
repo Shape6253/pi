@@ -1,0 +1,9 @@
+kind	name	function	commit	fate	where	test	why
+function	find			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	main			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	reader			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	rounds			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	setenv			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	unsetenv			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	walk_getenv			gone			replaced by tests/test_live_env_readers.py (setenv stays out of the table) and tests/test_live_switches_old_c.py
+function	test_reader_values			gone			replaced by the tests of crates/rt-config/src/live_switches.rs; the cache of VKA_ENV_STR, still C, has no test now

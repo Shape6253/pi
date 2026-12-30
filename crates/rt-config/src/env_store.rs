@@ -283,7 +283,7 @@ pub fn queue_fence() -> bool {
 }
 
 /// A value of the snapshot, which keeps every text it gave out.
-fn raw(key: &CStr) -> Option<&'static CStr> {
+pub(crate) fn raw(key: &CStr) -> Option<&'static CStr> {
     // SAFETY: a C string that is never freed, or null.
     unsafe {
         let value = pn_rt_env_get(key.as_ptr());

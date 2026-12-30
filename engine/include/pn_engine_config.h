@@ -26,6 +26,11 @@
  */
 #define PN_EPOCH_CURRENT 4
 
+/**
+ * The most switches set live, and the most lines queued for one frame.
+ */
+#define PN_LIVE_SWITCHES 64
+
 #define CONFIG_STR_COUNT 51
 
 #define PN_DBG_BOOT_PROF 1
@@ -2001,6 +2006,21 @@ typedef struct PnLiveControls {
 } PnLiveControls;
 
 /**
+ * A line [`pn_live_switches_apply`] took from the queue.
+ */
+typedef struct PnLiveSwitchLine {
+    char key[64];
+    /**
+     * Empty: the line cleared the switch.
+     */
+    char val[256];
+    /**
+     * False: dropped, [`PN_LIVE_SWITCHES`] others are set already.
+     */
+    bool applied;
+} PnLiveSwitchLine;
+
+/**
  * Game identity resolved from `.pnk` manifest at startup.
  */
 typedef struct PnGameIdentity {
@@ -3140,6 +3160,48 @@ uint64_t pn_live_controls_debug_flags(const struct PnLiveControls *ctl);
  * `ctl` must be either null or a valid, aligned pointer to a live `PnLiveControls`.
  */
 uint32_t pn_live_controls_generation(const struct PnLiveControls *ctl);
+
+/**
+ * A switch as live control sees it: the value a line set, else the process environment's. True: set and not empty, and `out`
+ * holds it, cut to `n` bytes with its NUL.
+ *
+ * # Safety
+ *
+ * `key` must be a NUL-terminated string and `out` valid for writes of `n` bytes.
+ */
+bool pn_live_switch_get(const char *key,
+                        char *out,
+                        uintptr_t n);
+
+/**
+ * Queues a line for the next [`pn_live_switches_apply`], in place of one queued for the same key. 1: queued, 0: dropped,
+ * [`PN_LIVE_SWITCHES`] other keys are queued already, -1: the key is empty, or it or the value is too long.
+ *
+ * # Safety
+ *
+ * `key` and `val` must be NUL-terminated strings.
+ */
+int32_t pn_live_switch_queue(const char *key,
+                             const char *val);
+
+/**
+ * Takes the queued lines into the table, and nowhere else. `out` gets them in their order; returns how many.
+ *
+ * # Safety
+ *
+ * `out` must be valid for writes of [`PN_LIVE_SWITCHES`] lines.
+ */
+uintptr_t pn_live_switches_apply(struct PnLiveSwitchLine *out);
+
+/**
+ * The switches set live for the log, ` KEY=VALUE` each, cut to `n` bytes with their NUL. False, and an empty text: none is.
+ *
+ * # Safety
+ *
+ * `out` must be valid for writes of `n` bytes.
+ */
+bool pn_live_switches_text(char *out,
+                           uintptr_t n);
 
 /**
  * Reads `neutral` from the env snapshot, falling back to `legacy` when unset or empty.

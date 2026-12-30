@@ -6,6 +6,7 @@
 pub mod env_store;
 pub mod epochs;
 pub mod live;
+pub mod live_switches;
 pub mod log;
 /// cbindgen:ignore
 pub mod nvn;
@@ -31,6 +32,10 @@ pub use live::{
     pn_live_controls_apply_kv, pn_live_controls_debug_flags, pn_live_controls_from_env,
     pn_live_controls_generation, pn_live_controls_init,
     pn_live_controls_sync_env, PnLiveControls, ALL_LIVE_KEYS,
+};
+pub use live_switches::{
+    pn_live_switch_get, pn_live_switch_queue, pn_live_switches_apply, pn_live_switches_text,
+    PnLiveSwitchLine, PN_LIVE_SWITCHES,
 };
 pub use online::{
     decode_pin_sha256, host_matches_redirect_lists, online_has_account, pn_rt_online_decode_pin,

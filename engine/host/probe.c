@@ -386,7 +386,7 @@ static void watch_install(void) {
     watch_start();
 }
 // A switch the live control can change (DM_PROBE_LIVE, DM_PROBE_WATCH, DM_DRS): its table first (vka_ctl.c nxhost_env_str: an "env KEY=VALUE" line never reaches the
-// process environment, vka_ctlenv.h), pn_env_get on a host without it. NULL when unset or empty; the text is in b
+// process environment), pn_env_get on a host without it. NULL when unset or empty; the text is in b
 int nxhost_env_str(const char *key, char *out, size_t n) __attribute__((weak));
 static const char *live_env(const char *key, char *b, size_t n) {
     if (nxhost_env_str) return nxhost_env_str(key, b, n) ? b : NULL;

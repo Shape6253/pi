@@ -1,0 +1,6 @@
+kind	name	function	commit	fate	where	test	why
+function	vka_ctlenv_apply			moved	crates/rt-config/src/live_switches.rs::pn_live_switches_apply	crates/rt-config/src/live_switches.rs::a_line_counts_once_it_is_applied	
+function	vka_ctlenv_find_locked			moved	crates/rt-config/src/live_switches.rs::get	crates/rt-config/src/live_switches.rs::a_line_counts_once_it_is_applied	
+function	vka_ctlenv_get			moved	crates/rt-config/src/live_switches.rs::pn_live_switch_get	crates/rt-config/src/live_switches.rs::a_cleared_switch_is_unset_whatever_the_start_had	
+function	vka_ctlenv_queue			moved	crates/rt-config/src/live_switches.rs::pn_live_switch_queue	crates/rt-config/src/live_switches.rs::a_full_table_drops_new_keys_only	
+function	vka_ctlenv_str			gone			replaced by vka_env_str_slow in vka_ctl.c, which stays C: the cache of VKA_ENV_STR

@@ -1,7 +1,7 @@
-"""Live control's "env KEY=VALUE" lines and their readers (engine/gfx/vk_android/vka_ctl.c, vka_ctlenv.h; peanuts-docs/development/android/TESTING.md "Live control").
+"""Live control's "env KEY=VALUE" lines and their readers (engine/gfx/vk_android/vka_ctl.c, crates/rt-config/src/live_switches.rs; peanuts-docs/development/android/TESTING.md "Live control").
 A line sets the switch only in the replay's override table: the process environment is never changed while the game runs (bionic's setenv frees the environ array other
 threads walk in getenv). So a switch in vka_ctl.c's live table must be read through the table (VKA_ENV, VKA_ENV_STR, vka_env_str), never with getenv, except by a reader
-that runs once at start. engine/host/tests/t_android_ctlenv.c tests the tables themselves."""
+that runs once at start. live_switches.rs and test_live_switches_old_c.py test the table itself."""
 import re
 import unittest
 from pathlib import Path
@@ -46,9 +46,9 @@ def table(src, name):
 
 class LiveEnvReaders(unittest.TestCase):
     def test_apply_never_changes_the_environment(self):
-        for f in ('vka_ctl.c', 'vka_ctlenv.h'):
-            text = code((VK / f).read_text(encoding='utf-8'))
-            self.assertIsNone(re.search(r'\b(setenv|unsetenv|putenv)\s*\(', text), f)
+        for f in (VK / 'vka_ctl.c', ROOT / 'crates/rt-config/src/live_switches.rs'):
+            text = code(f.read_text(encoding='utf-8'))
+            self.assertIsNone(re.search(r'\b(setenv|unsetenv|putenv|set_var|remove_var)\s*\(', text), f.name)
 
     def test_a_control_line_starts_from_frame_generations_own_defaults(self):
         ctl, fg = ((VK / f).read_text(encoding='utf-8') for f in ('vka_ctl.c', 'vka_framegen.c'))

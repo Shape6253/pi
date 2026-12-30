@@ -15,7 +15,7 @@
 #include "../../host/dm.h"
 #include "../../include/pn_texture.h"   // PnTexImgLink, PnTexFormats
 #include "../../include/pn_vk_backend.h"
-#include "vka_ctlenv.h"   // the switches set live (VKA_ENV_STR's cache)
+#include "../../include/pn_rt_env.h"
 
 #define VLOG(...) LOG("[vk] " __VA_ARGS__)
 #define VRED(...) LOG("[RED] vk: " __VA_ARGS__)
@@ -86,15 +86,15 @@ static inline double vka_env_c(vka_envc *c, const char *key, double def) {
 #define VKA_ENVF(key, def) ({ static vka_envc c_; vka_env_c(&c_, key, def); })
 #define VKA_ENV(key, def) ((int)VKA_ENVF(key, def))
 int vka_env_str(const char *key, char *out, size_t n);   // a string switch as live control sees it (1 = set); not cached: for switches read rarely
-// VKA_ENV_STR("DM_VK_<NAME>") is a string switch as live control sees it (NULL when unset or empty), cached per call site and thread (vka_ctlenv.h vka_ctlenv_strc): one compare
-// while nothing changed, so it takes getenv's place on a hot path. Live control never changes the process environment, so a switch it can set is read through this, VKA_ENV or
-// vka_env_str, never getenv. The text stays valid on the calling thread until that call site's next call
-const char *vka_env_str_slow(vka_ctlenv_strc *c, uint32_t gen, const char *key);   // vka_ctl.c
-static inline const char *vka_env_str_c(vka_ctlenv_strc *c, const char *key) {
+// VKA_ENV_STR("DM_VK_<NAME>"): the same (NULL when unset or empty), cached per call site and thread, one compare while nothing changed, so it takes getenv's place on a hot
+// path. Live control never changes the process environment: never getenv for a switch it can set. The text stays valid on the calling thread until that call site's next call
+typedef struct { uint32_t gen; int set; char v[1024]; } vka_env_strc;
+const char *vka_env_str_slow(vka_env_strc *c, uint32_t gen, const char *key);   // vka_ctl.c
+static inline const char *vka_env_str_c(vka_env_strc *c, const char *key) {
     uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_acquire);   // acquire: the table a newer generation was bumped after is what the refresh reads
     return c->gen == g ? (c->set ? c->v : NULL) : vka_env_str_slow(c, g, key);
 }
-#define VKA_ENV_STR(key) ({ static _Thread_local vka_ctlenv_strc c_; vka_env_str_c(&c_, key); })
+#define VKA_ENV_STR(key) ({ static _Thread_local vka_env_strc c_; vka_env_str_c(&c_, key); })
 // Log window shared by DM_VK_SB_PEEK/UB_PEEK/TEX_PEEK/RANGE_WATCH/ZLOG and report counters (from DM_VK_LOG_FROM, at most DM_VK_LOG_LINES).
 #define VKA_LOG_FROM() ((uint64_t)VKA_ENV("DM_VK_LOG_FROM", 0))
 #define VKA_LOG_LINES(def) VKA_ENV("DM_VK_LOG_LINES", def)

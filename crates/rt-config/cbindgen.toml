@@ -111,6 +111,8 @@ include = [
     "PnConfigStrId",
     "PnEngineConfig",
     "PnLiveControls",
+    "PN_LIVE_SWITCHES",
+    "PnLiveSwitchLine",
     "PnGameLanguage",
     "PnCoopMode",
     "PnControllerLayout",

@@ -1,6 +1,6 @@
 # rt-config
 
-The runtime's configuration in one place: the environment and profile values read once at start (`PnEngineConfig`), the switches that change while a game runs (`PnLiveControls`, atomics the C side reads without a lock), the launch session and the default gates by epoch. The C engine reads no environment variable on a hot path; it asks this crate.
+The runtime's configuration in one place: the environment and profile values read once at start (`PnEngineConfig`), the switches that change while a game runs (`PnLiveControls`, atomics the C side reads without a lock, and `live_switches`, the table of `env KEY=VALUE` lines), the launch session and the default gates by epoch. The C engine reads no environment variable on a hot path; it asks this crate.
 
 | | |
 |---|---|
@@ -19,7 +19,7 @@ The generic host loads its binary profile and optional prewarm seed through the 
 ```sh
 sh scripts/check-runtime-profile.sh
 cargo test --manifest-path crates/Cargo.toml -p rt-config --locked
-python3 -m unittest packer/tests/test_env_switches.py packer/tests/test_auto_defaults.py tests/test_check_no_hotpath_env.py
+python3 -m unittest packer/tests/test_env_switches.py packer/tests/test_auto_defaults.py tests/test_check_no_hotpath_env.py tests/test_live_switches_old_c.py
 ```
 
 `tests/end_to_end_271.rs` turns every game's `games/<title ID>/game.tsv` into a config and back.
