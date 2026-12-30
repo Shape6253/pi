@@ -295,7 +295,7 @@ static VkDescriptorSet set_alloc(VkDescriptorSetLayout l) {
 // ---------- The render pass ----------
 static struct {
     int on, classic; VkRect2D area; uint32_t full_w, full_h, layers, samples; int area_cut;   // classic: begun as a VkRenderPass (DM_VK_CLASSIC_RP); area_cut: area narrowed by DM_VK_RP_AREA
-    uint32_t ncolor; VkFormat cf[8]; uint8_t ckind[8]; VkFormat df, sf;
+    uint32_t ncolor; VkFormat cf[8]; uint8_t ckind[8]; VkFormat df, sf, scratch;
     uint8_t c_load, c_dc; vka_img *catt[8];              // PEANUTS(upstream-candidate): loaded colour targets & image-only DONT_CARE stores
     vka_img *cim[8]; uint32_t clv[8], cl0[8], cnl_ci[8]; int nci;   // the colour attachments (DM_VK_NANSCAN); PEANUTS: cnl_ci for subregion BC alias sync
     vka_img *dim;                                        // the depth / stencil attachment (vka_gbar_pass_end_imgs)
@@ -633,7 +633,7 @@ static void rp_end(void) {
     // to copy next, it waits for every stage: nothing before it is left unordered, and ub_flush records no barrier before the copy
     int ub_keep = draw_end == 2 || (draw_end && pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP));   // B2: past a draw's pass end the deferred updates stay, nothing is copied here
     int ub_bar = UB.q.n && !ub_keep && pn_rg_ubtrk_reset_skips(&g_ub_trk, vka_bar_scoped(), (const PnRgUbEntry *)UB.q.e, (uint32_t)UB.q.n, UB.q.lo, UB.q.hi);   // ub_flush's barrier, which this one can take
-    PnRgBarrier eb = pn_rg_end_barrier(R.df || R.sf, R.swrite, ub_bar, DRAW_LIVE_I32(rg_rules, -1));
+    PnRgBarrier eb = pn_rg_end_barrier((R.df | R.sf | R.scratch) != 0, R.swrite, ub_bar, DRAW_LIVE_I32(rg_rules, -1));
     vka_img *t[9];
     int nt = 0;
     if (!R.sread && !R.nbc) {
@@ -1056,15 +1056,15 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     for (int k = 0; k < nlate; k++) R.dwrote |= (int)(late[k]->asp & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
     vka_tex_feedback(fb_im, fb_lv, nfb);
     fbl_pass_begin();   // PEANUTS: the feedback loop state set again at the pass's first draw: Turnip takes a pass out of tile memory when the state is set inside it
+    const void *depth = pn_vkb_scratch_depth(g_cb, (PnVkbPass *)&R.area, dp, sp || vka_classic_rp());   // DM_VK_SCRATCH_DEPTH: dp, or one of ours
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = R.area, .layerCount = layers, .colorAttachmentCount = (uint32_t)n, .pColorAttachments = ca,
-                          .pDepthAttachment = dp, .pStencilAttachment = sp};
+                          .pDepthAttachment = depth, .pStencilAttachment = sp};
     if (vka_gp_active) {   // DM_VK_GPUPROF: what the pass is, for the step it ends
         char b[96]; size_t bn = (size_t)snprintf(b, sizeof b, "%ux%ux%u", w, h, layers);
         for (int i = 0; i < n && bn < sizeof b; i++) if (ca[i].imageView) bn += (size_t)snprintf(b + bn, sizeof b - bn, " c%d:%d%s", i, R.cf[i], ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "C" : "");
         if (dp || sp) snprintf(b + bn, bn < sizeof b ? sizeof b - bn : 0, " d:%d%s", R.df ? R.df : R.sf, (dp ? dp : sp)->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "C" : "");
         vka_gp_pass(b);
     }
-    R.classic = 0;
     if (vka_classic_rp()) {   // DM_VK_CLASSIC_RP: the same pass as a VkRenderPass with an imageless framebuffer
         rpkey k; memset(&k, 0, sizeof k); fbkey fk; memset(&fk, 0, sizeof fk);
         VkImageView views[9]; VkClearValue cv[9]; uint32_t na = 0;
@@ -1084,10 +1084,10 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         VkRenderPass rp = rp_obtain(&k);
         fk.rp = rp; fk.w = w; fk.h = h; fk.layers = layers; fk.na = na;
         VkFramebuffer fb = rp ? fb_obtain(&fk) : VK_NULL_HANDLE;   // (none only when the driver refused one: the pass falls back to dynamic rendering, logged red)
-        if (fb) {
+        if ((R.classic = fb != VK_NULL_HANDLE)) {   // (stays 0 without DM_VK_CLASSIC_RP, which holds for the whole run)
             VkRenderPassAttachmentBeginInfo ab = {VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO, NULL, na, views};
             VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .pNext = na ? &ab : NULL, .renderPass = rp, .framebuffer = fb, .renderArea = R.area, .clearValueCount = na, .pClearValues = cv};
-            vk.vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE); R.classic = 1;
+            vk.vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
         }
     }
     if (dp) {   // DM_VK_XP_TS bit 4, narrowed by its bits 16, 32 and 64 (experiment): 16 only when the depth image differs from the last depth pass's, 32 only with a depth clear
@@ -1216,7 +1216,6 @@ int vka_rp_clear(const p_set_rt *rt, int has_rt, const vka_dstate *d, const vka_
     if (c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) { g_zs.ncl++; if (g_zlog_pass && zlog_room()) VLOG("zlog depth clear inside pass %llu: %.6f at %d,%d %ux%u", (unsigned long long)vka_n_rp, c->in.depthStencil.depth, rc.offset.x, rc.offset.y, rc.extent.width, rc.extent.height); }
     return 1;
 }
-
 // ---------- Formats and fixed-function mappings (blending, comparisons, depth and stencil: crates/rt-vk-backend) ----------
 // NVN primitive → Vulkan topology; *expand: 1 quads, 2 line loop (indices made on the CPU), 0 none; -1 = not drawable
 static VkPrimitiveTopology topology(int prim, int *expand) {
@@ -1224,7 +1223,6 @@ static VkPrimitiveTopology topology(int prim, int *expand) {
     *expand = mode.expand;
     return mode.topology;
 }
-
 // ---------- Guest memory as descriptors ----------
 static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as the CPU sees them now, overlaid with any inline updates deferred in the open pass
     int ok = vka_cpu_read_gpu(addr, n, out) ? 1 : !plat_mem_read(addr, out, n);   // PEANUTS: resolve virtual pool UBOs
@@ -1594,10 +1592,9 @@ VkImageView placeholder(uint8_t dim, int storage) {
     uint32_t na = vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? 6 : vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? (*pim)->layers : 1;
     return cache[storage][vt][cls] = vka_view(*pim, f[cls], vt, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, na, NULL);
 }
-
 // Where a draw's CPU time goes: the virtual counter at each phase boundary of vka_draw, in the draws timed (every draw with DM_VK_PROF=1, logged with the replay statistics;
-// else one in DM_VK_PACE_PROF for the pace line). Cumulative; each reader keeps its own last reading. g_pt_n: draws timed, g_pt_tot: their whole time
-static uint64_t g_pt_last, g_pt[9], g_ps[6], g_pt_n, g_pt_tot; static int g_pt_ph;
+// else one in DM_VK_PACE_PROF for the pace line). Cumulative; each reader keeps its own last reading. g_pt_n: draws timed, g_pt_tot: their whole time; g_pt_all: that of every draw
+static uint64_t g_pt_last, g_pt[9], g_ps[6], g_pt_n, g_pt_tot, g_pt_all; static int g_pt_ph;
 #if defined(__aarch64__)
 static inline uint64_t cntvct(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 #else
@@ -2568,7 +2565,6 @@ static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int 
     if (mdi_n && ub_overlaps(dw ? dw->mdi_cnt : di->mdi_cnt, 4)) return 1;
     return ind && ub_overlaps(ind, mdi_n ? pn_rg_arg_span(mdi_n, mdi_st, rec) : rec);
 }
-
 // ---------- Draws ----------
 // A program's shaders by its serial (a program that gets new shaders gets a new serial, hle_nvn.c), remembered for the draws after: the shader table's lock and lookup
 // were taken once per stage of every draw
@@ -2605,7 +2601,6 @@ static void vtx_set(uint32_t m) {
     for (uint32_t i = 0, n = 0; i < VX.nruns; n += VX.runs[i++].count)
         vk.vkCmdBindVertexBuffers2(g_cb, VX.runs[i].first, VX.runs[i].count, (const VkBuffer *)&VX.bufs[n], &VX.offsets[n], &VX.sizes[n], NULL);
 }
-
 // The guest indices of an indexed draw (the CPU's view): for primitives Vulkan has no topology for and 8-bit indices on a device without them. NULL: not readable
 static uint8_t *read_indices(uint64_t addr, int itype, uint32_t count) {
     size_t n = (itype == 0 ? 1 : itype == 1 ? 2 : 4) * (size_t)count;
@@ -2613,7 +2608,6 @@ static uint8_t *read_indices(uint64_t addr, int itype, uint32_t count) {
     if (raw && cpu_read(addr, raw, n)) return raw;
     free(raw); return NULL;
 }
-
 // The dynamic state the command buffer holds (crates/rt-vk-backend, dynamic.rs: when it is valid, and what a draw sets again)
 static PnVkbDyn DY;
 // The Vulkan calls for what pn_vkb_dyn_draw says changed
@@ -2653,7 +2647,7 @@ static void dyn_set(uint32_t m) {
 #define DRAWN_AT(f) (offsetof(typeof(R), f) - offsetof(typeof(R), bc_full) == offsetof(PnVkbDrawn, f))
 #define KEY_AT(f) (offsetof(PnVkbKey, f) == offsetof(vka_gkey, f))
 _Static_assert(PASS_AT(full_w) && PASS_AT(full_h) && PASS_AT(layers) && PASS_AT(samples) && PASS_AT(area_cut) && PASS_AT(ncolor) && PASS_AT(cf) && PASS_AT(ckind) && PASS_AT(df)
-               && PASS_AT(sf) && DRAWN_AT(bc_x0) && DRAWN_AT(bc_y0) && DRAWN_AT(bc_x1) && DRAWN_AT(bc_y1), "PnVkbPass and PnVkbDrawn are parts of R");
+               && PASS_AT(sf) && PASS_AT(scratch) && DRAWN_AT(bc_x0) && DRAWN_AT(bc_y0) && DRAWN_AT(bc_x1) && DRAWN_AT(bc_y1), "PnVkbPass and PnVkbDrawn are parts of R");
 _Static_assert(KEY_AT(dfmt) && KEY_AT(sfmt) && KEY_AT(ncolor) && KEY_AT(samples) && KEY_AT(topo) && KEY_AT(poly_mode) && KEY_AT(depth_clamp) && KEY_AT(a2c) && KEY_AT(logic_en)
                && KEY_AT(logic_op) && KEY_AT(gl_depth) && KEY_AT(fs_variant) && KEY_AT(alpha_func) && KEY_AT(gs_fx) && KEY_AT(vin_u) && KEY_AT(vin_s) && KEY_AT(patch_cp) && KEY_AT(tex_u)
                && KEY_AT(tex_s) && KEY_AT(att) && KEY_AT(att[0].src) && KEY_AT(att[0].dst) && KEY_AT(att[0].op) && KEY_AT(att[0].srca) && KEY_AT(att[0].dsta) && KEY_AT(att[0].opa)
@@ -2735,12 +2729,14 @@ void vka_draw_prof(char *b, size_t n, double draws) {
     g_pd_skip = g_pd_push = 0;
 }
 // The pace line's view of the draw path (vka_perf.c pace_tick, on the recording thread): the timed draws' mean per draw (us) and by phase, and the shortcuts' shares.
-// *draw_us: the mean whole time of a draw (0: none timed)
-void vka_draw_pace(char *b, size_t n, double *draw_us) {
-    static dprof last; static uint64_t was[7];
+// *all_ms: the time of every draw since the last call, timed or not
+void vka_draw_pace(char *b, size_t n, double *all_ms) {
+    static dprof last; static uint64_t was[7], all;
     dprof d; dprof_take(&last, &d);
     uint64_t now[7] = {VX.description_kept, VX.described, VX.bound_kept, VX.bound, g_dm_hit, g_dm_miss, g_dm_stamp};
-    *draw_us = pn_vkb_draw_pace(&d, tick_us(), g_prof_all ? 1 : g_prof_every, now, was, b, n);
+    pn_vkb_draw_pace(&d, tick_us(), g_prof_all ? 1 : g_prof_every, now, was, b, n);
+    *all_ms = (double)(g_pt_all - all) * tick_us() / 1e3;
+    all = g_pt_all;
 }
 #include "vka_memu_draw.inc"
 // The state a draw is recorded with, for its lines in the logs of DM_VK_RT_LOG and DM_VK_ZLOG
@@ -2763,14 +2759,19 @@ static void draw_state(PnVkbDrawState *s, const vka_dstate *d, const vka_gkey *k
     }
 }
 static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw *dw, const p_draw_idx *di);
-// A draw, timed when it is DM_VK_PROF's (every draw) or the pace line's sample (one in DM_VK_PACE_PROF, default 16: ten counter reads in a timed draw, none in the others)
+// A draw, timed by phase when it is DM_VK_PROF's (every draw) or the pace line's sample (one in DM_VK_PACE_PROF, default 16: ten counter reads in such a draw, two in the others)
 void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw *dw, const p_draw_idx *di) {
     static int tick;
-    if (!g_prof_all && (g_prof_every <= 0 || ++tick < g_prof_every)) { draw_body(d, rt, has_rt, sc, has_sc, dw, di); return; }
-    tick = 0; g_prof = 1; g_pt_ph = -1;
-    uint64_t t0 = cntvct();
+    g_prof = g_prof_all || (g_prof_every > 0 && ++tick >= g_prof_every);
+    if (g_prof) tick = 0;
+    g_pt_ph = -1;
+    uint64_t t = cntvct();
     draw_body(d, rt, has_rt, sc, has_sc, dw, di);
-    g_pt_tot += cntvct() - t0; g_pt_n++; g_prof = g_prof_all;
+    t = cntvct() - t;
+    g_pt_all += t;
+    g_pt_tot += g_prof ? t : 0;
+    g_pt_n += (uint64_t)g_prof;
+    g_prof = g_prof_all;
 }
 // Lower vegetation detail removes only the profile's reviewed mesh draws.
 // The profile's d16_pass_end keys: Turnip can corrupt D16 tiles when such a draw and the depth-tested draws after it share a pass.
@@ -2808,7 +2809,6 @@ static int vegetation_cut(const vka_dstate *d, vka_shader *const *sh) {
         VLOG("lower vegetation detail: %llu mesh draws omitted", (unsigned long long)omitted);
     return 1;
 }
-
 // Profile mesh_prepass_cut (<prepass mesh shader key> <colour pass mesh shader key> [<map>] rows). A WORKAROUND for a driver fault, cause open (peanuts-docs/reference/rendering.md
 // "Depth-only mesh prepass drawn as spikes on Qualcomm's driver"): on Qualcomm's driver the depth-only prepass mesh draws of Ocarina of Time's foliage rasterize triangles
 // with a corner at a position none of the draw's outputs holds (white spikes; an output dump shows the module computes and stores right), while the colour pass's own

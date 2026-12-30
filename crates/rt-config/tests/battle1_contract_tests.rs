@@ -214,6 +214,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_CS_IMG_ALIAS",
     "DM_VK_PUSH_DELTA",
     "DM_VK_DS_CLEAR_PASS",
+    "DM_VK_SCRATCH_DEPTH",
     "DM_VK_TABLE_PREMAKE",
     "DM_VK_BISECT",
     "DM_VK_SKIP_FS",
@@ -247,6 +248,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_IMG_FAMILY",
     "DM_VK_SPARSE_RES",
     "DM_VK_UBWC",
+    "DM_VK_RGBA8UI_PLAIN",
     "DM_VK_ZSHARE",
     "DM_VK_ZSHARE_MAX_MB",
     "DM_VK_BIGIMG_MB",
@@ -379,6 +381,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_TEX_DYN",
         "DM_VK_CS_IMG_UBO",
         "DM_VK_FOUT_COMPS",
+        "DM_VK_DEMOTE_KILL",
         "DM_VK_GS_CLAIM",
         "DM_VK_POOL_RELAY",
         "DM_VK_ALPHA_FREEZE",
@@ -600,6 +603,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert_eq!(cfg.shader.guarded_log2, -1);
     assert_eq!(cfg.shader.vs_layer, -1);
     assert_eq!(cfg.shader.msaa_down, 0);
+    assert_eq!(cfg.shader.precise_pos, -1);
     assert!(cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, -1);
     assert!(cfg.shader.one_lane_base);
@@ -608,6 +612,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert!(cfg.shader.cs_img_ubo);
     assert!(cfg.shader.fout_comps);
     assert!(cfg.shader.gs_claim);
+    assert!(cfg.shader.demote_kill);
     assert_eq!(cfg.shader.pool_relay, 0);
     assert!(cfg.shader.alpha_freeze, "on by default");
     assert!(!cfg.shader.spec_fold, "off until measured");
@@ -782,6 +787,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_ONE_LANE".into(), "1,0xaaaa,0xbbbb".into());
     env.insert("DM_VK_FOUT_COMPS".into(), "0".into());
     env.insert("DM_VK_GS_CLAIM".into(), "0".into());
+    env.insert("DM_VK_DEMOTE_KILL".into(), "0".into());
     env.insert("DM_VK_POOL_RELAY".into(), "3".into());
     env.insert("DM_VK_ALPHA_FREEZE".into(), "0".into());
     env.insert("DM_VK_SPEC_FOLD".into(), "1".into());
@@ -792,6 +798,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_GUARDED_LOG2".into(), "1".into());
     env.insert("DM_VK_VS_LAYER".into(), "2".into());
     env.insert("DM_VK_MSAA_DOWN".into(), "1".into());
+    env.insert("DM_VK_PRECISE_POS".into(), "1".into());
     env.insert("DM_VK_QUAD_DERIV".into(), "0".into());
     env.insert("DM_VK_IMG_DECL".into(), "1".into());
 
@@ -987,6 +994,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(&cfg.shader.one_lane_keys[..2], &[0xaaaa, 0xbbbb]);
     assert!(!cfg.shader.fout_comps);
     assert!(!cfg.shader.gs_claim);
+    assert!(!cfg.shader.demote_kill);
     assert_eq!(cfg.shader.pool_relay, 1, "clamped to 0..=1");
     assert!(!cfg.shader.alpha_freeze);
     assert!(cfg.shader.spec_fold);
@@ -998,6 +1006,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(cfg.shader.guarded_log2, 1);
     assert_eq!(cfg.shader.vs_layer, 2);
     assert_eq!(cfg.shader.msaa_down, 1);
+    assert_eq!(cfg.shader.precise_pos, 1);
     assert!(!cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, 1);
     assert_ne!(cfg.debug.flags & PN_DBG_SHLIB_CHECK, 0);
@@ -1270,6 +1279,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_CS_IMG_ALIAS", "1"),
         ("DM_VK_PUSH_DELTA", "0"),
         ("DM_VK_DS_CLEAR_PASS", "0"),
+        ("DM_VK_SCRATCH_DEPTH", "0"),
         ("DM_VK_TABLE_PREMAKE", "0"),
         ("DM_VK_VEGETATION", "0"),
         ("DM_VK_MESH_PREPASS_SKIP", "1"),
@@ -1300,6 +1310,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_TEX_FOLLOW", "2"),
         ("DM_VK_SPARSE_RES", "1,res_mb=16,dense_mb=64"),
         ("DM_VK_UBWC", "0"),
+        ("DM_VK_RGBA8UI_PLAIN", "1"),
         ("DM_VK_ZSHARE", "0"),
         ("DM_VK_ZSHARE_MAX_MB", "48"),
         ("DM_VK_BIGIMG_MB", "128"),

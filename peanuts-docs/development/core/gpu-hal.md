@@ -181,12 +181,15 @@ Switches whose unset value depends on the driver read a typed field of `PnBacken
 | `present_queue` | `DM_VK_PRESENT_QUEUE` (`present_queue.rs`: which queue, and the device made without it when the driver refuses) | on `TurnipAdreno`, off elsewhere |
 | `present_gate_wait_ms` | `DM_VK_PRESENT_GATE_WAIT` | 30 on `TurnipAdreno`, 0 elsewhere |
 | `d16_array_uncompressed` | (a sampled D16 array is made without UBWC, `d16_array_no_compression`) | `TurnipAdreno` on an Adreno 740 |
+| `scratch_depth` | `DM_VK_SCRATCH_DEPTH` (`texture/scratch.rs`: a depth buffer nothing uses for passes into one R11G11B10F image without one) | on with Arm's driver (`MaliStock`), off elsewhere |
+| `rgba8ui_uncompressed` | `DM_VK_RGBA8UI_PLAIN` (live; an `R8G8B8A8_UINT` image is made without UBWC, `rgba8ui_no_compression`) | `TurnipAdreno` on an Adreno 735 or 750 |
 | `terrain_normal_centroid` | (PR #164 variant) | `TurnipAdreno` on an Adreno 740 |
 | `one_lane_profile`, `gs_fill`, `mesh_through_compute`, `mesh_prepass_skip`, `scaled_formats_missing` | `DM_VK_ONE_LANE`, `DM_VK_GS_FILL`, `DM_VK_MESH`, `DM_VK_MESH_PREPASS_SKIP`, the `DM_VK_VIN_SCALED_CVT` log rule | on `QualcommStock` only |
 | `pso_single_slot` | `DM_VK_PSO_SLOTS` (one slot) | on `TurnipAdreno`, `MaliStock` and `QualcommStock` |
 | `chunk_pass_default` | `DM_VK_CHUNK_PASS` | 150 on `QualcommStock` (`PN_QCOM_CHUNK_PASS_DRAWS`), 0 there on the Adreno 810; 0 on `MaliStock`, `MaliPanVk` and `PowerVr`; 600 elsewhere |
 | `compile_lock` | (`DM_VK_PSO_SLOTS` of 2 or more turns it off) | on with Arm's proprietary driver of the r49 line only |
 | `guarded_log2` | `DM_VK_GUARDED_LOG2` | on with Arm's proprietary driver only |
+| `precise_pos` | `DM_VK_PRECISE_POS` | on with Arm's proprietary driver only |
 | `push_delta` | `DM_VK_PUSH_DELTA` | on `TurnipAdreno` and `QualcommStock` |
 | `prewarm_threads`, `prewarm_startup`, `dyn_filter` | `DM_VK_PREWARM`, `DM_VK_DYN_FILTER` | 4 threads / on; 0 / off on Qualcomm's driver before 512.800 |
 | `depth_only_blend`, `desc_lock`, `vin_dyn_off`, `push_desc_profile_off`, `vin_scaled_cvt` | `DM_VK_DEPTH_ONLY_BLEND`, `DM_VK_DESC_LOCK`, `DM_VK_VIN_DYN`, `DM_VK_PUSH_DESC`, `DM_VK_VIN_SCALED_CVT` | on Qualcomm's driver before 512.800 only |

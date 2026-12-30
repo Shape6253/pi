@@ -759,6 +759,8 @@ pub struct PnShaderConfig {
     /// `DM_VK_MSAA_DOWN`: 2x textures made and read as 1x: `0` = off, `1` = where the device has no 2x targets, `2` =
     /// everywhere.
     pub msaa_down: i32,
+    /// `DM_VK_PRECISE_POS`: `-1` = HAL default (`precise_pos`: Arm's driver), `0` = off, `1` = on.
+    pub precise_pos: i32,
     /// `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
     /// where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through
     /// fine derivatives.
@@ -779,6 +781,9 @@ pub struct PnShaderConfig {
     pub fout_comps: bool,
     /// `DM_VK_GS_CLAIM`: wrap geometry shader memory writes in per-primitive claim (default `true`).
     pub gs_claim: bool,
+    /// `DM_VK_DEMOTE_KILL`: a pixel discarded before its shader samples goes on as a helper, as on the console, where the
+    /// device can (`crates/rt-pso` demote_kill; default `true`).
+    pub demote_kill: bool,
     /// `DM_VK_POOL_RELAY`: on a device without vertex-pipeline stores, a vertex module's texture pool reads are passed
     /// to the pixel stage, which reports them (`crates/rt-pso` relay): `0` = off (default), `1` = on.
     pub pool_relay: i32,
@@ -812,6 +817,7 @@ impl Default for PnShaderConfig {
             guarded_log2: -1,
             vs_layer: -1,
             msaa_down: 0,
+            precise_pos: -1,
             quad_deriv: true,
             img_decl: -1,
             one_lane_base: true,
@@ -822,6 +828,7 @@ impl Default for PnShaderConfig {
             fout_comps: true,
             gs_claim: true,
             pool_relay: 0,
+            demote_kill: true,
             alpha_freeze: true,
             spec_fold: false,
             pos_invariant: false,

@@ -62,7 +62,7 @@
 /**
  * Layout version of `PnBackendDefaults` and `PnBackendDefaultsInput`; bump on any field change.
  */
-#define PN_BACKEND_DEFAULTS_VERSION 12
+#define PN_BACKEND_DEFAULTS_VERSION 13
 
 /**
  * `DM_VK_CHUNK_PASS` on Qualcomm's own driver when unset (`chunk_pass_default`): an open pass is split and submitted
@@ -668,6 +668,21 @@ typedef struct PnBackendDefaults {
      * where both meet (Mali-G57, r40p0, a program of plain Vulkan calls). `DM_VK_GS_FIXED_TOPOLOGY`.
      */
     bool fixed_topology_gs;
+    /**
+     * `DM_VK_PRECISE_POS`: a vertex, tessellation or geometry shader's multiplies and adds round each, as the guest's do
+     * (Arm's driver fuses them differently in two programs that draw the same geometry, and an `EQUAL` depth test fails).
+     */
+    bool precise_pos;
+    /**
+     * `DM_VK_SCRATCH_DEPTH`: a pass into one R11G11B10F image without a depth buffer gets one that nothing reads or writes
+     * (Arm's driver at times leaves such a target empty or full of random values).
+     */
+    bool scratch_depth;
+    /**
+     * `DM_VK_RGBA8UI_PLAIN`: an `R8G8B8A8_UINT` image is made without lossless compression. Turnip on an Adreno 735 or 750
+     * reads wrong 16x4 blocks from a compressed one (`rt-texture rgba8ui_no_compression`).
+     */
+    bool rgba8ui_uncompressed;
 } PnBackendDefaults;
 
 /**
@@ -694,6 +709,10 @@ typedef struct PnBackendDefaultsInput {
      * The device name names an Adreno 810 (probed in `vka_dev.c`).
      */
     bool adreno_810;
+    /**
+     * The device name names an Adreno 735 or 750 (probed in `vka_dev.c`).
+     */
+    bool adreno_735_750;
 } PnBackendDefaultsInput;
 
 /**

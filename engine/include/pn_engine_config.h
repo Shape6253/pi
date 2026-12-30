@@ -1075,6 +1075,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) push_delta;
     /**
+     * `DM_VK_RGBA8UI_PLAIN`: `R8G8B8A8_UINT` images without UBWC, `-1` = auto (Turnip on an Adreno 735 or 750), `0` = compressed, `1` = on any GPU.
+     */
+    PN_ATOMIC(int32_t) rgba8ui_plain;
+    /**
      * `DM_VK_MESH_PREPASS_SKIP`: `-1` = auto (`!memu && Qcom`), `0` = off, `1` = on.
      */
     PN_ATOMIC(int32_t) mesh_prepass_skip;
@@ -1082,6 +1086,10 @@ typedef struct PnLiveControls {
      * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass, `-1` = auto (`1` on Turnip, `2` on Qualcomm's driver from 512.800 on, else `0`), `0` = image clear, `1` = in a pass of its own, `2` = by that pass's load op.
      */
     PN_ATOMIC(int32_t) ds_clear_pass;
+    /**
+     * `DM_VK_SCRATCH_DEPTH`: a depth buffer nothing uses for R11G11B10F passes without one, `-1` = HAL default (`scratch_depth`: Arm's driver), `0` = off, `1` = on.
+     */
+    PN_ATOMIC(int32_t) scratch_depth;
     /**
      * `DM_VK_OQ_SYSMEM`: occlusion query sysmem feedback mode (`0`, `1`, `2`).
      */
@@ -2723,6 +2731,10 @@ typedef struct PnShaderConfig {
      */
     int32_t msaa_down;
     /**
+     * `DM_VK_PRECISE_POS`: `-1` = HAL default (`precise_pos`: Arm's driver), `0` = off, `1` = on.
+     */
+    int32_t precise_pos;
+    /**
      * `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
      * where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through
      * fine derivatives.
@@ -2760,6 +2772,11 @@ typedef struct PnShaderConfig {
      * `DM_VK_GS_CLAIM`: wrap geometry shader memory writes in per-primitive claim (default `true`).
      */
     bool gs_claim;
+    /**
+     * `DM_VK_DEMOTE_KILL`: a pixel discarded before its shader samples goes on as a helper, as on the console, where the
+     * device can (`crates/rt-pso` demote_kill; default `true`).
+     */
+    bool demote_kill;
     /**
      * `DM_VK_POOL_RELAY`: on a device without vertex-pipeline stores, a vertex module's texture pool reads are passed
      * to the pixel stage, which reports them (`crates/rt-pso` relay): `0` = off (default), `1` = on.

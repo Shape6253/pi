@@ -38,6 +38,7 @@ fn host() -> Host {
         driver_version: 0,
         adreno_740: false,
         adreno_810: false,
+        adreno_735_750: false,
     });
     let c = PnModuleHost {
         subgroup_size: 64,
@@ -320,6 +321,20 @@ fn each_rewrite_follows_its_switch_and_the_drivers_default() {
         base_words(&lib, |h| h.c.capture = Some(captured)),
         [1, 2, 3]
     );
+}
+
+/// Vertex arithmetic that no compiler fuses; a pixel shader keeps its own (the words are a pixel shader's: the stage decides).
+#[test]
+fn vertex_arithmetic_is_not_fused_on_arms_driver() {
+    let sums = SPV_REMAP_FRAG.to_vec();
+    let lib = image(VS, 0, Vec::new(), sums.clone(), &[BASE]);
+    assert_eq!(base_words(&lib, |_| ()), sums);
+    let arm = |h: &mut Host| h.defaults.precise_pos = true;
+    assert_eq!(base_words(&lib, arm), crate::precise_pos(&sums).unwrap().0);
+    let off = |h: &mut Host| (h.defaults.precise_pos, h.cfg.precise_pos) = (true, 0);
+    assert_eq!(base_words(&lib, off), sums);
+    let lib = image(FS, 0, Vec::new(), sums.clone(), &[BASE]);
+    assert_eq!(base_words(&lib, arm), sums);
 }
 
 #[test]

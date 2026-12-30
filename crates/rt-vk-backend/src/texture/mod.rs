@@ -23,6 +23,7 @@ mod pool;
 mod read;
 mod rest;
 mod samplers;
+mod scratch;
 mod tiled_wb;
 mod upload;
 mod view_formats;
@@ -44,6 +45,7 @@ pub(crate) use pool::tail_begins;
 pub use pool::*;
 pub use read::*;
 pub use samplers::*;
+pub(crate) use scratch::key_ahead;
 pub use tiled_wb::*;
 pub use upload::*;
 pub use view_formats::*;
@@ -198,8 +200,12 @@ pub struct PnVkbTexDevice {
     pub vertex_stores: bool,
     /// Sampled D16 arrays go without lossless compression (`PnBackendDefaults::d16_array_uncompressed`).
     pub plain_d16: bool,
+    /// `R8G8B8A8_UINT` images go without lossless compression (`PnBackendDefaults::rgba8ui_uncompressed`).
+    pub plain_rgba8ui: bool,
     /// The sample counts colour and depth are both drawn with (`VkSampleCountFlags`).
     pub sample_counts: u32,
+    /// R11G11B10F passes without a depth buffer get one of ours (`PnBackendDefaults::scratch_depth`).
+    pub scratch_depth: bool,
     pub fns: PnVkbTexFns,
 }
 

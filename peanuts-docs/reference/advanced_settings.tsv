@@ -367,6 +367,7 @@ DM_VK_CS_LANE	developer	Performance			text			both
 DM_VK_CS_WARM	developer	Performance			text		1 on Turnip, 0 elsewhere; DM_VK_CS_WARM=1 forces it on	both						
 DM_VK_CUBE_VIEW_FIX	developer	Diagnostics			text			both						
 DM_VK_DEFER_FREE	developer	Graphics			text			both						
+DM_VK_DEMOTE_KILL	developer	Graphics			toggle		1 (on) where the device can	both						
 DM_VK_DEPTH_EQ_RELAX	developer	Diagnostics			toggle		0 (off), 1 on	both						
 DM_VK_DEPTH_FEEDBACK_SPLIT	developer	Diagnostics			text			both						
 DM_VK_DEPTH_OFF_OP	developer	Diagnostics			text			both						
@@ -534,6 +535,7 @@ DM_VK_POOL_FB	developer	Memory			text			both
 DM_VK_POOL_RELAY	developer	Memory			text			both						
 DM_VK_POOL_SLOT_BIND	developer	Diagnostics			text			both						
 DM_VK_POS_INVARIANT	developer	Graphics			text			both						
+DM_VK_PRECISE_POS	developer	Graphics			text		1 with Arm's driver, 0 with others	both						
 DM_VK_PREFAULT	developer	Diagnostics			text			both						
 DM_VK_PRESENT_BY_STORAGE	developer	Graphics			text			both						
 DM_VK_PRESENT_DEADLINE	developer	Performance			text			both						
@@ -595,6 +597,7 @@ DM_VK_RELEASE_PART	developer	Graphics			text			both
 DM_VK_REPLAY_NICE	developer	Graphics			text			both						
 DM_VK_REUP_LOG	developer	Diagnostics			text			both						
 DM_VK_REUP_SAME	developer	Graphics			text			both						
+DM_VK_RGBA8UI_PLAIN	developer	Graphics			text		1 on Turnip with an Adreno 735 or 750, 0 on other GPUs and drivers	both						
 DM_VK_RG_RULES	developer	Diagnostics			text			both						
 DM_VK_RG_SHADOW	developer	Diagnostics			text			both						
 DM_VK_ROBUST_BUFFER	developer	Performance			text		1 with Mali's system driver, 0 with others	both						
@@ -608,6 +611,7 @@ DM_VK_SB_GW	developer	Diagnostics			text		1 (on) for every game	both
 DM_VK_SB_PEEK	developer	Diagnostics			text			both						
 DM_VK_SB_UNBOUNDED	developer	Graphics			text			both						
 DM_VK_SB_WATCH	developer	Diagnostics			text			both						
+DM_VK_SCRATCH_DEPTH	developer	Graphics			text		1 with Arm's driver, 0 on other drivers	both						
 DM_VK_SHADER_STATS	developer	Diagnostics			text			both						
 DM_VK_SHADOW_CACHED	developer	Memory			text			both						
 DM_VK_SHARED_SPILL_MB	developer	Graphics			text			both						

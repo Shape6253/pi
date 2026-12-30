@@ -123,6 +123,39 @@ extern uint32_t g_diag;
 #define PN_VKB_DESC_STORAGE_BUFFER 7
 
 /**
+ * What a pointer in a record points to (`PnNvnCapKind` of `rt-nvn`).
+ */
+#define PN_VKB_CAP_TEXTURE 1
+
+#define PN_VKB_CAP_TEXTURE_IN_RECORD 2
+
+#define PN_VKB_CAP_PROGRAM 3
+
+#define PN_VKB_CAP_DESC_POOL 4
+
+#define PN_VKB_CAP_SYNC 5
+
+#define PN_VKB_CAP_SEGMENT 6
+
+#define PN_VKB_CAP_MEMORY_POOL 7
+
+/**
+ * `pn_vkb_conf_alias`'s answer: a pass's fence was done, and its results were right.
+ */
+#define PN_CONF_ALIAS_DONE1 1
+
+#define PN_CONF_ALIAS_RIGHT1 2
+
+#define PN_CONF_ALIAS_DONE2 4
+
+#define PN_CONF_ALIAS_RIGHT2 8
+
+/**
+ * The memory `queue.waits` needs.
+ */
+#define PN_CONF_WAITS_BYTES (1 << 20)
+
+/**
  * The planes of the table, and its texels across and down.
  */
 #define PN_CONF_LAYERS 32
@@ -138,6 +171,16 @@ extern uint32_t g_diag;
  * `VKA_NSTAGE`: 0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess evaluation, 5 compute, 6 task, 7 mesh.
  */
 #define PN_VKB_STAGES 8
+
+/**
+ * The submissions whose results the result memory holds.
+ */
+#define PN_VKB_NAN_BATCHES 16
+
+/**
+ * The scans of one submission.
+ */
+#define PN_VKB_NAN_SCANS 1024
 
 /**
  * Classes of [`pn_vkb_overlap_read`], in the order of [`CLASSES`]: a uniform buffer.
@@ -265,6 +308,21 @@ extern uint32_t g_diag;
  * Bytes of one slot.
  */
 #define PN_VKB_WATCH_BYTES 64
+
+/**
+ * The records whose replay is timed, a bit for each `OP_*`.
+ */
+#define PN_VKB_WORK_OPS 74330235583071968
+
+/**
+ * Work that is no record: a submission's switch to its next command buffer, the render graph's walk ahead, the copies of
+ * the command records.
+ */
+#define PN_VKB_WORK_PARTS 64
+
+#define PN_VKB_WORK_PLAN 65
+
+#define PN_VKB_WORK_COPIES 66
 
 #define PN_VKB_DYN_VIEWPORT 1
 
@@ -913,6 +971,193 @@ typedef struct PnVkbRes {
 } PnVkbRes;
 
 /**
+ * An entry of the texture registry.
+ */
+typedef struct PnVkbCapTexture {
+    int32_t id;
+    uint8_t has_view;
+    /**
+     * It was registered as an image.
+     */
+    uint8_t image;
+    PnNvnTexture texture;
+    /**
+     * `view_t`, all 0 without one.
+     */
+    uint16_t view[8];
+} PnVkbCapTexture;
+
+/**
+ * A subresource of an image as a capture stores it, rows packed.
+ */
+typedef struct PnVkbCapSub {
+    uint32_t level;
+    uint32_t slice;
+    uint32_t w;
+    uint32_t h;
+    uint32_t d;
+    /**
+     * 0 colour or depth, 1 stencil.
+     */
+    uint32_t plane;
+    /**
+     * Bytes per row, per slice and in all.
+     */
+    uint64_t row;
+    uint64_t img;
+    uint64_t bytes;
+} PnVkbCapSub;
+
+/**
+ * The present, as the file has it.
+ */
+typedef struct PnVkbCapPresent {
+    /**
+     * The texture object.
+     */
+    uint64_t tex;
+    int32_t crop[4];
+    /**
+     * Of the texture's level 0, rows packed.
+     */
+    uint8_t sha256[32];
+    uint64_t bytes;
+    uint32_t width;
+    uint32_t height;
+    /**
+     * `VkFormat`.
+     */
+    uint32_t pixfmt;
+    uint32_t frame;
+    double capture_ms;
+} PnVkbCapPresent;
+
+/**
+ * What the capture asks the replay for. Every callback is set.
+ */
+typedef struct PnVkbCapHost {
+    /**
+     * `DM_NVN_CAPTURE`, null when not set.
+     */
+    const char *(*setting)(void);
+    /**
+     * One log line.
+     */
+    void (*log)(const char *line);
+    /**
+     * Nanoseconds since the host started.
+     */
+    uint64_t (*now)(void);
+    /**
+     * Makes the file and writes what the capture is of; false = it cannot be written (logged).
+     */
+    bool (*start)(const char *path, int frame);
+    /**
+     * A chunk of `n` bytes, which follow with `bytes`.
+     */
+    void (*begin)(uint32_t tag, uint32_t submit, uint64_t n);
+    void (*bytes)(const void *p, size_t n);
+    /**
+     * Ends the file; false = not all of it was written. `raw`: its size without the chunk headers.
+     */
+    bool (*close)(uint64_t *raw);
+    /**
+     * Waits for the GPU and stops the game's threads, until `nvn_cap_submit_end`.
+     */
+    void (*stop)(void);
+    /**
+     * Hands each address and pointer of a record to [`pn_vkb_cap_addr`] and [`pn_vkb_cap_obj`]; 0 = not a record it knows.
+     */
+    int (*record)(uint32_t op, uint8_t *payload, uint32_t size, void *capture);
+    /**
+     * 1 = the GPU works on a copy of guest memory (the shadow buffer pool), a page of which is `page`'s: null = not copied.
+     */
+    int (*shadow_on)(void);
+    const uint8_t *(*page)(size_t addr, size_t len);
+    /**
+     * Whether guest memory can be read.
+     */
+    int (*readable)(uint64_t addr, uint64_t n);
+    /**
+     * The live memory pools, at most `max`; returns how many there are.
+     */
+    int (*pools)(uint64_t *lo, uint64_t *size, int max);
+    /**
+     * Entry `index` of the texture registry; false = empty.
+     */
+    bool (*texture)(int index, struct PnVkbCapTexture *out);
+    int (*textures)(void);
+    /**
+     * Entry `id` of the sampler registry; false = empty.
+     */
+    bool (*sampler)(int id, PnTexSampler *out);
+    int (*samplers)(void);
+    /**
+     * Whether the CPU wrote a texture before it had an image.
+     */
+    int (*cpu_written)(uint64_t serial);
+    /**
+     * A texture's image, the live one a texture would share, and every live one, each held until `release`.
+     */
+    vka_img *(*image)(uint64_t serial);
+    vka_img *(*shared)(const PnNvnTexture *t);
+    int (*live)(vka_img **out, int max);
+    void (*release)(vka_img *image);
+    /**
+     * Reads `n` subresources back, one after the other into `out`; null = done, else what went wrong.
+     */
+    const char *(*read)(vka_img *image, const struct PnVkbCapSub *subs, uint32_t n, uint8_t *out);
+    /**
+     * A program's stage keys, as a bit per stage that has one, and its interface hashes.
+     */
+    uint8_t (*program)(const PnNvnProgram *p, uint8_t (*key)[6][8], uint64_t (*iface)[6]);
+    /**
+     * The first ID of a descriptor pool in the host's table.
+     */
+    int (*desc_base)(const void *pool, int texture);
+    /**
+     * Reads the presented texture back, writes `picture` and leaves the pixels in place until `close`; false = not readable.
+     * Then guest memory is ready to be read again.
+     */
+    bool (*presented)(const PnNvnTexture *t,
+                      const char *picture,
+                      struct PnVkbCapPresent *out,
+                      const uint8_t **pixels,
+                      size_t *n);
+} PnVkbCapHost;
+
+/**
+ * The replay, as a game's submissions reach it.
+ */
+typedef struct PnVkbConfHost {
+    /**
+     * Submits one command list on a logical queue: its fence. The list stays until the fence is done.
+     */
+    uint64_t (*submit)(uint64_t queue, const uint8_t *list);
+    /**
+     * Whether the fence is done within so many ns.
+     */
+    bool (*wait)(uint64_t fence, uint64_t ns);
+    /**
+     * The last fence handed to the GPU, and the last one done.
+     */
+    uint64_t (*queued)(void);
+    uint64_t (*done)(void);
+    /**
+     * The CPU wrote an event word.
+     */
+    void (*signalled)(void);
+    /**
+     * The worker's `PnQueueSched`. Its counts are read once the fences they belong to are done.
+     */
+    const void *sched;
+    /**
+     * Three logical queues of the check's own.
+     */
+    uint64_t queues[3];
+} PnVkbConfHost;
+
+/**
  * A draw or dispatch before it is recorded.
  */
 typedef struct PnVkbDraw {
@@ -1026,6 +1271,52 @@ typedef struct PnVkbDrawState {
     struct PnVkbAttr attr[16];
     struct PnVkbStream streams[16];
 } PnVkbDrawState;
+
+/**
+ * One scan to record: a level of a 3D texture, or one layer of a level.
+ */
+typedef struct PnVkbNanScan {
+    vka_img *image;
+    uint32_t level;
+    uint32_t layer;
+    /**
+     * The level's size; `depth` is 0 for a layer.
+     */
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    /**
+     * The float bits of `big=`, 0 = off.
+     */
+    uint32_t big;
+    /**
+     * Where its [`PnVkbNanResult`] goes, counted from the start of the result memory.
+     */
+    uint32_t slot;
+} PnVkbNanScan;
+
+/**
+ * Records one scan into the command buffer `cmd`; 0 = the image has no such view.
+ */
+typedef int (*PnVkbNanRecord)(void *cmd, const struct PnVkbNanScan *scan);
+
+/**
+ * What the shader writes for one scan.
+ */
+typedef struct PnVkbNanResult {
+    uint32_t nan;
+    uint32_t inf;
+    /**
+     * The first such texel: x, and y in the upper half.
+     */
+    uint32_t first;
+    uint32_t pad;
+    /**
+     * Per channel: the texels with an absolute value above 1/1024, and the largest absolute value.
+     */
+    uint32_t above[4];
+    float largest[4];
+} PnVkbNanResult;
 
 /**
  * What the CPU does for a submission once the GPU has done it (`pop` in `vka_exec.c`, which lists the kinds).
@@ -1514,6 +1805,11 @@ typedef struct PnVkbPass {
     uint8_t ckind[8];
     uint32_t df;
     uint32_t sf;
+    /**
+     * The format of the depth buffer the replay put into a pass without one (`pn_vkb_scratch_depth`), 0 = none. No draw
+     * tests against it.
+     */
+    uint32_t scratch;
 } PnVkbPass;
 
 /**
@@ -3550,9 +3846,17 @@ typedef struct PnVkbTexDevice {
      */
     bool plain_d16;
     /**
+     * `R8G8B8A8_UINT` images go without lossless compression (`PnBackendDefaults::rgba8ui_uncompressed`).
+     */
+    bool plain_rgba8ui;
+    /**
      * The sample counts colour and depth are both drawn with (`VkSampleCountFlags`).
      */
     uint32_t sample_counts;
+    /**
+     * R11G11B10F passes without a depth buffer get one of ours (`PnBackendDefaults::scratch_depth`).
+     */
+    bool scratch_depth;
     struct PnVkbTexFns fns;
 } PnVkbTexDevice;
 
@@ -3921,6 +4225,114 @@ bool pn_vkb_diag_commit(uint64_t fence);
 void pn_vkb_diag_done(uint64_t fence);
 
 /**
+ * `nvnQueueSubmitCommands`, before the submission is replayed: the `n` command handles at `handles`.
+ *
+ * # Safety
+ *
+ * `h` is null or points to the callbacks, which stay the same; `handles` is null or has `n` handles whose segments the
+ * caller could replay.
+ */
+void pn_vkb_cap_submit(const struct PnVkbCapHost *h,
+                       const uint64_t *handles,
+                       int n);
+
+/**
+ * `nvnQueuePresentTexture`, before the present is queued.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_cap_submit`]; `t` is null or the texture, `crop` null or its rectangle.
+ */
+void pn_vkb_cap_present(const struct PnVkbCapHost *h,
+                        const PnNvnTexture *t,
+                        const int32_t (*crop)[4]);
+
+/**
+ * An image's subresources as a capture stores them, at most `room` of them into `out`. Returns how many there are, 0 = it
+ * cannot be read back; `total` gets their bytes.
+ *
+ * # Safety
+ *
+ * `image` is null or an image, `out` has `room` entries, `total` is null or writable.
+ */
+uint32_t pn_vkb_cap_subs(const vka_img *image,
+                         struct PnVkbCapSub *out,
+                         uint32_t room,
+                         uint64_t *total);
+
+/**
+ * A plane's `VkImageAspectFlags`, for copies between the image and a buffer.
+ *
+ * # Safety
+ *
+ * `image` is an image.
+ */
+uint32_t pn_vkb_cap_aspect(const vka_img *image, uint32_t plane);
+
+/**
+ * An address in a record: a region and an offset take its place. `len`: the bytes the record uses there, 0 when not known.
+ * Always 1.
+ *
+ * # Safety
+ *
+ * Only from [`super::PnVkbCapHost::record`], with its `capture`; `field` is in its payload.
+ */
+int pn_vkb_cap_addr(void *capture,
+                    uint64_t *field,
+                    uint64_t len,
+                    int _writable);
+
+/**
+ * A pointer in a record to an object of a kind (`PN_VKB_CAP_*`): the object's index takes its place. 0 = a kind that is not
+ * known.
+ *
+ * # Safety
+ *
+ * As [`pn_vkb_cap_addr`]; `payload` is the record's.
+ */
+int pn_vkb_cap_obj(void *capture,
+                   int kind,
+                   uint64_t *field,
+                   uint8_t *payload,
+                   uint32_t _size);
+
+/**
+ * The rows of a PNG (a filter byte of 0, then 8-bit RGBA) of `width` times `height` pixels in `format`, rows packed.
+ * `flip`: the bottom row first. Opaque, as a render target's alpha is often 0. False = a format it cannot show.
+ *
+ * # Safety
+ *
+ * `pixels` has the pixels, `out` has room for `(width * 4 + 1) * height` bytes.
+ */
+bool pn_vkb_cap_picture(const uint8_t *pixels,
+                        uint32_t width,
+                        uint32_t height,
+                        int32_t format,
+                        bool flip,
+                        uint8_t *out);
+
+/**
+ * `mem.alias`: a buffer copied, one cleared and copied, and the first copied again after the CPU wrote it.
+ *
+ * # Safety
+ * `host`'s functions are the replay's, `base` is four pages of a pool of the game's.
+ */
+uint32_t pn_vkb_conf_alias(const struct PnVkbConfHost *host,
+                           uint8_t *base);
+
+/**
+ * `queue.waits`: whether every result was right; the text says what was run or what was wrong.
+ *
+ * # Safety
+ * `host`'s functions are the replay's; `base` is `PN_CONF_WAITS_BYTES` zeroes of a pool of the game's; `text` has room for
+ * `cap` bytes.
+ */
+bool pn_vkb_conf_waits(const struct PnVkbConfHost *host,
+                       uint8_t *base,
+                       char *text,
+                       size_t cap);
+
+/**
  * The string `key` of the flat object `json`, cut to `cap` bytes with its zero; false, and an empty one: it has none.
  *
  * # Safety
@@ -4044,6 +4456,159 @@ void pn_vkb_diag_rt_draw(const struct PnVkbDrawState *s);
 void pn_vkb_diag_zlog_draw(const struct PnVkbDrawState *s,
                            uint64_t pass,
                            bool flip);
+
+/**
+ * Reads the startup switches and returns `DM_VK_NANSCAN` as it is in effect: 0 = off, 1 = every pass is scanned, 2 = long
+ * passes are split too. The caller keeps the answer.
+ *
+ * # Safety
+ *
+ * `h` is null or points to the callbacks; here and below the configuration, the live switches, the frame and the log.
+ */
+int pn_vkb_nan_read(const struct PnVkbDiagHost *h,
+                    bool push_descriptors);
+
+/**
+ * A draw of the open pass, told before it is recorded: one that is skipped later still has its number.
+ */
+void pn_vkb_nan_draw(uint64_t vertex,
+                     uint64_t fragment);
+
+/**
+ * `DM_VK_NANSCAN=2`, after a draw: true = end the Vulkan pass now for a scan; the game's pass goes on.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`]; `images` holds `n` images, null where there is none.
+ */
+bool pn_vkb_nan_split(const struct PnVkbDiagHost *h,
+                      vka_img *const *images,
+                      int n);
+
+/**
+ * `DM_VK_NANSCAN_FS`: true = this draw's inputs are to be scanned ([`pn_vkb_nan_inputs`]).
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`].
+ */
+bool pn_vkb_nan_probe(const struct PnVkbDiagHost *h, uint64_t fragment);
+
+/**
+ * Whether scans are made in this frame already (`from=`).
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`].
+ */
+bool pn_vkb_nan_started(const struct PnVkbDiagHost *h);
+
+/**
+ * A Vulkan pass has ended: scans its colour attachments, `levels` and `layers` being what was drawn into. True = scans
+ * are recorded.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`]; the arrays hold `n` entries, `images` null where there is none; `record` takes `cmd`.
+ */
+bool pn_vkb_nan_pass(const struct PnVkbDiagHost *h,
+                     vka_img *const *images,
+                     const uint32_t *levels,
+                     const uint32_t *layers,
+                     int n,
+                     PnVkbNanRecord record,
+                     void *cmd);
+
+/**
+ * A dispatch has run: scans level 0 of its storage images, logged as a pass whose only shader is `compute`.
+ *
+ * # Safety
+ *
+ * As [`pn_vkb_nan_pass`].
+ */
+bool pn_vkb_nan_dispatch(const struct PnVkbDiagHost *h,
+                         uint64_t compute,
+                         vka_img *const *images,
+                         int n,
+                         PnVkbNanRecord record,
+                         void *cmd);
+
+/**
+ * Scans a draw's inputs before it: for `DM_VK_TEX_STATS` (`stats` = the draw's fragment shader) level 0, for
+ * `DM_VK_NANSCAN_FS` (`stats` = 0) every level.
+ *
+ * # Safety
+ *
+ * As [`pn_vkb_nan_pass`].
+ */
+bool pn_vkb_nan_inputs(const struct PnVkbDiagHost *h,
+                       vka_img *const *images,
+                       const int *bindings,
+                       const int *ids,
+                       int n,
+                       uint64_t stats,
+                       PnVkbNanRecord record,
+                       void *cmd);
+
+/**
+ * The submission is committed. Returns the batch [`pn_vkb_nan_report`] takes once it is done, -1 = no scans in it.
+ */
+int pn_vkb_nan_commit(void);
+
+/**
+ * The submission of a batch is done: logs what its scans found. `results` is the result memory.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`]; `results` is null or points to [`PN_VKB_NAN_BATCHES`] times [`PN_VKB_NAN_SCANS`] results.
+ */
+void pn_vkb_nan_report(const struct PnVkbDiagHost *h,
+                       int batch,
+                       const struct PnVkbNanResult *results);
+
+/**
+ * `DM_VK_TEX_STATS`: true = it names a shader. Asked for every draw, so the list is read only after a live change.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`].
+ */
+bool pn_vkb_texstats_on(const struct PnVkbDiagHost *h);
+
+/**
+ * `DM_VK_TEX_STATS`: true = this draw's inputs are to be scanned ([`pn_vkb_nan_inputs`]).
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`].
+ */
+bool pn_vkb_texstats_probe(const struct PnVkbDiagHost *h, uint64_t fragment);
+
+/**
+ * `DM_VK_TEX_STATS`: takes one of its lines; false = none is left.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`].
+ */
+bool pn_vkb_texstats_room(const struct PnVkbDiagHost *h);
+
+/**
+ * `DM_VK_TEX_STATS`: true = the texture is not scanned yet in this frame; noted now, at most 256 a frame.
+ *
+ * # Safety
+ *
+ * `h` as [`pn_vkb_nan_read`].
+ */
+bool pn_vkb_texstats_new(const struct PnVkbDiagHost *h,
+                         int id);
+
+/**
+ * `DM_VK_TEX_STATS`: true = this input is not described yet for this list of shaders; noted now, at most 512.
+ */
+bool pn_vkb_texstats_desc_new(uint64_t fragment,
+                              int binding,
+                              int id);
 
 /**
  * The GPU will read `len` bytes at `addr` in place (`PN_VKB_READ_*`).
@@ -4265,6 +4830,24 @@ bool pn_vkb_diag_watch_commit(uint64_t fence);
  * The submission with `fence` has completed: its steps are compared and logged.
  */
 void pn_vkb_diag_watch_done(uint64_t fence);
+
+/**
+ * A piece of work begins: the time for [`pn_vkb_work_ends`], never 0.
+ */
+uint64_t pn_vkb_work_begins(void);
+
+/**
+ * The work `what` (an `OP_*` of [`PN_VKB_WORK_OPS`], or `PN_VKB_WORK_*`) that began at `began` is done.
+ */
+void pn_vkb_work_ends(uint32_t what,
+                      uint64_t began);
+
+/**
+ * Logs what the last `frames` frames up to `frame` spent on each kind of work, of `other` milliseconds a frame.
+ */
+void pn_vkb_work_log(uint64_t frame,
+                     double frames,
+                     double other);
 
 /**
  * The variables for the driver `library` (its file name), as a list; empty unless it is PanVK and `hints`
@@ -6438,6 +7021,20 @@ bool pn_vkb_samp_get(int id, PnTexSampler *out);
 void pn_vkb_samp_describe(int id,
                           char *out,
                           size_t size);
+
+/**
+ * The depth attachment (`VkRenderingAttachmentInfo`) of the pass about to begin in `cmd`: `depth`, its own. For a pass
+ * with none that draws into one R11G11B10F image it is a scratch one (`DM_VK_SCRATCH_DEPTH`; unset, the driver's
+ * default), and `pass.scratch` is its format. `keep`: `depth` as it is. The result is read before the next call.
+ *
+ * # Safety
+ *
+ * `pass` is the pass about to begin, `cmd` is being recorded and outside a pass.
+ */
+const void *pn_vkb_scratch_depth(void *cmd,
+                                 struct PnVkbPass *pass,
+                                 const void *depth,
+                                 bool keep);
 
 /**
  * Whether block-linear storage can be written by the GPU: makes the pipeline at the first call.
