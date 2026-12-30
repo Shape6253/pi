@@ -158,6 +158,9 @@ final class LogDigest {
     private static final Pattern CRASH_RX = Pattern.compile("^\\[dm\\] CRASH sig=(\\d+)(.*)$", FLAGS);
     private static final Pattern CRASH_FIELD = Pattern.compile("\\b(addr|pc|lr|sp)=(\\S+)", FLAGS);
     private static final Pattern STACK_SCAN = Pattern.compile("\\[[+-]\\d+\\](\\S+)", FLAGS);
+    /** The host's crash instruction line (crash_report.rs): the word at pc of a SIGILL or SIGTRAP; what it says of it (trap, nocode) is the fact's fault */
+    static final String CRASH_INSN = "[dm] crash instruction: ";
+    private static final Pattern INSN_RX = Pattern.compile("^0x[0-9a-f]{8} \\((\\w+):", FLAGS);
     /** The host's crash thread line (crash.c): the guest thread that crashed, its last SVC and the guest code that made it (log_digest.py's GUEST_RX) */
     static final String CRASH_THREAD = "[dm] crash thread: ";
     private static final Pattern GUEST_RX = Pattern.compile("^thread \\S+ '(.*)', last svc (\\S+) from (\\S+), last svcs", FLAGS);
@@ -195,6 +198,7 @@ final class LogDigest {
         String fault = "-", access = "-";
         final List<Object[]> before = new ArrayList<>();   // {Integer line, String text}
         List<String> bt = new ArrayList<>(), stackScan = new ArrayList<>();
+        String insn;    // the host's crash instruction line after "[dm] crash instruction: ", or null
         String guest;   // the host's crash thread line after "[dm] crash thread: ", or null
     }
     static final class Java { int line; String thread; final List<String> trace = new ArrayList<>(); }
@@ -351,6 +355,11 @@ final class LogDigest {
         if (line.startsWith("[dm] fault: ") && c.fault.equals("-")) {
             Matcher m = FAULT_RX.matcher(line);
             if (m.lookingAt()) { c.fault = m.group(1).equals("other") ? "-" : m.group(1).toLowerCase(Locale.ROOT); c.access = m.group(2); }
+        }
+        if (line.startsWith(CRASH_INSN) && c.insn == null) {
+            c.insn = line.substring(CRASH_INSN.length());
+            Matcher m = INSN_RX.matcher(c.insn);
+            if (m.lookingAt()) c.fault = m.group(1);
         }
         if (line.startsWith(CRASH_THREAD) && c.guest == null) c.guest = line.substring(CRASH_THREAD.length());
         if (line.startsWith("[dm] bt:") && c.bt.isEmpty()) {
@@ -579,6 +588,7 @@ final class LogDigest {
                 for (int i = Math.max(0, c.before.size() - 3); i < c.before.size(); i++)
                     o.append("  L").append(c.before.get(i)[0]).append(": ").append(redact((String) c.before.get(i)[1])).append('\n');
                 o.append("  L").append(c.line).append(": ").append(redact(c.text)).append(crashN > 1 ? "  (+" + (crashN - 1) + " more CRASH lines)" : "").append('\n');
+                if (c.insn != null) o.append("  instruction: ").append(redact(c.insn)).append('\n');
                 String game = null;
                 List<String> frames = new ArrayList<>();
                 frames.add(c.pc); frames.add(c.lr); frames.addAll(c.bt);
