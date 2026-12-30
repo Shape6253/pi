@@ -136,7 +136,7 @@ IOS_ONLY_KEYS = {'pad_layout', 'pso_mtl4', 'pso_gpu', 'present_snap', 'enc_threa
 # fallback keys for synthetic repos without games/README.md or games/game.py; live runs also read both at <head>
 KNOWN_GAME_KEYS = {
     'alloc_big_align', 'android_builds', 'android_window', 'app_category', 'app_pool', 'aspect', 'aspect_plan',
-    'avc_low_latency', 'build', 'capture_keys', 'centroid_input', 'cheats', 'core_preempt', 'd16_pass_end', 'depth_mode', 'devtools',
+    'avc_low_latency', 'build', 'capture_keys', 'centroid_input', 'cheats', 'code_word', 'core_preempt', 'd16_pass_end', 'depth_mode', 'devtools',
     'dlss_standin', 'drs_ctl', 'fastboot_env', 'fps_decouple', 'fps_hold', 'fps_limit', 'fps_limit_max',
     'fps_limit_min', 'fps_limit_present', 'fps_memory', 'fps_modes', 'fps_owned_default', 'fps_plan', 'fps_plan_120', 'fps_step_elapsed',
     'fps_steps', 'fps_target', 'fpslocker', 'fpslocker_plan', 'game_args', 'game_env', 'gpu_timestamps', 'graphics_scale', 'ipa',
@@ -300,7 +300,7 @@ def base_findings(base, head, body=None):
     fix, warn, mb, tip = [], [], git('merge-base', base, head).strip(), git('rev-parse', base).strip()
     if mb != tip:
         behind = f'{git("rev-list", "--count", f"{head}..{base}").strip()} commits behind {base} (merge-base {mb[:8]})'
-        if subprocess.run(['git', 'merge-tree', '--write-tree', '--quiet', base, head], capture_output=True).returncode:
+        if subprocess.run(['git', 'merge-tree', '--write-tree', base, head], capture_output=True).returncode:
             fix.append(('base', f'{behind} and it conflicts with {base}: rebase onto {base}'))
         else: warn.append(('base', f'{behind}, no conflict: rebase onto {base} before opening'))
     head_c = git('rev-parse', head).strip()

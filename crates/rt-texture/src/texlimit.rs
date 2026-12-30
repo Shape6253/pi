@@ -483,7 +483,10 @@ pub fn evictable(
     cur_frame - last_frame >= PN_TEX_TL_KEEP_FRAMES
 }
 
-/// 0 = live, 1 = orphaned, 2 = superseded (a dead GPU-written image).
+/// 0 = live, 1 = orphaned, 2 = superseded (a dead GPU-written image). An image is not orphaned while a texture pool that is
+/// alive has a texture of it (`registered`): a game may copy a texture object, register the copy and reuse the first one's
+/// memory, and shaders go on reading the image by its texture ID.
+#[allow(clippy::too_many_arguments)]
 pub fn dead_kind(
     cur_frame: u64,
     last_frame: u64,
@@ -492,6 +495,7 @@ pub fn dead_kind(
     fence_pending: bool,
     newer_used: bool,
     owner_gone: bool,
+    registered: bool,
 ) -> u32 {
     if !gpu_owned
         || busy
@@ -504,7 +508,7 @@ pub fn dead_kind(
     }
     if newer_used {
         2
-    } else if owner_gone {
+    } else if owner_gone && !registered {
         1
     } else {
         0
@@ -702,7 +706,7 @@ pub fn evict_order(
     prune_plan(cands, cur_frame, done_fence, c, pinned, false, out);
 }
 
-/// Whether images unused for long go although the cache is under its limit: always when the driver does not say its memory
+/// Whether images unused for long go although the cache is under its limit, where that is asked for (`DM_VK_IMG_COLD`): always when the driver does not say its memory
 /// budget, else from three quarters of the limit on.
 pub fn cold_due(total: u64, limit: u64, knows_budget: bool, pinned: bool) -> bool {
     !pinned && limit != 0 && (!knows_budget || total > (u128::from(limit) * 3 / 4) as u64)

@@ -27,7 +27,8 @@ use std::sync::{Mutex, PoisonError};
 
 /// Frames between two looks at the dead images.
 const SWEEP_FRAMES: u64 = 60;
-/// Frames an image is unused before it goes although the cache is under its limit, and the time a frame gives to that.
+/// `DM_VK_IMG_COLD`: frames an image is unused before it goes although the cache is under its limit, and the time a frame gives
+/// to that. Off: that the CPU wrote a texture is known up to its first use only, so one made again can start empty.
 const COLD_FRAMES: u64 = 600;
 const COLD_NS: u64 = 2_000_000;
 /// `PnLiveControls::debug_flags`: `DM_VK_MEMLOG` `img=` and `DM_VK_EAGER_TEX` are in force.
@@ -297,25 +298,40 @@ impl Tex {
     /// gone. A GPU-written image is no candidate of the prune, and a texture finds one again only by its storage and shape. Unity
     /// draws its targets at a new size over the same memory (1530x861, 1361x766, ...), so every size made an image, and the old ones
     /// stayed until the GPU ran out of memory (issue #1499). `DM_VK_IMG_DEAD=0`: only counted.
-    unsafe fn sweep_dead(&self, c: *mut PnTexCache, frame: u64, urgent: bool) {
+    ///
+    /// `warned`: the system asks for memory. Returns how many images `mark_registered` marked, if it had to be asked.
+    unsafe fn sweep_dead(
+        &self,
+        c: *mut PnTexCache,
+        frame: u64,
+        urgent: bool,
+        warned: bool,
+    ) -> Option<usize> {
         let host = &self.host.limit;
         // SAFETY: the cache, here to the end.
         let b = unsafe { &raw mut (*c).budget };
         // SAFETY: as above.
         unsafe {
             if !urgent && frame < (*b).sweep_at {
-                return;
+                return None;
             }
             (*b).sweep_at = frame + SWEEP_FRAMES;
         }
         let switch = self.live().map_or(-1, |l| l.img_dead.load(Relaxed));
         let mut on = self.gated(switch, PnEpochGateId::VkImgDead);
         let mut short = false;
+        // SAFETY: a plain query, and the cache.
+        let (available, pressed) = unsafe {
+            let available = (host.available_mb)();
+            // (the stall time alone does not do: not every phone lets the app read it, and `pressed` is then never set)
+            (
+                available,
+                (*b).state.pressed || (1..1536).contains(&available),
+            )
+        };
         if switch < 0 && !on {
             // SAFETY: the cache, and plain queries.
             unsafe {
-                let available = (host.available_mb)();
-                let pressed = (*b).state.pressed || (1..1536).contains(&available);
                 let cap = (host.cap)(u64::from(available) << 20, pressed.into());
                 let budget = u64::from((host.budget_mb)()) << 20;
                 let cap = match (cap, budget) {
@@ -330,6 +346,8 @@ impl Tex {
         let done = unsafe { (self.host.lifetime.done)() };
         let mut dead = Vec::new();
         let mut found = [(0u32, 0u64); 2];
+        let mut marked = None;
+        let mut pooled = (0u32, 0u64);
         // SAFETY: the live images.
         for &at in unsafe { (*c).live() } {
             // SAFETY: as above.
@@ -352,16 +370,40 @@ impl Tex {
                 let newer = self.newer_over(c, at);
                 (newer, !newer && self.texture_gone(c, im.serial))
             };
-            let kind = dead_kind(frame, im.last_frame, true, busy, waits, newer, gone);
-            if kind != 0 {
-                let (n, bytes) = &mut found[kind as usize - 1];
-                *n += 1;
-                *bytes += im.bytes;
-                dead.push(at);
+            let (last, size) = (im.last_frame, im.bytes);
+            // the walk over the pools' textures is made once, at the first image whose object is gone. When the system is short of
+            // memory they go as before: Android would close the game next. The cache over its own limit is no such reason
+            let registered = gone && !pressed && !warned && {
+                // SAFETY: the lock is held; it writes the images' `pool_frame`, and `im` is not used after it.
+                unsafe {
+                    marked.get_or_insert_with(|| self.mark_registered(frame));
+                    (*at).pool_frame == frame
+                }
+            };
+            let kind = dead_kind(frame, last, true, busy, waits, newer, gone, registered);
+            let (n, bytes) = match kind {
+                0 if registered => &mut pooled,
+                0 => continue,
+                _ => {
+                    dead.push(at);
+                    &mut found[kind as usize - 1]
+                }
+            };
+            *n += 1;
+            *bytes += size;
+        }
+        if pooled.0 != 0 {
+            static KEPT: AtomicU32 = AtomicU32::new(0);
+            if some(&KEPT, 16) {
+                self.log(format!(
+                    "GPU-written images whose texture object is gone, kept because a texture pool still has them: {} ({:.1} MiB)",
+                    pooled.0,
+                    pooled.1 as f64 / 1_048_576.0
+                ));
             }
         }
         if dead.is_empty() {
-            return;
+            return marked;
         }
         // SAFETY: images found just now that nobody uses; evicting one leaves the others.
         let after = unsafe {
@@ -394,6 +436,7 @@ impl Tex {
                 i32::from(on)
             ));
         }
+        marked
     }
 
     /// Whether another image over the storage of `im` was used after it.
@@ -437,16 +480,16 @@ impl Tex {
     }
 
     /// Brings the images under their limit: least recently used first, uploadable before GPU-written ones.
-    unsafe fn prune(&self, c: *mut PnTexCache, urgent: bool) {
+    unsafe fn prune(&self, c: *mut PnTexCache, warned: bool) {
         let host = &self.host.limit;
         let frame = self.frame();
         if frame == 0 {
             return;
         }
         // SAFETY: the cache, here to the end. Dead targets go whatever the cache's size.
-        let urgent = unsafe { self.feed(c, frame) } || urgent;
+        let urgent = unsafe { self.feed(c, frame) } || warned;
         // SAFETY: as above.
-        unsafe { self.sweep_dead(c, frame, urgent) };
+        let marked = unsafe { self.sweep_dead(c, frame, urgent, warned) };
         let cfg = self.limit_cfg();
         // SAFETY: as above.
         unsafe { self.measure(c, &cfg, frame, urgent) };
@@ -469,7 +512,9 @@ impl Tex {
             (*b).more &= set != 0;
             if !prune_due(total, limit, to, (*b).more) {
                 (*b).more = false;
-                if !cold_due(total, limit, self.dev.memory_budget, pinned) || (*b).cold_dry == frame
+                if !self.live().is_some_and(|l| l.img_cold.load(Relaxed))
+                    || !cold_due(total, limit, self.dev.memory_budget, pinned)
+                    || (*b).cold_dry == frame
                 {
                     return;
                 }
@@ -506,7 +551,7 @@ impl Tex {
         });
         let registered = if eager {
             // SAFETY: the lock is held.
-            unsafe { self.mark_registered(frame) }
+            marked.unwrap_or_else(|| unsafe { self.mark_registered(frame) })
         } else {
             0
         };
