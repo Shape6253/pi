@@ -26,7 +26,7 @@
  */
 #define PN_EPOCH_CURRENT 4
 
-#define CONFIG_STR_COUNT 50
+#define CONFIG_STR_COUNT 51
 
 #define PN_DBG_BOOT_PROF 1
 
@@ -785,6 +785,7 @@ enum PnConfigStrId
     PnConfigStrId_ResScale = 47,
     PnConfigStrId_ResScalePot = 48,
     PnConfigStrId_CompatSkip = 49,
+    PnConfigStrId_CapsOff = 50,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -1208,6 +1209,11 @@ typedef struct PnLiveControls {
      * `DM_VK_CHUNK_PASS`: draws per in-pass chunk split in `vka_exec.c` (`-1` = HAL default, `0` = off).
      */
     PN_ATOMIC(int32_t) chunk_pass_draws;
+    /**
+     * `DM_VK_CHUNK_FIRST`: draws in a submission's first part, doubling each part up to
+     * `DM_VK_CHUNK` (rt-rendergraph `part_draws`; default `0` = off).
+     */
+    PN_ATOMIC(int32_t) chunk_first_draws;
     /**
      * `DM_VK_SYNCLOG`: remaining sync diagnostic wait events to log (default `0`).
      */
@@ -1843,6 +1849,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) mem_shadow;
     /**
+     * `DM_VK_VMIRROR`: a storage buffer in an NVN virtual pool across several runs of physical memory, where no sparse window can be made (no sparse binding, a sparse buffer that refuses the guest memory, or `DM_VK_VWIN=0`), is bound as a mirror buffer the runs are copied into before the commands that read it (`crates/rt-memory` vwin; default `false`).
+     */
+    PN_ATOMIC(bool) vmirror;
+    /**
      * `DM_VK_MEM_LIFETIME`: `crates/rt-memory`'s lifetime table decides with the texture cache: an image is destroyed no earlier than the table's retire fence, and a view of an image the table released is not handed out: `-1` = HAL default (`mem_lifetime`), `0` = off, `1` = on.
      */
     PN_ATOMIC(int32_t) mem_lifetime;
@@ -1851,7 +1861,7 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) depth_off_op;
     /**
-     * `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, B1, the inline update copy's barrier taken by the pass end's, and B2, inline updates deferred past a pass end a draw causes): `-1` = the GPU profile's default (none yet), `0` = none.
+     * `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, B1, the inline update copy's barrier taken by the pass end's, B2, inline updates deferred past a pass end a draw causes, and B3, a pass end's barrier left pending for the command after it): `-1` = the default, B1, B2 and B3 on every GPU (`pn_rg_rules`), `0` = none.
      */
     PN_ATOMIC(int32_t) rg_rules;
     /**
@@ -2289,12 +2299,17 @@ typedef struct PnPsoConfig {
      */
     bool pso_prep_guard;
     /**
+     * `DM_VK_PSO_PREP_STUCK_S`: a preparing-step thread compiling one program for longer than this many seconds no
+     * longer holds the step: the program is left out (`.skip`) and the step goes on (default `90`; `0` = never).
+     */
+    uint32_t pso_prep_stuck_s;
+    /**
      * `DM_GLSLC_CAPTURE`: non-empty runtime GLSLC capture directory set (disables prewarm/pcache).
      */
     bool glslc_capture;
     /**
      * `DM_VK_ADAPT`: the engine adapts to what the driver does on this device (`crates/rt-gpu-hal` `guard`: a start that
-     * follows a death inside the startup prewarm runs it a step lower): `0` = off (default), `1` = on.
+     * follows a death inside the startup prewarm runs it a step lower): `1` = on (default), `0` = off.
      */
     int32_t adapt;
 } PnPsoConfig;
@@ -2657,6 +2672,11 @@ typedef struct PnShaderConfig {
      * to the pixel stage, which reports them (`crates/rt-pso` relay): `0` = off (default), `1` = on.
      */
     int32_t pool_relay;
+    /**
+     * `DM_VK_ALPHA_FREEZE`: a pipeline with the alpha test on takes its pixel module with the test's function folded
+     * in instead of a specialization constant (`crates/rt-pso` relay cache; default `true`).
+     */
+    bool alpha_freeze;
 } PnShaderConfig;
 
 /**
@@ -2712,7 +2732,7 @@ typedef struct PnLaunchSession {
     bool companion_requested;
 } PnLaunchSession;
 
-#define PnConfigStrId_ALL { PnConfigStrId_Temp, PnConfigStrId_Home, PnConfigStrId_TuDebug, PnConfigStrId_GlslcCapture, PnConfigStrId_ProfilePairs, PnConfigStrId_ProfilePrograms, PnConfigStrId_ProfileManifest, PnConfigStrId_Pcache, PnConfigStrId_PrewarmFile, PnConfigStrId_PeekDump, PnConfigStrId_DrawSkipKey, PnConfigStrId_BindLog, PnConfigStrId_DispatchSkipKey, PnConfigStrId_TexStatsTable, PnConfigStrId_SbPeek, PnConfigStrId_UbPeek, PnConfigStrId_TexPeek, PnConfigStrId_RangeWatch, PnConfigStrId_DispObj, PnConfigStrId_Bisect, PnConfigStrId_SkipFs, PnConfigStrId_DispatchSkip, PnConfigStrId_NanscanDump, PnConfigStrId_RtLog, PnConfigStrId_PictureAspect, PnConfigStrId_NdsrInput, PnConfigStrId_GpuFloorVia, PnConfigStrId_Prewarm, PnConfigStrId_Driver, PnConfigStrId_Ctl, PnConfigStrId_NvnGpuTs, PnConfigStrId_PlaceJoinMb, PnConfigStrId_MemFilebackKinds, PnConfigStrId_TmpDir, PnConfigStrId_ShlibMods, PnConfigStrId_Shlib, PnConfigStrId_ShlibCheck, PnConfigStrId_NvnShdump, PnConfigStrId_SpvOverride, PnConfigStrId_NvnCapture, PnConfigStrId_BuildCommit, PnConfigStrId_TexStats, PnConfigStrId_LsfgDll, PnConfigStrId_Fsr3Out, PnConfigStrId_GuestVulkan, PnConfigStrId_OneLane, PnConfigStrId_Ir3ShaderDebug, PnConfigStrId_ResScale, PnConfigStrId_ResScalePot, PnConfigStrId_CompatSkip, }
+#define PnConfigStrId_ALL { PnConfigStrId_Temp, PnConfigStrId_Home, PnConfigStrId_TuDebug, PnConfigStrId_GlslcCapture, PnConfigStrId_ProfilePairs, PnConfigStrId_ProfilePrograms, PnConfigStrId_ProfileManifest, PnConfigStrId_Pcache, PnConfigStrId_PrewarmFile, PnConfigStrId_PeekDump, PnConfigStrId_DrawSkipKey, PnConfigStrId_BindLog, PnConfigStrId_DispatchSkipKey, PnConfigStrId_TexStatsTable, PnConfigStrId_SbPeek, PnConfigStrId_UbPeek, PnConfigStrId_TexPeek, PnConfigStrId_RangeWatch, PnConfigStrId_DispObj, PnConfigStrId_Bisect, PnConfigStrId_SkipFs, PnConfigStrId_DispatchSkip, PnConfigStrId_NanscanDump, PnConfigStrId_RtLog, PnConfigStrId_PictureAspect, PnConfigStrId_NdsrInput, PnConfigStrId_GpuFloorVia, PnConfigStrId_Prewarm, PnConfigStrId_Driver, PnConfigStrId_Ctl, PnConfigStrId_NvnGpuTs, PnConfigStrId_PlaceJoinMb, PnConfigStrId_MemFilebackKinds, PnConfigStrId_TmpDir, PnConfigStrId_ShlibMods, PnConfigStrId_Shlib, PnConfigStrId_ShlibCheck, PnConfigStrId_NvnShdump, PnConfigStrId_SpvOverride, PnConfigStrId_NvnCapture, PnConfigStrId_BuildCommit, PnConfigStrId_TexStats, PnConfigStrId_LsfgDll, PnConfigStrId_Fsr3Out, PnConfigStrId_GuestVulkan, PnConfigStrId_OneLane, PnConfigStrId_Ir3ShaderDebug, PnConfigStrId_ResScale, PnConfigStrId_ResScalePot, PnConfigStrId_CompatSkip, PnConfigStrId_CapsOff, }
 
 #ifdef __cplusplus
 extern "C" {

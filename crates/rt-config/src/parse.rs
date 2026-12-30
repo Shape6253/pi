@@ -686,6 +686,11 @@ impl PnEngineConfig {
         if let Some(v) = get_nonempty("DM_VK_PSO_PREP_GUARD") {
             self.pso.pso_prep_guard = parse_c_bool(&v).unwrap_or(true);
         }
+        if let Some(v) = get_nonempty("DM_VK_PSO_PREP_STUCK_S")
+            && let Some(u) = parse_c_u32(&v)
+        {
+            self.pso.pso_prep_stuck_s = u;
+        }
         if let Some(v) = get_nonempty("DM_VK_PSO_PREP_MIN_AVAIL_MB")
             && let Some(u) = parse_c_u32(&v)
         {
@@ -988,6 +993,9 @@ impl PnEngineConfig {
             && let Some(i) = parse_c_i32(&v)
         {
             self.shader.spv_rt = i.clamp(0, 2);
+        }
+        if let Some(v) = get_nonempty("DM_VK_ALPHA_FREEZE") {
+            self.shader.alpha_freeze = parse_c_bool(&v).unwrap_or(true);
         }
         if let Some(v) = get_nonempty("DM_VK_POOL_RELAY")
             && let Some(i) = parse_c_i32(&v)

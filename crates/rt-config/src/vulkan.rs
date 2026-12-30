@@ -384,10 +384,13 @@ pub struct PnPsoConfig {
     pub pso_parts_delta: bool,
     /// `DM_VK_PSO_PREP_GUARD`: track `.inflight`/`.skip` guard files (default `true`).
     pub pso_prep_guard: bool,
+    /// `DM_VK_PSO_PREP_STUCK_S`: a preparing-step thread compiling one program for longer than this many seconds no
+    /// longer holds the step: the program is left out (`.skip`) and the step goes on (default `90`; `0` = never).
+    pub pso_prep_stuck_s: u32,
     /// `DM_GLSLC_CAPTURE`: non-empty runtime GLSLC capture directory set (disables prewarm/pcache).
     pub glslc_capture: bool,
     /// `DM_VK_ADAPT`: the engine adapts to what the driver does on this device (`crates/rt-gpu-hal` `guard`: a start that
-    /// follows a death inside the startup prewarm runs it a step lower): `0` = off (default), `1` = on.
+    /// follows a death inside the startup prewarm runs it a step lower): `1` = on (default), `0` = off.
     pub adapt: i32,
 }
 
@@ -418,8 +421,9 @@ impl Default for PnPsoConfig {
             pso_prep_cover: true,
             pso_parts_delta: true,
             pso_prep_guard: true,
+            pso_prep_stuck_s: 90,
             glslc_capture: false,
-            adapt: 0,
+            adapt: 1,
         }
     }
 }
@@ -708,6 +712,9 @@ pub struct PnShaderConfig {
     /// `DM_VK_POOL_RELAY`: on a device without vertex-pipeline stores, a vertex module's texture pool reads are passed
     /// to the pixel stage, which reports them (`crates/rt-pso` relay): `0` = off (default), `1` = on.
     pub pool_relay: i32,
+    /// `DM_VK_ALPHA_FREEZE`: a pipeline with the alpha test on takes its pixel module with the test's function folded
+    /// in instead of a specialization constant (`crates/rt-pso` relay cache; default `true`).
+    pub alpha_freeze: bool,
 }
 
 impl Default for PnShaderConfig {
@@ -733,6 +740,7 @@ impl Default for PnShaderConfig {
             gs_claim: true,
             spv_rt: 0,
             pool_relay: 0,
+            alpha_freeze: true,
         }
     }
 }

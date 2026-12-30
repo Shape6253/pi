@@ -20,6 +20,31 @@
 #define PN_BUDGET_MAX_TILES 1024
 
 /**
+ * `null_desc`: no `nullDescriptor`; unbound slots get the replay's stand-in descriptors.
+ */
+#define PN_CAP_OFF_NULL_DESC (1 << 0)
+
+/**
+ * `image_alias`: images are not aliased over one another (`PN_QUIRK_NO_IMAGE_ALIASING`).
+ */
+#define PN_CAP_OFF_IMAGE_ALIAS (1 << 1)
+
+/**
+ * `inst_div`: no `vertexAttributeInstanceRateDivisor`; instance divisors above 1 are drawn as 1.
+ */
+#define PN_CAP_OFF_INST_DIV (1 << 2)
+
+/**
+ * `dual_src`: no `dualSrcBlend`.
+ */
+#define PN_CAP_OFF_DUAL_SRC (1 << 3)
+
+/**
+ * `logic_op`: no `logicOp`.
+ */
+#define PN_CAP_OFF_LOGIC_OP (1 << 4)
+
+/**
  * Days a row past its review date is still applied.
  */
 #define PN_COMPAT_GRACE_DAYS 90
@@ -599,6 +624,10 @@ typedef struct PnHalProbeInput {
     uint32_t ram_total_mb;
     uint32_t ram_available_mb;
     bool has_occlusion_query_precise;
+    /**
+     * `PN_CAP_OFF_*` bits from `pn_hal_caps_off` (`DM_VK_CAPS_OFF`): capabilities counted as missing.
+     */
+    uint32_t caps_off;
 } PnHalProbeInput;
 
 typedef struct PnHalProfile {
@@ -721,6 +750,20 @@ bool pn_budget_hang(uint32_t last_done);
  * Tiles to cut a draw with this pixel shader into: 0 = draw it whole.
  */
 uint32_t pn_budget_tiles(uint64_t ps_key);
+
+/**
+ * Reads `list` (the value of `DM_VK_CAPS_OFF`, NULL when unset), sets each of the device's flags it names to 0 (any
+ * pointer may be NULL), logs what it turned off and any name it does not know, and returns the bits; pass them to
+ * `pn_hal_evaluate` as `caps_off`.
+ *
+ * # Safety
+ * `list` is NULL or a NUL-terminated string; each flag pointer is NULL or valid for writes.
+ */
+uint32_t pn_hal_caps_off(const char *list,
+                         int32_t *null_desc,
+                         int32_t *inst_div,
+                         int32_t *dual_src,
+                         int32_t *logic_op);
 
 /**
  * C ABI for the `gfx.clear.readback` scenario.
@@ -934,6 +977,13 @@ uint32_t pn_guard_prewarm_threads(uint32_t hal);
 void pn_guard_hold(bool on);
 
 /**
+ * The app is about to end the process on the user's word (Stop, a restart for mods: the kill skips every cleanup):
+ * the open mark is lifted for good, so a stop inside the prewarm is not taken for the driver's death. A process that
+ * lives on after it (a program switch whose next activity fails to start) runs without the guard until it ends.
+ */
+void pn_guard_stop(void);
+
+/**
  * Marks `phase` as running (written before the phase starts; kept lifted while the app is in the background).
  */
 void pn_guard_enter(uint32_t phase);
@@ -961,6 +1011,8 @@ const char *pn_hal_backend_name(PnGpuBackend backend);
 
 const char *pn_hal_mem_strategy_name(PnMemStrategy strategy);
 
+const char *pn_hal_bcn_mode_name(bool forced, uint8_t native_mask);
+
 uint8_t pn_hal_bcn_nvn_bit(int32_t nvn_format);
 
 bool pn_hal_bcn_needs_fallback(uint8_t effective_mask, int32_t nvn_format);
@@ -972,19 +1024,43 @@ uint32_t pn_hal_tex_cache_cap_mb(PnDeviceTier device_tier,
 
 /**
  * Opens the guard beside the parts cache `base` (`on` = `DM_VK_PSO_PREP_GUARD`): reads the programs left out, adds those
- * the last run ended inside, and clears the slots. Returns true when the last run ended inside any, its log line in
- * `pn_guard_line`.
+ * the last run ended inside, and clears the slots; `stuck_ms` (`DM_VK_PSO_PREP_STUCK_S` in ms, 0: never) is how long
+ * a thread may stay in one program before [`pn_prep_gone`] gives it up. Returns true when the last run ended inside
+ * any, its log line in `pn_guard_line`.
  *
  * # Safety
  * `base` must be null or NUL-terminated.
  */
 bool pn_prep_open(const char *base,
-                  bool on);
+                  bool on,
+                  uint64_t stuck_ms);
 
 /**
- * Thread `me` is inside program `h` (0: inside none).
+ * Thread `me` is inside program `h` (0: inside none). A thread given up while inside its program
+ * ([`pn_prep_gone`]) stays given up: it ends there.
  */
 void pn_prep_slot(int me, uint64_t h);
+
+/**
+ * Whether the step goes on without thread `me`: it was given up before, or it has been inside one program for longer
+ * than the limit, and is given up now: the program goes into the programs left out (and, with the guard's files open,
+ * `.skip`, so the next start leaves it out too) and the log says so.
+ */
+bool pn_prep_gone(int me);
+
+/**
+ * Whether any thread was given up (its shader modules may still be in use).
+ */
+bool pn_prep_gone_any(void);
+
+/**
+ * The preparing step's threads: `configured` (`DM_VK_PSO_PREP_THREADS`), capped by the phone's available memory when
+ * the switch was not set (`explicit`): 1 under 4 GB, 2 under 8 GB, else 3; then 1 to `max`.
+ */
+int pn_prep_threads(int configured,
+                    bool explicit_,
+                    uint32_t avail_mb,
+                    int max);
 
 /**
  * Whether the step leaves program `h` out (a run ended inside it).

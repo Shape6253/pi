@@ -9,6 +9,7 @@
 //! paused) the mark is lifted, so the system ending a backgrounded app is no death. Nothing here names a driver: a driver
 //! that never crashes there never sees a step.
 
+use std::io::Write as _;
 use std::ffi::{CStr, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -221,6 +222,8 @@ pub(crate) struct Live {
 
 pub(crate) static GUARD: Mutex<Option<Live>> = Mutex::new(None);
 static HELD: AtomicBool = AtomicBool::new(false);
+/// The user stopped the game ([`pn_guard_stop`]): no mark is set again until the process ends.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn save(path: &Path, s: &GuardState) {
     // A rename replaces the file whole: a death between the two calls leaves the old one.
@@ -230,7 +233,9 @@ pub(crate) fn save(path: &Path, s: &GuardState) {
     if let Err(e) = std::fs::write(&tmp, s.render()).and_then(|()| std::fs::rename(&tmp, path))
         && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        eprintln!(
+        // (writeln, not eprintln: a log that takes no line must not abort the process)
+        let _ = writeln!(
+            std::io::stderr(),
             "[dm] [RED] guard: {} not written ({e}): a death in a guarded phase goes unseen",
             path.display()
         );
@@ -349,11 +354,11 @@ pub extern "C" fn pn_guard_prewarm_threads(hal: u32) -> u32 {
 /// a backgrounded app is not a death; `off` sets it again. Cheap when nothing changes (called at every submission).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_guard_hold(on: bool) {
-    if HELD.load(Ordering::Relaxed) == on {
+    if HELD.load(Ordering::Relaxed) == on || STOPPED.load(Ordering::Relaxed) {
         return; // the fast path at every submission
     }
     let Ok(mut g) = GUARD.lock() else { return };
-    if HELD.swap(on, Ordering::Relaxed) == on {
+    if STOPPED.load(Ordering::Relaxed) || HELD.swap(on, Ordering::Relaxed) == on {
         return; // another thread got here first
     }
     let Some(l) = g.as_mut() else { return };
@@ -368,10 +373,33 @@ pub extern "C" fn pn_guard_hold(on: bool) {
     }
 }
 
+/// The app is about to end the process on the user's word (Stop, a restart for mods: the kill skips every cleanup):
+/// the open mark is lifted for good, so a stop inside the prewarm is not taken for the driver's death. A process that
+/// lives on after it (a program switch whose next activity fails to start) runs without the guard until it ends.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_guard_stop() {
+    let Ok(mut g) = GUARD.lock() else { return };
+    STOPPED.store(true, Ordering::Relaxed);
+    HELD.store(true, Ordering::Relaxed);
+    let Some(l) = g.as_mut() else { return };
+    let open = l.state.open.take().or(l.held.take());
+    if open.is_some() {
+        save(&l.path, &l.state);
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "[dm] guard: stopped by the player{}",
+        if open.is_some() { " inside a guarded phase: its mark is lifted, no crash" } else { "" }
+    );
+}
+
 /// Marks `phase` as running (written before the phase starts; kept lifted while the app is in the background).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_guard_enter(phase: u32) {
     let Ok(mut g) = GUARD.lock() else { return };
+    if STOPPED.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(l) = g.as_mut() else { return };
     if HELD.load(Ordering::Relaxed) {
         l.held = Some(phase);

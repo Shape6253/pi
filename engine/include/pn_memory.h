@@ -44,6 +44,15 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
 #define PN_MEM_HOLE_GO 2
 
 /**
+ * `pn_mem_gs_lookup`'s answers.
+ */
+#define PN_MEM_GS_GAP 0
+
+#define PN_MEM_GS_PART 1
+
+#define PN_MEM_GS_HOLE 2
+
+/**
  * No view: its levels or layers are outside the image.
  */
 #define PN_MEM_SH_SHAPE_RANGE 0
@@ -72,6 +81,33 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
  * A GPU-written image the pressure prune evicted (`vka_tex_prune_locked`).
  */
 #define PN_MEM_SH_DROP_PRESSURE 1
+
+/**
+ * The sparse binding granule the windows use (the pools are 2 MiB aligned).
+ */
+#define PN_MEM_VW_GRAN 65536
+
+/**
+ * Windows at most (they are never given back).
+ */
+#define PN_MEM_VW_MAX 24
+
+/**
+ * Pieces a window takes at most.
+ */
+#define PN_MEM_VW_PIECES 128
+
+/**
+ * Bytes all mirrors may hold together.
+ */
+#define PN_MEM_VW_MIRROR_CAP (384 << 20)
+
+/**
+ * A window's kind (`pn_mem_vw_admit`, `pn_mem_vw_add`).
+ */
+#define PN_MEM_VW_SPARSE 0
+
+#define PN_MEM_VW_MIRROR 1
 
 typedef enum PnLtRelease {
     PnLtRelease_Ok = 0,
@@ -255,6 +291,56 @@ typedef struct PnMemRange {
     uint64_t lo;
     uint64_t hi;
 } PnMemRange;
+
+/**
+ * A lookup's answer (`pn_mem_gs_lookup`): the part without holes `[lo, hi)` that holds the
+ * address, `boff` bytes into its segment's buffer `buf`, its device address `bda` (0: the segment
+ * has none), and the segment's `mem` and `shadow`; for an address in no segment, `[lo, hi)` is
+ * the gap around it and the rest 0.
+ */
+typedef struct PnMemGsAnswer {
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t boff;
+    uint64_t buf;
+    uint64_t bda;
+    uint64_t mem;
+    uint64_t shadow;
+} PnMemGsAnswer;
+
+/**
+ * A window: guest `[lo, hi)`, its buffer, whether it is a mirror, and its pieces now.
+ */
+typedef struct PnVwInfo {
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t buf;
+    bool mirror;
+    uint32_t pieces;
+} PnVwInfo;
+
+/**
+ * A sparse bind to queue: `size` bytes at `off` in the window's buffer to memory `mem` at
+ * `moff`; `mem` 0: unbind.
+ */
+typedef struct PnVwBind {
+    uint64_t off;
+    uint64_t size;
+    uint64_t mem;
+    uint64_t moff;
+} PnVwBind;
+
+/**
+ * A copy into a mirror: `size` bytes from buffer `src` at `src_off` to the mirror at `dst_off`;
+ * `src` 0: fill with zeros (nothing mapped there; offset and size whole 4-byte words, as
+ * `vkCmdFillBuffer` takes them).
+ */
+typedef struct PnVwCopy {
+    uint64_t src;
+    uint64_t src_off;
+    uint64_t dst_off;
+    uint64_t size;
+} PnVwCopy;
 
 #ifdef __cplusplus
 extern "C" {
@@ -723,36 +809,116 @@ int32_t pn_mem_holes_release(struct PnHoles *h,
 
 /**
  * A segment came into the C table (`sg_insert`): guest `[lo, hi)` in buffer `buf` at device
- * address `bda` (0: none). Followed whether the switch is on or not.
+ * address `bda` (0: none), memory `mem`, the host map of its shadow buffer `shadow` (0: none).
  */
-void pn_mem_gs_insert(uint64_t lo, uint64_t hi, uint64_t buf, uint64_t bda);
+void pn_mem_gs_insert(uint64_t lo,
+                      uint64_t hi,
+                      uint64_t buf,
+                      uint64_t bda,
+                      uint64_t mem,
+                      uint64_t shadow);
 
 /**
- * The C table's segment starting at `lo` went (`detach`).
+ * The C table's `n` segments starting in `[lo, hi)` went (`detach`: one; a join takes several
+ * out to put one in). False when the map did not have exactly those, or refuses after a panic:
+ * its lookups no longer answer as the table would.
  */
-void pn_mem_gs_remove(uint64_t lo);
+bool pn_mem_gs_remove_run(uint64_t lo, uint64_t hi, uint64_t n);
 
 /**
- * The C table's `n` segments starting in `[lo, hi)` went (a join takes them out to put one in).
- */
-void pn_mem_gs_remove_run(uint64_t lo, uint64_t hi, uint64_t n);
-
-/**
- * Compares the C table's lookup of `a` with the shadow's, holes from `holes` (the C table's,
- * read under its lock): `found` with the part `[part_lo, part_hi)`, its segment's start, buffer
- * and device address (0: none), or not found.
+ * Which segment holds guest address `addr`, holes from `holes` (the C table's, read under its lock):
+ * `PN_MEM_GS_PART` with the segment and its part in `*answer`, `PN_MEM_GS_GAP` with the gap
+ * in `*answer`, or `PN_MEM_GS_HOLE` (also when the map refuses after a panic: nothing to cache).
  *
  * # Safety
- * `holes` is null (no holes) or a live table the caller holds the lock of.
+ * `holes` is null (no holes) or a live table the caller holds the lock of; `answer` is null or valid.
  */
-void pn_mem_gs_check(const struct PnHoles *holes,
-                     uint64_t a,
-                     bool found,
-                     uint64_t part_lo,
-                     uint64_t part_hi,
-                     uint64_t seg_lo,
-                     uint64_t buf,
-                     uint64_t seg_bda);
+uint32_t pn_mem_gs_lookup(const struct PnHoles *holes,
+                          uint64_t addr,
+                          struct PnMemGsAnswer *answer);
+
+/**
+ * The window that holds `[addr, addr + len)` whole, or -1.
+ */
+int32_t pn_mem_vw_find(uint64_t addr, uint64_t len);
+
+/**
+ * May a window of `kind` (`PN_MEM_VW_SPARSE`, `PN_MEM_VW_MIRROR`) over `[lo, hi)` be made? When
+ * not, why into `why`.
+ *
+ * # Safety
+ * `why` is null or holds `cap` bytes.
+ */
+bool pn_mem_vw_admit(uint64_t lo, uint64_t hi, uint32_t kind, char *why, size_t cap);
+
+/**
+ * The C side made window `[lo, hi)` of `kind` with buffer `buf`; its index (-1: the table
+ * refuses after a panic).
+ */
+int32_t pn_mem_vw_add(uint64_t lo, uint64_t hi, uint32_t kind, uint64_t buf);
+
+/**
+ * Window `w` into `*out`; false when there is none.
+ *
+ * # Safety
+ * `out` is null or valid.
+ */
+bool pn_mem_vw_window(int32_t w, struct PnVwInfo *out);
+
+/**
+ * Whether window `w` must look its pieces up again at segment and virtual-pool generations
+ * `gen_seg`, `gen_sparse` (`vka_gmem_gen`); when it must, the pieces given next
+ * (`pn_mem_vw_piece`) are its new ones.
+ */
+bool pn_mem_vw_stale(int32_t w, uint64_t gen_seg, uint64_t gen_sparse);
+
+/**
+ * A piece of physical memory found behind the window being looked up, in virtual order
+ * (`PnVwPiece`'s fields).
+ */
+void pn_mem_vw_piece(uint64_t v,
+                     uint64_t n,
+                     uint64_t mem,
+                     uint64_t moff,
+                     uint64_t msize,
+                     uint64_t buf);
+
+/**
+ * The pieces given since `pn_mem_vw_stale` become window `w`'s: the number of sparse binds to
+ * queue (`pn_mem_vw_bind`; 0 for a mirror), or -1 when the window cannot take them (why into
+ * `why`; it keeps what it had).
+ *
+ * # Safety
+ * `why` is null or holds `cap` bytes.
+ */
+int32_t pn_mem_vw_commit(int32_t w, uint64_t gen_seg, uint64_t gen_sparse, char *why, size_t cap);
+
+/**
+ * The `k`th sparse bind of the last commit into `*out`; false past the last.
+ *
+ * # Safety
+ * `out` is null or valid.
+ */
+bool pn_mem_vw_bind(uint32_t k, struct PnVwBind *out);
+
+/**
+ * The copies mirror `w` needs in upload batch `batch` (`pn_mem_vw_copy`): 0 when it already
+ * copied there (or it is a sparse window).
+ */
+uint32_t pn_mem_vw_copies(int32_t w, uint64_t batch);
+
+/**
+ * Mirror `w`'s copies of `pn_mem_vw_copies(w, batch)` were recorded into upload batch `batch`.
+ */
+void pn_mem_vw_copied(int32_t w, uint64_t batch);
+
+/**
+ * The `k`th copy of the last `pn_mem_vw_copies` into `*out`; false past the last.
+ *
+ * # Safety
+ * `out` is null or valid.
+ */
+bool pn_mem_vw_copy(uint32_t k, struct PnVwCopy *out);
 
 #ifdef __cplusplus
 }  // extern "C"

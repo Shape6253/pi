@@ -5,6 +5,7 @@
 pub mod adaptive;
 pub mod bcn;
 pub mod budget;
+pub mod caps_off;
 pub mod clear_readback;
 pub mod compat;
 pub mod defaults;
@@ -35,18 +36,23 @@ pub use defaults::{
     qcom_driver_before_512_800, PnBackendDefaults, PnBackendDefaultsInput, PnDriverProfile,
     PN_BACKEND_DEFAULTS_VERSION,
 };
+pub use caps_off::{
+    parse_caps_off, pn_hal_caps_off, PN_CAP_OFF_DUAL_SRC, PN_CAP_OFF_IMAGE_ALIAS, PN_CAP_OFF_INST_DIV,
+    PN_CAP_OFF_LOGIC_OP, PN_CAP_OFF_NULL_DESC,
+};
 pub use budget::{pn_budget_hang, pn_budget_note, pn_budget_tiles};
-pub use prep_guard::{pn_prep_open, pn_prep_skip, pn_prep_slot};
+pub use prep_guard::{pn_prep_gone, pn_prep_gone_any, pn_prep_open, pn_prep_skip, pn_prep_slot, pn_prep_threads};
 pub use device_facts::{
     pn_hal_dev_exts, pn_hal_list_complete, pn_hal_queue_family, PnHalDevExts, PN_HAL_NO_QUEUE,
 };
 pub use guard::{
-    pn_guard_enter, pn_guard_hold, pn_guard_leave, pn_guard_line, pn_guard_open, pn_guard_prewarm_pick, pn_guard_prewarm_threads, PN_GUARD_PREWARM,
+    pn_guard_enter, pn_guard_hold, pn_guard_leave, pn_guard_line, pn_guard_open, pn_guard_prewarm_pick, pn_guard_prewarm_threads, pn_guard_stop,
+    PN_GUARD_PREWARM,
 };
 pub use hal::{
-    backend_name_str, bcn_needs_fallback, bcn_nvn_bit, classify_backend, evaluate_hal,
+    backend_name_str, bcn_mode_name, bcn_needs_fallback, bcn_nvn_bit, classify_backend, evaluate_hal,
     lsfg_defaults_for_backend, mem_strategy_name_str, pn_hal_backend_name,
-    pn_hal_bcn_needs_fallback, pn_hal_bcn_nvn_bit, pn_hal_classify_backend, pn_hal_evaluate,
+    pn_hal_bcn_mode_name, pn_hal_bcn_needs_fallback, pn_hal_bcn_nvn_bit, pn_hal_classify_backend, pn_hal_evaluate,
     pn_hal_lsfg_defaults, pn_hal_mem_strategy_name, pn_hal_tex_cache_cap_mb, tex_cache_cap_mb,
     PnDeviceTier, PnGpuBackend, PnHalProbeInput, PnHalProfile, PnLsfgDefaults, PnMemStrategy,
     PN_BCN_MASK_ALL, PN_BCN_MASK_NONE, PN_QUIRK_HOST_SIGNALED_TIMELINE, PN_QUIRK_NONE,

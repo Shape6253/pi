@@ -1,4 +1,4 @@
-# Runtime parts in Rust: device and PC evidence (2026-12-16 to 2026-12-17)
+# Runtime parts in Rust: device and PC evidence (2026-12-16 to 2026-12-18)
 
 Each part of the runtime that moved from C to Rust was checked before its default moved: a shadow beside the C decision,
 compared, then A/B runs with one APK and only the switch changed. This page records those runs. Unless a row says otherwise,
@@ -9,9 +9,10 @@ MvDK). ABBA means the order A, B, B, A. A job ID is the queue job whose folder h
 is the commit the APK was built from; where that was a work branch, the row also names the commit that brought the change
 to the main line, when there is one.
 
-The AYN Thor (`QCS8550`, Adreno 740, Android 13) has results from one run of these parts so far, the audio update rule's shadow,
-and that run used a Turnip build (`PurpleVK 26.3.0-devel`, `git-62ac221a33`), not Qualcomm's system driver. Every other part
-whose switch-over needs evidence on Mali and on Adreno is still waiting on the Adreno side.
+The AYN Thor (`QCS8550`, Adreno 740, Android 13) has results from two of these parts so far, the audio update rule's shadow
+and the render graph's rule L2 over the frame corpus, and both used a Turnip build (`PurpleVK 26.3.0-devel`,
+`git-62ac221a33`), not Qualcomm's system driver. Every other part whose switch-over needs evidence on Mali and on Adreno is
+still waiting on the Adreno side.
 
 ## Shader module rewrites (`rt-pso`)
 
@@ -32,6 +33,8 @@ instead of `Index 1` (`30cf82e13a`), a check compared the Component decoration w
 | `20261217-150858-2120673-speicher-bcn-route` | `4470605a2c` | AB, SMBW and MvDK; B `DM_VK_FORCE_BCN_FALLBACK=1` | the RG406V already decodes BCn in software by default, so both sides take the same path; no new red line, 0 copies dropped for a source outside placed guest memory |
 | `20261217-153945-2129323-speicher-bcnmt-abba` | `6f51169480` (main line `23ada10864`) | ABBA, 70 s a run; B `DM_VK_UPLOAD_MT_BCN=1` (big BCn textures decoded on the upload helper threads) | **MvDK 44.27 to 47.52 FPS (+7.3 %), p99 61.93 to 50.34 ms (-19 %)**, p95 34.78 to 30.12 ms, both B runs above both A runs; SMBW 21.65 against 21.63 FPS (bound by the GPU); no new red line |
 | `20261217-152328-2125368-speicher-corpus-bcnmt`, `20261217-160139-2136954-speicher-corpus-upplan` | `6f51169480`; the upload plan in `rt-texture` | the frame corpus (6 read-back frames of SMBW and MvDK), within one build: off, on, and on for every texture; then the plan in `rt-texture` against the old build | every replay exits 0 with the same digests; differences only in GPU time. Whether these frames hold big BCn uploads is not recorded |
+| `20261218-084657-2545081-hal-za-bcn` (AYN Thor, Turnip) | A `core-ce37f4c7e3`, B `cecfb7906d` (the table on an older line; on the main line `e0c87bd964`) | *Pokémon Legends: Z-A* (`0100F43008C44000`), ABBA, both sides `DM_VK_FORCE_BCN_FALLBACK=1`; the reference is run 5 A of `20261218-075311-2527607-messung-za-bcn-thor`, where Adreno samples BCn itself | the eight portraits of the Appearance menu at 120 s: **1894 pixels off the hardware decode by more than 24/255 with the old two-subset partition table, 0 with the D3D11 one** (largest difference 234 against 12 and 18); crops of one portrait in the job folder; one A run fell behind its route (a harness fault), frame rates equal where measured |
+| `20261218-094917-2566039-hal-mvdk-bcn2` (Anbernic RG406V, Mali-G57) | A `core-ce37f4c7e3`, B `26d3cd85d4` on `e0c87bd964` | MvDK, ABBA, both sides `DM_VK_RG_RULES=0 DM_VK_ADAPT=0` so only the table differs | 30.0 FPS on every run, GPU p50 22.6 to 22.9 ms (A) against 22.9 to 23.2 ms (B), no fault; the HUD shows no difference at 165 and 180 s |
 
 The upload helpers decode BCn by default on Mali's system driver since `79c7354226`. The field reports the BCn copy fixes
 are for (rainbow flicker and black textures, below) came from an Immortalis-G925 on r49p1 and a Mali-G710 on r54p3, which no
@@ -51,7 +54,39 @@ Counts are per 500 submissions (per 2,000 where stated), B runs.
 | `20261217-104922-2018516-passplanung-rgmdi` | `93c970ba85` | 13 uncertain, 10,144 / 10,148 matched, 1 or 2 with another end cause, 0 missed, 0 extra | 2,000: 6,607 / 6,639 matched, 0 missed, 0 extra | 934 matched, 0 missed, 0 extra |
 
 The shadow costs 0.7 to 1.3 ms of replay CPU a frame on SMBW (21.65 against 20.9 FPS in `rgmdi`); it is off by default.
-The first applied rule, L2 (clears folded into the pass begin, `DM_VK_RG_RULES=2`, `142133112d`), waits for its device run.
+The first applied rule, L2 (clears folded into the pass begin, `DM_VK_RG_RULES=2`, `142133112d`), was run over the frame corpus
+on both devices (`testlab.py corpus run --warm 3 --repeat 3`), old `DM_VK_RG_RULES=0` against new `DM_VK_RG_RULES=2`, both
+with the shadow on: three processes, each replaying the frame three times; a process's GPU time is the median of its replays
+after the first, the frame's the median over the processes. PASS: the new build exits 0 with the old build's digests; SAME:
+it exits as the old build does with no more pixels off; a PASS whose new GPU spread is above 3 % becomes UNSTABLE.
+
+| Job | Build | Frames | Result |
+|---|---|---|---|
+| `20261218-061553-2495446-messung-corpus-mali-r3` | `b8de2ca6dd` (main line `5f58ca1130`) | RG406V, 9 frames of MvDK and SMBW | every replay exits 0 and 3 of 3 processes match with 0 pixels off on every frame, under both rules. 2 PASS, 7 UNSTABLE on GPU spread (5.3 to 44.8 %); the old rule spreads as much (2.2 to 41.6 %), so the G57 does not hold 3 % with three processes and its times decide nothing here |
+| `20261218-061553-2495429-messung-corpus-thor-r3` | `2153a8977b` (main line `2aa454bdb7`), Turnip from the test app | Thor, 12 gameplay frames of SMO and *Mario Kart 8 Deluxe* (`0100152000022000`, MK8D) | **11 PASS, 1 SAME**; every frame 3 of 3 processes on one digest except `mk8d-b`; GPU medians 4.6 to 6.8 ms, new within 0.1 ms of old on every frame, new spread 0.2 to 1.2 % |
+
+`mk8d-b` (MK8D frame 5,820) draws two different frames over its replays under both rules, 8 pixels apart, so the judge skips
+its digest gate and gives SAME; it stays in the corpus, marked `nondeterministic` in `corpus-thor.tsv`. Earlier Thor runs with
+two processes (`20261218-050748-2475165-messung-corpus-thor-turnip` on 4 frames,
+`20261218-060038-2489454-messung-corpus-thor-turnip` on 12) gave the same digests. A run before them on Qualcomm's system
+driver (`20261218-045535-2471661-messung-corpus-thor`) matched no replay (0 of 8 fresh replays a rule): the replayer runs as
+the shell user, which cannot read the test app's driver folder, so it timed the system driver against Turnip captures. Since
+`028c0391bc` a corpus variant pushes every library beside `libnxhost.so` and is refused when it names a driver without what
+loads it; the Thor variant names a copy of the driver under `/data/local/tmp/testlab-drivers`.
+
+On the G57 the corpus is read for exits and digests; its spread verdicts decide nothing there, and the timing claim for Mali
+comes from the live ABBA runs (FPS, GPU p50 and p95). The spread most likely comes from the GPU clock.
+`20261218-075020-2526217-messung-clk-probe` replayed four Mali frames in six fresh processes each with the Mali counters every
+100 ms: each timed replay shows as its own burst of active GPU cycles (it also holds about 120 ms of applying the captured
+state), and those bursts hold the same work in every process while the replay's time does not. `mvdk-level-a` 28.2 to 29.2
+million cycles for 14.04 to 24.63 ms, in one process 28.5 then 29.2 million for 24.63 then 17.32 ms; `wonder-title` 39.6 to
+40.8 million, `wonder-course-b` 98.1 to 99.7 million. The same cycles in more time also fit idle gaps inside the timed span;
+the clock itself is closed to the shell user on this device (every node under `/sys/class/devfreq`, `23140000.gpu` included).
+On the Thor the same probe (`20261218-075631-2528478-messung-clk-probe-thor`, four frames, 24 processes) read the KGSL clock
+about every 70 ms: 401 MHz outside three ramps to 680 MHz (back down within 0.9 to 2.2 s), which fell while a process was
+loading or between processes, and every frame's process medians within 1.3 %. The 14 to 16 % outliers of the earlier Thor runs
+(3 processes of about 120) did not recur in these 24, so the Thor keeps the 3 % rule with three processes, with an outlier now
+and then still possible.
 
 ## Where the replay's CPU time goes
 
@@ -67,7 +102,7 @@ descriptor updates and barriers, which the render graph and the pipeline parts t
 | Job | Build | Compared | Result |
 |---|---|---|---|
 | `20261217-163208-2150061-feldtests-sched-shadow` | `638ffb294c` | AB; B `DM_AUDREN_WAIT=0` (forced catch-up renders); the Rust update rule beside the C one | **0 different first steps** in every run (SMO 24,576 / 16,384 updates, SMBW 8,192 / 8,192, MvDK 32,768 / 32,768) |
-| `20261217-193958-2263817-feldtests-sched-shadow-thor` | `8cdc303263` | the same on the AYN Thor (Turnip, see above), ABAB, SMO and *Mario Kart 8 Deluxe* (`0100152000022000`, MK8D); the job hit its 40-minute limit before the third and fourth MK8D runs | **0 different first steps** in every run (SMO 8,192 / 16,384 / 106,496 updates, the first SMO run died at frame 0 and counted none; MK8D 8,192 / 16,384); 59.4 to 59.8 FPS |
+| `20261217-193958-2263817-feldtests-sched-shadow-thor` | `8cdc303263` | the same on the AYN Thor (Turnip, see above), ABAB, SMO and MK8D; the job hit its 40-minute limit before the third and fourth MK8D runs | **0 different first steps** in every run (SMO 8,192 / 16,384 / 106,496 updates, the first SMO run died at frame 0 and counted none; MK8D 8,192 / 16,384); 59.4 to 59.8 FPS |
 | `20261217-081630-1948570-feldtests-audio-boost` | `a3b634554a` (main line `65cc238272`) | ABBA SMBW with six busy loops on the cores; B `DM_AUDREN_BOOST=1` | 12.45 against 12.57 FPS; underruns per 6,000 callbacks A 14, B 14 and 16. SMBW has almost no catch-up renders, so this shows no harm, not the gain for *Dragon Quest XI S*; the switch stays off |
 
 Together the two devices compared **278,528 updates with 0 different first steps** (RG406V 122,880, Thor 155,648). The
@@ -88,6 +123,7 @@ already played, render the catch-up at once instead of waiting again), which has
 | `20261217-120729-2051446-speicher` | same | ABBA SMBW with `DM_VK_MEMLOG=64,img=10`, to explain that drift | drift off +9.6 / +49.2, on -27.6 / +121.8 MiB, no pattern; the replay's memory at the end within its working set; 0 differences; no leak |
 | `20261217-134957-2087834-speicher-corpus-prune`, `20261217-140608-2096202-speicher-corpus-tex`, `20261217-171721-2178141-speicher-corpus-holes` | the prune plan, the format plan (`rt-texture`) and the guest map in Rust | the frame corpus, old build against new; the guest map run used a work-branch build, since on the main line (`004da2b62d`) the C side does not call the table yet | the same exits and digests as the old build on all six frames (two SMBW course frames are not deterministic in the old build either) |
 | `20261217-174410-2213797-speicher-holes-route` | A `79c7354226`, B a work-branch build `f4e1fe4afd` with the guest map's gaps in Rust | AB, 190 s a run, the three routes | 0 copies from outside placed guest memory and 0 buffers given back inside it, on both sides; the same red lines per game (SMO 9, SMBW 3, MvDK 2), none of a new kind; SMBW 21.66 against 21.83 FPS. MvDK 29.03 against 24.35 FPS from one run each: to be repeated. SMO hung on both sides (below) |
+| `20261218-001945-2384763-speicher-thor-blind-eager` | `b6b69f2541` | AYN Thor (Turnip, see above), AB with a warm-up run, 115 s a run, SMO and MK8D; both sides `DM_VK_FORCE_NO_VSTORES=1` (the texture pool read as on a device without vertex stage stores) and `DM_VK_MEMLOG=64,img=10`; B `DM_VK_EAGER_TEX=1` | no new kind of red line; SMO 59.85 against 59.86 FPS, 2.55 against 2.36 W, peak RSS 2,930 against 2,999 MiB; MK8D 59.84 against 59.88 FPS, 3.63 against 3.90 W, peak RSS 2,496 against 2,539 MiB. The report's REGRESSION comes from the RSS drift rule (SMO: the baseline fell by 154 MiB, B by 22) and from MK8D's screenshots: B was ahead on the route the whole run (one menu ahead at 30 s; at 60 s the baseline still on the loading screen, B at the start of the first race), so MK8D's numbers compare offset windows. One run each way; both warm-up runs were stopped when the route fell behind |
 
 Guest memory over AHardwareBuffers is on by default on Mali's system driver since `4774c8fc9a`, the lifetime table since
 `a86652143f`.
@@ -95,9 +131,20 @@ Guest memory over AHardwareBuffers is on by default on Mali's system driver sinc
 Those two SMBW course frames (`wonder-course-a` and `-b`) are drawn wrong with the 48 MiB texture cache
 (`DM_VK_IMG_LIMIT_MB=48`) in `20261217-134957-2087834-speicher-corpus-prune`, by every variant including the old build the
 job compares against (labelled `core-b22f` in the job): 243,219 to 249,881 pixels differ from the reference, the replays
-differ from each other, and GPU time is 78 to 88 ms instead of 36 to 47 ms. Without the limit the same frames differ by 0 pixels in every variant. So this is an old fault
-under a small cache, not one the prune plan brought; whether the cache or the replay of these frames causes it is the next
-run (`20261217-203750-2296056-speicher-corpus-limit48`, not run yet).
+differ from each other, and GPU time is 78 to 88 ms instead of 36 to 47 ms. Without the limit the same frames differ by 0
+pixels in every variant. So this is an old fault under a small cache, not one the prune plan brought; it comes from the
+replay. In `20261218-002010-2385056-speicher-corpus-limit48` (RG406V, four processes a frame) `core-638ffb294c` with the 48
+MiB limit drew `wonder-course-a`, `-b`, `-c` and `mvdk-level-b` right in the first replay of each process and wrong in every
+later one, 121,262 to 244,969 pixels off, GPU 82.7 to 85.8 ms against 34.5 to 45.2 ms without the limit. A work build that
+keeps every image the replay fills from the capture as the GPU's (`speicher-exp-fillpin`) matched all 9 frames 4 of 4 times
+with 0 pixels off, with the limit and without it; on those four frames GPU 35.7 to 48.1 ms, within the old build's own spread
+without the limit. The replay had left the filled images whose content was not the GPU's to the cache, which evicted them
+under the limit (165 images, 154 MiB on `wonder-course-a`) and made them again from the pools' bytes, not the captured
+pixels; the replay now keeps every image it fills as the GPU's (`fill_tex` in `vka_replay.c`, `0671a85270`). That costs the
+replay three things the live run does with such images: a limit run no longer evicts them, a GPU write into their storage no
+longer uploads them again, and a buffer copy into them is no longer mirrored into their storage. No corpus frame takes the
+last two paths; a frame that does would differ from its live frame, and its replay should exit 1. Such images also count as
+GPU-written in the replay's memory lines. The live run is not affected: only the frame replayer fills images from a capture.
 
 ## Shader split and SPIR-V post-passes on the device
 
@@ -128,15 +175,17 @@ the 0.1.5 test build and later.
 | One-pixel passes | `20261217-173330-2195113-hal-tile-probe` | ABBA on a diagnostic build (`e48e2070af`, its tile switch not committed); in B every draw of this shader is drawn as 1,024 tiles of one pixel, each in its own pass: both tiled runs still hang, as do both untiled runs, always in the loading frame's submission of 1,309 draws; recording it took 12.1 to 12.5 s instead of 0.23 s. The device has no `VK_EXT_device_fault`, so the driver gives no fault report |
 | Other driver | `20261217-140924-2100617-feldtests-smo-panvk-ab` | on PanVK Mesa 27.0.0-devel no GPU hang in four runs; the loading frame takes 1.07 to 1.12 s of GPU time, one draw of this shader 7.2 ms; one run ended in a SIGABRT at frame 1,305 on a host thread, not a hang |
 
-The engine can now learn what a driver build cannot take (`1e2f4c104c`, `DM_VK_ADAPT`, off by default until measured): when
-on, it remembers a crash in prewarm or a draw that hung the GPU, per GPU and driver build, and steps around it at the next start.
+The engine can now learn what a driver build cannot take (`1e2f4c104c`, `DM_VK_ADAPT`, on by default since the runs below; `0` turns it off):
+it remembers a crash in the startup prewarm, per GPU and driver build, and runs it a step lower at the next start (a stop
+by the user is no crash: `pn_guard_stop`). The GPU-hang budget behind the same switch (`budget.rs`) has no caller yet.
+Device runs: RG406V `20261217-185946-2250692-hal-guard` (a crash mark, one thread, three clean starts, back up), Thor
+`20261218-030837-2439572-hal-thor-guard` (the file is opened and written on Adreno).
 
 A pass of one pixel cannot outrun the watchdog by its work, and the hang does not shrink with the work per pass, while fewer
 loop passes do get through. So r40p0 most likely compiles this shader's loops into one that does not end; the probe points
 there by elimination only, since neither a disassembly nor a fault report is available. Cutting the draw into tiles does not
 help. The next step is to vary the loops' shape by hand to find what the driver gets wrong, then to rewrite that shape in
-`rt-pso` for the driver builds that hang. Neither that nor the device test of `DM_VK_ADAPT` has run yet, so the hang stays
-a known issue on r40p0.
+`rt-pso` for the driver builds that hang. That has not given an answer yet, so the hang stays a known issue on r40p0.
 
 ## Field reports from other devices
 

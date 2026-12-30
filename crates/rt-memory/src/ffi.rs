@@ -6,13 +6,14 @@
 
 use core::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
-use crate::guest::{self, CAnswer, GuestShadow, PnHoles, PnMemRange, ReleasePlan, Segment};
+use crate::guest::{self, Found, GuestMap, PnHoles, PnMemRange, ReleasePlan, Segment};
 use crate::lifetime::{Lifetimes, PnResHandle, ReleaseError};
 use crate::shadow::{MemShadow, PnMemShadowStats};
 use crate::strategy::{self, PnMemChoice, PnMemProbe};
 use crate::texlimit::{self, PnEvictCand, PnPruneKept, PnTexLimitCfg, PnTexLimitIn, PsiState};
+use crate::vwin::{PnVwBind, PnVwCopy, PnVwPiece, Window, Windows};
 
 pub const PN_MEM_ABI_VERSION: u32 = 1;
 // Literal values, so cbindgen writes them into the header; tests/abi_tests.rs checks they are texlimit's.
@@ -559,12 +560,7 @@ pub unsafe extern "C" fn pn_mem_sh_stats(out: *mut PnMemShadowStats) -> u64 {
 /// `buf` is null or holds `cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pn_mem_sh_line(buf: *mut c_char, cap: usize) -> u64 {
-    let (mut line, mut diff) = shadow((String::new(), 0), |s| (s.line(), s.stats.differences()));
-    if let Some((g, d)) = guest_shadow(None, |g| Some((g.line(), g.stats.differences()))) {
-        line.push_str("; ");
-        line.push_str(&g);
-        diff += d;
-    }
+    let (line, diff) = shadow((String::new(), 0), |s| (s.line(), s.stats.differences()));
     if !buf.is_null() && cap > 0 {
         let n = line.len().min(cap - 1);
         // SAFETY: `buf` holds `cap` > n bytes.
@@ -610,7 +606,6 @@ pub extern "C" fn pn_mem_sh_tick(on: bool) -> bool {
         let mut g = SHADOW.lock().ok()?;
         if !on {
             *g = None;
-            guest_shadow((), |g| g.reset_stats());
             return Some(false);
         }
         Some(g.get_or_insert_with(MemShadow::new).tick(true))
@@ -623,8 +618,7 @@ pub extern "C" fn pn_mem_sh_tick(on: bool) -> bool {
 /// Forgets everything the shadow followed and its counts (the switch was turned off).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_mem_sh_reset() {
-    shadow((), |s| *s = MemShadow::new());
-    guest_shadow((), |g| g.reset_stats())
+    shadow((), |s| *s = MemShadow::new())
 }
 
 /// A hole table (`guest::PnHoles`, once `vka_holes.h`'s `vkh_tab`; the functions below answer as
@@ -901,13 +895,14 @@ fn put_range(r: Option<PnMemRange>, lo: *mut u64, hi: *mut u64) -> bool {
     true
 }
 
-static GUEST: Mutex<Option<GuestShadow>> = Mutex::new(None);
+static GUEST: RwLock<Option<GuestMap>> = RwLock::new(None);
 
-/// Runs `f` on the guest map's shadow, made on first use. A panic poisons it: later calls refuse.
-fn guest_shadow<R>(fallback: R, f: impl FnOnce(&mut GuestShadow) -> R) -> R {
+/// Runs `f` on the guest map, made on first use; `fallback` when it refuses. A panic poisons it:
+/// later calls refuse.
+fn guest_map_mut<R>(fallback: R, f: impl FnOnce(&mut GuestMap) -> R) -> R {
     catch_unwind(AssertUnwindSafe(|| {
-        let mut g = GUEST.lock().ok()?;
-        Some(f(g.get_or_insert_with(GuestShadow::default)))
+        let mut g = GUEST.write().ok()?;
+        Some(f(g.get_or_insert_with(GuestMap::default)))
     }))
     .ok()
     .flatten()
@@ -915,53 +910,330 @@ fn guest_shadow<R>(fallback: R, f: impl FnOnce(&mut GuestShadow) -> R) -> R {
 }
 
 /// A segment came into the C table (`sg_insert`): guest `[lo, hi)` in buffer `buf` at device
-/// address `bda` (0: none). Followed whether the switch is on or not.
+/// address `bda` (0: none), memory `mem`, the host map of its shadow buffer `shadow` (0: none).
 #[unsafe(no_mangle)]
-pub extern "C" fn pn_mem_gs_insert(lo: u64, hi: u64, buf: u64, bda: u64) {
-    guest_shadow((), |g| g.insert(Segment { lo, hi, buf, bda }))
+pub extern "C" fn pn_mem_gs_insert(lo: u64, hi: u64, buf: u64, bda: u64, mem: u64, shadow: u64) {
+    guest_map_mut((), |g| {
+        g.insert(Segment {
+            lo,
+            hi,
+            buf,
+            bda,
+            mem,
+            shadow,
+        })
+    })
 }
 
-/// The C table's segment starting at `lo` went (`detach`).
+/// The C table's `n` segments starting in `[lo, hi)` went (`detach`: one; a join takes several
+/// out to put one in). False when the map did not have exactly those, or refuses after a panic:
+/// its lookups no longer answer as the table would.
 #[unsafe(no_mangle)]
-pub extern "C" fn pn_mem_gs_remove(lo: u64) {
-    guest_shadow((), |g| g.remove(lo))
+pub extern "C" fn pn_mem_gs_remove_run(lo: u64, hi: u64, n: u64) -> bool {
+    guest_map_mut(false, |g| g.remove_run(lo, hi) as u64 == n)
 }
 
-/// The C table's `n` segments starting in `[lo, hi)` went (a join takes them out to put one in).
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_mem_gs_remove_run(lo: u64, hi: u64, n: u64) {
-    guest_shadow((), |g| g.remove_run(lo, hi, n))
+/// A lookup's answer (`pn_mem_gs_lookup`): the part without holes `[lo, hi)` that holds the
+/// address, `boff` bytes into its segment's buffer `buf`, its device address `bda` (0: the segment
+/// has none), and the segment's `mem` and `shadow`; for an address in no segment, `[lo, hi)` is
+/// the gap around it and the rest 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PnMemGsAnswer {
+    pub lo: u64,
+    pub hi: u64,
+    pub boff: u64,
+    pub buf: u64,
+    pub bda: u64,
+    pub mem: u64,
+    pub shadow: u64,
 }
 
-/// Compares the C table's lookup of `a` with the shadow's, holes from `holes` (the C table's,
-/// read under its lock): `found` with the part `[part_lo, part_hi)`, its segment's start, buffer
-/// and device address (0: none), or not found.
+/// `pn_mem_gs_lookup`'s answers.
+pub const PN_MEM_GS_GAP: u32 = 0;
+pub const PN_MEM_GS_PART: u32 = 1;
+pub const PN_MEM_GS_HOLE: u32 = 2;
+
+/// Which segment holds guest address `addr`, holes from `holes` (the C table's, read under its lock):
+/// `PN_MEM_GS_PART` with the segment and its part in `*answer`, `PN_MEM_GS_GAP` with the gap
+/// in `*answer`, or `PN_MEM_GS_HOLE` (also when the map refuses after a panic: nothing to cache).
 ///
 /// # Safety
-/// `holes` is null (no holes) or a live table the caller holds the lock of.
+/// `holes` is null (no holes) or a live table the caller holds the lock of; `answer` is null or valid.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_mem_gs_check(
+pub unsafe extern "C" fn pn_mem_gs_lookup(
     holes: *const PnHoles,
-    a: u64,
-    found: bool,
-    part_lo: u64,
-    part_hi: u64,
-    seg_lo: u64,
-    buf: u64,
-    seg_bda: u64,
-) {
+    addr: u64,
+    answer: *mut PnMemGsAnswer,
+) -> u32 {
     let empty = PnHoles::default();
     // SAFETY: as documented.
     let h = unsafe { holes.as_ref() }.unwrap_or(&empty);
-    let c = found.then_some(CAnswer {
-        part: PnMemRange {
-            lo: part_lo,
-            hi: part_hi,
+    let found = catch_unwind(AssertUnwindSafe(|| {
+        let g = GUEST.read().ok()?;
+        Some(match g.as_ref() {
+            Some(m) => m.lookup_found(h, addr),
+            None => Found::Gap(PnMemRange {
+                lo: 0,
+                hi: u64::MAX,
+            }),
+        })
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(Found::Hole);
+    let (k, ans) = match found {
+        Found::Part(s, p) => (
+            PN_MEM_GS_PART,
+            PnMemGsAnswer {
+                lo: p.lo,
+                hi: p.hi,
+                boff: p.lo - s.lo,
+                buf: s.buf,
+                bda: if s.bda != 0 {
+                    s.bda.wrapping_add(p.lo - s.lo)
+                } else {
+                    0
+                },
+                mem: s.mem,
+                shadow: s.shadow,
+            },
+        ),
+        Found::Gap(r) => (
+            PN_MEM_GS_GAP,
+            PnMemGsAnswer {
+                lo: r.lo,
+                hi: r.hi,
+                ..Default::default()
+            },
+        ),
+        Found::Hole => (PN_MEM_GS_HOLE, PnMemGsAnswer::default()),
+    };
+    // SAFETY: as documented.
+    if let Some(o) = unsafe { answer.as_mut() } {
+        *o = ans;
+    }
+    k
+}
+
+// ---------- windows over a virtual pool (vwin.rs; vka_mem.c vka_vwin_run) ----------
+
+static VW: Mutex<Option<Windows>> = Mutex::new(None);
+
+/// Runs `f` on the window table, made on first use; `fallback` when it refuses after a panic.
+fn vw<R>(fallback: R, f: impl FnOnce(&mut Windows) -> R) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = VW.lock().ok()?;
+        Some(f(g.get_or_insert_with(Windows::default)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(fallback)
+}
+
+/// `text` into `buf` (NUL-terminated, cut to `cap`).
+///
+/// # Safety
+/// `buf` is null or holds `cap` bytes.
+unsafe fn put_text(text: &str, buf: *mut c_char, cap: usize) {
+    if !buf.is_null() && cap > 0 {
+        let n = text.len().min(cap - 1);
+        // SAFETY: `buf` holds `cap` > n bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(text.as_ptr(), buf.cast::<u8>(), n);
+            *buf.add(n) = 0;
+        }
+    }
+}
+
+/// A window: guest `[lo, hi)`, its buffer, whether it is a mirror, and its pieces now.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PnVwInfo {
+    pub lo: u64,
+    pub hi: u64,
+    pub buf: u64,
+    pub mirror: bool,
+    pub pieces: u32,
+}
+
+/// The window that holds `[addr, addr + len)` whole, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_find(addr: u64, len: u64) -> i32 {
+    vw(-1, |t| t.find(addr, len).map_or(-1, |i| i as i32))
+}
+
+/// May a window of `kind` (`PN_MEM_VW_SPARSE`, `PN_MEM_VW_MIRROR`) over `[lo, hi)` be made? When
+/// not, why into `why`.
+///
+/// # Safety
+/// `why` is null or holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_vw_admit(
+    lo: u64,
+    hi: u64,
+    kind: u32,
+    why: *mut c_char,
+    cap: usize,
+) -> bool {
+    let r = vw(
+        Some("the window table stopped after a panic".to_owned()),
+        |t| {
+            t.admit(lo, hi, kind)
+                .err()
+                .map(|e| e.text(&Window::default(), &[]))
         },
-        seg_lo,
-        buf,
-        seg_bda,
+    );
+    if let Some(text) = &r {
+        // SAFETY: as documented.
+        unsafe { put_text(text, why, cap) };
+    }
+    r.is_none()
+}
+
+/// The C side made window `[lo, hi)` of `kind` with buffer `buf`; its index (-1: the table
+/// refuses after a panic).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_add(lo: u64, hi: u64, kind: u32, buf: u64) -> i32 {
+    vw(-1, |t| t.add(lo, hi, kind, buf) as i32)
+}
+
+/// Window `w` into `*out`; false when there is none.
+///
+/// # Safety
+/// `out` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_vw_window(w: i32, out: *mut PnVwInfo) -> bool {
+    let info = vw(None, |t| {
+        let x = t.wins.get(usize::try_from(w).ok()?)?;
+        Some(PnVwInfo {
+            lo: x.lo,
+            hi: x.hi,
+            buf: x.buf,
+            mirror: x.mirror,
+            pieces: x.pieces.len() as u32,
+        })
     });
-    guest_shadow((), |g| g.check(h, a, c))
+    // SAFETY: as documented.
+    match (info, unsafe { out.as_mut() }) {
+        (Some(i), Some(o)) => {
+            *o = i;
+            true
+        }
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Whether window `w` must look its pieces up again at segment and virtual-pool generations
+/// `gen_seg`, `gen_sparse` (`vka_gmem_gen`); when it must, the pieces given next
+/// (`pn_mem_vw_piece`) are its new ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_stale(w: i32, gen_seg: u64, gen_sparse: u64) -> bool {
+    vw(true, |t| {
+        usize::try_from(w)
+            .ok()
+            .filter(|&i| i < t.wins.len())
+            .is_none_or(|i| t.stale(i, (gen_seg, gen_sparse)))
+    })
+}
+
+/// A piece of physical memory found behind the window being looked up, in virtual order
+/// (`PnVwPiece`'s fields).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_piece(v: u64, n: u64, mem: u64, moff: u64, msize: u64, buf: u64) {
+    vw((), |t| {
+        t.piece(PnVwPiece {
+            v,
+            n,
+            mem,
+            moff,
+            msize,
+            buf,
+        })
+    })
+}
+
+/// The pieces given since `pn_mem_vw_stale` become window `w`'s: the number of sparse binds to
+/// queue (`pn_mem_vw_bind`; 0 for a mirror), or -1 when the window cannot take them (why into
+/// `why`; it keeps what it had).
+///
+/// # Safety
+/// `why` is null or holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_vw_commit(
+    w: i32,
+    gen_seg: u64,
+    gen_sparse: u64,
+    why: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let r = vw(
+        Err("the window table stopped after a panic".to_owned()),
+        |t| {
+            let i = usize::try_from(w)
+                .ok()
+                .filter(|&i| i < t.wins.len())
+                .ok_or("no such window")?;
+            match t.commit(i, (gen_seg, gen_sparse)) {
+                Ok(()) => Ok(t.binds.len() as i32),
+                Err(e) => Err(e.text(&t.wins[i], &t.staged)),
+            }
+        },
+    );
+    r.unwrap_or_else(|text| {
+        // SAFETY: as documented.
+        unsafe { put_text(&text, why, cap) };
+        -1
+    })
+}
+
+/// The `k`th sparse bind of the last commit into `*out`; false past the last.
+///
+/// # Safety
+/// `out` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_vw_bind(k: u32, out: *mut PnVwBind) -> bool {
+    let b = vw(None, |t| t.binds.get(k as usize).copied());
+    // SAFETY: as documented.
+    if let (Some(b), Some(o)) = (b, unsafe { out.as_mut() }) {
+        *o = b;
+    }
+    b.is_some()
+}
+
+/// The copies mirror `w` needs in upload batch `batch` (`pn_mem_vw_copy`): 0 when it already
+/// copied there (or it is a sparse window).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_copies(w: i32, batch: u64) -> u32 {
+    vw(0, |t| {
+        usize::try_from(w)
+            .ok()
+            .filter(|&i| i < t.wins.len())
+            .map_or(0, |i| t.plan_copies(i, batch) as u32)
+    })
+}
+
+/// Mirror `w`'s copies of `pn_mem_vw_copies(w, batch)` were recorded into upload batch `batch`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vw_copied(w: i32, batch: u64) {
+    vw((), |t| {
+        if let Some(i) = usize::try_from(w).ok().filter(|&i| i < t.wins.len()) {
+            t.copied(i, batch)
+        }
+    })
+}
+
+/// The `k`th copy of the last `pn_mem_vw_copies` into `*out`; false past the last.
+///
+/// # Safety
+/// `out` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_vw_copy(k: u32, out: *mut PnVwCopy) -> bool {
+    let c = vw(None, |t| t.copies.get(k as usize).copied());
+    // SAFETY: as documented.
+    if let (Some(c), Some(o)) = (c, unsafe { out.as_mut() }) {
+        *o = c;
+    }
+    c.is_some()
 }

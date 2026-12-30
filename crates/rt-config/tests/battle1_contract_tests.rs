@@ -149,6 +149,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_PSO_PARTS_DELTA",
     "DM_VK_PSO_PREP_MIN_AVAIL_MB",
     "DM_VK_PSO_PREP_GUARD",
+    "DM_VK_PSO_PREP_STUCK_S",
     "DM_VK_PSO_PREP_THREADS",
     "DM_VK_PSO_PREFETCH",
     "DM_VK_CS_LANE",
@@ -304,6 +305,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_PSO_PARTS_DELTA",
         "DM_VK_PSO_PREP_MIN_AVAIL_MB",
         "DM_VK_PSO_PREP_GUARD",
+        "DM_VK_PSO_PREP_STUCK_S",
         "DM_VK_PSO_PREP_THREADS",
         "DM_VK_CLASSIC_RP",
         "DM_VK_ZLOG",
@@ -369,6 +371,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_GS_CLAIM",
         "DM_VK_SPV_RT",
         "DM_VK_POOL_RELAY",
+        "DM_VK_ALPHA_FREEZE",
         "DM_VK_ADAPT",
     ];
     for &k in &startup_only {
@@ -504,6 +507,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert!(cfg.pso.pso_prep_cover);
     assert!(cfg.pso.pso_parts_delta);
     assert!(cfg.pso.pso_prep_guard);
+    assert_eq!(cfg.pso.pso_prep_stuck_s, 90);
     assert!(!cfg.pso.glslc_capture);
 
     // PnDrawConfig
@@ -587,7 +591,8 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert!(cfg.shader.gs_claim);
     assert_eq!(cfg.shader.spv_rt, 0);
     assert_eq!(cfg.shader.pool_relay, 0);
-    assert_eq!(cfg.pso.adapt, 0);
+    assert!(cfg.shader.alpha_freeze, "on by default");
+    assert_eq!(cfg.pso.adapt, 1, "on by default");
 }
 
 #[test]
@@ -642,6 +647,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_PSO_PARTS_KEEP_MB".into(), "320".into());
     env.insert("DM_VK_PSO_PARTS_DELTA".into(), "0".into());
     env.insert("DM_VK_PSO_PREP_GUARD".into(), "0".into());
+    env.insert("DM_VK_PSO_PREP_STUCK_S".into(), "0".into());
     env.insert("DM_VK_PSO_PREP_MIN_AVAIL_MB".into(), "512".into());
     env.insert("DM_VK_PSO_PREP_THREADS".into(), "12".into());
     env.insert("DM_VK_CS_LANE".into(), "5,mem=2048".into());
@@ -727,7 +733,8 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_GS_CLAIM".into(), "0".into());
     env.insert("DM_VK_SPV_RT".into(), "7".into());
     env.insert("DM_VK_POOL_RELAY".into(), "3".into());
-    env.insert("DM_VK_ADAPT".into(), "5".into());
+    env.insert("DM_VK_ALPHA_FREEZE".into(), "0".into());
+    env.insert("DM_VK_ADAPT".into(), "-3".into());
     env.insert("DM_VK_GS_FILL".into(), "1".into());
     env.insert("DM_VK_QUAD_SHFL".into(), "0".into());
     env.insert("DM_VK_IMG_DECL".into(), "1".into());
@@ -789,6 +796,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(cfg.pso.pso_parts_keep_mb, 320);
     assert!(!cfg.pso.pso_parts_delta);
     assert!(!cfg.pso.pso_prep_guard);
+    assert_eq!(cfg.pso.pso_prep_stuck_s, 0);
     assert_eq!(cfg.pso.pso_prep_min_avail_mb, 512);
     assert_eq!(cfg.pso.pso_prep_threads, 8);
     assert_eq!(cfg.pso.cs_lane, 2);
@@ -922,7 +930,8 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert!(!cfg.shader.gs_claim);
     assert_eq!(cfg.shader.spv_rt, 2, "clamped to 0..=2");
     assert_eq!(cfg.shader.pool_relay, 1, "clamped to 0..=1");
-    assert_eq!(cfg.pso.adapt, 1, "clamped to 0..=1");
+    assert!(!cfg.shader.alpha_freeze);
+    assert_eq!(cfg.pso.adapt, 0, "clamped to 0..=1: off");
     assert_eq!(cfg.shader.gs_fill, 1);
     assert_eq!(cfg.shader.quad_shfl, 0);
     assert_eq!(cfg.shader.img_decl, 1);
@@ -1086,7 +1095,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.debug_flags.load(Ordering::Acquire), 0);
     assert!(live.overlay_visible.load(Ordering::Acquire));
 
-    let overrides: [(&str, &str); 229] = [
+    let overrides: [(&str, &str); 231] = [
         ("DM_FPS_LIMIT", "45"),
         ("DM_FPS_TARGET", "60"),
         ("DM_FPS_HOLD", "0"),
@@ -1262,6 +1271,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_REPLAY_NICE", "-4"),
         ("DM_VK_CHUNK", "300"),
         ("DM_VK_CHUNK_PASS", "75"),
+        ("DM_VK_CHUNK_FIRST", "24"),
         ("DM_VK_PARTLOG", "1"),
         ("DM_VK_SYNCLOG", "12"),
         ("DM_VK_PASS_CLEARS", "0"),
@@ -1311,6 +1321,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_GAR_MEMO", "0"),
         ("DM_VK_RG_SHADOW", "1"),
         ("DM_VK_MEM_SHADOW", "1"),
+        ("DM_VK_VMIRROR", "1"),
         ("DM_VK_MEM_LIFETIME", "1"),
         ("DM_VK_UPLOAD_MT_BCN", "1"),
         ("DM_VK_RG_RULES", "2"),
@@ -1403,6 +1414,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.replay_nice.load(Ordering::Acquire), -4);
     assert_eq!(live.chunk_draws.load(Ordering::Acquire), 300);
     assert_eq!(live.chunk_pass_draws.load(Ordering::Acquire), 75);
+    assert_eq!(live.chunk_first_draws.load(Ordering::Acquire), 24);
     assert_eq!(live.synclog.load(Ordering::Acquire), 12);
     assert!(!live.pass_clears.load(Ordering::Acquire));
     assert!(live.rc_query_mem.load(Ordering::Acquire));
@@ -1457,6 +1469,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert!(!live.gar_memo.load(Ordering::Acquire));
     assert!(live.rg_shadow.load(Ordering::Acquire));
     assert!(live.mem_shadow.load(Ordering::Acquire));
+    assert!(live.vmirror.load(Ordering::Acquire));
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), 1);
     assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), 1);
     assert_eq!(live.depth_off_op.load(Ordering::Acquire), 0);
@@ -1481,6 +1494,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.replay_nice.load(Ordering::Acquire), -8);
     assert_eq!(live.chunk_draws.load(Ordering::Acquire), 150);
     assert_eq!(live.chunk_pass_draws.load(Ordering::Acquire), -1);
+    assert_eq!(live.chunk_first_draws.load(Ordering::Acquire), 0);
     assert_eq!(live.place_join_mb.load(Ordering::Acquire), -1);
     assert_eq!(live.adpf_span_pct.load(Ordering::Acquire), -1);
     assert_eq!(live.fsr3_wave.load(Ordering::Acquire), -1);
@@ -1497,6 +1511,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert!(live.gar_memo.load(Ordering::Acquire));
     assert!(!live.rg_shadow.load(Ordering::Acquire));
     assert!(!live.mem_shadow.load(Ordering::Acquire));
+    assert!(!live.vmirror.load(Ordering::Acquire));
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), -1);
     assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), -1);
     assert_eq!(live.depth_off_op.load(Ordering::Acquire), -1);

@@ -21,14 +21,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use rt_ir::{PSetRt, Segments, SubmissionView};
 
 use crate::abi::{
-    PN_RG_END_CAUSE_MASK, PN_RG_END_SUBMISSION, PN_RG_FB_BAR_DEPTH, PN_RG_FB_BAR_SHADER,
-    PN_RG_RULE_L2_CLEAR, PnRenderGraph,
+    PN_RG_DS_DEPTH, PN_RG_DS_STENCIL, PN_RG_END_CAUSE_MASK, PN_RG_END_SUBMISSION,
+    PN_RG_FB_BAR_DEPTH, PN_RG_FB_BAR_SHADER, PN_RG_FB_DS_WROTE, PN_RG_RULE_L2_CLEAR, PnRenderGraph,
+    ds_bits,
 };
 use crate::lower::{
     Bindings, COND_GPU, Facts, FsFacts, Lowered, MdiGpu, ProgramFacts, QueueState,
     UNCERTAIN_DROPPED, UNCERTAIN_NAMES, UNCERTAIN_RENDER_COND, lower,
 };
-use crate::plan::{AttId, EndBarrier, RtSet, SkeletonConfig, SkeletonPlan};
+use crate::plan::{AttId, EndBarrier, PlanOp, RtSet, SkeletonConfig, SkeletonPlan};
 
 /// Cause codes are below this (`PN_RG_END_*`); larger ones count as `other`.
 pub const PN_RG_CAUSES: usize = 32;
@@ -67,7 +68,8 @@ pub struct PnRgTargets {
     pub n_colors: u8,
     pub depth_aspect: bool,
     pub stencil_aspect: bool,
-    /// The pass extent: the smallest attachment's (with no attachment, the viewport's).
+    /// The pass extent: the replay leaves it 0 and the render graph takes the smallest attachment's
+    /// (with no attachment, the viewport's).
     pub width: u32,
     pub height: u32,
     pub layers: u32,
@@ -138,6 +140,8 @@ pub struct PnRgShadowSwitches {
     pub mdi_kinds: u32,
     /// The device's `maxDrawIndirectCount`.
     pub mdi_max_draws: u32,
+    /// `DM_VK_CHUNK_FIRST` (0: off), see [`crate::plan::part_draws`].
+    pub chunk_first_draws: u32,
 }
 
 /// Counters, per cause code (index = `PN_RG_END_*`).
@@ -204,6 +208,9 @@ struct Pending {
     /// Lowered with inline updates in passes: planned again at done with the replay's pass ends
     /// (each flushed its deferred updates).
     replan: Option<Box<(Lowered, SkeletonConfig)>>,
+    /// Deferred: `plan` holds the marks of rules L7 and B3 from the records before the outcomes
+    /// (`ds_marks`, `quiet_breaks`), nothing else.
+    early: bool,
     outcomes: Vec<u8>,
     queue: u64,
     observed: Vec<(u32, u32)>,
@@ -214,7 +221,7 @@ struct Pending {
 enum Current {
     #[default]
     None,
-    Planned(Pending),
+    Planned(Box<Pending>),
     /// Submit failed: its ends and done are absorbed without counting.
     Failed,
 }
@@ -236,6 +243,9 @@ pub(crate) struct ShadowState {
     /// Pass begins the replay asked the plan about (`pn_rg_plan_pass_at`, `pn_rg_plan_fold` under
     /// rule L2): found, not found.
     plan_asks: [u64; 2],
+    /// Rule L7: the aspects of the open pass's depth attachment and those the plan let it store
+    /// NONE (`pn_rg_plan_ds`), checked at its end.
+    ds_open: Option<(u32, u32)>,
 }
 
 /// Inline updates of compared submissions (task 1.8, not part of the C ABI).
@@ -254,7 +264,25 @@ pub(crate) struct UpdateStats {
     /// Rule L6: passes whose first draw marks colour slots it may overwrite whole, and the slots.
     pub(crate) l6_passes: u64,
     pub(crate) l6_slots: u64,
+    /// Rule L7: pass begins with a depth or stencil attachment asked of the plan, those it had no
+    /// answer for, those whose depth or stencil it let store NONE, those it saw neither read
+    /// nor written at all (`LOAD_OP_NONE` candidates), and those stored NONE whole that the
+    /// replay saw writing it (`PN_RG_FB_DS_WROTE`: must stay 0).
+    pub(crate) l7_asked: u64,
+    pub(crate) l7_unplanned: [u64; L7_NO_PLAN_NAMES.len()],
+    pub(crate) l7_depth: u64,
+    pub(crate) l7_stencil: u64,
+    pub(crate) l7_untouched: u64,
+    pub(crate) l7_wrote: u64,
+    /// `PN_RG_RULE_B3_EARLY`: pass begins of deferred submissions rule B3 answered: not quiet,
+    /// quiet.
+    pub(crate) b3_early: [u64; 2],
 }
+
+/// Rule L7: why a pass begin had no answer: its submission was not planned, its plan is
+/// uncertain, deferred to its render conditions' outcomes with a transform feedback end, or has
+/// no draw or clear at that record.
+pub(crate) const L7_NO_PLAN_NAMES: [&str; 4] = ["not planned", "uncertain", "deferred", "no mark"];
 
 /// The barriers at pass ends the plan and the replay both ended there: equal, or differing in
 /// the depth/stencil or shader-write sources (not part of the C ABI).
@@ -302,6 +330,19 @@ impl From<&PnRgTargets> for RtSet {
         };
         for (dst, src) in r.colors.iter_mut().zip(t.colors.iter()) {
             *dst = att(src);
+        }
+        let atts = || {
+            r.colors
+                .iter()
+                .take(usize::from(r.n_colors))
+                .chain([&r.depth])
+                .flatten()
+        };
+        let min = |f: fn(&AttId) -> u32| atts().map(f).min();
+        if let (Some(w), Some(h), Some(l)) =
+            (min(|a| a.width), min(|a| a.height), min(|a| a.layers))
+        {
+            (r.width, r.height, r.layers) = (w, h, l);
         }
         r
     }
@@ -377,7 +418,7 @@ impl Facts for HookFacts<'_> {
 /// (nvn_obj.h) as 8 halfwords: flags in the low byte of 0 (bit 0 levels, 1 layers, 2 format, as
 /// AArch64 lays out bit-fields), base level and level count in 1, format in 2, first layer and
 /// layer count in 3 and 4.
-fn view_identity(tex: u64, has_view: bool, view: &[u16; 8]) -> u64 {
+pub(crate) fn view_identity(tex: u64, has_view: bool, view: &[u16; 8]) -> u64 {
     let flags = view[0] & 7;
     let pick = |bit: u16, v: u64| if flags & bit != 0 { v } else { 0 };
     let fields = if has_view {
@@ -449,6 +490,7 @@ impl From<&PnRgShadowSwitches> for SkeletonConfig {
     fn from(s: &PnRgShadowSwitches) -> Self {
         Self {
             chunk_draws: s.chunk_draws,
+            chunk_first_draws: s.chunk_first_draws,
             chunk_pass_draws: s.chunk_pass_draws,
             pass_keep: s.pass_keep,
             bar_keep: s.bar_keep,
@@ -575,27 +617,38 @@ impl ShadowState {
             Ok(lowered) => {
                 let ops = u32::try_from(lowered.ops.len()).unwrap_or(u32::MAX);
                 let uncertain = lowered.uncertain_why;
-                let (plan, deferred, replan) = if lowered.conds == 0 {
+                let (plan, deferred, replan, early) = if lowered.conds == 0 {
                     let plan = lowered.plan(cfg);
                     let replan = (plan.ub_in_pass > 0).then(|| Box::new((lowered, cfg)));
-                    (plan, None, replan)
+                    (plan, None, replan, false)
                 } else {
-                    (
-                        SkeletonPlan::default(),
-                        Some(Box::new((lowered, cfg))),
-                        None,
-                    )
+                    // Rules L7 and B3 before the outcomes: a draw or clear a condition skips
+                    // counts as done, which only adds uses and loud draws, and a condition never
+                    // skips work that ends a pass; a transform feedback end a skipped draw may
+                    // have made is not certain, so with one there are no marks
+                    let early = !lowered.ops.iter().any(|o| matches!(o, PlanOp::TfEnd));
+                    let plan = if early {
+                        SkeletonPlan {
+                            ds_marks: lowered.ds_marks(),
+                            quiet_breaks: lowered.quiet_breaks(),
+                            ..SkeletonPlan::default()
+                        }
+                    } else {
+                        SkeletonPlan::default()
+                    };
+                    (plan, Some(Box::new((lowered, cfg))), None, early)
                 };
-                let planned = Current::Planned(Pending {
+                let planned = Current::Planned(Box::new(Pending {
                     plan,
                     ops,
                     uncertain,
                     deferred,
                     replan,
+                    early,
                     outcomes: Vec::new(),
                     queue,
                     observed: Vec::with_capacity(64),
-                });
+                }));
                 self.open.insert(sub, planned);
             }
             Err(_) => self.fail(sub),
@@ -603,6 +656,12 @@ impl ShadowState {
     }
 
     fn end(&mut self, sub: u64, op_seq: u32, bits: u32) {
+        if let Some((present, none)) = self.ds_open.take()
+            && none == present
+            && bits & PN_RG_FB_DS_WROTE != 0
+        {
+            self.updates.l7_wrote += 1;
+        }
         if let Some(Current::Planned(p)) = self.open.get_mut(&sub) {
             if p.observed.len() < MAX_OBSERVED {
                 p.observed.push((op_seq, bits));
@@ -627,6 +686,7 @@ impl ShadowState {
     }
 
     fn done(&mut self, sub: u64) {
+        self.ds_open = None;
         match self.open.remove(&sub).unwrap_or_default() {
             Current::None if self.dropped_keys.remove(&sub) => {}
             Current::None => self.stats.unpaired += 1,
@@ -729,6 +789,22 @@ impl ShadowState {
         self.plan_asks[usize::from(!found)] += 1;
     }
 
+    /// Rule L7: a pass begin with the aspects `present`, what the plan said the stretch from it
+    /// does (else why it could not) and the aspects it let store NONE.
+    pub(crate) fn note_ds(&mut self, present: u32, uses: Result<u8, usize>, none: u32) {
+        let u = &mut self.updates;
+        u.l7_asked += 1;
+        if let Err(why) = uses {
+            u.l7_unplanned[why] += 1;
+        }
+        let uses = uses.ok();
+        u.l7_depth += u64::from(none & PN_RG_DS_DEPTH != 0);
+        u.l7_stencil += u64::from(none & PN_RG_DS_STENCIL != 0);
+        u.l7_untouched +=
+            u64::from(none == present && uses.is_some_and(|x| x & ds_bits(present) == 0));
+        self.ds_open = (present != 0).then_some((present, none));
+    }
+
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             stats: self.stats,
@@ -738,6 +814,38 @@ impl ShadowState {
             updates: self.updates,
             plan_asks: self.plan_asks,
         }
+    }
+
+    /// Rule L7: what the stretch from op `at` of `sub` does to its depth target
+    /// (`SkeletonPlan::ds_uses_at`), also before a deferred plan is made; else why not
+    /// (`L7_NO_PLAN_NAMES`).
+    pub(crate) fn ds_uses_at(&self, sub: u64, at: u32) -> Result<u8, usize> {
+        let Some(Current::Planned(p)) = self.open.get(&sub) else {
+            return Err(0);
+        };
+        if p.uncertain != 0 {
+            return Err(1);
+        }
+        if p.deferred.is_some() && !p.early {
+            return Err(2);
+        }
+        p.plan.ds_uses_at(at).ok_or(3)
+    }
+
+    /// Rule B3 (`SkeletonPlan::quiet_at`) for a pass begun at op `at` of `sub`; with `early`
+    /// (`PN_RG_RULE_B3_EARLY`) also before a deferred plan is made, from the marks.
+    pub(crate) fn quiet_at(&mut self, sub: u64, at: u32, early: bool) -> bool {
+        let Some(Current::Planned(p)) = self.open.get(&sub) else {
+            return false;
+        };
+        if p.uncertain != 0 || (p.deferred.is_some() && !(early && p.early)) {
+            return false;
+        }
+        let quiet = p.plan.quiet_at(at);
+        if p.deferred.is_some() {
+            self.updates.b3_early[usize::from(quiet)] += 1;
+        }
+        quiet
     }
 
     pub(crate) fn plan_of(&self, sub: u64) -> Option<&SkeletonPlan> {
@@ -1105,6 +1213,35 @@ unsafe fn shadow_summary(rg: *mut PnRenderGraph, buf: *mut std::ffi::c_char, len
             updates.l6_passes, updates.l6_slots
         );
     }
+    if updates.l7_asked != 0 {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "; L7 depth/stencil pass begins {} (no plan {}{}), store NONE depth {} stencil {}, \
+             untouched {}, written though NONE {}",
+            updates.l7_asked,
+            updates.l7_unplanned.iter().sum::<u64>(),
+            L7_NO_PLAN_NAMES
+                .iter()
+                .zip(updates.l7_unplanned)
+                .filter(|&(_, n)| n != 0)
+                .map(|(name, n)| format!(": {name} {n}"))
+                .collect::<String>(),
+            updates.l7_depth,
+            updates.l7_stencil,
+            updates.l7_untouched,
+            updates.l7_wrote
+        );
+    }
+    if updates.b3_early != [0, 0] {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "; B3 pass begins before render conditions resolve {}, quiet {}",
+            updates.b3_early[0] + updates.b3_early[1],
+            updates.b3_early[1]
+        );
+    }
     if updates.tiled_cache != 0 {
         use std::fmt::Write;
         let _ = write!(text, "; tiled cache ops {}", updates.tiled_cache);
@@ -1123,10 +1260,15 @@ unsafe fn shadow_summary(rg: *mut PnRenderGraph, buf: *mut std::ffi::c_char, len
 mod tests {
     use super::*;
     use crate::abi::{
-        PN_RG_END_DEPTH, PN_RG_END_TARGETS, PN_RG_END_UB_HAZARD, PN_RG_END_WORK, PnRgConfig,
-        PnRgStatsV1, pn_rg_abi_version, pn_rg_create, pn_rg_destroy, pn_rg_stats,
+        PN_RG_END_DEPTH, PN_RG_END_TARGETS, PN_RG_END_UB_HAZARD, PN_RG_END_WORK,
+        PN_RG_RULE_B3_EARLY, PN_RG_RULE_B3_END_NARROW, PN_RG_RULE_L7_DS_NONE, PnRgConfig,
+        PnRgStatsV1, pn_rg_abi_version, pn_rg_create, pn_rg_destroy, pn_rg_plan_ds,
+        pn_rg_plan_quiet, pn_rg_stats,
     };
-    use rt_ir::{OP_DISPATCH, OP_DRAW, OP_END, OP_RENDER_COND, OP_SET_RT, PRenderCond};
+    use rt_ir::{
+        OP_BIND_STATE, OP_DISPATCH, OP_DRAW, OP_END, OP_RENDER_COND, OP_SET_RT, PBindState,
+        PRenderCond,
+    };
 
     struct World {
         segs: HashMap<u64, Vec<u8>>,
@@ -1249,6 +1391,7 @@ mod tests {
             pass_clears: true,
             mdi_kinds: 3,
             mdi_max_draws: 1024,
+            chunk_first_draws: 0,
         }
     }
 
@@ -1835,7 +1978,176 @@ mod tests {
         assert_eq!(size_of::<PnRgAttachment>(), 40);
         assert_eq!(size_of::<PnRgTargets>(), 376);
         assert_eq!(size_of::<PnRgProgramFacts>(), 24);
-        assert_eq!(size_of::<PnRgShadowSwitches>(), 24);
+        assert_eq!(size_of::<PnRgShadowSwitches>(), 28);
         assert_eq!(size_of::<PnRgShadowStats>(), 7 * 8 + 6 * 32 * 8);
+    }
+
+    #[test]
+    fn l7_answers_the_aspects_nothing_writes_and_checks_them_at_the_pass_end() {
+        // SAFETY: all-zero is a valid payload.
+        let mut st: PBindState = unsafe { std::mem::zeroed() };
+        st.kind = 5;
+        st.bytes[0] = 1; // depth test, no depth write, no stencil test
+        // SAFETY: plain-data payload with zeroed padding.
+        let b = unsafe {
+            std::slice::from_raw_parts(
+                (&st as *const PBindState).cast::<u8>(),
+                size_of::<PBindState>(),
+            )
+        };
+        let ops = [
+            set_rt(7),
+            rec(OP_BIND_STATE, b),
+            draw(),
+            draw(),
+            rec(OP_END, &[]),
+        ];
+        let w = World {
+            segs: HashMap::from([(0x1000u64, ops.concat())]),
+        };
+        let both = PN_RG_DS_DEPTH | PN_RG_DS_STENCIL;
+        for rules in [0, PN_RG_RULE_L7_DS_NONE] {
+            let cfg = PnRgConfig {
+                abi_version: pn_rg_abi_version(),
+                rule_mask: rules,
+                ..Default::default()
+            };
+            let rg = unsafe { pn_rg_create(&cfg) };
+            assert_eq!(submit(rg, 1, &w), 0);
+            let on = |a: u32| if rules != 0 { a } else { 0 };
+            assert_eq!(unsafe { pn_rg_plan_ds(rg, S1, 2, both, 0) }, on(both));
+            unsafe { pn_rg_shadow_end(rg, S1, 3, PN_RG_END_DEPTH | PN_RG_FB_DS_WROTE) };
+            assert_eq!(
+                unsafe { pn_rg_plan_ds(rg, S1, 3, PN_RG_DS_DEPTH, PN_RG_DS_DEPTH) },
+                0,
+                "kept"
+            );
+            assert_eq!(
+                unsafe { pn_rg_plan_ds(rg, S1, 1, PN_RG_DS_DEPTH, 0) },
+                0,
+                "no draw there"
+            );
+            assert_eq!(
+                unsafe { pn_rg_plan_ds(rg, S1 + 1, 2, PN_RG_DS_DEPTH, 0) },
+                0,
+                "no plan"
+            );
+            assert_eq!(
+                unsafe { pn_rg_plan_ds(rg, S1, 2, 0, 0) },
+                0,
+                "no depth: not counted"
+            );
+            unsafe { pn_rg_shadow_done(rg, S1) }; // (publishes the counters)
+            let u = unsafe { snapshot(rg) }.updates;
+            assert_eq!(
+                (
+                    u.l7_asked,
+                    u.l7_unplanned,
+                    u.l7_depth,
+                    u.l7_stencil,
+                    u.l7_untouched,
+                    u.l7_wrote
+                ),
+                (4, [1, 0, 0, 1], 1, 1, 0, 1)
+            );
+            unsafe { pn_rg_destroy(rg) };
+        }
+    }
+
+    #[test]
+    fn l7_answers_before_render_conditions_are_resolved() {
+        // SAFETY: all-zero is a valid payload.
+        let mut st: PBindState = unsafe { std::mem::zeroed() };
+        st.kind = 5;
+        st.bytes[0] = 1; // depth test only
+        // SAFETY: plain-data payload with zeroed padding.
+        let b = unsafe {
+            std::slice::from_raw_parts(
+                (&st as *const PBindState).cast::<u8>(),
+                size_of::<PBindState>(),
+            )
+        };
+        let ops = [
+            set_rt(7),
+            render_cond(),
+            rec(OP_BIND_STATE, b),
+            draw(),
+            rec(OP_END, &[]),
+        ];
+        let w = World {
+            segs: HashMap::from([(0x1000u64, ops.concat())]),
+        };
+        let cfg = PnRgConfig {
+            abi_version: pn_rg_abi_version(),
+            rule_mask: PN_RG_RULE_L7_DS_NONE,
+            ..Default::default()
+        };
+        let rg = unsafe { pn_rg_create(&cfg) };
+        assert_eq!(submit(rg, 1, &w), 0);
+        assert_eq!(
+            unsafe { pn_rg_plan_ds(rg, S1, 3, PN_RG_DS_DEPTH, 0) },
+            PN_RG_DS_DEPTH
+        );
+        unsafe { pn_rg_destroy(rg) };
+    }
+
+    #[test]
+    fn b3_answers_before_render_conditions_resolve_only_with_its_early_bit() {
+        // draws without a program read nothing before their pixel shader: quiet
+        let w = World {
+            segs: HashMap::from([(
+                0x1000u64,
+                [set_rt(7), render_cond(), draw(), draw(), rec(OP_END, &[])].concat(),
+            )]),
+        };
+        for (rules, quiet) in [
+            (PN_RG_RULE_B3_END_NARROW, false),
+            (PN_RG_RULE_B3_END_NARROW | PN_RG_RULE_B3_EARLY, true),
+            (PN_RG_RULE_B3_EARLY, false),
+        ] {
+            let cfg = PnRgConfig {
+                abi_version: pn_rg_abi_version(),
+                rule_mask: rules,
+                ..Default::default()
+            };
+            let rg = unsafe { pn_rg_create(&cfg) };
+            assert_eq!(submit(rg, 1, &w), 0);
+            assert_eq!(
+                unsafe { pn_rg_plan_quiet(rg, S1, 2) },
+                quiet,
+                "rules {rules:#x}"
+            );
+            unsafe { pn_rg_destroy(rg) };
+        }
+    }
+
+    #[test]
+    fn the_pass_extent_is_the_smallest_attachments() {
+        let a = |w, h, l| PnRgAttachment {
+            serial: 1,
+            width: w,
+            height: h,
+            layers: l,
+            present: true,
+            ..Default::default()
+        };
+        let mut t = PnRgTargets {
+            n_colors: 1,
+            ..Default::default()
+        };
+        t.colors[0] = a(640, 720, 2);
+        t.colors[1] = a(10, 10, 1); // past the record's colour count
+        t.depth = a(1280, 360, 3);
+        let r = RtSet::from(&t);
+        assert_eq!((r.width, r.height, r.layers), (640, 360, 2));
+        let none = RtSet::from(&PnRgTargets {
+            width: 0,
+            ..Default::default()
+        });
+        assert_eq!(
+            (none.width, none.height, none.layers),
+            (0, 0, 0),
+            "the viewport's then"
+        );
     }
 }

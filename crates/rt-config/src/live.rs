@@ -232,6 +232,9 @@ pub struct PnLiveControls {
     pub chunk_draws: AtomicI32,
     /// `DM_VK_CHUNK_PASS`: draws per in-pass chunk split in `vka_exec.c` (`-1` = HAL default, `0` = off).
     pub chunk_pass_draws: AtomicI32,
+    /// `DM_VK_CHUNK_FIRST`: draws in a submission's first part, doubling each part up to
+    /// `DM_VK_CHUNK` (rt-rendergraph `part_draws`; default `0` = off).
+    pub chunk_first_draws: AtomicI32,
     /// `DM_VK_SYNCLOG`: remaining sync diagnostic wait events to log (default `0`).
     pub synclog: AtomicI32,
     /// `DM_VK_MESH_EMU_MB`: compute mesh-emulation arena cap in MiB (default `256`).
@@ -555,11 +558,13 @@ pub struct PnLiveControls {
     pub rg_shadow: AtomicBool,
     /// `DM_VK_MEM_SHADOW`: the texture cache tells `crates/rt-memory` about its views and images, which follows their lifetime and counts where it differs (default `false`).
     pub mem_shadow: AtomicBool,
+    /// `DM_VK_VMIRROR`: a storage buffer in an NVN virtual pool across several runs of physical memory, where no sparse window can be made (no sparse binding, a sparse buffer that refuses the guest memory, or `DM_VK_VWIN=0`), is bound as a mirror buffer the runs are copied into before the commands that read it (`crates/rt-memory` vwin; default `false`).
+    pub vmirror: AtomicBool,
     /// `DM_VK_MEM_LIFETIME`: `crates/rt-memory`'s lifetime table decides with the texture cache: an image is destroyed no earlier than the table's retire fence, and a view of an image the table released is not handed out: `-1` = HAL default (`mem_lifetime`), `0` = off, `1` = on.
     pub mem_lifetime: AtomicI32,
     /// `DM_VK_DEPTH_OFF_OP`: the depth compare op a draw with depth testing off gets: `-1` the default (`ALWAYS`), `0` the game's own op (as before 0.1.5), `1` `ALWAYS`.
     pub depth_off_op: AtomicI32,
-    /// `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, B1, the inline update copy's barrier taken by the pass end's, and B2, inline updates deferred past a pass end a draw causes): `-1` = the GPU profile's default (none yet), `0` = none.
+    /// `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, B1, the inline update copy's barrier taken by the pass end's, B2, inline updates deferred past a pass end a draw causes, and B3, a pass end's barrier left pending for the command after it): `-1` = the default, B1, B2 and B3 on every GPU (`pn_rg_rules`), `0` = none.
     pub rg_rules: AtomicI32,
     /// `DM_VK_UPLOAD_MT_BCN`: the upload helper threads (`DM_VK_UPLOAD_MT`) also take big BCn textures that the GPU cannot sample, each deswizzling and decoding its rows on the CPU: `-1` = HAL default (`upload_mt_bcn`), `0` = off (the replay thread decodes them alone), `1` = on.
     pub upload_mt_bcn: AtomicI32,
@@ -694,6 +699,7 @@ impl PnLiveControls {
             replay_nice: AtomicI32::new(-8),
             chunk_draws: AtomicI32::new(150),
             chunk_pass_draws: AtomicI32::new(-1),
+            chunk_first_draws: AtomicI32::new(0),
             synclog: AtomicI32::new(0),
             mesh_emu_mb: AtomicU32::new(256),
             enc_batch: AtomicU32::new(4096),
@@ -835,6 +841,7 @@ impl PnLiveControls {
             watchdog_s_bits: AtomicU32::new(0.0f32.to_bits()),
             rg_shadow: AtomicBool::new(false),
             mem_shadow: AtomicBool::new(false),
+            vmirror: AtomicBool::new(false),
             mem_lifetime: AtomicI32::new(-1),
             depth_off_op: AtomicI32::new(-1),
             rg_rules: AtomicI32::new(-1),
@@ -1519,6 +1526,9 @@ impl PnLiveControls {
             "DM_VK_MEM_SHADOW" => {
                 self.mem_shadow.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
             }
+            "DM_VK_VMIRROR" => {
+                self.vmirror.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
+            }
             "DM_VK_UPLOAD_MT_BCN" => {
                 self.upload_mt_bcn.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
@@ -1639,6 +1649,9 @@ impl PnLiveControls {
             }
             "DM_VK_CHUNK_PASS" => {
                 self.chunk_pass_draws.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
+            "DM_VK_CHUNK_FIRST" => {
+                self.chunk_first_draws.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
             }
             "DM_VK_PARTLOG" => {
                 let on = v.and_then(parse_c_bool).unwrap_or(false);
@@ -2031,6 +2044,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_REPLAY_NICE",
     "DM_VK_CHUNK",
     "DM_VK_CHUNK_PASS",
+    "DM_VK_CHUNK_FIRST",
     "DM_VK_PARTLOG",
     "DM_VK_SYNCLOG",
     "DM_VK_PASS_CLEARS",
@@ -2080,6 +2094,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_GAR_MEMO",
     "DM_VK_RG_SHADOW",
     "DM_VK_MEM_SHADOW",
+    "DM_VK_VMIRROR",
     "DM_VK_MEM_LIFETIME",
     "DM_VK_UPLOAD_MT_BCN",
     "DM_VK_RG_RULES",

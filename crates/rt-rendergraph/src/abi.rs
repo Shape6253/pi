@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 
 use crate::graph::{HazardTracker, PnRgBarrier, PnRgRangeUse, PnRgResKey, PnRgStats, PnRgWatch};
-use crate::plan::{Load, PENDING_CLEAR_CAP, PlannedPass, Store};
+use crate::plan::{
+    DS_ALL, DS_DEPTH_READ, DS_DEPTH_WRITE, DS_STENCIL_READ, DS_STENCIL_WRITE, Load,
+    PENDING_CLEAR_CAP, PlannedPass, Store,
+};
 use crate::shadow::PnRgProgramFacts;
 use crate::vk_bits::*;
 
 pub const PN_RG_ABI_MAJOR: u32 = 1;
-pub const PN_RG_ABI_MINOR: u32 = 4;
+pub const PN_RG_ABI_MINOR: u32 = 7;
 
 /// Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code for load and store ops
 /// (`pn_rg_plan_*`, ABI 1.2), B3 for the pass end's barrier (`pn_rg_plan_quiet`, ABI 1.4); with
@@ -44,6 +47,19 @@ pub const PN_RG_RULE_B2_UB_KEEP: u32 = 1 << 8;
 /// the passes before it finish; the rest is owed to the next pass's end barrier. Anything else
 /// gets the barrier as before.
 pub const PN_RG_RULE_B3_END_NARROW: u32 = 1 << 9;
+/// ABI 1.7: a pass stores its depth or stencil aspect NONE (`VK_ATTACHMENT_STORE_OP_NONE`, which
+/// dynamic rendering always takes) when nothing writes its depth target from the pass's begin up
+/// to the next work op (`pn_rg_plan_ds`): a tiler then writes nothing of it back.
+pub const PN_RG_RULE_L7_DS_NONE: u32 = 1 << 10;
+/// ABI 1.7: rule B3 also answers the pass begins of a submission that meets a render condition
+/// decided from memory, before the replay reports the outcomes (the plan is made only then): from
+/// its records with every draw a condition may skip counted as drawn, so more of its draws are
+/// loud, never fewer; none with a transform feedback end in the submission.
+pub const PN_RG_RULE_B3_EARLY: u32 = 1 << 11;
+/// ABI 1.5: the rules every GPU applies while `DM_VK_RG_RULES` is -1, its default (`pn_rg_rules`):
+/// B1, B2 and B3, measured neutral on Adreno and faster on Mali against none.
+pub const PN_RG_RULES_DEFAULT: u32 =
+    PN_RG_RULE_B1_UB_BARRIER | PN_RG_RULE_B2_UB_KEEP | PN_RG_RULE_B3_END_NARROW;
 
 /// What a shader's bindings use (`pn_rg_shader_use`): it writes memory (the replay's
 /// `draw_writes`).
@@ -113,6 +129,14 @@ pub const PN_RG_FB_AREA_CROP: u32 = 1 << 9;
 pub const PN_RG_FB_BAR_DEPTH: u32 = 1 << 10;
 /// The barrier at the pass's end waited for shader writes (a draw of the pass stored).
 pub const PN_RG_FB_BAR_SHADER: u32 = 1 << 11;
+/// ABI 1.7: the pass wrote its depth or stencil attachment (vka_draw.c `R.dwrote`: a clear, a draw
+/// with depth writes, or one with a stencil test and a write mask).
+pub const PN_RG_FB_DS_WROTE: u32 = 1 << 12;
+
+/// The aspects of a depth/stencil attachment in `pn_rg_plan_ds`: Vulkan's
+/// `VK_IMAGE_ASPECT_DEPTH_BIT` and `VK_IMAGE_ASPECT_STENCIL_BIT`.
+pub const PN_RG_DS_DEPTH: u32 = 1 << 1;
+pub const PN_RG_DS_STENCIL: u32 = 1 << 2;
 
 /// Modes of `pn_rg_cb_switch`.
 /// The next command buffer is submitted to the same queue after the old one, in submission
@@ -629,6 +653,13 @@ pub extern "C" fn pn_rg_abi_version() -> u32 {
     abi_version()
 }
 
+/// The draws a submission's part holds before it ends at the next pass boundary (ABI 1.6):
+/// [`crate::plan::part_draws`], for the replay's `chunk_check` (vka_exec.c).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_rg_part_draws(chunk: u32, first: u32, part: u32) -> u32 {
+    crate::plan::part_draws(chunk, first, part)
+}
+
 /// Returns null on a null config, a major version mismatch or a panic. Call it on the replay
 /// thread: the creating thread owns the instance, and calls from any other thread are refused.
 ///
@@ -984,18 +1015,28 @@ pub unsafe extern "C" fn pn_rg_plan_pass_info(
         .unwrap_or(-1)
 }
 
-/// ABI 1.3: whether `DM_VK_RG_RULES` (`rules`; -1 the GPU profile's rules: none yet, 0 none)
-/// applies rule `bit`.
+/// ABI 1.5: the rules `DM_VK_RG_RULES` (`rules`) names: -1 (any negative value) the default,
+/// `PN_RG_RULES_DEFAULT`, else its bits (0 none).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_rg_rules(rules: i32) -> u32 {
+    if rules < 0 {
+        PN_RG_RULES_DEFAULT
+    } else {
+        rules as u32
+    }
+}
+
+/// ABI 1.3: whether `DM_VK_RG_RULES` (`rules`, as `pn_rg_rules` reads it) applies rule `bit`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_rg_rule_on(rules: i32, bit: u32) -> bool {
-    rules > 0 && rules as u32 & bit != 0
+    pn_rg_rules(rules) & bit != 0
 }
 
 /// ABI 1.3: the barrier at a pass's end (the replay's `rp_end`), from the colour output always,
 /// the depth/stencil tests when the pass has a depth or stencil attachment, and every graphics
 /// stage's shader writes when a draw of it stored, to every later command. `copy_next`: the
 /// inline updates deferred in the pass are copied right after it (`ub_flush`); with rule B1 in
-/// `rules` (`DM_VK_RG_RULES`, -1 the profile's rules: none) the barrier then waits for every
+/// `rules` (`DM_VK_RG_RULES`, as `pn_rg_rules` reads it) the barrier then waits for every
 /// stage and orders every access, which is what the copy's own barrier before it would add, so
 /// the replay records one barrier instead of two. The source stage `ALL_COMMANDS` says so.
 #[unsafe(no_mangle)]
@@ -1195,7 +1236,8 @@ pub unsafe extern "C" fn pn_rg_plan_pass_at(
 
 /// ABI 1.4: rule B3, whether a pass the replay begins at record `op_seq` of `sub` may overlap the
 /// passes before it up to its pixel shaders (`SkeletonPlan::quiet_at`); false without rule B3
-/// among the rules or without a certain plan.
+/// among the rules or without a certain plan (with `PN_RG_RULE_B3_EARLY`, a deferred one's marks
+/// count).
 ///
 /// # Safety
 /// `rg` from `pn_rg_create` or null.
@@ -1206,10 +1248,71 @@ pub unsafe extern "C" fn pn_rg_plan_quiet(rg: *mut PnRenderGraph, sub: u64, op_s
     };
     inner
         .guarded(|g| {
+            let early = g.config.rule_mask & PN_RG_RULE_B3_EARLY != 0;
             g.config.rule_mask & PN_RG_RULE_B3_END_NARROW != 0
-                && g.shadow.plan_of(sub).is_some_and(|p| p.quiet_at(op_seq))
+                && g.shadow.quiet_at(sub, op_seq, early)
         })
         .unwrap_or(false)
+}
+
+/// The uses (`DS_*`) of the aspects `aspects` (`PN_RG_DS_*`).
+pub(crate) fn ds_bits(aspects: u32) -> u8 {
+    (if aspects & PN_RG_DS_DEPTH != 0 {
+        DS_DEPTH_READ | DS_DEPTH_WRITE
+    } else {
+        0
+    }) | (if aspects & PN_RG_DS_STENCIL != 0 {
+        DS_STENCIL_READ | DS_STENCIL_WRITE
+    } else {
+        0
+    })
+}
+
+/// ABI 1.7: rule L7, of the aspects `present` (`PN_RG_DS_*`) of the depth/stencil attachment of
+/// the pass the replay begins at record `op_seq` of `sub`, those it may store NONE: not in `kept`
+/// (written at the begin: a clear folded into the load op or run late in the pass) and written
+/// by no draw or clear on its depth target from there up to the next work op or transform
+/// feedback end (`SkeletonPlan::ds_uses_at`; a submission with render conditions from memory is
+/// answered before their outcomes, a draw or clear they may skip counted as done). 0 without
+/// rule L7 among the rules, without a certain plan or without an aspect; the answer is counted for the comparison either way, and
+/// checked against `PN_RG_FB_DS_WROTE` at the pass's end (only when every aspect present was
+/// answered NONE: the replay notes a write of either).
+///
+/// # Safety
+/// `rg` from `pn_rg_create` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_rg_plan_ds(
+    rg: *mut PnRenderGraph,
+    sub: u64,
+    op_seq: u32,
+    present: u32,
+    kept: u32,
+) -> u32 {
+    let Some(inner) = (unsafe { rg.as_ref() }).and_then(|h| unsafe { h.enter() }) else {
+        return 0;
+    };
+    let present = present & (PN_RG_DS_DEPTH | PN_RG_DS_STENCIL);
+    if present == 0 {
+        return 0;
+    }
+    inner
+        .guarded(|g| {
+            let uses = g.shadow.ds_uses_at(sub, op_seq);
+            let written = uses.map_or(DS_ALL, |u| u & (DS_DEPTH_WRITE | DS_STENCIL_WRITE));
+            let none = [PN_RG_DS_DEPTH, PN_RG_DS_STENCIL]
+                .into_iter()
+                .filter(|&a| ds_bits(a) & written == 0)
+                .fold(0, |m, a| m | a)
+                & present
+                & !kept;
+            g.shadow.note_ds(present, uses, none);
+            if g.config.rule_mask & PN_RG_RULE_L7_DS_NONE != 0 {
+                none
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
 }
 
 /// The replay's binding kinds (`DMSH_VK_KIND_*`, dmsh_abi_vk.h) that read neither images nor
@@ -1960,6 +2063,7 @@ mod tests {
             pass_clears: true,
             mdi_kinds: 0,
             mdi_max_draws: 0,
+            chunk_first_draws: 0,
         };
         let handles = [0x1000u64];
 
@@ -2164,8 +2268,14 @@ mod tests {
     }
 
     #[test]
-    fn rules_apply_only_when_set() {
-        assert!(!pn_rg_rule_on(-1, PN_RG_RULE_B2_UB_KEEP));
+    fn rules_apply_when_set_and_the_default_is_b1_b2_b3() {
+        assert_eq!(pn_rg_rules(-1), 0x380);
+        assert_eq!(pn_rg_rules(-7), PN_RG_RULES_DEFAULT);
+        assert_eq!(pn_rg_rules(2), PN_RG_RULE_L2_CLEAR);
+        assert!(pn_rg_rule_on(-1, PN_RG_RULE_B2_UB_KEEP));
+        assert!(!pn_rg_rule_on(-1, PN_RG_RULE_L2_CLEAR));
+        assert!(pn_rg_rule_on(-1, PN_RG_RULE_B3_END_NARROW));
+        assert_eq!(pn_rg_rules(0), 0);
         assert!(!pn_rg_rule_on(0, PN_RG_RULE_B2_UB_KEEP));
         assert!(!pn_rg_rule_on(
             PN_RG_RULE_B1_UB_BARRIER as i32,
@@ -2202,12 +2312,16 @@ mod tests {
             PN_RG_ACC_COLOR_WRITE | PN_RG_ACC_DS_WRITE | PN_RG_ACC_SHADER_WRITE
         );
         // a copy next: only with B1 does the barrier take it on
-        for rules in [-1, 0, PN_RG_RULE_L2_CLEAR as i32] {
+        for rules in [0, PN_RG_RULE_L2_CLEAR as i32] {
             assert_eq!(
                 pn_rg_end_barrier(true, false, true, rules).src_stage & PN_RG_STAGE_ALL_COMMANDS,
                 0
             );
         }
+        assert_eq!(
+            pn_rg_end_barrier(true, false, true, -1).src_stage,
+            PN_RG_STAGE_ALL_COMMANDS
+        );
         let b = pn_rg_end_barrier(true, false, true, PN_RG_RULE_B1_UB_BARRIER as i32);
         assert_eq!(b.src_stage, PN_RG_STAGE_ALL_COMMANDS);
         assert_eq!(

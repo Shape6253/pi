@@ -9,7 +9,7 @@
 
 #define PN_RG_ABI_MAJOR 1
 
-#define PN_RG_ABI_MINOR 4
+#define PN_RG_ABI_MINOR 7
 
 /**
  * Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code for load and store ops
@@ -54,6 +54,27 @@
  * gets the barrier as before.
  */
 #define PN_RG_RULE_B3_END_NARROW (1 << 9)
+
+/**
+ * ABI 1.7: a pass stores its depth or stencil aspect NONE (`VK_ATTACHMENT_STORE_OP_NONE`, which
+ * dynamic rendering always takes) when nothing writes its depth target from the pass's begin up
+ * to the next work op (`pn_rg_plan_ds`): a tiler then writes nothing of it back.
+ */
+#define PN_RG_RULE_L7_DS_NONE (1 << 10)
+
+/**
+ * ABI 1.7: rule B3 also answers the pass begins of a submission that meets a render condition
+ * decided from memory, before the replay reports the outcomes (the plan is made only then): from
+ * its records with every draw a condition may skip counted as drawn, so more of its draws are
+ * loud, never fewer; none with a transform feedback end in the submission.
+ */
+#define PN_RG_RULE_B3_EARLY (1 << 11)
+
+/**
+ * ABI 1.5: the rules every GPU applies while `DM_VK_RG_RULES` is -1, its default (`pn_rg_rules`):
+ * B1, B2 and B3, measured neutral on Adreno and faster on Mali against none.
+ */
+#define PN_RG_RULES_DEFAULT ((PN_RG_RULE_B1_UB_BARRIER | PN_RG_RULE_B2_UB_KEEP) | PN_RG_RULE_B3_END_NARROW)
 
 /**
  * What a shader's bindings use (`pn_rg_shader_use`): it writes memory (the replay's
@@ -191,6 +212,20 @@
  * The barrier at the pass's end waited for shader writes (a draw of the pass stored).
  */
 #define PN_RG_FB_BAR_SHADER (1 << 11)
+
+/**
+ * ABI 1.7: the pass wrote its depth or stencil attachment (vka_draw.c `R.dwrote`: a clear, a draw
+ * with depth writes, or one with a stencil test and a write mask).
+ */
+#define PN_RG_FB_DS_WROTE (1 << 12)
+
+/**
+ * The aspects of a depth/stencil attachment in `pn_rg_plan_ds`: Vulkan's
+ * `VK_IMAGE_ASPECT_DEPTH_BIT` and `VK_IMAGE_ASPECT_STENCIL_BIT`.
+ */
+#define PN_RG_DS_DEPTH (1 << 1)
+
+#define PN_RG_DS_STENCIL (1 << 2)
 
 /**
  * Modes of `pn_rg_cb_switch`.
@@ -725,7 +760,8 @@ typedef struct PnRgTargets {
     bool depth_aspect;
     bool stencil_aspect;
     /**
-     * The pass extent: the smallest attachment's (with no attachment, the viewport's).
+     * The pass extent: the replay leaves it 0 and the render graph takes the smallest attachment's
+     * (with no attachment, the viewport's).
      */
     uint32_t width;
     uint32_t height;
@@ -782,6 +818,10 @@ typedef struct PnRgShadowSwitches {
      * The device's `maxDrawIndirectCount`.
      */
     uint32_t mdi_max_draws;
+    /**
+     * `DM_VK_CHUNK_FIRST` (0: off), see [`crate::plan::part_draws`].
+     */
+    uint32_t chunk_first_draws;
 } PnRgShadowSwitches;
 
 /**
@@ -895,6 +935,12 @@ extern "C" {
 #endif // __cplusplus
 
 uint32_t pn_rg_abi_version(void);
+
+/**
+ * The draws a submission's part holds before it ends at the next pass boundary (ABI 1.6):
+ * [`crate::plan::part_draws`], for the replay's `chunk_check` (vka_exec.c).
+ */
+uint32_t pn_rg_part_draws(uint32_t chunk, uint32_t first, uint32_t part);
 
 /**
  * Returns null on a null config, a major version mismatch or a panic. Call it on the replay
@@ -1022,8 +1068,13 @@ int32_t pn_rg_plan_pass_info(struct PnRenderGraph *rg,
                              struct PnRgPlanPass *out);
 
 /**
- * ABI 1.3: whether `DM_VK_RG_RULES` (`rules`; -1 the GPU profile's rules: none yet, 0 none)
- * applies rule `bit`.
+ * ABI 1.5: the rules `DM_VK_RG_RULES` (`rules`) names: -1 (any negative value) the default,
+ * `PN_RG_RULES_DEFAULT`, else its bits (0 none).
+ */
+uint32_t pn_rg_rules(int32_t rules);
+
+/**
+ * ABI 1.3: whether `DM_VK_RG_RULES` (`rules`, as `pn_rg_rules` reads it) applies rule `bit`.
  */
 bool pn_rg_rule_on(int32_t rules, uint32_t bit);
 
@@ -1032,7 +1083,7 @@ bool pn_rg_rule_on(int32_t rules, uint32_t bit);
  * the depth/stencil tests when the pass has a depth or stencil attachment, and every graphics
  * stage's shader writes when a draw of it stored, to every later command. `copy_next`: the
  * inline updates deferred in the pass are copied right after it (`ub_flush`); with rule B1 in
- * `rules` (`DM_VK_RG_RULES`, -1 the profile's rules: none) the barrier then waits for every
+ * `rules` (`DM_VK_RG_RULES`, as `pn_rg_rules` reads it) the barrier then waits for every
  * stage and orders every access, which is what the copy's own barrier before it would add, so
  * the replay records one barrier instead of two. The source stage `ALL_COMMANDS` says so.
  */
@@ -1091,12 +1142,33 @@ int32_t pn_rg_plan_pass_at(struct PnRenderGraph *rg,
 /**
  * ABI 1.4: rule B3, whether a pass the replay begins at record `op_seq` of `sub` may overlap the
  * passes before it up to its pixel shaders (`SkeletonPlan::quiet_at`); false without rule B3
- * among the rules or without a certain plan.
+ * among the rules or without a certain plan (with `PN_RG_RULE_B3_EARLY`, a deferred one's marks
+ * count).
  *
  * # Safety
  * `rg` from `pn_rg_create` or null.
  */
 bool pn_rg_plan_quiet(struct PnRenderGraph *rg, uint64_t sub, uint32_t op_seq);
+
+/**
+ * ABI 1.7: rule L7, of the aspects `present` (`PN_RG_DS_*`) of the depth/stencil attachment of
+ * the pass the replay begins at record `op_seq` of `sub`, those it may store NONE: not in `kept`
+ * (written at the begin: a clear folded into the load op or run late in the pass) and written
+ * by no draw or clear on its depth target from there up to the next work op or transform
+ * feedback end (`SkeletonPlan::ds_uses_at`; a submission with render conditions from memory is
+ * answered before their outcomes, a draw or clear they may skip counted as done). 0 without
+ * rule L7 among the rules, without a certain plan or without an aspect; the answer is counted for the comparison either way, and
+ * checked against `PN_RG_FB_DS_WROTE` at the pass's end (only when every aspect present was
+ * answered NONE: the replay notes a write of either).
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null.
+ */
+uint32_t pn_rg_plan_ds(struct PnRenderGraph *rg,
+                       uint64_t sub,
+                       uint32_t op_seq,
+                       uint32_t present,
+                       uint32_t kept);
 
 /**
  * ABI 1.4: what a shader's `n` binding records use (`PN_RG_USE_*`): the replay's
