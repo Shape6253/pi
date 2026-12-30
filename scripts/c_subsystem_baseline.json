@@ -113,7 +113,7 @@
       "ceiling": 67,
       "exception": "upstream/dev intake ba5eb6f58a"
     },
-    "engine/gfx/vk_android/vka.h": 810,
+    "engine/gfx/vk_android/vka.h": 811,
     "engine/gfx/vk_android/vka_abi_compat.h": 49,
     "engine/gfx/vk_android/vka_auto.h": 70,
     "engine/gfx/vk_android/vka_bcn_fallback.c": 51,
@@ -147,7 +147,7 @@
       "platform_exception": "x86_64 desktop replay (testlab level 2): wait_change() without WFE, enc_cnt() and the counter frequency without the ARM64 counter"
     },
     "engine/gfx/vk_android/vka_exec.c": {
-      "ceiling": 2228,
+      "ceiling": 1992,
       "exception": "DM_VK_MSAA_DOWN: a resolve of a 2x texture made with one sample is a copy of the same region"
     },
     "engine/gfx/vk_android/vka_fd_alias.h": 149,
@@ -240,8 +240,8 @@
     "engine/gfx/vk_android/vka_shlib.h": 38,
     "engine/gfx/vk_android/vka_skipwarn.h": 46,
     "engine/gfx/vk_android/vka_sparse.c": 337,
-    "engine/gfx/vk_android/vka_sparse_plain.h": 25,
-    "engine/gfx/vk_android/vka_tex.c": 4014,
+    "engine/gfx/vk_android/vka_sparse_plain.h": 13,
+    "engine/gfx/vk_android/vka_tex.c": 3644,
     "engine/gfx/vk_android/vka_tf.c": 313,
     "engine/gfx/vk_android/vka_tf.h": 23,
     "engine/gfx/vk_android/vka_treg.h": {
@@ -308,10 +308,7 @@
       "ceiling": 837,
       "exception": "upstream/dev intake ba5eb6f58a"
     },
-    "engine/host/hle_audren.c": {
-      "ceiling": 756,
-      "exception": "depth behind DM_AUDIO_DEPTH until the switch; drops below 755 when NBUF and the shadow go"
-    },
+    "engine/host/hle_audren.c": 630,
     "engine/host/hle_audren_svc.c": 447,
     "engine/host/hle_bigstack.c": 129,
     "engine/host/hle_cheats.c": 2127,
@@ -471,7 +468,7 @@
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/host/tests/t_android_skipwarn.c": 67,
-    "engine/host/tests/t_android_sparse_plain.c": 36,
+    "engine/host/tests/t_android_sparse_plain.c": 18,
     "engine/host/tests/t_android_t2tpath.c": 40,
     "engine/host/tests/t_android_texcontent.c": 47,
     "engine/host/tests/t_android_texfollow.c": 134,
@@ -497,18 +494,9 @@
     },
     "engine/host/tests/t_audio_spsc.c": 147,
     "engine/host/tests/t_audio_stats.c": 128,
-    "engine/host/tests/t_audren_hold.c": {
-      "ceiling": 266,
-      "exception": "the stub of dm_pcmout_depth (hle_audren.c's render thread asks its output how many blocks to keep in flight); drops below 265 when the render thread's block pool moves to rt-scheduler"
-    },
-    "engine/host/tests/t_audren_layout.c": {
-      "ceiling": 248,
-      "exception": "the stub of dm_pcmout_depth (hle_audren.c's render thread asks its output how many blocks to keep in flight); drops below 247 when the render thread's block pool moves to rt-scheduler"
-    },
-    "engine/host/tests/t_audren_work.c": {
-      "ceiling": 236,
-      "exception": "the stub of dm_pcmout_depth (hle_audren.c's render thread asks its output how many blocks to keep in flight); drops below 235 when the render thread's block pool moves to rt-scheduler"
-    },
+    "engine/host/tests/t_audren_hold.c": 252,
+    "engine/host/tests/t_audren_layout.c": 232,
+    "engine/host/tests/t_audren_work.c": 219,
     "engine/host/tests/t_bigstack.c": 147,
     "engine/host/tests/t_cheats.c": 921,
     "engine/host/tests/t_codec_video.c": 234,

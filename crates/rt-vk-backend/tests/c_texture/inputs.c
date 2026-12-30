@@ -290,6 +290,7 @@ static void swap_image(void) {
         r = soft_harden(im, cb, "a view of level 0");
         im->soft = 0;
     } else if (im->d.target == 1 && im->levels == 1 && !im->base && im->samples == 1 && !im->rs && below(2)) {
+        if (im->rsc && im->f.bw == 1 && vka_bcn_is_nvn(im->d.format)) return;   // (encoded as ASTC at 1x, it kept the format of the image it left)
         which = 5, g_img_lim = below(4) ? 0 : 1 << 20, vka_rs_q = 2 + below(7);
         r = rs_set_locked(im, cb, !im->rsc, (int)below(RS_WHY_N), (int)below(2));
     } else if (cb && !im->rs && !im->rsc) {
@@ -339,9 +340,55 @@ static void cpu_write_back(void) {
     }
     free(mem), free(clean), free(wanted);
 }
+static uint8_t *uploaded(const nvn_texdesc *d, const uint8_t *mem, vka_fmt f) {   // what of a linear texture goes into its image
+    tex_t t = {.serial = 1, .d = *d, .mem = (uint8_t *)mem};
+    pn_tex_layout(&t.d, false, &t.L);
+    vka_img im = {.serial = 1, .d = *d, .L = t.L, .f = f, .img = (VkImage)0x3000, .w = d->width, .h = d->height, .depth = d->depth, .layers = 1, .levels = 1, .samples = 1, .aspect = VK_IMAGE_ASPECT_COLOR_BIT};
+    nan_on = 0, scratch_at = 0;
+    memset(scratch, 0xaa, 1 << 16);   // (an earlier upload's bytes)
+    uint64_t n = pn_vkb_tex_upload(&im, &t, (VkCommandBuffer)0x40);
+    if (n != (uint64_t)((im.w + f.bw - 1) / f.bw) * ((im.h + f.bh - 1) / f.bh) * im.depth * f.bpb) abort();
+    uint8_t *got = malloc(n);
+    memcpy(got, scratch, n);
+    return got;
+}
+// Linear BCn blocks decoded on the CPU, whose rows the layout pads: with the layout's stride given by the game or not
+static void padded_blocks(void) {
+    enum { W = 20, H = 16, ROW = 64 };
+    uint8_t mem[ROW * H];
+    for (size_t i = 0; i < sizeof mem; i++) mem[i] = (uint8_t)mix(i);
+    nvn_texdesc d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA_DXT1, .flags = NVN_TEXTURE_FLAGS_LINEAR, .width = W, .height = H, .depth = 1, .levels = 1}, given = d;
+    given.stride = ROW;
+    vka_fmt f = {.vk = VK_FORMAT_R8G8B8A8_UNORM, .view = VK_FORMAT_R8G8B8A8_UNORM, .bpb = 4, .bw = 1, .bh = 1};
+    uint8_t *a = uploaded(&d, mem, f), *b = uploaded(&given, mem, f);
+    if (memcmp(a, b, W * H * 4)) { fprintf(stderr, "linear blocks without a stride are decoded from other rows than with the layout's\n"); abort(); }
+    free(a), free(b);
+}
+// A linear volume: its layout has room for the first slice alone, the others are zeros and not what an earlier upload left
+static void volume_slices(void) {
+    enum { W = 16, H = 8, D = 3 };
+    uint8_t mem[W * H * 4];
+    memset(mem, 0x33, sizeof mem);
+    nvn_texdesc d = {.target = NVN_TEXTURE_TARGET_3D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_LINEAR, .width = W, .height = H, .depth = D, .levels = 1};
+    vka_fmt f = {.vk = VK_FORMAT_R8G8B8A8_UNORM, .view = VK_FORMAT_R8G8B8A8_UNORM, .bpb = 4, .bw = 1, .bh = 1};
+    uint8_t *got = uploaded(&d, mem, f);
+    for (size_t i = 0; i < W * H * 4 * D; i++) if (got[i] != (i < sizeof mem ? 0x33 : 0)) { fprintf(stderr, "byte %zu of a linear volume is %#x\n", i, got[i]); abort(); }
+    free(got);
+    d.format = NVN_FORMAT_RGBA_DXT1;   // decoded on the CPU: blocks of zeros, which are black
+    got = uploaded(&d, mem, f);
+    for (size_t i = W * H * 4; i < W * H * 4 * D; i++) if (got[i] != (i % 4 == 3 ? 255 : 0)) { fprintf(stderr, "byte %zu of a decoded linear volume is %#x\n", i, got[i]); abort(); }
+    free(got);
+    d.format = NVN_FORMAT_RGBA_ASTC_4x4;   // a block of zero bytes is the error colour
+    got = uploaded(&d, mem, (vka_fmt){.vk = VK_FORMAT_ASTC_4x4_UNORM_BLOCK, .view = VK_FORMAT_ASTC_4x4_UNORM_BLOCK, .bpb = 16, .bw = 4, .bh = 4});
+    uint8_t zeros[16] = {0};
+    for (size_t i = W * H; i < W * H * D; i += 16) if (!memcmp(got + i, zeros, 16) || memcmp(got + i, got + W * H, 16)) { fprintf(stderr, "block %zu of a linear ASTC volume is not black\n", i / 16); abort(); }
+    free(got);
+}
 static void since_the_sums(void) {
     cpu_write_back();
     VkCommandBuffer cb = (VkCommandBuffer)0x40;
+    padded_blocks();
+    volume_slices();
     uint32_t held = 0, bare = 0;
     atomic_store(&live.mem_shadow, 1), atomic_store(&live.view_learn, 0);   // (what is learned goes into the run's file)
     uint64_t differences = pn_mem_sh_stats(NULL);
@@ -500,7 +547,7 @@ static void upload(void) {
     uint32_t kind = below(9);
     if (kind == 0 && t.d.target != 10) {
         t.d.flags = below(2) ? NVN_TEXTURE_FLAGS_LINEAR : NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
-        if (below(3) || t.d.target == 2) t.d.levels = 1, t.d.target = 1, t.d.depth = 1;   // (of a linear volume only the first slice is filled, the others hold anything)
+        if (below(3) || t.d.target == 2) t.d.levels = 1, t.d.target = 1, t.d.depth = 1;   // (of a linear volume the C filled only the first slice, the others held anything: volume_slices)
     }
     int in_pages = kind > 4 && t.d.target != 10;
     if (in_pages && below(3)) t.d.flags |= NVN_TEXTURE_FLAGS_SPARSE;
@@ -509,6 +556,10 @@ static void upload(void) {
     if (!vka_fmt_of(t.d.format, &f)) return;
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t.d.format, &bw, &bh);
     if (kind == 0 && below(4)) t.d.stride = (t.d.width + bw - 1) / bw * bpb + below(3) * 64 - (below(20) == 0 ? 4 : 0);
+    if (kind == 0 && !t.d.stride && bw > 1 && f.bw == 1) {   // (the C took blocks to be decoded by the length of their rows, whatever the layout's stride: padded_blocks)
+        uint32_t align = t.d.flags & NVN_TEXTURE_FLAGS_LINEAR ? 32 : 128;
+        t.d.stride = ((t.d.width + bw - 1) / bw * bpb + align - 1) / align * align;
+    }
 #ifdef NEW
     nvn_tex_layout(&t.d, below(4) == 0, &t.L);
 #else

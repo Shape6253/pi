@@ -560,6 +560,7 @@ static int init_once(void) {
     if (!vk.vkWaitSemaphores) vk.vkWaitSemaphores = (PFN_vkWaitSemaphores)vk.vkGetDeviceProcAddr(V.dev, "vkWaitSemaphoresKHR");
     if (!vk.vkSignalSemaphore) vk.vkSignalSemaphore = (PFN_vkSignalSemaphore)vk.vkGetDeviceProcAddr(V.dev, "vkSignalSemaphoreKHR");
     if (!vk.vkGetSemaphoreCounterValue) vk.vkGetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)vk.vkGetDeviceProcAddr(V.dev, "vkGetSemaphoreCounterValueKHR");
+    pn_hal_timeline_wait_install((void **)&vk.vkWaitSemaphores, (void *)vk.vkGetSemaphoreCounterValue);   // (a driver that calls a wait's timeout a lost device)
     if (!vk.vkCmdSetCullMode) vk.vkCmdSetCullMode = (PFN_vkCmdSetCullMode)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetCullModeEXT");
     if (!vk.vkCmdSetFrontFace) vk.vkCmdSetFrontFace = (PFN_vkCmdSetFrontFace)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetFrontFaceEXT");
     if (!vk.vkCmdSetPrimitiveTopology) vk.vkCmdSetPrimitiveTopology = (PFN_vkCmdSetPrimitiveTopology)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetPrimitiveTopologyEXT");
@@ -1027,6 +1028,7 @@ void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *, int), 
     pthread_mutex_unlock(&g_fmu);
 }
 void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {
+    vka_wait_done(vka_fence_queued(), UINT64_MAX);   // the effects of every fence on the queue come first: done passes them below, and nobody would run them any more (a GPU that hangs ends this: the completion thread sees it)
     if (run) run(ops, n); else free(ops);
     pthread_mutex_lock(&g_fmu);
     {   // (diagnostic) done jumps past fences whose GPU work and effects may still be pending: their effects then never run, or run beside these
@@ -1491,8 +1493,7 @@ static void fault_report(void) {
         VRED("GPU hang: vendor fault \"%s\": code %#llx, data %#llx", vi[i].description, (unsigned long long)vi[i].vendorFaultCode, (unsigned long long)vi[i].vendorFaultData);
 }
 void vka_gpu_stuck(int r, const char *what) {   // (once: the first one is said)
-    char w[96];
-    snprintf(w, sizeof w, r == VK_ERROR_DEVICE_LOST ? "%s returned -4 (the device is lost)" : "%s did not end in the hang time", what);
+    char w[96]; snprintf(w, sizeof w, r == VK_ERROR_DEVICE_LOST ? "%s returned -4 (the device is lost)" : "%s did not end in the hang time", what);
     uint64_t d = vka_done(); hang_declare(d + 1, d, 0, w);
 }
 static _Atomic int g_fault_reported;
@@ -1512,8 +1513,7 @@ static void hang_declare(uint64_t want, uint64_t at, double s, const char *what)
     pthread_t th; if (!pthread_create(&th, NULL, hang_exit_main, NULL)) pthread_detach(th);
 }
 
-// A host wait for the timeline. Test switch DM_VK_TL_POLL=1 (live): it reads the counter every 0.25 ms instead of blocking in vkWaitSemaphores (does a driver's
-// blocking wait hold its submissions back? Turnip v32 on KGSL, Ocarina of Time's note)
+// A host wait for the timeline. DM_VK_TL_POLL=1 (test switch, live) reads the counter every 0.25 ms instead of blocking in vkWaitSemaphores
 VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
     int tl_poll = DEV_LIVE(tl_poll, 0) ? 1 : 0;
     if (!tl_poll) { VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &s, .pValues = &v}; return vk.vkWaitSemaphores(V.dev, &wi, timeout_ns); }

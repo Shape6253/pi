@@ -4,6 +4,7 @@
 //! into the game's memory and log lines in the same order as the C made (`tests/c_exec/sums.txt`).
 
 use super::queries::Proofs;
+use super::vk::{Handle, QueryPoolInfo, RESULT_AVAILABILITY};
 use super::*;
 use crate::effects;
 use rt_config::pn_engine_config_default;
@@ -288,6 +289,11 @@ const REPLAY: PnVkbExecHost = PnVkbExecHost {
     shadow_done,
 };
 
+const NO_CODE: PnVkbSpirv = PnVkbSpirv {
+    words: std::ptr::null(),
+    bytes: 0,
+};
+
 const PROOFS: Proofs = Proofs {
     bind: |_, generation| {
         *generation = world(|w| {
@@ -380,7 +386,7 @@ fn begin(kind: u32) -> Option<Device> {
             Some(std::mem::transmute::<*const (), F>(end_query as *const ())),
         )
     };
-    let made = on(2).then(|| {
+    on(2).then(|| {
         let d = PnVkbExecDevice {
             device: 0x77 as *mut c_void,
             host_query_reset: on(3),
@@ -388,14 +394,19 @@ fn begin(kind: u32) -> Option<Device> {
             feedback_loops: on(7),
             system_memory: kind >> 2 & 1 != 0,
             tick_ns: if on(4) { 52.083_332_f32.into() } else { 0.0 },
+            depth_clear: 1,
+            triangle: NO_CODE,
+            fills: [NO_CODE; 3],
             proc_addr,
-            begin_query,
-            end_query,
+            fns: PnVkbExecFns {
+                begin_query,
+                end_query,
+                ..PnVkbExecFns::NONE
+            },
         };
         // SAFETY: as above.
         unsafe { Device::new(&d) }
-    });
-    made
+    })
 }
 
 fn run(kind: u32) -> Vec<String> {

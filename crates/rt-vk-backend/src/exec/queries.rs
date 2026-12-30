@@ -10,7 +10,8 @@
 //!
 //! The queries follow those of Swap2-Native, whose contributors published them under the MIT licence in 2026 (NOTICE).
 
-use super::{Device, EXEC, Handle, PnVkbExecHost, QueryPoolInfo, RESULT_AVAILABILITY};
+use super::vk::{Device, Handle, QueryPoolInfo, RESULT_AVAILABILITY};
+use super::{EXEC, PnVkbExecHost};
 use crate::diag::PnVkbEffect;
 use rt_rendergraph::{pn_rg_l6_bind, pn_rg_l6_complete, pn_rg_l6_refuse_last};
 use std::ffi::{c_char, c_int, c_void};
@@ -96,34 +97,33 @@ fn add(counter: &AtomicU64, n: u64) {
 
 impl Counter {
     pub const fn new(rules: Proofs) -> Self {
-        const ZERO: AtomicU64 = AtomicU64::new(0);
         Self {
             state: AtomicI32::new(-1),
-            pool: ZERO,
+            pool: AtomicU64::new(0),
             counting: AtomicBool::new(false),
             fresh: AtomicBool::new(false),
             open: AtomicBool::new(false),
             lost: AtomicU32::new(0),
-            head: ZERO,
-            first: ZERO,
-            ready: ZERO,
+            head: AtomicU64::new(0),
+            first: AtomicU64::new(0),
+            ready: AtomicU64::new(0),
             total: Mutex::new(0),
-            proof_head: ZERO,
-            proof: ZERO,
-            proof_ready: ZERO,
+            proof_head: AtomicU64::new(0),
+            proof: AtomicU64::new(0),
+            proof_ready: AtomicU64::new(0),
             generation: AtomicU32::new(0),
             rules,
             stats: Stats {
-                resets: ZERO,
-                reports: ZERO,
-                constant: ZERO,
-                queries: ZERO,
-                full: ZERO,
-                skipped: ZERO,
-                unavailable: ZERO,
-                zero: ZERO,
-                system_memory: ZERO,
-                flying: ZERO,
+                resets: AtomicU64::new(0),
+                reports: AtomicU64::new(0),
+                constant: AtomicU64::new(0),
+                queries: AtomicU64::new(0),
+                full: AtomicU64::new(0),
+                skipped: AtomicU64::new(0),
+                unavailable: AtomicU64::new(0),
+                zero: AtomicU64::new(0),
+                system_memory: AtomicU64::new(0),
+                flying: AtomicU64::new(0),
             },
         }
     }
@@ -149,11 +149,12 @@ impl Counter {
             h.red("occlusion queries: no device: every samples-passed report writes 1".into());
             return false;
         };
-        if !d.d.host_query_reset || d.fns.reset.is_none() {
+        if !d.d.host_query_reset || d.own.reset.is_none() {
             h.red("occlusion queries: the device has no host query reset: every samples-passed report writes 1".into());
             return false;
         }
-        let ready = d.begin_query.is_some() && d.end_query.is_some() && d.fns.results.is_some();
+        let ready =
+            d.fns.begin_query.is_some() && d.fns.end_query.is_some() && d.own.results.is_some();
         let pool = if ready {
             d.pool(QueryPoolInfo::OCCLUSION, RING + PROOFS)
         } else {
@@ -205,14 +206,14 @@ impl Counter {
 
     /// A place of the ring, or of the proofs behind it.
     fn begin(&self, d: &Device, cmd: Handle, query: u32, precise: bool) {
-        if let Some(begin) = d.begin_query {
+        if let Some(begin) = d.fns.begin_query {
             // SAFETY: the replay's own command, for the command buffer it records.
             unsafe { begin(cmd, self.pool.load(Relaxed), query, precise.into()) }
         }
     }
 
     fn end(&self, d: &Device, cmd: Handle, query: u32) {
-        if let Some(end) = d.end_query {
+        if let Some(end) = d.fns.end_query {
             // SAFETY: as `begin`.
             unsafe { end(cmd, self.pool.load(Relaxed), query) }
         }

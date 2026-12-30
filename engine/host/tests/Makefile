@@ -22,13 +22,13 @@ ASIF = $(if $(filter Linux,$(shell uname -s)),$(PN_ASIF) -D_GNU_SOURCE)
 # static library, librt_host.a (crates/rt-host: all runtime crates, one std), and turns on the C bridges it uses. $(call RT_LINK,<names>) gives the flags that link
 # it and turn on those bridges as the Android host does (PN_HAS_RT_<NAME>=1, headers in engine/include); a test lists $(RT_LIB) among its prerequisites, and cargo
 # builds it for this computer (the first time, then when its sources change) in RT_TARGET, apart from crates/target, which Windows and Android builds use.
-# Names: config gpu_hal memory rendergraph scheduler framegen companion pso texture vk_backend nvn. Example: t_rt_link (make rt-link).
+# Names: config gpu_hal memory rendergraph scheduler framegen companion pso texture vk_backend nvn horizon. Example: t_rt_link (make rt-link).
 CARGO ?= cargo
 RT_CRATES = $(abspath ../../../crates)
 RT_TARGET ?= $(RT_CRATES)/target/host-tests
 RT_LIB = $(RT_TARGET)/release/librt_host.a
 RT_LINK = -I../../include $(patsubst %,-DPN_HAS_RT_%=1,$(shell echo $(1) | tr a-z A-Z)) $(RT_LIB) -lpthread -ldl -lm
-RT_ALL = config gpu_hal memory rendergraph scheduler framegen companion pso texture vk_backend nvn
+RT_ALL = config gpu_hal memory rendergraph scheduler framegen companion pso texture vk_backend nvn horizon
 $(RT_LIB): rt-cargo ;
 .PHONY: rt-cargo
 rt-cargo:
@@ -236,14 +236,14 @@ $(B)/t_symbols: t_symbols.c ../hle.c ../loader.c ../hle.h ../dm.h $(GAME_H) | $(
 symbols: $(B)/t_symbols
 	$(B)/t_symbols
 run: $(B)/t_audren_work
-$(B)/t_audren_work: t_audren_work.c ../hle_audren.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(ASIF) -I.. $(GINC) -o $@ t_audren_work.c -lpthread -lm
+$(B)/t_audren_work: t_audren_work.c ../hle_audren.c ../hle.h ../dm.h ../../include/pn_horizon.h ../../include/pn_scheduler.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(ASIF) -I.. $(GINC) -o $@ t_audren_work.c $(call RT_LINK,horizon)
 .PHONY: audren-work
 audren-work: $(B)/t_audren_work
 	$(B)/t_audren_work
 run: $(B)/t_audren_layout
-$(B)/t_audren_layout: t_audren_layout.c ../hle_audren.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(ASIF) -I.. $(GINC) -o $@ t_audren_layout.c -lpthread -lm
+$(B)/t_audren_layout: t_audren_layout.c ../hle_audren.c ../hle.h ../dm.h ../../include/pn_horizon.h ../../include/pn_scheduler.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(ASIF) -I.. $(GINC) -o $@ t_audren_layout.c $(call RT_LINK,horizon)
 # the Android output path of hle_audio.c built for Linux: the NDK and arm64 headers are stand-ins in stub_aaudio/, GAME only picks a profile header
 run: $(B)/t_audio_feed
 $(B)/t_audio_feed: t_audio_feed.c ../hle_audio.c ../hle.h ../dm.h stub_aaudio/aaudio/AAudio.h $(GAME_H) | $(B)
@@ -261,8 +261,8 @@ audren-layout: $(B)/t_audren_layout
 # On Linux built as if for Android (PN_ASIF, as the peanuts-host tests): the host's files build only for Apple platforms and Android
 # PEANUTS: the renderer update's rule is crates/rt-scheduler's (h_ars_Update), so the test links it through the host tests' Rust link; like rt-link it is not part
 # of run, which needs no cargo
-$(B)/t_audren_hold: t_audren_hold.c ../hle_audren.c ../hle.h ../dm.h ../../include/pn_scheduler.h $(GAME_H) $(RT_LIB) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(filter Linux,$(shell uname -s)),$(PN_ASIF) -D_GNU_SOURCE) -I.. $(GINC) -o $@ t_audren_hold.c $(call RT_LINK,scheduler)
+$(B)/t_audren_hold: t_audren_hold.c ../hle_audren.c ../hle.h ../dm.h ../../include/pn_horizon.h ../../include/pn_scheduler.h $(GAME_H) $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(filter Linux,$(shell uname -s)),$(PN_ASIF) -D_GNU_SOURCE) -I.. $(GINC) -o $@ t_audren_hold.c $(call RT_LINK,scheduler horizon)
 .PHONY: audren-hold
 audren-hold: $(B)/t_audren_hold
 	$(B)/t_audren_hold

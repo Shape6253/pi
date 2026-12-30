@@ -72,15 +72,12 @@ class TestMaliStockBcnCopy(unittest.TestCase):
         self.assertIn("out:\n    free(raw);", sw)
 
     def test_write_region_and_write_back_exclude_swbcn(self) -> None:
-        wr = _func(self.tex_c, "void gpb_tex_write_region(")
-        flag = ".is_bcn_decoded = vka_bcn_is_nvn(im->d.format) && !compressed(f),"
-        self.assertIn(flag, wr)
-        self.assertLess(wr.index(flag), wr.index("pn_tex_rw_push(rw_get()"))
         self.assertIn("vka_bcn_is_nvn(im->d.format) != 0", _func(self.tex_c, "static int tiled_wb_kind(const vka_img *im) {"))
         img_wb = _func(self.tex_c, "static inline int img_wb_kind(")
         self.assertIn("vka_bcn_is_nvn(im->d.format) != 0", img_wb)
         # the exclusion itself lives in the Rust validators
         rw_rs = (ROOT / "crates/rt-texture/src/region_writes.rs").read_text(encoding="utf-8")
+        self.assertIn("is_bcn_decoded: is_decoded(&im.d, &im.f),", rw_rs)
         self.assertIn("|| input.is_bcn_decoded", rw_rs)
         wb_rs = (ROOT / "crates/rt-texture/src/writeback.rs").read_text(encoding="utf-8")
         self.assertIn("&& !is_bcn_nvn", wb_rs)
@@ -93,13 +90,9 @@ class TestMaliStockBcnCopy(unittest.TestCase):
     def test_partial_uploads_exclude_astc_transcoded_bcn(self) -> None:
         # a transcoded image's own format is compressed, so "BCn and not compressed" alone lets raw BCn blocks into the ASTC image
         # (rows and bands: crates/rt-texture/src/upload.rs blocks_of_another_kind_are_uploaded_whole)
-        with self.subTest("void gpb_tex_write_region("):
-            body = _func(self.tex_c, "void gpb_tex_write_region(")
-            self.assertLess(body.index(".astc_transcode = im->astc_transcode != 0,"), body.index("pn_tex_rw_push(rw_get()"))
-            self.assertLess(body.index(".is_bcn_decoded = vka_bcn_is_nvn(im->d.format) && !compressed(f),"), body.index("pn_tex_rw_push(rw_get()"))
-            rw_rs = (ROOT / "crates/rt-texture/src/region_writes.rs").read_text(encoding="utf-8")
-            self.assertIn("|| input.astc_transcode", rw_rs)
-            self.assertIn("|| input.is_bcn_decoded", rw_rs)
+        rw_rs = (ROOT / "crates/rt-texture/src/region_writes.rs").read_text(encoding="utf-8")
+        self.assertIn("astc_transcode: im.astc_transcode != 0,", rw_rs)
+        self.assertIn("|| input.astc_transcode", rw_rs)
 
     def test_tiled_write_back_looks_up_each_level(self) -> None:
         rec = _func(self.tex_c, "static uint32_t tiled_wb_record(")
@@ -135,6 +128,10 @@ class TestMaliStockBcnCopy(unittest.TestCase):
         wait = _func(self.exec_c, "int vka_rp_flush_wait(void) {")
         self.assertLess(wait.index("pn_vkb_part_wait(r, sync_fence_step, vka_done, vka_hung, vka_queue_idle, vka_gpu_stuck)"), wait.index("g_cb = VK_NULL_HANDLE;"))
         self.assertLess(wait.index("vkCreateFence("), wait.index("vkEndCommandBuffer("))
+        # a fence the host signals waits for the effects of all before it
+        dev_c = (ROOT / "engine/gfx/vk_android/vka_dev.c").read_text(encoding="utf-8")
+        cpu_fence = _func(dev_c, "void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {")
+        self.assertLess(cpu_fence.index("vka_wait_done(vka_fence_queued(), UINT64_MAX);"), cpu_fence.index("run(ops, n)"))
         # it is over before the submission's fence can be signalled, also where the wait lost the command buffer
         commit = _func(self.exec_c, "static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {")
         after = commit[commit.index("vka_tex_writeback(g_cb);"):]

@@ -321,6 +321,20 @@ extern uint32_t g_diag;
 #define PN_VKB_DYN_DEPTH_LOOP 2147483648
 
 /**
+ * What a clear did, for the replay's counters: it went into the open pass; it was left out as its targets could not be
+ * brought to one scale; it logged a line for [`PnVkbTargets::log`].
+ */
+#define PN_VKB_CLEARED_IN_PASS 1
+
+#define PN_VKB_CLEAR_UNSCALED 2
+
+#define PN_VKB_CLEAR_LOGGED 4
+
+#define QueryPoolInfo_OCCLUSION 0
+
+#define QueryPoolInfo_TIMESTAMP 2
+
+/**
  * A mesh draw: its pipeline has no input assembly.
  */
 #define PN_VKB_DRAW_MESH 1
@@ -1658,9 +1672,41 @@ typedef struct PnVkbExecHost {
 } PnVkbExecHost;
 
 /**
+ * A shader's words.
+ */
+typedef struct PnVkbSpirv {
+    const uint32_t *words;
+    size_t bytes;
+} PnVkbSpirv;
+
+/**
  * A Vulkan function without its type (`PFN_vkVoidFunction`).
  */
 typedef void (*PnVkbFn)(void);
+
+/**
+ * The Vulkan functions this part calls, from the replay's table once everything that wraps one for good is in it. What is
+ * wrapped while a game runs (`DM_VK_WATCHDOG`) is a function that looks into the table.
+ */
+typedef struct PnVkbExecFns {
+    PnVkbFn begin_query;
+    PnVkbFn end_query;
+    PnVkbFn begin_rendering;
+    PnVkbFn end_rendering;
+    PnVkbFn clear_attachments;
+    PnVkbFn clear_color_image;
+    PnVkbFn clear_depth_image;
+    PnVkbFn bind_pipeline;
+    PnVkbFn push_constants;
+    PnVkbFn set_viewport;
+    PnVkbFn set_scissor;
+    PnVkbFn set_stencil_write_mask;
+    PnVkbFn set_stencil_reference;
+    PnVkbFn draw;
+    PnVkbFn create_pipeline_layout;
+    PnVkbFn create_shader;
+    PnVkbFn create_pipelines;
+} PnVkbExecFns;
 
 /**
  * The device, once it is set up.
@@ -1679,16 +1725,148 @@ typedef struct PnVkbExecDevice {
     bool feedback_loops;
     bool system_memory;
     /**
+     * How a whole depth or stencil level is cleared where `DM_VK_DS_CLEAR_PASS` does not say (`PnBackendDefaults::ds_clear_pass`).
+     */
+    int32_t depth_clear;
+    /**
      * Nanoseconds a timestamp tick; 0 = the queue has no timestamps.
      */
     double tick_ns;
     /**
-     * `vkGetDeviceProcAddr`, and two commands as the replay's table has them (in order with the encoder's calls).
+     * The present's rotation vertex shader, and the pixel shaders that write a push constant as a float, an unsigned and a
+     * signed colour.
+     */
+    struct PnVkbSpirv triangle;
+    struct PnVkbSpirv fills[3];
+    /**
+     * `vkGetDeviceProcAddr`, for what the replay's table has not.
      */
     PnVkbFn proc_addr;
-    PnVkbFn begin_query;
-    PnVkbFn end_query;
+    struct PnVkbExecFns fns;
 } PnVkbExecDevice;
+
+/**
+ * `VkClearValue`: a colour's four words, or a depth's bits and a stencil.
+ */
+typedef uint32_t PnVkbClearValue[4];
+
+/**
+ * A clear of a level's rectangle, as the pass it may go into takes it (`vka_pclear`).
+ */
+typedef struct PnVkbClear {
+    /**
+     * The bound colour target, -1: the depth and stencil one.
+     */
+    int target;
+    vka_img *image;
+    int32_t format;
+    uint32_t aspects;
+    uint32_t level;
+    uint32_t layer;
+    uint32_t layers;
+    struct PnVkbRect rect;
+    /**
+     * The rectangle is the whole level.
+     */
+    int whole;
+    /**
+     * The value outside a pass, and inside one, where an sRGB view encodes it.
+     */
+    PnVkbClearValue outside;
+    PnVkbClearValue inside;
+} PnVkbClear;
+
+/**
+ * What a clear needs of the replay.
+ */
+typedef struct PnVkbClearHost {
+    /**
+     * The command buffer being recorded, null = none. The ends of a pass may leave none.
+     */
+    void *(*cmd)(void);
+    /**
+     * Ends the open pass, for a cause (`PN_RG_END_*`).
+     */
+    void (*end_pass)(uint32_t cause);
+    /**
+     * Before a clear of the bound targets: a pass over others, and clears that wait for one, end.
+     */
+    void (*prepare)(void);
+    /**
+     * Brings the bound targets to one scale; below 0 it cannot be done now (`DM_RES_SCALE`).
+     */
+    int (*rescale)(void);
+    /**
+     * Takes a clear of a bound target into the pass over them; 0 = it has to be made outside.
+     */
+    int (*in_pass)(const struct PnVkbClear *clear);
+    /**
+     * A texture's image, made at its first use; null = it has none.
+     */
+    vka_img *(*image)(const PnNvnTexture *tex, void *cmd);
+    /**
+     * Gives an image that shares the memory of zeros its own.
+     */
+    void (*own)(vka_img *image, void *cmd);
+    /**
+     * A view of an image; 0 = there is none.
+     */
+    uint64_t (*view)(vka_img *image,
+                     int32_t format,
+                     int32_t kind,
+                     uint32_t aspects,
+                     uint32_t level,
+                     uint32_t levels,
+                     uint32_t layer,
+                     uint32_t layers);
+    /**
+     * The GPU writes the image; `line` of the file `clears.rs` says where.
+     */
+    void (*written)(vka_img *image, int line);
+    /**
+     * An operation is recorded, before the barrier that ends it: the statistics count it to that barrier.
+     */
+    void (*operation)(void);
+    /**
+     * The image is cleared as a colour target through a view that is sRGB or not (texture readback).
+     */
+    void (*as_target)(vka_img *image, bool srgb);
+    /**
+     * A full memory barrier, and one from a stage and its accesses to everything after it.
+     */
+    void (*barrier)(void *cmd, int line);
+    void (*barrier_from)(void *cmd, uint32_t stage, uint32_t access, int line);
+    /**
+     * Around a pass that only clears the image: before it, and its barrier from a stage and its accesses to everything.
+     */
+    void (*clear_only)(void *cmd, const vka_img *image);
+    void (*clear_end)(void *cmd, uint32_t stage, uint32_t access, const vka_img *image);
+    /**
+     * Another pipeline was bound: the draws set all of their state again.
+     */
+    void (*pipeline_changed)(void);
+} PnVkbClearHost;
+
+/**
+ * The queue's targets, where a clear goes and how far.
+ */
+typedef struct PnVkbTargets {
+    /**
+     * The records that set them ([`PSetRt`], [`PScissor`]). Null: none are bound; no scissor is set.
+     */
+    const void *targets;
+    const void *scissor;
+    /**
+     * `DM_RES_SCALE`: images may be scaled, by so many quarters.
+     */
+    bool scaled;
+    uint32_t scale;
+    /**
+     * `DM_VK_RC_LOG`: a clear of a 3D texture is logged, in this frame.
+     */
+    bool log;
+    uint64_t frame;
+} PnVkbTargets;
 
 /**
  * What LSFG 4 needs to know of the device beside what the textures know (`pn_vkb_tex_init`).
@@ -2390,6 +2568,26 @@ typedef struct PnVkbUploadHost {
 } PnVkbUploadHost;
 
 /**
+ * What a write into a texture's storage asks the replay for.
+ */
+typedef struct PnVkbWriteHost {
+    /**
+     * Whether a sampled texture is registered as `id` whose storage starts at `mem` and whose pool is still there; its
+     * serial.
+     */
+    int (*registered)(int id, const void *mem, uint64_t *serial);
+    /**
+     * Makes an image whose BCn blocks are encoded as ASTC an uncompressed one, with its content in `cmd` when the GPU wrote
+     * it; whether it is one now.
+     */
+    int (*uncompress)(vka_img *im, void *cmd);
+    /**
+     * How many pages of these bytes the game has not mapped.
+     */
+    uint64_t (*unmapped)(size_t addr, size_t len);
+} PnVkbWriteHost;
+
+/**
  * What an image's end asks the replay for.
  */
 typedef struct PnVkbLifetimeHost {
@@ -2587,6 +2785,7 @@ typedef struct PnVkbTexHost {
     void (*pipeline_changed)(void);
     struct PnVkbImageHost images;
     struct PnVkbUploadHost upload;
+    struct PnVkbWriteHost writes;
     struct PnVkbLifetimeHost lifetime;
     struct PnVkbLimitHost limit;
 } PnVkbTexHost;
@@ -2759,6 +2958,56 @@ typedef struct PnVkbAstcDispatch {
      */
     bool barrier;
 } PnVkbAstcDispatch;
+
+/**
+ * `WriteTexels` wrote a region of a texture, and no other bytes of its storage.
+ */
+typedef struct PnVkbRegionWrite {
+    uint64_t serial;
+    uint32_t level;
+    uint32_t layer;
+    /**
+     * The region's corner and size, in texels, and its texels: bytes from one row and one slice to the next, 0 = none
+     * between them.
+     */
+    int32_t at[3];
+    int32_t extent[3];
+    const uint8_t *texels;
+    size_t row;
+    size_t image;
+} PnVkbRegionWrite;
+
+/**
+ * What [`pn_vkb_tex_region_writes`] recorded.
+ */
+typedef struct PnVkbRegionCopies {
+    uint32_t regions;
+    uint64_t bytes;
+} PnVkbRegionCopies;
+
+/**
+ * A level the game copied from one texture into another on the GPU.
+ */
+typedef struct PnVkbMipCopy {
+    PnTexStored from;
+    PnTexStored to;
+    const void *from_pool;
+    const void *to_pool;
+    /**
+     * The game's flushes of the destination are looked for.
+     */
+    bool to_registered;
+    /**
+     * Layers and sparse textures of plain pools, too (`DM_VK_SPARSE_PLAIN_ALL`: Unreal's landscape height maps), and the latter follow their storage
+     * (`DM_VK_SPARSE_PLAIN_TRACK`).
+     */
+    bool all_layers;
+    bool sparse_follows;
+    /**
+     * What the GPU is yet to write into guest memory.
+     */
+    PnTexGw *gpu_writes;
+} PnVkbMipCopy;
 
 /**
  * What the rules ask about a texture's storage: each with the `storage` given beside it, and at most once.
@@ -3456,6 +3705,65 @@ void pn_vkb_exec_host(const struct PnVkbExecHost *h);
 void pn_vkb_exec_device(const struct PnVkbExecDevice *d);
 
 /**
+ * Hands over what a clear needs of the replay. The first call counts.
+ *
+ * # Safety
+ *
+ * `c` points to it; the callbacks stay callable from the replay thread.
+ */
+void pn_vkb_clear_host(const struct PnVkbClearHost *c);
+
+/**
+ * `ClearColor` of a bound target: what it did (`PN_VKB_CLEAR*`).
+ *
+ * # Safety
+ *
+ * `t` is the queue's state and `c` the record; on the replay thread, with a command buffer.
+ */
+uint32_t pn_vkb_clear_color(const struct PnVkbTargets *t, const void *c);
+
+/**
+ * `ClearDepthStencil` of the bound target, as [`pn_vkb_clear_color`].
+ *
+ * # Safety
+ *
+ * As there.
+ */
+uint32_t pn_vkb_clear_depth(const struct PnVkbTargets *t, const void *c);
+
+/**
+ * `ClearTexture`, outside a pass, as [`pn_vkb_clear_color`].
+ *
+ * # Safety
+ *
+ * As there.
+ */
+uint32_t pn_vkb_clear_texture(const struct PnVkbTargets *t, const void *c);
+
+/**
+ * The scissor (null: none) in the pixels of an image's level, into `out`: 1 when it leaves some of the level out. An empty
+ * one leaves nothing.
+ *
+ * # Safety
+ *
+ * The image is live, `out` is valid.
+ */
+int pn_vkb_scissored(const vka_img *im,
+                     uint32_t level,
+                     const void *scissor,
+                     uint32_t scale,
+                     struct PnVkbRect *out);
+
+/**
+ * A clear a pass did not take after all: on the image, outside any pass, then a barrier.
+ *
+ * # Safety
+ *
+ * `c` is valid with a live image; on the replay thread, with a command buffer and no pass open.
+ */
+void pn_vkb_clear_outside(const struct PnVkbClear *c);
+
+/**
  * Records an effect of the submission being recorded.
  *
  * # Safety
@@ -3614,6 +3922,23 @@ void pn_vkb_proof_end(void *cmd, int slot);
  * The draw of rule L6 samples its own pass: what was asked last is not proven.
  */
 void pn_vkb_proof_refuse(void);
+
+/**
+ * A pipeline of the replay's that draws the triangle of `vertex` into `color` with `blend`, or into the depth `format` and,
+ * where `stencil` is one, the stencil: its `VkResult`.
+ *
+ * # Safety
+ *
+ * `blend` is null or a `VkPipelineColorBlendAttachmentState`, `out` is valid.
+ */
+int pn_vkb_rect_pipeline(uint64_t layout,
+                         uint64_t vertex,
+                         uint64_t pixel,
+                         uint32_t samples,
+                         int format,
+                         int stencil,
+                         const uint32_t (*blend)[8],
+                         uint64_t *out);
 
 /**
  * The replay begins to record a submission of `frame`: its first one counts.
@@ -4438,6 +4763,50 @@ bool pn_vkb_tex_init(const struct PnVkbTexHost *host,
                      const struct PnVkbTexDevice *dev);
 
 /**
+ * The GPU wrote `im`, an uncompressed image: `part` of it, null = all. A copy into its block-compressed aliases is due.
+ *
+ * # Safety
+ * `im` is a valid image, `part` null or a part of it; the caller holds the cache's lock.
+ */
+void pn_vkb_tex_alias_due(vka_img *im,
+                          const PnTexAliasRect *part);
+
+/**
+ * `im` is new: what the GPU wrote before into the uncompressed images over its storage goes into it, when it is their
+ * block-compressed alias.
+ *
+ * # Safety
+ * `im` is a valid image; the caller holds the cache's lock.
+ */
+void pn_vkb_tex_alias_made(vka_img *im);
+
+/**
+ * Whether one of the `n` sampled textures `ids` is a block-compressed alias of an image that waits for its copy. The images
+ * of the `n_targets` colour targets of the open pass do not count.
+ *
+ * # Safety
+ * `ids` and `targets` point to that many; the caller holds the cache's lock and no pool goes meanwhile.
+ */
+bool pn_vkb_tex_alias_waits(const int *ids,
+                            int n,
+                            vka_img *const *targets,
+                            int n_targets);
+
+/**
+ * Records into `cmd` the copies into block-compressed aliases that wait: those the `n` textures `ids` read, but for the
+ * colour targets; or all of them, with no `ids`. `site`: who asks, for the log.
+ *
+ * # Safety
+ * As for [`pn_vkb_tex_alias_waits`]; `cmd` is null or being recorded outside a render pass; `site` is a text.
+ */
+void pn_vkb_tex_alias_copy(void *cmd,
+                           const int *ids,
+                           int n,
+                           vka_img *const *targets,
+                           int n_targets,
+                           const char *site);
+
+/**
  * Whether BCn textures can be encoded on the GPU: makes the pipeline this device uses if none is made yet. Any thread.
  */
 bool pn_vkb_astc_ready(void);
@@ -4552,6 +4921,63 @@ void pn_vkb_tex_keep_demoted(const vka_img *im,
                              const char *why);
 
 /**
+ * The storage of `im`, or of the image whose levels it is, holds a write that the image is to take in: the next submission
+ * uploads it, unless the GPU wrote the image.
+ *
+ * # Safety
+ * `im` is null or a valid image; the caller holds the cache's lock.
+ */
+void pn_vkb_tex_read_again(vka_img *im);
+
+/**
+ * The CPU wrote the storage of the texture `serial`.
+ *
+ * # Safety
+ * The caller holds the cache's lock.
+ */
+void pn_vkb_tex_cpu_written(uint64_t serial);
+
+/**
+ * The game flushed the CPU's writes to the storage of `t`, and texture follow is on. As [`pn_vkb_tex_cpu_written`], but a
+ * texture whose image is the GPU's, or over whose storage a GPU-written image lies, stays as it is: the flush published
+ * bytes beside its content. `key`: the profile's `tex_flush_upload` is set, and the rule stands in for it.
+ *
+ * # Safety
+ * `t` points to a texture; the caller holds the cache's lock.
+ */
+void pn_vkb_tex_flushed(const PnNvnTexture *t,
+                        bool key);
+
+/**
+ * `WriteTexels` wrote a region: it waits for the next submission, which copies it into the image alone, or uploads all of
+ * the storage when the image cannot take it or too many wait.
+ *
+ * # Safety
+ * `w` points to a write whose texels can be read; the caller holds the cache's lock.
+ */
+void pn_vkb_tex_write_region(const struct PnVkbRegionWrite *w);
+
+/**
+ * Records the region writes that wait into `cmd`. `uploaded`: whole images were uploaded in it just before.
+ *
+ * # Safety
+ * `cmd` is being recorded, outside a render pass; the caller holds the cache's lock and no pool goes meanwhile.
+ */
+struct PnVkbRegionCopies pn_vkb_tex_region_writes(void *cmd,
+                                                  bool uploaded);
+
+/**
+ * The GPU copied a level of `from` into `to`: into the storage of `to` as well, when both follow theirs. False: it is not
+ * there, and the content of `to` is the GPU's alone.
+ *
+ * # Safety
+ * `m` says what was copied, between these valid images; the caller holds the cache's lock and no pool goes meanwhile.
+ */
+bool pn_vkb_tex_mirror_mip(const struct PnVkbMipCopy *m,
+                           vka_img *from,
+                           vka_img *to);
+
+/**
  * What the image of `u` holds at first. `counts`: texture follow's counters (`PN_TF_N` of them).
  *
  * # Safety
@@ -4563,6 +4989,47 @@ PnTexFirst pn_vkb_tex_first_use(const PnTexFirstUse *u,
                                 const struct PnVkbTexStorage *of,
                                 void *storage,
                                 uint64_t *counts);
+
+/**
+ * Whether the pool `im` was made in was finalized: its storage is not to be read again.
+ *
+ * # Safety
+ * `im` is a valid image. The caller holds the cache's lock, and keeps the pools from here until it has read the storage.
+ */
+bool pn_vkb_tex_pool_gone(vka_img *im);
+
+/**
+ * Whether an image the GPU wrote starts at `mem`.
+ *
+ * # Safety
+ * The caller holds the cache's lock.
+ */
+bool pn_vkb_tex_gpu_at(const uint8_t *mem);
+
+/**
+ * Whether an image the GPU wrote lies over the `n` bytes at `mem`.
+ *
+ * # Safety
+ * The caller holds the cache's lock.
+ */
+bool pn_vkb_tex_gpu_over(const uint8_t *mem, uint64_t n);
+
+/**
+ * The GPU writes `im`: its storage's range is one of the GPU's from now on.
+ *
+ * # Safety
+ * `im` is a valid image; the caller holds the cache's lock.
+ */
+void pn_vkb_tex_follow_gpu_wrote(vka_img *im);
+
+/**
+ * The CPU wrote the storage of `im`, which follows it by the rule. True: it is not uploaded, for the GPU wrote over the
+ * storage since, and follows no more.
+ *
+ * # Safety
+ * As for [`pn_vkb_tex_follow_gpu_wrote`].
+ */
+bool pn_vkb_tex_follow_ends(vka_img *im);
 
 /**
  * What `NVNformat` `nvn` is on this device into `out`; 0 = nothing (logged once per format). Any thread.
