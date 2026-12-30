@@ -240,7 +240,7 @@ def header(g):
                 or int(row[2], 16) % 8 or int(row[3], 16) % 8 or int(row[4], 16) % 4:
             sys.exit(f'{g.id}: ue_malloc takes <registered main build, once> <UE5 | UE4_27 | UE5_6 | UE3 | UE4_20> <object 0x…, 8-aligned> <vtable 0x…, 8-aligned> <cut 0x…, 4-aligned> <cut instruction 0x…, 32-bit, not 0>: {row}')
         seen_ue.add(row[0])
-    fh = g.get('fps_hold', 'on')   # whether the frame step may hold a frame longer than the cap's vsyncs when frames come late (nvn_present.c fstep_tick): on / off
+    fh = g.get('fps_hold', 'on')   # whether the frame step may hold a frame longer than the cap's vsyncs when frames come late (crates/rt-scheduler/src/frame_rate.rs): on / off
     if fh not in ('on', 'off'): sys.exit(f'{g.id}: fps_hold must be on or off: {fh}')
     try: g.cheats()   # the cheat files' names (their build gate): the host does not compile them in, but a wrong name would never load
     except ValueError as e: sys.exit(str(e))
@@ -292,7 +292,7 @@ def header(g):
     if rcd not in ('on', 'off'): sys.exit(f'{g.id}: render_cond must be on or off: {rcd}')
     tfu = g.get('tex_flush_upload', 'off')   # textures written by the CPU into a pool and published with nvnMemoryPoolFlushMappedRange are uploaded like packaged ones (nvn_texture.c): on / off
     if tfu not in ('on', 'off'): sys.exit(f'{g.id}: tex_flush_upload must be on or off: {tfu}')
-    tdu = g.get('tex_dirty_upload', 'off')   # with tex_flush_upload: a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, vka_tex.c storage_mode): on / off
+    tdu = g.get('tex_dirty_upload', 'off')   # with tex_flush_upload: a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, rt-texture content.rs): on / off
     if tdu not in ('on', 'off') or (tdu == 'on' and tfu != 'on'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off, and needs tex_flush_upload on: {tdu}')
     tsf = g.get('tex_soft', 'off')   # large block-compressed packaged textures kept without their finest level (Android: vka_tex.c "Soft textures", crates/rt-texture soft.rs; from plumber-racer-2's nvn_mtl.m tex_soft): on / off
     if tsf not in ('on', 'off'): sys.exit(f'{g.id}: tex_soft must be on or off: {tsf}')

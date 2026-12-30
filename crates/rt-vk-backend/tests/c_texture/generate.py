@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 davdxpx
-"""Makes sums.txt: check sums of what the C of vka_tex.c and vka_tbuf.c made of the inputs of inputs.c (formats, sampler IDs, buffer textures, texels read back): every
+"""Makes sums.txt: check sums of what the C of vka_tex.c and vka_tbuf.c made of the inputs of inputs.c (formats, sampler IDs, buffer textures, texels read back, first uses, compute passes, learned view formats, the pool's tables): every
 Vulkan call with its values and in its order, every answer and every log line.
 
 The C is cut out as it was in BASE, before this part moved to this crate, and built with the stand-ins of stubs.c. With --new the same inputs go
@@ -34,6 +34,16 @@ def program(new: bool) -> str:
         return subprocess.run(['git', 'show', f'{BASE}:{VKA}/{path}'], cwd=ROOT, capture_output=True, check=True).stdout.decode('utf-8')
     header = read('vka.h')
     tex, end = read('vka_tex.c'), '    if (nw) vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL);\n    pthread_mutex_unlock(&g_tmu);'
+    first = ''.join([
+        (HERE / 'firsts.c').read_text(encoding='utf-8'),
+        between(tex, 'static inline int tex_sparse_plain_all_on(', '}'), '}\n',
+        between(tex, 'static int compressed(', 'uint64_t vka_n_bar;'),
+        between(tex, 'static int sparse_sampled(', 'static int sparse_gpu(' if new else "// A sparse pool's SPARSE texture whose content"),
+        between(tex, 'enum { ST_ZERO', 'int nvn_flushed('),
+        between(tex, 'static int mem_any(', 'static uint64_t g_st_up'),
+        between(tex, 'static int mem_any_mapped(', 'static _Thread_local int g_first_sampled;' if new else '// Switch 2 (NVN2) memory is coherent'),
+    ])
+    images = [between(tex, 'static PnMemIfCensus *g_ifam;', 'uint64_t nvn_sparse_gen(void);')]
     if new:
         parts = [
             between(header, 'typedef PnFormatPlan vka_fmt;', "// An image's memory"),
@@ -43,16 +53,30 @@ def program(new: bool) -> str:
             between(header, 'static inline VkSampler vka_samp_id_rec(', 'int vka_tex_img_samp_rec('),
             'static const _Atomic uint32_t *g_sver;\nstatic void vka_rs_init(void) {}\n',
             (HERE / 'reads.c').read_text(encoding='utf-8'),
+            (HERE / 'passes.c').read_text(encoding='utf-8'),
+            first,
+            (HERE / 'pools.c').read_text(encoding='utf-8'),
+            (HERE / 'images.c').read_text(encoding='utf-8'),
+            'static _Thread_local int t_vl_run;\n', between(tex, 'static int same_shape(', 'uint64_t nvn_pool_live('), *images,
+            between(tex, 'static int sparse_gpu(', "// Where a new image's content"),
+            between(header, '#define VKA_POOL_FB_SET 2', 'VkImageView vka_view('),
+            between(header, 'static inline VkDescriptorSet vka_bindless_set(', 'void vka_barrier_at('),
+            ''.join(line for line in header.splitlines(True) if line.startswith(('static inline void vka_tex_bindless_ready(', 'static inline void vka_tex_slot_counts('))),
             between(tex, '// ---------- Samplers and buffer textures', '// ---------- Descriptor tables'),
+            between(tex, '// ---------- Texture pool reads (DM_VK_POOL_FB) ----------', 'static void treg('),
             between(tex, '_Static_assert(sizeof(PnTexSampler)', 'void gpb_set_tex_pool_n('),
             between(tex, 'void gpb_read_texels(', '#endif'),
+            between(tex, 'static int tiled_wb_kind(', 'static void img_written_core('),
+            between(tex, 'typedef struct { const tex_t *t; const uint8_t *c; } first_storage;', 'static uint64_t mem_hash('),
+            between(tex, 'static PnTexFirst first_mode(', 'static void img_first_use('),
             '#define samp_id pn_vkb_samp_for_view\n#define fb_pin_of pn_vkb_samp_pin\n#define vka_samp_peek pn_vkb_samp_describe\n#define vka_tbuf_wrote pn_vkb_tbuf_wrote\n',
         ]
         slots = between(tex, '    PnVkbSamplerSlot ss[BATCH];', end)
     else:
-        tbuf, scale = read('vka_tbuf.c'), read('vka_resscale.inc')
+        tbuf, scale, astc = read('vka_tbuf.c'), read('vka_resscale.inc'), read('vka_bcn_fallback.c')
         parts = [
             between(header, 'typedef struct {\n    VkFormat vk;', "// An image's memory"),
+            '#include "vka_fmtlist.h"\ntypedef struct vks_img vks_img;\n', between(header, 'typedef struct { VkDeviceMemory dm;', 'VkResult vka_imem_bind('), between(header, 'typedef struct vka_img {', '} vka_img;'), '} vka_img;\n',
             between(tex, 'static VkFormatFeatureFlags feats(', 'static inline int tex_epoch_default('),
             between(tex, 'static int fmt_of_slow(int nf, vka_fmt *o);', 'static VkImageAspectFlags aspect_of('),
             between(tex, 'static VkFormatFeatureFlags buf_feats(', 'int vka_tex_id_tbuf('),
@@ -72,6 +96,25 @@ def program(new: bool) -> str:
             between(tex, 'void vka_img_barrier(', '// ---------- Images by serial'),
             scale[scale.index('static struct { VkImage img; VkDeviceMemory dm; VkFormat f; uint32_t w, h; } g_rs_rt;'):],
             tex[tex.index('static pthread_mutex_t g_rtmu'):tex.rindex('#endif')],
+            first,
+            'static _Thread_local int g_tf_first, g_tf_empty, g_tf_rule, g_tf_rkey;\n',
+            'static _Thread_local int t_vl_run;\nstatic const char *tex_temp_dir(void) { return getenv("DM_TEMP"); }\n',
+            between(tex, 'static int g_vl_loaded;', 'uint64_t nvn_pool_live('),
+            between(tex, 'static int storage_sampled_content(', 'static uint64_t mem_hash('),
+            between(tex, 'static int first_mode(', 'static void img_first_use('),
+            (HERE / 'passes.c').read_text(encoding='utf-8'),
+            (HERE / 'pools.c').read_text(encoding='utf-8'),
+            '#include "vka_poolslot.h"\n',
+            between(tex, 'static VkDescriptorSetLayout g_dsl;', 'typedef struct { samp_par p; VkSampler s; } samp_ent;'),
+            between(header, '#define VKA_POOL_FB_SET 2', 'VkDescriptorSetLayout vka_pfb_layout('),
+            between(tex, 'enum { PFB_BYTES = 1 << 17', 'static void dirty(int **list, int *n, int *cap, uint8_t **flag, int nslots, int id) {'),
+            '#include "vka_block_linear_spv.h"\n',
+            astc[astc.index('typedef struct {\n    uint32_t nvn_format, width'):astc.rindex('#endif\n#endif')],
+            between(tex, 'static int tiled_wb_kind(', 'static void img_written_core('),
+            (HERE / 'images.c').read_text(encoding='utf-8'),
+            between(tex, 'static VkImageAspectFlags aspect_of(', 'static int compressed('), between(tex, 'static void astc_log_summary_buf(', '// Since start, for'),
+            between(tex, 'static int img_lists(', '// PEANUTS: a pair a declared-format'), between(tex, 'static int same_shape(', '// ---------- Learned view formats'), *images,
+            between(tex, 'static unsigned pool_flags(', '//'), between(tex, 'static int sparse_gpu(', "// Where a new image's content"), between(tex, 'static VkFormat class_twin(VkFormat v, int cls) {', '}'), '}\n',
         ]
         slots = between(tex, '    for (int k = 0; k < g_nsd; k++) {', end)
     return ''.join([
@@ -80,8 +123,8 @@ def program(new: bool) -> str:
         *parts,
         between(tex, 'int vka_cap_sreg(', 'int vka_cap_cpuw('),
         'static void write_slots(uint32_t g_nsamp_slots) {\n'
-        '    enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; int nw = 0;\n', slots,
-        '    if (nw) vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL);\n}\n',
+        '#define pn_vkb_pool_slots(k) g_nsamp_slots\n    enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; int nw = 0;\n', slots,
+        '    if (nw) vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL);\n#undef pn_vkb_pool_slots\n}\n',
         (HERE / 'inputs.c').read_text(encoding='utf-8'),
     ])
 
@@ -99,7 +142,7 @@ def generate(lib: str, new: bool, time: bool) -> str:
             Path(keep).write_text(program(new), encoding='utf-8')
         flags = ['-O2'] if time else ['-O1', '-fsanitize=address,undefined']
         subprocess.run([os.environ.get('CC', 'cc'), '-w', *flags, '-fno-strict-aliasing', '-ffunction-sections', '-Wl,--gc-sections', *(f'-I{root / i}' for i in INCLUDES),
-                        str(src), str(root / 'engine/gfx/nvn/nvn_tex.c'), lib, '-o', str(exe), '-lm', '-lpthread', '-ldl'], check=True)
+                        str(src), *([] if new else [str(root / 'engine/gfx/nvn/nvn_tex.c')]), lib, '-o', str(exe), '-lm', '-lpthread', '-ldl'], check=True)
         # what is kept by the process on purpose is no leak
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
         return subprocess.run([str(exe), *(['time'] if time else [])], stdout=subprocess.PIPE, check=True, env=env).stdout.decode('utf-8')

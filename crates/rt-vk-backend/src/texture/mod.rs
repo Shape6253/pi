@@ -1,28 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
 //! The textures' Vulkan objects: samplers ([`samplers`]) and buffer textures ([`buffers`]), and what the device makes of a
-//! format ([`formats`]); and what the game reads back from a texture ([`read`]).
+//! format ([`formats`]); the images ([`images`]) and what a new one holds at first ([`first_use`]); the textures' own compute passes ([`compute`]): BCn encoded as ASTC ([`astc`]) and levels packed into block-linear storage ([`tiled_wb`]); and what the game reads back from a texture ([`read`]).
 //!
 //! What to make, and what is kept of it, `rt-texture` decides; here it is made, recorded and given back. The replay hands
 //! over the device once ([`pn_vkb_tex_init`]).
 
+mod astc;
 mod buffers;
+mod compute;
+mod first_use;
 mod formats;
+mod images;
+mod pool;
 mod read;
 mod samplers;
+mod tiled_wb;
+mod view_formats;
 mod vk;
 
+pub use astc::*;
 pub use buffers::*;
+pub use first_use::*;
 pub use formats::*;
+pub use images::*;
+pub use pool::*;
 pub use read::*;
 pub use samplers::*;
+pub use tiled_wb::*;
+pub use view_formats::*;
 pub use vk::{PnVkbFn, PnVkbTexFns};
 
 use rt_config::PnLiveControls;
+use rt_texture::pool::PnPoolLimit;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use vk::{Handle, Vk};
+use vk::{Handle, PushSet, Vk, push_set};
 
 /// What the textures ask the replay for. No callback may be null; each is callable from any thread.
 #[repr(C)]
@@ -79,6 +93,33 @@ pub struct PnVkbTexHost {
     pub queue_idle: unsafe extern "C" fn() -> c_int,
     /// Submits `cmd` and waits for its `fence`; 0 = it was not done.
     pub submit_and_wait: unsafe extern "C" fn(cmd: *mut c_void, fence: u64) -> c_int,
+    /// `vkCreateComputePipelines` for one pipeline, with the pipeline cache; its `VkResult` or -1, with the nanoseconds it
+    /// took. `stop`: it waits for its turn among the background compiles and is not started once this is not zero any more;
+    /// null: at once.
+    pub compile: unsafe extern "C" fn(
+        info: *const c_void,
+        in_frame: bool,
+        stop: *const c_int,
+        pipeline: *mut u64,
+        ns: *mut u64,
+    ) -> c_int,
+    /// The calling thread works beside the frames from now on, under `name`.
+    pub background: unsafe extern "C" fn(name: *const c_char),
+    /// A descriptor set of the submission being recorded for a `VkDescriptorSetLayout`, 0 = none.
+    pub descriptor_set: unsafe extern "C" fn(layout: u64) -> u64,
+    /// These bytes of guest memory are written by what is being recorded.
+    pub storage_written: unsafe extern "C" fn(addr: u64, len: u64),
+    /// Host-visible memory for good; 0 = there is none.
+    pub kept_memory:
+        unsafe extern "C" fn(bytes: u64, align: u64, out: *mut PnVkbKeptMemory) -> c_int,
+    /// A shader read the texture `id` through the pool. 1: it has an image, now marked used in `frame` and by `fence`; 0: it
+    /// has none; -1: no sampled texture is registered there any more.
+    pub pool_read: unsafe extern "C" fn(id: c_int, frame: u64, fence: u64) -> c_int,
+    /// Its slot is to be written again at this submission.
+    pub pool_slot_again: unsafe extern "C" fn(id: c_int),
+    /// Another pipeline was bound: the draws set all of their state again.
+    pub pipeline_changed: unsafe extern "C" fn(),
+    pub images: PnVkbImageHost,
 }
 
 /// The device, once it is set up.
@@ -98,8 +139,35 @@ pub struct PnVkbTexDevice {
     pub max_image_2d: u32,
     pub max_texel_elements: u32,
     pub texel_buffer_align: u64,
+    pub storage_buffer_align: u64,
     /// `samplerFilterMinmax`.
     pub minmax: bool,
+    /// A shader can write the blocks of an ASTC image.
+    pub astc_image: bool,
+    /// ASTC 4x4 images can be sampled.
+    pub astc: bool,
+    /// `VK_EXT_image_compression_control`.
+    pub compression_control: bool,
+    /// Images whose views read raw bits go without lossless compression (`DM_VK_UBWC_RAWVIEW`); images of several sizes at
+    /// one address share an allocation (`DM_VK_IMG_FAMILY`).
+    pub raw_views: bool,
+    pub families: bool,
+    /// `maxMemoryAllocationCount`.
+    pub max_allocations: u32,
+    /// The pool's tables can be written after they are bound, and what they can hold.
+    pub update_after_bind: bool,
+    pub pool_images: PnPoolLimit,
+    pub pool_samplers: PnPoolLimit,
+    pub pool_storage_images: PnPoolLimit,
+    pub pool_buffers: PnPoolLimit,
+    /// The most sampler slots wanted (`DM_VK_SAMP_SLOTS`).
+    pub sampler_slots: u32,
+    /// `maxBoundDescriptorSets`.
+    pub max_sets: u32,
+    /// `DM_VK_POOL_FB`, `fragmentStoresAndAtomics`, `vertexPipelineStoresAndAtomics`.
+    pub pool_reads: bool,
+    pub fragment_stores: bool,
+    pub vertex_stores: bool,
     pub fns: PnVkbTexFns,
 }
 
@@ -107,6 +175,7 @@ struct Tex {
     host: PnVkbTexHost,
     dev: PnVkbTexDevice,
     vk: Vk,
+    push: Option<PushSet>,
 }
 
 static TEX: AtomicPtr<Tex> = AtomicPtr::new(std::ptr::null_mut());
@@ -134,9 +203,16 @@ pub unsafe extern "C" fn pn_vkb_tex_init(
     let Some(vk) = (unsafe { Vk::load(&dev.fns) }) else {
         return false;
     };
+    // SAFETY: as documented.
+    let push = unsafe { push_set(dev.fns.cmd_push_set) };
     // kept for good: another thread may be using the one before, and a process sets up one device
     TEX.store(
-        Box::into_raw(Box::new(Tex { host, dev, vk })),
+        Box::into_raw(Box::new(Tex {
+            host,
+            dev,
+            vk,
+            push,
+        })),
         Ordering::Release,
     );
     true

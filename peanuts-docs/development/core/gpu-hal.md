@@ -1,6 +1,6 @@
 # Multi-GPU Hardware Abstraction Layer (`crates/rt-gpu-hal`)
 
-`crates/rt-gpu-hal` isolates GPU vendor classification, Vulkan capability probing, guest memory-aliasing strategy selection, driver quirk flags, per-format block-compression routing, RAM-tier cache budgets, live thermal and memory adaptation, and software BC1 to BC7 texture decoding behind [engine/include/pn_gpu_hal.h](../../../engine/include/pn_gpu_hal.h). The C replay layer bridges into this crate through `engine/gfx/vk_android/vka_hal.c`, `vka_dev.c`, `vka_shadow.c`, `vka_bcn_fallback.c`, `vka_tex.c`, `rt-memory texlimit.rs`, and `vka_perf.c`.
+`crates/rt-gpu-hal` isolates GPU vendor classification, Vulkan capability probing, guest memory-aliasing strategy selection, driver quirk flags, per-format block-compression routing, RAM-tier cache budgets, live thermal and memory adaptation, and software BC1 to BC7 texture decoding behind [engine/include/pn_gpu_hal.h](../../../engine/include/pn_gpu_hal.h). The C replay layer bridges into this crate through `engine/gfx/vk_android/vka_hal.c`, `vka_dev.c`, `vka_shadow.c`, `vka_bcn_fallback.c`, `vka_tex.c`, `rt-texture texlimit.rs`, and `vka_perf.c`.
 
 ```text
   Vulkan Physical Device + /proc/meminfo
@@ -23,7 +23,7 @@
            |                        |                        |
            v                        v                        v
   Memory Aliasing           Texture Pipeline          Runtime & Thermal
-  - PlacedMap               - Hardware BCn bits       - rt-memory texlimit.rs cap
+  - PlacedMap               - Hardware BCn bits       - rt-texture texlimit.rs cap
   - ExportedAlias           - rt-texture BCn decode   - pn_hal_adapt_step
   - ShadowBufferPool          for missing formats       (5s vka_perf.c tick)
     (vka_shadow.c +
@@ -232,7 +232,7 @@ Each `sh_slab_t` partitions `[lo, hi)` into fixed `256 KiB` chunks (`SH_CHUNK_PA
 | `hot_streak` / `clean_streak` | Consecutive dirty-submission and clean-check counters driving hysteresis |
 | `hot` / `prot_ok` | Mode bit (`0` = write-protected COLD chunk; `1` = unprotected HOT chunk) |
 
-To avoid scanning tens of megabytes of guest RAM on every GPU submission, `vka_shadow.c` integrates page-level write-protect dirty tracking from `engine/gfx/nvn/nvn_dirty.c`:
+To avoid scanning tens of megabytes of guest RAM on every GPU submission, `vka_shadow.c` integrates page-level write-protect dirty tracking from `crates/rt-memory/src/dirty/`, by its names in `engine/gfx/nvn/nvn_dirty.h`:
 
 ```text
   sh_slab_t [lo .. hi)
@@ -298,7 +298,7 @@ This hybrid routing enables Samsung Galaxy S24 FE SPAL (`bcn_mask = 0x07`) to sa
 
 ## Adaptive-HAL RAM tiering, cache ceilings, and thermal control
 
-`crates/rt-gpu-hal` manages both startup resource budgets and dynamic runtime adaptation across `hal.rs` and `adaptive.rs`; the texture cache's limit rules that use them are `crates/rt-memory/src/texlimit.rs`.
+`crates/rt-gpu-hal` manages both startup resource budgets and dynamic runtime adaptation across `hal.rs` and `adaptive.rs`; the texture cache's limit rules that use them are `crates/rt-texture/src/texlimit.rs`.
 
 ### Startup device tier and `MemAvailable` clamp
 
@@ -310,7 +310,7 @@ This hybrid routing enables Samsung Galaxy S24 FE SPAL (`bcn_mask = 0x07`) to sa
 | `MidRange` (`1`) | `4097` to `8192` MiB | `LowMem` if `avail < 1536` MiB | `512` MiB (`256` clamped) | `64` MiB (`32` clamped) | `2` (`1` clamped) | `1536` MiB (`768` clamped) |
 | `HighEnd` (`2`) | `> 8192` MiB | `MidRange` if `avail < 2560` MiB; `LowMem` if `avail < 1536` MiB | `1024` MiB (clamped down) | `96` MiB (clamped down) | `4` (clamped down) | `3072` MiB (clamped down) |
 
-### Image cache ceiling and PSI eviction (`rt-memory texlimit.rs` + `pn_hal_tex_cache_cap_mb`)
+### Image cache ceiling and PSI eviction (`rt-texture texlimit.rs` + `pn_hal_tex_cache_cap_mb`)
 
 During texture cache pruning in `vka_tex.c`, `vka_hal_tex_cache_cap_bytes(in.mem_avail, pressed)` calls `pn_hal_tex_cache_cap_mb` and populates `PnTexLimitIn.hal_cap_bytes` (unless manually overridden by `DM_VK_IMG_LIMIT_MB`):
 
@@ -318,7 +318,7 @@ During texture cache pruning in `vka_tex.c`, `vka_hal_tex_cache_cap_bytes(in.mem
 - `MidRange`: `768` MiB ceiling in normal state (or `tex_cache_budget_mb` if larger), dropping to `512` MiB when `pressed` or `mem_avail < 1024` MiB.
 - `HighEnd`: uncapped (`0`) in normal state (deferring to `VK_EXT_memory_budget` and `texlimit::limit`), dropping to `1024` MiB when `pressed` or `mem_avail < 1536` MiB.
 
-Inside `texlimit::limit()` (`rt-memory texlimit.rs`), `hal_cap_bytes` integrates cleanly with Linux PSI pressure (`texlimit::PSI_HOLD = 10.0%`, `texlimit::PSI_EASE = 3.0%`, `texlimit::PSI_SHRINK = 25.0%`, `texlimit::PSI_STEP = 8`) and always protects `texlimit::FLOOR` (`512` MiB) and `in->ws_bytes` (the active `texlimit::WS_FRAMES = 8` working set). GPU-owned textures stay protected until `texlimit::GPU_FRAMES = 120` unused frames and are only evicted under shrink pressure if `texlimit::gpu_redrawn` (`texlimit::REDRAW_FRAMES = 4`, `texlimit::REDRAW_RUN = 3`) confirms the game redraws them rather than baking them once at load time.
+Inside `texlimit::limit()` (`rt-texture texlimit.rs`), `hal_cap_bytes` integrates cleanly with Linux PSI pressure (`texlimit::PN_TEX_TL_PSI_HOLD = 10.0%`, `texlimit::PN_TEX_TL_PSI_EASE = 3.0%`, `texlimit::PN_TEX_TL_PSI_SHRINK = 25.0%`, `texlimit::PSI_STEP = 8`) and always protects `texlimit::PN_TEX_TL_FLOOR` (`512` MiB) and `in->ws_bytes` (the active `texlimit::PN_TEX_TL_WS_FRAMES = 8` working set). GPU-owned textures stay protected until `texlimit::PN_TEX_TL_GPU_FRAMES = 120` unused frames and are only evicted under shrink pressure if `texlimit::gpu_redrawn` (`texlimit::REDRAW_FRAMES = 4`, `texlimit::REDRAW_RUN = 3`) confirms the game redraws them rather than baking them once at load time.
 
 ### Live 5-second thermal and memory-pressure controller (`adaptive.rs`)
 
@@ -352,7 +352,7 @@ A freeze in which video and input stop while audio runs on left no `[RED]` line:
 - **Test.** The conformance scenario `hal.watchdog` lowers the threshold to 300 ms and the check period to 50 ms (`vka_wd_test_config`), puts a one-shot stall into the next call of each kind it can reach (`vka_wd_test_stall`), and checks the dump names that call within the threshold plus two periods, then draws one pass and checks the breadcrumb names it. With the defaults (5 s, checked every second) a stall is named after 5 to 6 s. The `devlost` injection build (`testlab.py run --inject devlost`) then declares a real device loss (the host kept running): the log's breadcrumb line names the scenario's pass.
 - **Limits.** The checker wakes every 50 ms while on and every 500 ms while off. The present path's own pipeline table (`vka_present.c` `rk`) copies `vkCreateGraphicsPipelines` once when it is first set up, with or without the wrapper as the switch stood then. The first 64 threads that make a blocking call get a slot (a log line says when they run out). A long pipeline compile is a stamped call too: a threshold below the compile time names it. On RG406V (`perf.soak`, three runs each) the switch on cost 0.39 ms of CPU frame time (12.20 against 11.81 ms, ranges overlapping).
 
-## Learning what a driver cannot take (`guard.rs`, `prep_guard.rs`, `compile_guard.rs`, `compile_lock.rs`, `heavy.rs`, `budget.rs`)
+## Learning what a driver cannot take (`guard.rs`, `budget.rs`; in rt-pso `prep_guard.rs`, `compile_guard.rs`, `turn.rs`, `heavy.rs`)
 
 A table of driver versions only knows the drivers someone has tested. These modules let the engine notice what a driver
 cannot take on the device it runs on, and step around it, per GPU and driver build, with no driver named in the code:
@@ -370,23 +370,23 @@ cannot take on the device it runs on, and step around it, per GPU and driver bui
   (the guest's `temp:` mount and its cache storage, which `hle_fs.c` reads from the environment, keep the given
   folder), with one red line. A guard file that
   cannot be read or written is a red line of its own.
-- **`prep_guard.rs` (`DM_VK_PSO_PREP_GUARD`, default on):** the preparing step writes the program each thread compiles to
+- **`prep_guard.rs` (rt-pso; `DM_VK_PSO_PREP_GUARD`, default on):** the preparing step writes the program each thread compiles to
   `<parts cache>.inflight`; programs a killed run was inside go to `<parts cache>.skip` and are left out next time.
   It moved here from `vka_pso.c` and `vka_psoguard.h` with the same file layout.
   A thread that has been inside one program for longer than `DM_VK_PSO_PREP_STUCK_S` (90 s) is given up while the
   step waits (`pn_prep_gone`): its program is left out at once (and in `.skip` for the next start), the thread is detached (back from the driver it
   ends), the step goes on and Play anyway starts the game; the shader modules are then not dropped after the step.
-- **`compile_guard.rs` (the same switch):** the pipelines made from a game's shaders outside that step, on any thread.
+- **`compile_guard.rs` (rt-pso; the same switch):** the pipelines made from a game's shaders outside that step, on any thread.
   `pn_compile_enter` names the pipeline until `pn_compile_leave`; around each driver call between them it stands in a
-  mapped page (`<pipeline cache>.inflight`). `crash.c` notes the crashing thread there (`pn_compile_crashed`), and `pn_guard_hold` / `pn_guard_stop` mark an end that
+  mapped page (`<pipeline cache>.inflight`). `crash.c` notes the crashing thread there (`pn_compile_crashed`), and `pn_compile_hold` / `pn_compile_ended` mark an end that
   is no death. The next start judges the page (`judge`) and keeps `<pipeline cache>.skip`. The rules are in
   [rendering.md](../../reference/rendering.md#the-drivers-shader-compiler-crashes-at-every-start-android).
-- **`compile_lock.rs` (`compile_lock` in `defaults.rs`, Arm's r49 line):** one call into the driver's compiler at a time.
+- **`turn.rs` (rt-pso) and `pipeline/compile.rs` (rt-vk-backend; `compile_lock` in `defaults.rs`, Arm's r49 line):** one call into the driver's compiler at a time.
   `pn_compile_lock_install` replaces the pipeline and pipeline cache entries of the replay's function table, below every
   other wrapper; with another driver only the two that make pipelines, for the crash guard's record, and nothing waits.
   It is the last lock a thread takes, so it cannot close a cycle with the slot gate, `g_pcl_rw` or `g_sw_mu`. A compile the others waited 90 s for is given up: nobody waits until it
   returns.
-- **`heavy.rs`:** the shaders whose build took a second or more on this driver (`<pipeline cache>.heavy`), which the
+- **`heavy.rs` (rt-pso):** the shaders whose build took a second or more on this driver (`<pipeline cache>.heavy`), which the
   background threads build alone. It moved here from `vka_pso.c` with the same file.
 - **`budget.rs`:** draws are noted with their pass serial and pixel shader; when the device is lost, the GPU breadcrumb's
   last finished pass names the pass that hung, and its pixel shaders are kept in the guard's file with a tile count

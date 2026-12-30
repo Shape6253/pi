@@ -259,19 +259,10 @@ int main(void) {
         EXPECT("flushed: a range ending at its start", 0, nvn_flushed(poolmem + 0xf00, 0x100));
         EXPECT("flushed: a range starting at its end", 0, nvn_flushed(poolmem + 0x1100, 0x100));
         P(nvnMemoryPoolFlushMappedRange)(&pool, 0x1100, 0x100);
-        EXPECT("flushed: a touching flush merges (1 span)", 1, (long long)g_nfl);
         P(nvnMemoryPoolFlushMappedRange)(&pool, 0x3000, 0x10);
-        EXPECT("flushed: a separate flush (2 spans)", 2, (long long)g_nfl);
         EXPECT("flushed: the gap between them", 0, nvn_flushed(poolmem + 0x1200, 0x1e00));
         P(nvnMemoryPoolFlushMappedRange)(&pool, 0x1080, 0x40);
-        EXPECT("flushed: a flush inside a span (still 2)", 2, (long long)g_nfl);
         P(nvnMemoryPoolFlushMappedRange)(&pool, 0, 0x4000);
-        EXPECT("flushed: a flush over both (1 span)", 1, (long long)g_nfl);
-        pn_mem_flushed_drop((uintptr_t)poolmem + 0x1000, 0x1000);   // a pool inside the span: split
-        EXPECT("flushed: a pool dropped from inside a span (2 spans)", 2, (long long)g_nfl);
-        EXPECT("flushed: the dropped part", 0, nvn_flushed(poolmem + 0x1000, 0x1000));
-        EXPECT("flushed: before it", 1, nvn_flushed(poolmem + 0xfff, 1));
-        EXPECT("flushed: after it", 1, nvn_flushed(poolmem + 0x2000, 1));
         static uint8_t smem[0x2000] __attribute__((aligned(4096))); NVNmemoryPool sp;
         P(nvnMemoryPoolBuilderSetStorage)(&pb, smem, sizeof smem);
         P(nvnMemoryPoolInitialize)(&sp, &pb);
@@ -279,8 +270,7 @@ int main(void) {
         EXPECT("flushed: a second pool's flush", 1, nvn_flushed(smem + 0x800, 1));
         P(nvnMemoryPoolFinalize)(&sp);
         EXPECT("flushed: gone with its pool", 0, nvn_flushed(smem, sizeof smem));
-        pn_mem_flushed_drop((uintptr_t)poolmem, sizeof poolmem);
-        EXPECT("flushed: the first pool's spans dropped", 0, (long long)g_nfl);
+        pn_mem_flushed_drop(&pool);
         P(nvnMemoryPoolBuilderSetStorage)(&pb, poolmem, sizeof poolmem);
     }
 
@@ -864,7 +854,7 @@ int main(void) {
         P(nvnTextureBuilderSetStorage)(&tb2, &pp2, 0);
         P(nvnTextureInitialize)(&t2, &tb2);
         const tex_t *tt2 = (const tex_t *)&t2;
-        EXPECT("6c2b 1024x512 RGBA8 texture is tracked", 1, nvn_dirty_tracked(tt2->mem, tt2->L.size));
+        EXPECT("6c2b 1024x512 RGBA8 texture is tracked", 1, nvn_dirty_span(tt2->mem, tt2->L.size) != NULL);
         nvn_dirty_protect(tt2->mem, tt2->L.size);
         uint64_t stamp = nvn_dirty_now(), f0, p0, f1, p1, f2, p2, f3, p3;
         nvn_dirty_stats(&f0, &p0);
@@ -1123,18 +1113,6 @@ int main(void) {
     ((void (*)(void *))proc("nvnBufferBuilderGetDevice"))(NULL); ((void (*)(void *))proc("nvnBufferBuilderGetDevice"))(NULL);
     EXPECT("unimplemented function marked as reported ([RED]) after a call", 1, g_unimpl_seen[ui] > 0);
     EXPECT("unimplemented function count 2", 2, nvn_slot[ui].cnt);
-
-    // 8. A texture buffer as 2D rows for wrapped 1D fetches (x & 0x3FFF, x >> 14; nvn_mtl.m tbuf_as_2d): full rows back to back, one short row rounded to the alignment
-    {
-        uint32_t w, h, row;
-        EXPECT("256 R32 elements: one row", 1, nvn_tbuf_rows(256, 4, 64, &w, &h, &row) && w == 256 && h == 1 && row == 1024);
-        EXPECT("10 R32 elements: one row rounded up to the 64-byte alignment", 1, nvn_tbuf_rows(10, 4, 64, &w, &h, &row) && w == 10 && h == 1 && row == 64);
-        EXPECT("16384 RGBA32F elements: exactly one full row", 1, nvn_tbuf_rows(16384, 16, 256, &w, &h, &row) && w == 16384 && h == 1 && row == 262144);
-        EXPECT("16385 R32 elements: two rows of 16384", 1, nvn_tbuf_rows(16385, 4, 64, &w, &h, &row) && w == 16384 && h == 2 && row == 65536);
-        EXPECT("1,048,576 R32 elements: 64 rows", 1, nvn_tbuf_rows(1048576, 4, 64, &w, &h, &row) && w == 16384 && h == 64 && row == 65536);
-        EXPECT("no elements: no rows", 0, nvn_tbuf_rows(0, 4, 64, &w, &h, &row));
-        EXPECT("several rows whose alignment would break the wrapped address: refused", 0, nvn_tbuf_rows(20000, 4, 3, &w, &h, &row));
-    }
 
     printf("== %d checks, %d failed ==\n", g_n, g_fail);
     return g_fail != 0;

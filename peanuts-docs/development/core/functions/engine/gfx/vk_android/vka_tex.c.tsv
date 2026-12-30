@@ -1,11 +1,11 @@
 kind	name	function	commit	fate	where	test	why
 function	fmt_ent_of		fa304891fb	moved	crates/rt-texture/src/format.rs::nvn_vk	crates/rt-texture/tests/format_tests.rs::tables_answer_what_the_c_tables_answered	
-function	prune_cmp		ecd7ce2d1e	moved	crates/rt-memory/src/texlimit.rs::prune_plan	crates/rt-memory/tests/texlimit_tests.rs::evict_order_filters_and_sorts_like_the_prune_loop	
+function	prune_cmp		ecd7ce2d1e	moved	crates/rt-texture/src/texlimit.rs::prune_plan	crates/rt-texture/tests/texlimit_tests.rs::evict_order_filters_and_sorts_like_the_prune_loop	
 function	raw_unorm_twin		fa304891fb	moved	crates/rt-texture/src/format.rs::raw_unorm_twin	crates/rt-texture/tests/format_tests.rs::twins_and_texel_bytes_answer_what_the_c_functions_answered	
 function	srgb_twin		fa304891fb	moved	crates/rt-texture/src/format.rs::srgb_twin	crates/rt-texture/tests/format_tests.rs::twins_and_texel_bytes_answer_what_the_c_functions_answered	
 branch	if (pn_mem_sh_tick(TEX_LIVE_BOOL(mem_shadow, 0)))	img_limit_update	7073f8c98b	gone			replaced by the same tick on with DM_VK_MEM_LIFETIME too: if (pn_mem_sh_tick(TEX_LIVE_BOOL(mem_shadow, 0) || pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime))) in img_limit_update
 branch	if (total < (uint64_t)(minb > 0 ? minb : 1u) || npieces > 4096 || TEX_LIVE_I32(upload_mt, 3) <= 0)	upload_mt	23ada10864	moved	crates/rt-texture/src/upload.rs::plan	crates/rt-texture/tests/upload_tests.rs::the_serial_path_keeps_what_upload_mt_refused	
-function	vl_save			moved	crates/rt-texture/src/viewlearn.rs::save	crates/rt-texture/tests/viewlearn_tests.rs::the_table_through_the_abi_writes_its_file	
+function	vl_save			moved	crates/rt-texture/src/viewlearn.rs::save	crates/rt-texture/tests/viewlearn_tests.rs::a_table_writes_its_file	
 function	mtl_cpu_tex_count		ba5eb6f58a	gone			replaced by gpb_cpu_tex_count in upstream #3446
 function	mtl_pkg_stats		ba5eb6f58a	gone			replaced by gpb_pkg_stats in upstream #3446
 function	mtl_read_texels		ba5eb6f58a	gone			replaced by gpb_read_texels in upstream #3446
@@ -30,5 +30,31 @@ function	buf_feats			moved	crates/rt-vk-backend/src/texture/formats.rs::Tex.buff
 function	fmt_feats			gone			replaced by Tex::image_features: the plan asks for them in Rust
 function	fmt_of_slow			moved	crates/rt-vk-backend/src/texture/formats.rs::Tex.plan	crates/rt-texture/tests/format_tests.rs::tables_answer_what_the_c_tables_answered	
 function	tex_features			gone			replaced by Tex::image_features: the samplers ask for them in Rust
-function	rt_buf			moved	crates/rt-vk-backend/src/texture/read.rs::Reader.make_buffer	crates/rt-texture/src/read_texels.rs::the_region_in_blocks	
-function	rt_gpu			moved	crates/rt-vk-backend/src/texture/read.rs::Reader.copy	crates/rt-texture/src/read_texels.rs::the_region_in_blocks	
+function	rt_buf			moved	crates/rt-vk-backend/src/texture/read.rs::Reader.make_buffer	tests/test_vk_backend_c_state.py::test_textures	
+function	rt_gpu			moved	crates/rt-vk-backend/src/texture/read.rs::Reader.copy	tests/test_vk_backend_c_state.py::test_textures	
+function	storage_mode			moved	crates/rt-texture/src/content.rs::decide	crates/rt-texture/src/content.rs::the_follow_rule_takes_an_empty_texture_from_its_first_use	
+function	storage_sampled_content			moved	crates/rt-texture/src/content.rs::Asked.sampled_content	crates/rt-texture/src/content.rs::a_first_sample_takes_what_the_cpu_stored	
+branch	if (pn_tex_tf_follow(tfm, DM_GAME_TEX_DIRTY_UPLOAD) && shape)	storage_mode		moved	crates/rt-texture/src/content.rs::decide	crates/rt-texture/src/content.rs::the_follow_rule_takes_an_empty_texture_from_its_first_use	
+function	tiled_wb_pipeline			moved	crates/rt-vk-backend/src/texture/tiled_wb.rs::Tex.tiled_kernel	tests/test_vk_backend_c_state.py::test_textures	
+function	wb_bind_descs			moved	crates/rt-vk-backend/src/texture/compute.rs::Tex.bind_buffers	tests/test_vk_backend_c_state.py::test_textures	
+function	tex_temp_dir			moved	crates/rt-vk-backend/src/texture/view_formats.rs::Tex.kept_pairs	tests/test_vk_backend_c_state.py::test_textures	
+function	vl_bytes			moved	crates/rt-texture/src/ffi.rs::pn_tex_texel_bytes	tests/test_vk_backend_c_state.py::test_textures	
+function	vl_formats			moved	crates/rt-vk-backend/src/texture/view_formats.rs::Tex.view_formats	tests/test_vk_backend_c_state.py::test_textures	
+function	vl_learn			moved	crates/rt-vk-backend/src/texture/view_formats.rs::Tex.learn_view	tests/test_vk_backend_c_state.py::test_textures	
+function	vl_load			moved	crates/rt-vk-backend/src/texture/view_formats.rs::Tex.kept_pairs	tests/test_vk_backend_c_state.py::test_textures	
+function	vl_pair_ok			moved	crates/rt-texture/src/viewlearn.rs::pair_ok	tests/test_vk_backend_c_state.py::test_textures	
+branch	if (!TEX_LIVE_BOOL(view_learn, 1))	vl_formats		moved	crates/rt-vk-backend/src/texture/view_formats.rs::Tex.learned	tests/test_vk_backend_c_state.py::test_textures	
+branch	if (!TEX_LIVE_BOOL(view_learn, 1) || !vl_pair_ok(a, b))	vl_learn		moved	crates/rt-vk-backend/src/texture/view_formats.rs::Tex.learned	tests/test_vk_backend_c_state.py::test_textures	
+function	bindless_init			moved	crates/rt-vk-backend/src/texture/pool.rs::pn_vkb_pool_ready	tests/test_vk_backend_c_state.py::test_textures	
+function	bindless_init_once			moved	crates/rt-vk-backend/src/texture/pool.rs::Tex.make_tables	tests/test_vk_backend_c_state.py::test_textures	
+function	pfb_avail			moved	crates/rt-vk-backend/src/texture/pool.rs::Tex.make_bitmap	tests/test_vk_backend_c_state.py::test_textures	
+function	pfb_consume_locked			moved	crates/rt-vk-backend/src/texture/pool.rs::pn_vkb_pool_reads_take	tests/test_vk_backend_c_state.py::test_textures	
+function	pfb_hit			moved	crates/rt-texture/src/pool.rs::note	tests/test_vk_backend_c_state.py::test_textures	
+function	astc_decision_tick			moved	crates/rt-vk-backend/src/texture/images.rs::astc_told	tests/test_vk_backend_c_state.py::test_textures	
+function	dense_bytes			moved	crates/rt-texture/src/sparse.rs::bytes_from	tests/test_vk_backend_c_state.py::test_textures	
+function	dense_floor			moved	crates/rt-texture/src/sparse.rs::dense_floor	tests/test_vk_backend_c_state.py::test_textures	
+function	img_create_			moved	crates/rt-vk-backend/src/texture/images.rs::make	tests/test_vk_backend_c_state.py::test_textures	
+function	res_candidate			moved	crates/rt-texture/src/sparse.rs::wants_residency	tests/test_vk_backend_c_state.py::test_textures	
+function	sub_range			moved	crates/rt-texture/src/sparse.rs::level_range	tests/test_vk_backend_c_state.py::test_textures	
+branch	if (mr.size >= (VkDeviceSize)((double)TEX_LIVE_F32(bigimg_mb_bits, 64.0f) * 1048576.0))	img_create_		moved	crates/rt-vk-backend/src/texture/images.rs::say_large	tests/test_vk_backend_c_state.py::test_textures	
+branch	if (tbuf && !TEX_LIVE_I32(tbuf_mode, 1))	img_create_		moved	crates/rt-vk-backend/src/texture/images.rs::describe	tests/test_vk_backend_c_state.py::test_textures	

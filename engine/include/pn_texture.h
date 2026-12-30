@@ -89,25 +89,10 @@
  */
 #define HOT_DEFAULT_MAX_BYTES ((8 * 1024) * 1024)
 
-#define D1 0
-
-#define D2 1
-
-#define D3 2
-
-#define D1_ARRAY 3
-
-#define D2_ARRAY 4
-
-#define D2_MS 5
-
-#define D2_MS_ARRAY 6
-
-#define CUBE 8
-
-#define CUBE_ARRAY 9
-
-#define BUFFER 10
+/**
+ * Formats a view list of `vkCreateImage` holds at most: the image's own, its twin and the learned ones.
+ */
+#define PN_TEX_LISTED (2 + PN_TEX_VL_PER_IMAGE)
 
 /**
  * Entries the table holds.
@@ -154,6 +139,49 @@
 #define PN_TF_N 9
 
 /**
+ * An image used in the current or the previous frame stays.
+ */
+#define PN_TEX_TL_KEEP_FRAMES 2
+
+/**
+ * An image used in this frame or the `PN_TEX_TL_WS_FRAMES` before it is the scene's working set.
+ */
+#define PN_TEX_TL_WS_FRAMES 8
+
+/**
+ * A GPU-written image goes only after this many unused frames, and only under hard pressure.
+ */
+#define PN_TEX_TL_GPU_FRAMES 120
+
+/**
+ * The limit is never under this.
+ */
+#define PN_TEX_TL_FLOOR 536870912
+
+#define PN_TEX_TL_PSI_HOLD 10.0
+
+#define PN_TEX_TL_PSI_EASE 3.0
+
+#define PN_TEX_TL_PSI_SHRINK 25.0
+
+/**
+ * Trim levels.
+ */
+#define PN_TEX_TRIM_NONE 0
+
+#define PN_TEX_TRIM_TIGHT 1
+
+#define PN_TEX_TRIM_CRITICAL 2
+
+/**
+ * Minimum image cache caps kept under trim so small boot-time caches do not collapse
+ * while 400 to 540 MiB caches still shrink under real memory pressure.
+ */
+#define PN_TEX_TRIM_FLOOR_TIGHT (192 << 20)
+
+#define PN_TEX_TRIM_FLOOR_CRIT (128 << 20)
+
+/**
  * Pairs the table holds.
  */
 #define PN_TEX_VL_CAP 512
@@ -167,28 +195,6 @@
  * remade image never listed it and the stores went nowhere.
  */
 #define PN_TEX_VL_PER_IMAGE 8
-
-/**
- * `pn_tex_vl_learn`'s answers.
- */
-#define PN_TEX_VL_KNOWN 0
-
-#define PN_TEX_VL_NEW 1
-
-/**
- * New, in the place of the pair used longest ago (the table was full).
- */
-#define PN_TEX_VL_NEW_EVICTED 2
-
-/**
- * New, but the file could not be written (the pair is kept for this run).
- */
-#define PN_TEX_VL_NEW_UNSAVED 3
-
-/**
- * Not learned: that image format and size has its most already.
- */
-#define PN_TEX_VL_IMAGE_FULL -1
 
 /**
  * Storage-image view flag for `pn_tex_wbf_view_of_binding` and `pn_tex_wbf_view_writes`.
@@ -296,6 +302,35 @@ typedef enum PnTexLinearWrite {
 } PnTexLinearWrite;
 
 /**
+ * How the texels reach the image.
+ */
+enum PnTexDecode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    /**
+     * The GPU reads the format itself.
+     */
+    PnTexDecode_Native = 0,
+    /**
+     * Block-compressed (BCn) blocks decoded on the CPU into an uncompressed format.
+     */
+    PnTexDecode_CpuBcn = 1,
+    /**
+     * Block-compressed (BCn) blocks transcoded on the GPU into ASTC 4x4.
+     */
+    PnTexDecode_GpuBcnToAstc = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnTexDecode PnTexDecode;
+#else
+typedef uint8_t PnTexDecode;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * What a view in another format gets.
  */
 typedef enum PnTexViewPlan {
@@ -331,31 +366,35 @@ typedef uint8_t PnTexRelistState;
 #endif // __cplusplus
 
 /**
- * How the texels reach the image.
+ * What a new image holds at first.
  */
-enum PnTexDecode
+enum PnTexContent
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
     /**
-     * The GPU reads the format itself.
+     * The GPU's: zeros until it writes.
      */
-    PnTexDecode_Native = 0,
+    PnTexContent_Zero = 0,
     /**
-     * Block-compressed (BCn) blocks decoded on the CPU into an uncompressed format.
+     * The storage's, once: the CPU cannot write it again, or did not say it would.
      */
-    PnTexDecode_CpuBcn = 1,
+    PnTexContent_Fill = 1,
     /**
-     * Block-compressed (BCn) blocks transcoded on the GPU into ASTC 4x4.
+     * The storage's, now and again whenever the CPU writes its pages (write-protected after each upload).
      */
-    PnTexDecode_GpuBcnToAstc = 2,
+    PnTexContent_Track = 2,
+    /**
+     * The mapped pages of a sparse pool's texture, and again when its mappings or those pages change.
+     */
+    PnTexContent_Sparse = 3,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
-typedef enum PnTexDecode PnTexDecode;
+typedef enum PnTexContent PnTexContent;
 #else
-typedef uint8_t PnTexDecode;
+typedef uint8_t PnTexContent;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -370,11 +409,6 @@ typedef struct PnTexGw PnTexGw;
  * The caller must serialize all access externally (under `g_tmu` in `vka_tex.c`).
  */
 typedef struct PnTexGwr PnTexGwr;
-
-/**
- * An image of the texture cache: C's `vka_img`, which starts with a [`PnTexImgLink`].
- */
-typedef struct vka_img vka_img;
 
 /**
  * Opaque map from texture serial to the owning guest object address.
@@ -402,6 +436,21 @@ typedef struct PnTexWbQueue PnTexWbQueue;
  * those of the pieces before it.
  */
 typedef struct PnUploadPlan PnUploadPlan;
+
+/**
+ * What a `VkDeviceMemory` points to.
+ */
+typedef struct VkDeviceMemory_T VkDeviceMemory_T;
+
+/**
+ * What a `VkImage` points to.
+ */
+typedef struct VkImage_T VkImage_T;
+
+/**
+ * A sparse residency image's tiles (`vka_sparse.c`).
+ */
+typedef struct vks_img vks_img;
 
 typedef struct PnBcnFormatInfo {
     PnBcnTargetFormat target_format;
@@ -431,36 +480,6 @@ typedef struct PnTiledLevel {
      */
     uint32_t band_min;
 } PnTiledLevel;
-
-/**
- * Inputs for validating and planning a GPU BCn-to-ASTC 4x4 compute dispatch.
- */
-typedef struct PnAstcDispatchIn {
-    int32_t nvn_format;
-    uint32_t width;
-    uint32_t height;
-    uint32_t row_blocks;
-    uint64_t src_off;
-    uint64_t src_size;
-    uint64_t dst_off;
-    uint64_t sb_align;
-    bool is_img;
-} PnAstcDispatchIn;
-
-/**
- * Validated descriptor offsets, ranges, workgroup counts, and shader variant for ASTC dispatch.
- */
-typedef struct PnAstcDispatchPlan {
-    uint64_t src_base;
-    uint64_t src_range;
-    uint64_t dst_base;
-    uint64_t dst_range;
-    uint32_t src_word_off;
-    uint32_t dst_block_off;
-    uint32_t groups_x;
-    uint32_t groups_y;
-    uint8_t variant;
-} PnAstcDispatchPlan;
 
 /**
  * Inputs describing a demoting ASTC image and its replacement image.
@@ -909,19 +928,78 @@ typedef struct PnTexStrides {
 } PnTexStrides;
 
 /**
- * The live images. All zero is the empty list.
+ * The cache's bookkeeping in an image, at its start; all zero in a new image. Written only by this crate.
  */
-typedef struct PnTexLive {
-    struct vka_img **v;
-    int32_t n;
-    int32_t cap;
+typedef struct PnTexImgLink {
     /**
-     * Chain heads: `heads_cap` of them, a power of two at least twice the live images. 0: no table, every lookup walks
-     * the list.
+     * The next image in its address's chain.
      */
-    struct vka_img **heads;
-    size_t heads_cap;
-} PnTexLive;
+    struct vka_img *next;
+    /**
+     * The storage address it is chained by, as given to [`pn_tex_live_add`]. Null: in no chain.
+     */
+    const uint8_t *mem;
+    /**
+     * Its place in the live list + 1; 0: not in it.
+     */
+    int32_t live_ix;
+    /**
+     * Its entries in the serial map ([`crate::serial_map`]).
+     */
+    uint32_t map_n;
+} PnTexImgLink;
+
+/**
+ * An image's memory, which `vka_imgmem.c` fills: a run of a shared block, or an allocation of its own.
+ */
+typedef struct vka_imem {
+    struct VkDeviceMemory_T *dm;
+    uint64_t off;
+    /**
+     * As the image's memory requirements say.
+     */
+    uint64_t size;
+    /**
+     * The shared block, null = an allocation of its own, and the run's units of 256 bytes.
+     */
+    void *blk;
+    uint32_t units;
+    /**
+     * The zeroed memory all images of one create info share, or an image family's allocation: freed with its last image.
+     */
+    uint16_t z;
+    uint16_t fam;
+} vka_imem;
+
+/**
+ * What an NVN format is on this device (`vka_fmt` in C).
+ */
+typedef struct PnFormatPlan {
+    /**
+     * The image's VkFormat (8-bit sRGB formats are stored as their UNORM twin: the present and copies move raw bytes, views
+     * add the sRGB decode).
+     */
+    int32_t vk;
+    /**
+     * The VkFormat views and clears use (the sRGB twin of `vk` for an sRGB format).
+     */
+    int32_t view;
+    /**
+     * 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil.
+     */
+    uint8_t kind;
+    /**
+     * Stored as UNORM, viewed and cleared as sRGB.
+     */
+    uint8_t srgb;
+    /**
+     * Bytes per block, block width and height (1 and 1 when uncompressed, also after a decode).
+     */
+    uint8_t bpb;
+    uint8_t bw;
+    uint8_t bh;
+    PnTexDecode decode;
+} PnFormatPlan;
 
 /**
  * An image's format list. All zero: views in the image's own format only.
@@ -941,6 +1019,314 @@ typedef struct PnTexFormats {
     uint32_t x[PN_TEX_VL_PER_IMAGE];
     int32_t nx;
 } PnTexFormats;
+
+/**
+ * The image of a texture. Under the cache's lock unless a field says otherwise.
+ */
+typedef struct vka_img {
+    /**
+     * The live list's and the serial map's, first in the struct.
+     */
+    struct PnTexImgLink lk;
+    uint64_t serial;
+    /**
+     * The texture's storage in guest memory, null = none.
+     */
+    const uint8_t *mem;
+    PnNvnTexDesc d;
+    PnNvnTexLayout L;
+    struct VkImage_T *img;
+    struct vka_imem m;
+    struct PnFormatPlan f;
+    /**
+     * `VkImageUsageFlags`, `VkImageAspectFlags`.
+     */
+    uint32_t usage;
+    uint32_t aspect;
+    uint32_t w;
+    uint32_t h;
+    uint32_t depth;
+    uint32_t layers;
+    uint32_t levels;
+    uint32_t samples;
+    uint64_t bytes;
+    /**
+     * As created: `VkImageCreateFlags` and the view format list (none: 0 formats).
+     */
+    uint32_t cflags;
+    uint32_t nvf;
+    int32_t vf[PN_TEX_LISTED];
+    int32_t refs;
+    /**
+     * It has its first content.
+     */
+    int32_t inited;
+    /**
+     * The GPU wrote it: its content is no longer the storage's.
+     */
+    int32_t gpu_owned;
+    /**
+     * The CPU wrote its storage: uploaded again by the next submission.
+     */
+    int32_t cpu_dirty;
+    /**
+     * Its storage is a video frame.
+     */
+    int32_t is_video;
+    /**
+     * The image of a GL texture's `AHardwareBuffer`, imported: GL draws its content.
+     */
+    uint8_t gl_ahb;
+    uint64_t last_frame;
+    /**
+     * The newest frame of a GPU write (0 = none) and its run of close written frames: whether the game draws it again.
+     */
+    uint64_t wr_last;
+    uint32_t wr_run;
+    /**
+     * The frame a GPU-drawn image's last texture object was finalized in, 0 = not
+     * lingering: it is kept for a texture of the same storage and shape.
+     */
+    uint64_t linger;
+    /**
+     * The last prune that found a live pool slot naming it: shaders may read it through the pool.
+     */
+    uint64_t pool_frame;
+    uint64_t last_fence;
+    /**
+     * Remaking it with storage use was refused: not tried again.
+     */
+    int32_t no_storage;
+    /**
+     * References from outside the recording thread (the present, frame generation, a capture), which read `img` unlocked: the
+     * image is not remade while held.
+     */
+    int32_t holds;
+    /**
+     * Uploaded again when the CPU writes its pages, which are write-protected after each upload.
+     */
+    int32_t track;
+    /**
+     * Its linear write-back is pending.
+     */
+    int32_t wb_pending;
+    /**
+     * The dirty-page generation before the last upload, and the tracked pool range that holds the storage.
+     */
+    uint64_t stamp;
+    const void *span;
+    /**
+     * Rendered levels whose block-linear write-back is pending.
+     */
+    uint32_t tiled_wb_levels;
+    /**
+     * The fence of the submission that copies its content back into its storage, 0 = none.
+     */
+    uint64_t wb_fence;
+    /**
+     * The prepare's last scan found it waiting for that copy.
+     */
+    int32_t wbf_waiting;
+    /**
+     * The game writes it through `WriteTexels`: never tracked again.
+     */
+    int32_t wt;
+    /**
+     * Hashes of the storage's two edges, and whether they are taken ([`crate::edge_hash`]).
+     */
+    uint64_t edge_h[2];
+    int32_t edged;
+    /**
+     * `DM_VK_NANSCAN`: a hash of the storage at the last upload.
+     */
+    uint64_t hash;
+    /**
+     * The newest GPU write into guest memory its last upload included.
+     */
+    uint64_t gw_seen;
+    /**
+     * Its content came from guest memory.
+     */
+    int32_t from_mem;
+    /**
+     * `DM_VK_NANSCAN`'s watch of the storage.
+     */
+    uint64_t head;
+    uint64_t up_fence;
+    uint8_t *snap;
+    /**
+     * In a sparse virtual pool: its storage is read through the pool's 4 KiB page table, never at `mem`, where unmapped pages
+     * are inaccessible. It is uploaded again when a mapping in its range or a page behind it changes (`vtrack`), and was at
+     * the page table's generation `vgen`.
+     */
+    const void *vpool;
+    int32_t vtrack;
+    uint64_t vgen;
+    /**
+     * A GPU-written sparse texture's residency image: its tiles follow the mappings, nothing is uploaded.
+     */
+    int32_t vbind;
+    /**
+     * The texture's finer levels the image leaves out: image level 0 is texture level `base`.
+     */
+    uint32_t base;
+    /**
+     * The texture level its sampled views start at: from there every level is wholly mapped.
+     */
+    uint32_t vmin;
+    /**
+     * A level child: a texture whose storage is the levels of `par`'s from `lvk` on, seen through its image. The `VkImage`,
+     * the geometry and the levels are the parent's, and it has no memory or upload of its own. `nkids`: a parent's live
+     * children, for which it is kept and not remade.
+     */
+    struct vka_img *par;
+    uint32_t lvk;
+    uint32_t nkids;
+    /**
+     * A sparse residency image, with memory only behind its mapped 64 KiB tiles: its tile in texels, the finest level it may
+     * start at, the sparse address space it takes, and what the next finer start asked for and did not get.
+     */
+    struct vks_img *rs;
+    uint32_t rs_tw;
+    uint32_t rs_th;
+    uint32_t bfloor;
+    uint64_t va;
+    uint64_t bneed;
+    /**
+     * The image views made of it.
+     */
+    void *views;
+    /**
+     * The formats its views may take besides its own; taken whole when the image is remade in place.
+     */
+    struct PnTexFormats fl;
+    /**
+     * Where its first content came from ([`crate::content::PnTexContent`]).
+     */
+    uint8_t mode;
+    /**
+     * Texture follow ([`crate::texfollow`]): it follows its storage through the rule; its range is in the GPU-written set; the
+     * rule took it in place of a profile key.
+     */
+    uint8_t tf;
+    uint8_t tf_in;
+    uint8_t tf_key;
+    /**
+     * The epoch of its newest GPU write, and the counter at its last upload.
+     */
+    uint64_t tf_gpu;
+    uint64_t tf_up;
+    /**
+     * Its memory requirements fit its storage in the pool.
+     */
+    uint8_t pool_fit;
+    /**
+     * The texture's pool, its Initialize serial at the image's creation, the pools finalized at the last check, and whether
+     * that pool is gone.
+     */
+    const void *pool;
+    uint64_t pgen;
+    uint64_t pfin;
+    int32_t pdead;
+    /**
+     * A sparse texture's dense image whose finer levels `DM_VK_SPARSE_RES` `dense_mb=` left out.
+     */
+    uint8_t dcap;
+    /**
+     * The zero-shared image it left while a holder had it: destroyed once `holds` is 0.
+     */
+    struct vka_img *zold;
+    /**
+     * Large images: the draws that bound it for sampling, and other textures found over its storage, the first by serial.
+     */
+    uint32_t nsamp;
+    uint32_t novl;
+    uint64_t ovl[4];
+    /**
+     * Its finest level is left out ([`crate::soft`]), which saves `soft_saved` bytes of storage.
+     */
+    uint8_t soft;
+    /**
+     * Its BCn blocks are encoded as ASTC.
+     */
+    uint8_t astc_transcode;
+    /**
+     * Its bytes are counted as going.
+     */
+    uint8_t retiring;
+    uint64_t soft_saved;
+    /**
+     * The count of video pools at which it was last checked for lying in one.
+     */
+    uint64_t vep;
+    /**
+     * Its `VkImage` is `DM_RES_SCALE` times the texture's size (`w` and `h` are the image's); it is never
+     * to be.
+     */
+    uint8_t rsc;
+    uint8_t rs_no;
+    /**
+     * Region writes queued for it, each holding a reference: it is not evicted meanwhile.
+     */
+    uint32_t rw_pend;
+    /**
+     * Texture readback for the companion runtime, all 0 until one asks for a texture: raised at each GPU write; the fence of
+     * the batch with the last one; the same of the batch before (`rb_pok`: there is one).
+     */
+    uint64_t rb_gen;
+    uint64_t rb_fence;
+    uint64_t rb_pgen;
+    uint64_t rb_pfence;
+    /**
+     * It was drawn into or cleared as a colour target, first in frame `rb_frame`, and again later (`rb_redrawn`), last
+     * through a linear (1) or sRGB (2) view.
+     */
+    uint64_t rb_frame;
+    uint8_t rb_rt;
+    uint8_t rb_redrawn;
+    uint8_t rb_pok;
+    uint8_t rb_srgb;
+    /**
+     * How many of its holds are a readback's.
+     */
+    uint16_t rb_holds;
+    /**
+     * `DM_VK_REUP_SAME`: a hash per 4 KiB page of its storage as the image holds it (0 = not known), and whether they stand.
+     */
+    uint64_t *sb_ph;
+    uint32_t sb_np;
+    uint8_t sb_ok;
+    /**
+     * Raised at each upload.
+     */
+    uint16_t cap_gen;
+    /**
+     * `DM_VK_REUP_LOG`: uploads since the last line, those whose bytes were the same, bytes, and their hash.
+     */
+    uint32_t dg_n;
+    uint32_t dg_same;
+    uint64_t dg_bytes;
+    uint64_t dg_hash;
+    /**
+     * The newest fence whose recording used it.
+     */
+    uint64_t rec_fence;
+} vka_img;
+
+/**
+ * The live images. All zero is the empty list.
+ */
+typedef struct PnTexLive {
+    struct vka_img **v;
+    int32_t n;
+    int32_t cap;
+    /**
+     * Chain heads: `heads_cap` of them, a power of two at least twice the live images. 0: no table, every lookup walks
+     * the list.
+     */
+    struct vka_img **heads;
+    size_t heads_cap;
+} PnTexLive;
 
 /**
  * A remake by image and format. The image is only compared, never read: one freed and another made at the same address
@@ -1062,62 +1448,122 @@ typedef struct PnTexWhole {
 typedef uint64_t (*PnTexGwrEpochFn)(const void *owner, void *ctx);
 
 /**
+ * One image the prune may look at, as the replay knows it. The flags are C `bool` (0 or 1 only).
+ */
+typedef struct PnEvictCand {
+    uint64_t last_frame;
+    uint64_t last_fence;
+    uint64_t bytes;
+    /**
+     * Held from outside the recording thread, region writes or a redo upload pending.
+     */
+    bool holds;
+    bool gpu_owned;
+    /**
+     * A playing video's image.
+     */
+    bool video;
+    /**
+     * A level child's parent (its children see its image).
+     */
+    bool has_kids;
+    /**
+     * Named by a live texture pool slot this frame (`DM_VK_EAGER_TEX=1` only).
+     */
+    bool pool_keep;
+    /**
+     * The pressure door for this GPU-written image (`gpu_allow`).
+     */
+    bool gpu_allow;
+} PnEvictCand;
+
+/**
+ * The switches: `DM_VK_IMG_RESERVE_MB` (`mb`), `DM_VK_IMG_PSI` (`psi`, 0 or 1) and its marks.
+ */
+typedef struct PnTexLimitCfg {
+    int32_t mb;
+    int32_t psi;
+    double hold;
+    double ease;
+    double shrink;
+} PnTexLimitCfg;
+
+/**
+ * The trim in force: its level and the image bytes it shrinks from.
+ */
+typedef struct PnTexTrim {
+    uint32_t level;
+    uint64_t base;
+} PnTexTrim;
+
+/**
+ * What the cache carries from one update of its limit to the next; zeros at first. The caller's, under its lock.
+ */
+typedef struct PnTexLimitState {
+    /**
+     * The system stalls on memory ([`psi_update`]: hysteresis, so a spike does not flap the limit).
+     */
+    bool pressed;
+    /**
+     * The trim level the last line about the limit was logged at.
+     */
+    uint32_t logged_level;
+    struct PnTexTrim trim;
+} PnTexLimitState;
+
+/**
+ * What the limit is measured from (0 = not known, `psi_some10 < 0` = not known).
+ */
+typedef struct PnTexLimitIn {
+    uint64_t mem_total;
+    uint64_t mem_avail;
+    uint64_t heap_size;
+    uint64_t heap_budget;
+    uint64_t heap_usage;
+    uint64_t img_bytes;
+    uint64_t ws_bytes;
+    double psi_some10;
+    uint64_t hal_cap_bytes;
+    /**
+     * The HAL's `cache_trim_level` (0, 1, 2; [`PnTexTrim`]), applied by `pn_tex_tl_limit`.
+     */
+    uint32_t trim_level;
+    /**
+     * Bytes reserved by active framebuffers/swapchain allocations subtracted from `mem_avail`.
+     */
+    uint64_t fb_bytes;
+} PnTexLimitIn;
+
+/**
+ * What the prune keeps of the GPU-written images it looked at (the ctl stats and the memory log).
+ */
+typedef struct PnPruneKept {
+    /**
+     * GPU-written images that are no candidate (kept whatever the limit), and their bytes.
+     */
+    uint64_t gpu_kept_n;
+    uint64_t gpu_kept_bytes;
+    /**
+     * Of those, the ones the pressure door would take but the drawn-once guard keeps
+     * (`DM_VK_IMG_GPU_ONCE`); counted only while the policy is pressed past its shrink mark.
+     */
+    uint64_t once_n;
+    uint64_t once_bytes;
+} PnPruneKept;
+
+/**
  * Fault-safe callback checking whether the guest object at `obj` still holds texture magic
  * and `serial` (returns non-zero if still held, 0 otherwise).
  */
 typedef int32_t (*PnTexHoldsFn)(size_t obj, uint64_t serial);
 
 /**
- * What an NVN format is on this device (`vka_fmt` in C).
+ * How many of a kind of descriptor a set that is updated after it is bound holds, and one stage of it.
  */
-typedef struct PnFormatPlan {
-    /**
-     * The image's VkFormat (8-bit sRGB formats are stored as their UNORM twin: the present and copies move raw bytes, views
-     * add the sRGB decode).
-     */
-    int32_t vk;
-    /**
-     * The VkFormat views and clears use (the sRGB twin of `vk` for an sRGB format).
-     */
-    int32_t view;
-    /**
-     * 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil.
-     */
-    uint8_t kind;
-    /**
-     * Stored as UNORM, viewed and cleared as sRGB.
-     */
-    uint8_t srgb;
-    /**
-     * Bytes per block, block width and height (1 and 1 when uncompressed, also after a decode).
-     */
-    uint8_t bpb;
-    uint8_t bw;
-    uint8_t bh;
-    PnTexDecode decode;
-} PnFormatPlan;
-
-/**
- * The cache's bookkeeping in an image, at its start; all zero in a new image. Written only by this crate.
- */
-typedef struct PnTexImgLink {
-    /**
-     * The next image in its address's chain.
-     */
-    struct vka_img *next;
-    /**
-     * The storage address it is chained by, as given to [`pn_tex_live_add`]. Null: in no chain.
-     */
-    const uint8_t *mem;
-    /**
-     * Its place in the live list + 1; 0: not in it.
-     */
-    int32_t live_ix;
-    /**
-     * Its entries in the serial map ([`crate::serial_map`]).
-     */
-    uint32_t map_n;
-} PnTexImgLink;
+typedef struct PnPoolLimit {
+    uint32_t set;
+    uint32_t stage;
+} PnPoolLimit;
 
 /**
  * The parameters of an NVN sampler (`nvn_obj.h` `samp_par`, read in place); the enums are NVN's.
@@ -1142,23 +1588,16 @@ typedef struct PnTexSampler {
 typedef struct PnTexRead {
     uint64_t serial;
     /**
-     * The storage, null = none; its bytes and a layer's.
+     * The storage, null = none.
      */
     const uint8_t *mem;
-    uint64_t size;
-    uint64_t layer_size;
     /**
      * The sparse pool the storage is in, null = none, and what copies from one, unmapped pages as zeros.
      */
     const void *sparse_pool;
     uint64_t (*sparse_copy)(const void*, void *dst, uint64_t addr, uint64_t len);
-    int32_t target;
-    int32_t format;
-    int32_t flags;
-    uint32_t width;
-    uint32_t height;
-    uint32_t depth;
-    uint32_t layers;
+    PnNvnTexDesc d;
+    PnNvnTexLayout l;
     uint32_t level;
     uint32_t layer;
     /**
@@ -1166,15 +1605,96 @@ typedef struct PnTexRead {
      */
     int32_t at[3];
     int32_t extent[3];
-    /**
-     * Bytes from one row of a linear texture to the next, `UINT64_MAX` = packed.
-     */
-    uint64_t linear_pitch;
-    /**
-     * Where the level is in a layer of block-linear storage.
-     */
-    struct PnTiledLevel tiled;
 } PnTexRead;
+
+/**
+ * The answer.
+ */
+typedef struct PnTexFirst {
+    PnTexContent content;
+    /**
+     * Texture follow (`texfollow`): the rule alone tracks it, and by its first-use path; whether the storage was all zero
+     * then; and whether the profile's own key would have.
+     */
+    bool follows;
+    bool follows_first;
+    bool empty;
+    bool by_key;
+} PnTexFirst;
+
+/**
+ * A texture at its first use, and the pool it is in.
+ */
+typedef struct PnTexFirstUse {
+    uint64_t serial;
+    int32_t target;
+    int32_t format;
+    uint32_t flags;
+    int32_t samples;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t levels;
+    /**
+     * `PnFormatPlan`'s kind.
+     */
+    uint8_t kind;
+    /**
+     * Its blocks are block-compressed, also where they are decoded on the CPU.
+     */
+    bool compressed;
+    bool has_storage;
+    /**
+     * It has a packaged layout: the game loaded it from a file.
+     */
+    bool has_layout;
+    bool has_pool;
+    /**
+     * The pool is finalized: its memory may be unmapped.
+     */
+    bool pool_gone;
+    bool pool_sparse;
+    uint32_t pool_flags;
+    /**
+     * The CPU wrote it (`WriteTexels`, packaged data, a flush); by the follow rule's flush mark alone.
+     */
+    bool cpu_written;
+    bool by_flush_mark;
+    /**
+     * The first use samples it; or copies from it.
+     */
+    bool sampled;
+    bool copied_from;
+} PnTexFirstUse;
+
+/**
+ * The switches and the game's profile.
+ */
+typedef struct PnTexFirstRules {
+    /**
+     * A Switch 2 game.
+     */
+    bool nvn2;
+    /**
+     * `DM_VK_TEX_TRACK`.
+     */
+    bool track;
+    /**
+     * `DM_VK_SPARSE_PLAIN_TRACK`, and `DM_VK_SPARSE_PLAIN_ALL` or the profile's `sparse_plain_all`.
+     */
+    bool sparse_plain_track;
+    bool sparse_plain_all;
+    /**
+     * `DM_VK_TEX_FOLLOW`, and the profile's `tex_dirty_upload` and `tex_flush_upload`.
+     */
+    int32_t follow_mode;
+    bool key_dirty;
+    bool key_flush;
+    /**
+     * `DM_VK_ZEROLOG`: how many zero images over data are logged.
+     */
+    int32_t zero_log;
+} PnTexFirstRules;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1207,6 +1727,15 @@ bool pn_bcn_decode_surface(int32_t nvn_format,
                            uint8_t *dst,
                            size_t dst_len,
                            size_t dst_row_bytes);
+
+/**
+ * A texture a sparse pool holds and the CPU fills (streamed ones): its content is what is mapped behind it, read through the
+ * page table. A render target or shader image there is the GPU's.
+ */
+bool pn_tex_sparse_filled(int32_t target,
+                          uint32_t flags,
+                          int32_t samples,
+                          uint8_t kind);
 
 /**
  * Where byte `x` of row `y` in slice `z` is, from the start of the level.
@@ -1271,37 +1800,6 @@ int32_t pn_tex_raw_unorm_twin(int32_t vk_format);
 uint8_t pn_tex_texel_bytes(int32_t vk_format);
 
 /**
- * Whether lossless image compression (UBWC / AFBC) must be disabled for a storage
- * image using `VK_FORMAT_E5B9G9R9_UFLOAT_PACK32` or `VK_FORMAT_R32_UINT` aliased with
- * `RGB9E5` (`format::needs_no_compression`).
- */
-bool pn_tex_needs_no_compression(int32_t vk_format, bool is_storage, bool has_rgb9e5_alias);
-
-/**
- * Whether an NVN BC1/BC2/BC3/BC7 texture is eligible for GPU transcoding to ASTC 4x4
- * (`format::bcn_astc_eligible`).
- */
-bool pn_tex_bcn_astc_eligible(int32_t nvn_format,
-                              uint32_t target,
-                              uint32_t flags,
-                              uint32_t samples,
-                              bool is_sparse_pool,
-                              bool has_uncomp_alias,
-                              bool astc_4x4_ok);
-
-/**
- * Reason an NVN BC1/BC2/BC3/BC7 texture is eligible or skipped for GPU transcoding to ASTC 4x4
- * (`format::bcn_astc_reason`, `PN_TEX_ASTC_*`).
- */
-uint32_t pn_tex_bcn_astc_reason(int32_t nvn_format,
-                                uint32_t target,
-                                uint32_t flags,
-                                uint32_t samples,
-                                bool is_sparse_pool,
-                                bool has_uncomp_alias,
-                                bool astc_4x4_ok);
-
-/**
  * Formats the lock-free BCn->ASTC flag/format skip histograms into `buf` (NUL-terminated ASCII).
  * Returns bytes written excluding the NUL terminator, or 0 when empty, `buf` is null, or `cap` is 0.
  *
@@ -1315,27 +1813,6 @@ size_t pn_tex_bcn_astc_hist_fmt(char *buf,
  * Clears the lock-free BCn->ASTC flag and format skip histograms.
  */
 void pn_tex_bcn_astc_hist_reset(void);
-
-/**
- * Returns a pointer to the validated Vulkan 1.1 SPIR-V words for the GPU
- * BCn to ASTC 4x4 transcoder (`variant`: 0 = Path A storage buffer `uvec4`,
- * 1 = Path B `rgba32ui` storage `uimage2D`). Returns null and writes 0 to
- * `*out_words` for invalid variants or on a panic.
- *
- * # Safety
- * `out_words` is null or a valid writable pointer.
- */
-const uint32_t *pn_tex_astc_spv(uint32_t variant, size_t *out_words);
-
-/**
- * Validates and plans a GPU BCn-to-ASTC 4x4 compute dispatch (`format::plan_astc_dispatch`).
- * Returns `false` and zeroes `*out` on invalid input, null pointers, or a panic.
- *
- * # Safety
- * `input` and `out` are null or valid, aligned pointers for the duration of the call.
- */
-bool pn_tex_astc_dispatch_plan(const struct PnAstcDispatchIn *input,
-                               struct PnAstcDispatchPlan *out);
 
 /**
  * Composes a guest `VkComponentSwizzle` mapping over the canonical ASTC-transcoded layout for
@@ -1358,32 +1835,9 @@ bool pn_tex_astc_view_sign_mismatch(int32_t img_nvn_fmt, int32_t view_nvn_fmt);
 bool pn_tex_astc_bl_add(uint64_t addr);
 
 /**
- * Returns `true` when `addr` is blacklisted or the table is full (fail-closed).
- */
-bool pn_tex_astc_bl_has(uint64_t addr);
-
-/**
  * Clears the global ASTC demotion blacklist (for unit tests).
  */
 void pn_tex_astc_bl_reset(void);
-
-/**
- * Records a skipped BCn->ASTC transcode decision for `reason`.
- */
-void pn_tex_astc_note_skip(uint32_t reason);
-
-/**
- * Records an accepted BCn->ASTC transcode decision.
- */
-void pn_tex_astc_note_ok(bool is_vpool, uint64_t saved_bytes);
-
-/**
- * Formats the BCn->ASTC summary string into `out` once `decisions >= 64` (one-shot latch).
- *
- * # Safety
- * `out` is null or valid for writes of `cap` bytes.
- */
-bool pn_tex_astc_summary_due(char *out, size_t cap);
 
 /**
  * Formats the current BCn->ASTC summary string into `out` when any decision occurred.
@@ -1457,38 +1911,10 @@ bool pn_tex_bcn_decode_rows(int32_t nvn_format,
                             size_t dst_pitch);
 
 /**
- * The texture pool-read rewrite's flags for a module (`pool::flags`): `vtx_bit` when the
- * device's vertex-pipeline modules report their pool reads (`vstores`, unless
- * `DM_VK_FORCE_NO_VSTORES`), `early_bit` always. The switch is read once, at the first call
- * (device init), so every module of a run gets the same answer and no compile thread reads the
- * environment while the control channel may set it.
+ * Whether an image of `VkFormat` `a` may take views in `b`: two uncompressed colour formats of one texel size.
  */
-uint32_t pn_tex_pool_fb_flags(bool vstores, uint32_t vtx_bit, uint32_t early_bit);
-
-/**
- * Reads the pairs kept at `path` (`$DM_TEMP/vk_view_formats.txt`; null: none kept across runs)
- * once: the number of pairs, into `*dropped` the lines it left out (the file is written again
- * without them) and into `*unsaved` whether that write failed.
- *
- * # Safety
- * `path` is null or a NUL-terminated string; `dropped` and `unsaved` are null or valid.
- */
-int32_t pn_tex_vl_open(const char *path, uint32_t *dropped, bool *unsaved);
-
-/**
- * The other formats an image of format `a` and size `w` x `h` takes (`img`: also the pairs kept
- * for every size) into `out`, at most `max`: their number.
- *
- * # Safety
- * `out` holds `max` values or `max` is 0.
- */
-int32_t pn_tex_vl_formats(int32_t a, uint32_t w, uint32_t h, bool img, int32_t *out, int32_t max);
-
-/**
- * Learns `b` as a view of images of format `a` and size `w` x `h` (`run`: for this run only, not
- * written): `PN_TEX_VL_*` (a pair kept across runs is written at once).
- */
-int32_t pn_tex_vl_learn(int32_t a, int32_t b, uint32_t w, uint32_t h, bool run);
+bool pn_tex_view_pair_ok(int32_t a,
+                         int32_t b);
 
 /**
  * Returns the number of 4 KiB pages spanned by `[mem, mem + size)`.
@@ -2082,7 +2508,7 @@ struct PnTiledLevel pn_tex_tiled_level(const PnNvnTexDesc *d,
 uint64_t pn_tex_level_offset(const PnNvnTexDesc *d, uint32_t at);
 
 /**
- * The GOB columns a level is laid out with: its width in GOBs, padded to whole 64 KB tiles in a sparse texture's tiled
+ * For the tests of the layout alone (`t_tex.c`, `tests/old_c`): the copies take [`tiled_level`]. The GOB columns a level is laid out with: its width in GOBs, padded to whole 64 KB tiles in a sparse texture's tiled
  * levels; 0 for a texture that is not block-linear.
  *
  * # Safety
@@ -2092,12 +2518,15 @@ uint32_t pn_tex_level_gobs(const PnNvnTexDesc *d,
                            uint32_t at);
 
 /**
- * The block a level uses, as log2 of its GOBs: it shrinks with the level's block rows and slices.
+ * For the tests of the layout alone, as [`pn_tex_level_gobs`]. The block a level uses, as log2 of its GOBs: it shrinks with the level's block rows and slices.
  *
  * # Safety
  * `d` must point to a description; `height` and `depth` must be writable.
  */
-void pn_tex_level_block(const PnNvnTexDesc *d, uint32_t at, uint32_t *height, uint32_t *depth);
+void pn_tex_level_block(const PnNvnTexDesc *d,
+                        uint32_t at,
+                        uint32_t *height,
+                        uint32_t *depth);
 
 /**
  * Whether `c`, whose storage starts `offset` bytes into `p`'s, lies over levels of `p`; `at` takes the first of them, from 1.
@@ -2397,6 +2826,52 @@ bool pn_tex_whole_has(const struct PnTexWhole *s, uint64_t key);
 bool pn_tex_whole_add(struct PnTexWhole *s, uint64_t key);
 
 /**
+ * Whether a sparse pool's texture is one the GPU fills: a render target or a shader image. On the Switch only its mapped
+ * 64 KB pages have memory. Mario Kart World 1.8.0 makes ten of them after its first frames (16384x16384 R8, 8192x8192 RG16
+ * and R16 terrain targets, 8 to 26 MB mapped each), 3.4 GB as dense images. Its residency image starts at level 0, which
+ * the game renders into, and nothing is uploaded.
+ */
+bool pn_tex_sparse_drawn(const PnNvnTexDesc *d,
+                         uint8_t kind);
+
+/**
+ * [`level_range`]: where it starts, and its bytes into `bytes`.
+ *
+ * # Safety
+ * `d` and `l` must point to a description and its layout, `bytes` be writable.
+ */
+uint64_t pn_tex_level_range(const PnNvnTexDesc *d,
+                            const PnNvnTexLayout *l,
+                            uint32_t level,
+                            uint32_t layer,
+                            uint64_t *bytes);
+
+/**
+ * [`mapped_levels`] of the texture at `mem` in the sparse pool `pool`, the second into `whole`.
+ *
+ * # Safety
+ * `d` and `l` must point to a description and its layout, `whole` be writable, `any` and `all` take ranges of the pool.
+ */
+uint32_t pn_tex_mapped_levels(const PnNvnTexDesc *d,
+                              const PnNvnTexLayout *l,
+                              const void *pool,
+                              const uint8_t *mem,
+                              int32_t (*any)(const void*, uint64_t, uint64_t),
+                              int32_t (*all)(const void*, uint64_t, uint64_t),
+                              uint32_t *whole);
+
+/**
+ * [`dense_floor`], with the cap in MiB.
+ *
+ * # Safety
+ * `d` and `l` must point to a description and its layout.
+ */
+uint32_t pn_tex_dense_floor(const PnNvnTexDesc *d,
+                            const PnNvnTexLayout *l,
+                            uint32_t level,
+                            float cap_mib);
+
+/**
  * Clamps `DM_VK_TEX_FOLLOW` env value to `0` (off), `1` (on, keys in force), or `2` (keys ignored).
  */
 int32_t pn_tex_tf_mode(int32_t env);
@@ -2496,6 +2971,167 @@ uint64_t pn_tex_gwr_max(const struct PnTexGwr *s,
                         void *ctx);
 
 /**
+ * Whether proactive cold-texture pruning should run while below the reactive limit.
+ * Returns `1` iff `pinned == 0 && limit_bytes > 0 && (has_mem_budget == 0 || total_bytes > 75% of limit_bytes)`.
+ */
+int32_t pn_tex_tl_cold_due(uint64_t total_bytes,
+                           uint64_t limit_bytes,
+                           int32_t has_mem_budget,
+                           int32_t pinned);
+
+/**
+ * Picks up to `max_pick` cold, uploadable, evictable candidates unused for at least `cold_frames`
+ * frames, ordered oldest `last_frame` first (deterministic tie-break by index).
+ * Writes selected indices to `out_order` and returns the count written.
+ *
+ * # Safety
+ * When `n > 0`, `cands` must be valid for reads of `n` elements.
+ * When `max_pick > 0`, `out_order` must be valid for writes of `max_pick` elements.
+ */
+uint32_t pn_tex_tl_cold_plan(const struct PnEvictCand *cands,
+                             uint32_t n,
+                             uint64_t cur_frame,
+                             uint64_t cold_frames,
+                             uint32_t max_pick,
+                             uint32_t *out_order);
+
+/**
+ * The switches made safe (`cfg_check`). A null `cfg` gives the defaults.
+ *
+ * # Safety
+ * `cfg` is null or a valid pointer.
+ */
+struct PnTexLimitCfg pn_tex_tl_cfg_check(const struct PnTexLimitCfg *cfg);
+
+/**
+ * The limit in bytes ([`limit`]) under the trim level `input` brings, which `state` keeps; the floor on a null pointer or a
+ * panic.
+ *
+ * # Safety
+ * The pointers are null or valid, `state` the caller's alone.
+ */
+uint64_t pn_tex_tl_limit(struct PnTexLimitState *state,
+                         const struct PnTexLimitIn *input,
+                         const struct PnTexLimitCfg *cfg,
+                         bool pressed);
+
+/**
+ * The prune's target (`target`); `limit` on a null pointer or a panic.
+ *
+ * # Safety
+ * `cfg` is null or a valid pointer.
+ */
+uint64_t pn_tex_tl_target(uint64_t limit,
+                          uint64_t ws_bytes,
+                          const struct PnTexLimitCfg *cfg,
+                          bool pressed);
+
+/**
+ * One step of the pressure hysteresis ([`psi_update`]); returns `state.pressed`. `false` on a null pointer.
+ *
+ * # Safety
+ * The pointers are null or valid, `state` the caller's alone.
+ */
+bool pn_tex_tl_psi_update(struct PnTexLimitState *state,
+                          const struct PnTexLimitCfg *cfg,
+                          double psi,
+                          uint64_t mem_total,
+                          uint64_t mem_avail);
+
+/**
+ * The prune's plan (`prune_plan`): at most `out_cap` candidate indices into
+ * `cands[..n]`, in the order to take them, to `out`; returns how many (pass `out_cap >= n`). What it
+ * keeps of the GPU-written images goes to `*kept`. 0 and nothing kept on a null pointer or a panic.
+ *
+ * # Safety
+ * `cands` holds `n` candidates, `out` `out_cap` slots (either may be null with its count 0);
+ * `cfg` and `kept` are null or valid.
+ */
+size_t pn_tex_tl_prune_plan(const struct PnEvictCand *cands,
+                            size_t n,
+                            uint64_t cur_frame,
+                            uint64_t done_fence,
+                            const struct PnTexLimitCfg *cfg,
+                            bool pinned,
+                            bool shrink,
+                            uint32_t *out,
+                            size_t out_cap,
+                            struct PnPruneKept *kept);
+
+/**
+ * `reserve`; a null `cfg` takes the defaults.
+ *
+ * # Safety
+ * `cfg` is null or valid.
+ */
+uint64_t pn_tex_tl_reserve(uint64_t mem_total, const struct PnTexLimitCfg *cfg, bool pressed);
+
+/**
+ * `skip_ws`; `false` on a null `cfg`.
+ *
+ * # Safety
+ * `cfg` is null or valid.
+ */
+bool pn_tex_tl_skip_ws(const struct PnTexLimitCfg *cfg,
+                       bool pinned,
+                       uint64_t cur_frame,
+                       uint64_t last_frame);
+
+/**
+ * Whether taking `evict_bytes` out would leave less than the cache keeps, at `state`'s trim level; `true` (keep the image) on
+ * a null pointer.
+ *
+ * # Safety
+ * The pointers are null or valid.
+ */
+bool pn_tex_tl_guard_ws(const struct PnTexLimitState *state,
+                        const struct PnTexLimitCfg *cfg,
+                        bool pinned,
+                        uint64_t total_bytes,
+                        uint64_t evict_bytes,
+                        uint64_t ws_bytes);
+
+/**
+ * Whether the limit update that went from `old` to `limit` logs its line: the first, a change of 512 MiB or more, or a trim
+ * level other than the one last logged.
+ *
+ * # Safety
+ * `state` is null or valid, and the caller's alone.
+ */
+bool pn_tex_tl_log_due(struct PnTexLimitState *state,
+                       uint64_t old,
+                       uint64_t limit);
+
+bool pn_tex_tl_prune_due(uint64_t total, uint64_t limit, uint64_t target, bool more);
+
+bool pn_tex_tl_budget_spent(uint64_t budget_ns, uint32_t k, uint64_t spent_ns);
+
+/**
+ * 0 live, 1 orphaned, 2 superseded (`dead_kind`).
+ */
+uint32_t pn_tex_tl_dead_kind(uint64_t cur_frame,
+                             uint64_t last_frame,
+                             bool gpu_owned,
+                             bool busy,
+                             bool fence_pending,
+                             bool newer_used,
+                             bool owner_gone);
+
+/**
+ * A GPU write in `frame` into `*last` / `*run` (`gpu_wrote`); nothing on a null pointer.
+ *
+ * # Safety
+ * `last` and `run` are null or valid.
+ */
+void pn_tex_tl_gpu_wrote(uint64_t *last, uint32_t *run, uint64_t frame);
+
+bool pn_tex_tl_gpu_allow(bool shrink,
+                         bool guard,
+                         uint64_t last_frame,
+                         uint64_t wr_last,
+                         uint32_t wr_run);
+
+/**
  * Allocates a new opaque [`PnTexOwnMap`], returning null on allocation panic.
  */
 struct PnTexOwnMap *pn_tex_own_new(void);
@@ -2549,17 +3185,6 @@ uint64_t pn_tex_retire_fence(uint64_t last_use, uint64_t recorded);
  * `l` must be valid.
  */
 bool pn_tex_formats_has(const struct PnTexFormats *l, uint32_t own, uint32_t v);
-
-/**
- * The `VkImageFormatListCreateInfo` entries (`own` first, no 0 entry): how many of `out` were written. 0: the image needs
- * no list (views in its own format only).
- *
- * # Safety
- * `l` must be valid and `out` hold `2 + PN_TEX_VL_PER_IMAGE` entries.
- */
-int32_t pn_tex_formats_entries(const struct PnTexFormats *l,
-                               uint32_t own,
-                               uint32_t *out);
 
 /**
  * The usage a view of the image takes (`vka_view`: `VkImageViewUsageCreateInfo` when it is less than the image's): the

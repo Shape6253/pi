@@ -35,7 +35,7 @@ static void said(const char *format, ...) {   // an event: its text
 // The driver
 vka_dev V;
 vka_fns vk;
-static uint64_t handles;
+static uint64_t handles, module_words[4096];   // (by module)
 static VkResult VKAPI_CALL make_module(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     (void)d; (void)a;
     uint64_t was = sum;
@@ -45,6 +45,7 @@ static VkResult VKAPI_CALL make_module(VkDevice d, const VkShaderModuleCreateInf
     sum = was;
     int refused = words % 61 == 0;
     *m = refused ? VK_NULL_HANDLE : (VkShaderModule)(uintptr_t)++handles;
+    if (*m) module_words[handles % 4096] = words;
     said("module %llu: %zu bytes %016llx", (unsigned long long)(uintptr_t)*m, ci->codeSize, (unsigned long long)words);
     return refused ? VK_ERROR_INVALID_SHADER_NV : VK_SUCCESS;
 }
@@ -80,6 +81,10 @@ uint32_t vka_hal_quirks(void) { return quirks; }
 // The rest of the replay
 static uint32_t pool_slots, pool_flags;
 static int pool_ready;
+// (inline calls of the Rust in vka.h by now: the code here takes these)
+#define vka_tex_bindless_ready stub_bindless_ready
+#define vka_bindless_tex_slots stub_bindless_tex_slots
+#define vka_tex_pfb_flags stub_pfb_flags
 void vka_tex_bindless_ready(void) { pool_ready = 1; }
 uint32_t vka_bindless_tex_slots(void) { return pool_ready ? pool_slots : 0; }
 unsigned vka_tex_pfb_flags(void) { return pool_flags; }
@@ -87,7 +92,8 @@ uint32_t vka_rs_q = VKRS_ONE;
 _Atomic uint32_t vka_rs_sh[3];
 static const char *pack = "/nowhere";
 const char *dm_module_dir(void) { return pack; }
-uint64_t now_ns(void) { static uint64_t t; return t += 1000; }
+static uint64_t tick = 1000;
+uint64_t now_ns(void) { static uint64_t t; return tick ? t += tick : 1000; }
 vka_shader *vka_memu_by_key(uint64_t key) { (void)key; return NULL; }
 #ifndef PIPELINES   // (rt-vk-backend/tests/c_pipeline has vka_pso.c in their place)
 int vka_layout_of(vka_shader *const sh[VKA_NSTAGE], int compute, vka_layout *out) { (void)sh; (void)compute; memset(out, 0, sizeof *out); return 1; }

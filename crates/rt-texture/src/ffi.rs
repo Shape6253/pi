@@ -2,21 +2,17 @@
 // Copyright (C) 2026 davdxpx
 //! The C ABI (`engine/include/pn_texture.h`).
 
-use core::ffi::{CStr, c_char, c_void};
+use core::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::astc_spv;
 use crate::astc_state::{self, PnAstcDemotePlanIn, PnAstcDemotePreserve};
-use crate::format::{self, PnAstcDispatchIn, PnAstcDispatchPlan};
+use crate::format;
 use crate::gpu_writes::{GwKind, PnGwEntryView, PnGwReadCb, PnTexGw};
 use crate::hot_tbuf::{self, HotScanOutcome, HotTbufTracker};
-use crate::pool;
 use crate::region_writes::{self, PnRwDrainItem, PnRwPushResult, PnRwValidateIn, PnTexRwQueue};
 use crate::upload::{self, PnUploadIn, PnUploadPart, PnUploadPiece, PnUploadPlan};
-use crate::viewlearn::{self, Learned, ViewLearn};
 use crate::writeback::{
     self, PnB2tMirrorIn, PnB2tMirrorPlan, PnLinearWbRun, PnMirrorMipIn, PnTexWbQueue,
     PnTiledWbGroupPlan, PnTiledWbKindIn, PnTiledWbLevelIn, PnTiledWbLevelPlan, PnTiledWbPlanIn,
@@ -40,66 +36,6 @@ pub extern "C" fn pn_tex_raw_unorm_twin(vk_format: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_tex_texel_bytes(vk_format: i32) -> u8 {
     format::texel_bytes(vk_format)
-}
-
-/// Whether lossless image compression (UBWC / AFBC) must be disabled for a storage
-/// image using `VK_FORMAT_E5B9G9R9_UFLOAT_PACK32` or `VK_FORMAT_R32_UINT` aliased with
-/// `RGB9E5` (`format::needs_no_compression`).
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_needs_no_compression(
-    vk_format: i32,
-    is_storage: bool,
-    has_rgb9e5_alias: bool,
-) -> bool {
-    format::needs_no_compression(vk_format, is_storage, has_rgb9e5_alias)
-}
-
-/// Whether an NVN BC1/BC2/BC3/BC7 texture is eligible for GPU transcoding to ASTC 4x4
-/// (`format::bcn_astc_eligible`).
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_bcn_astc_eligible(
-    nvn_format: i32,
-    target: u32,
-    flags: u32,
-    samples: u32,
-    is_sparse_pool: bool,
-    has_uncomp_alias: bool,
-    astc_4x4_ok: bool,
-) -> bool {
-    format::bcn_astc_eligible(
-        nvn_format,
-        target,
-        flags,
-        samples,
-        is_sparse_pool,
-        has_uncomp_alias,
-        astc_4x4_ok,
-    )
-}
-
-/// Reason an NVN BC1/BC2/BC3/BC7 texture is eligible or skipped for GPU transcoding to ASTC 4x4
-/// (`format::bcn_astc_reason`, `PN_TEX_ASTC_*`).
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_bcn_astc_reason(
-    nvn_format: i32,
-    target: u32,
-    flags: u32,
-    samples: u32,
-    is_sparse_pool: bool,
-    has_uncomp_alias: bool,
-    astc_4x4_ok: bool,
-) -> u32 {
-    let reason = format::bcn_astc_reason(
-        nvn_format,
-        target,
-        flags,
-        samples,
-        is_sparse_pool,
-        has_uncomp_alias,
-        astc_4x4_ok,
-    );
-    format::record_bcn_astc_skip(reason, nvn_format, flags, is_sparse_pool);
-    reason as u32
 }
 
 /// Formats the lock-free BCn->ASTC flag/format skip histograms into `buf` (NUL-terminated ASCII).
@@ -130,66 +66,6 @@ pub unsafe extern "C" fn pn_tex_bcn_astc_hist_fmt(buf: *mut c_char, cap: usize) 
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_tex_bcn_astc_hist_reset() {
     format::bcn_astc_skip_hist_reset();
-}
-
-/// Returns a pointer to the validated Vulkan 1.1 SPIR-V words for the GPU
-/// BCn to ASTC 4x4 transcoder (`variant`: 0 = Path A storage buffer `uvec4`,
-/// 1 = Path B `rgba32ui` storage `uimage2D`). Returns null and writes 0 to
-/// `*out_words` for invalid variants or on a panic.
-///
-/// # Safety
-/// `out_words` is null or a valid writable pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_tex_astc_spv(variant: u32, out_words: *mut usize) -> *const u32 {
-    let res = catch_unwind(AssertUnwindSafe(|| match variant {
-        0 => Some(astc_spv::ASTC_PATH_A_SPV),
-        1 => Some(astc_spv::ASTC_PATH_B_SPV),
-        _ => None,
-    }))
-    .ok()
-    .flatten();
-    match res {
-        Some(words) => {
-            if let Some(o) = unsafe { out_words.as_mut() } {
-                *o = words.len();
-            }
-            words.as_ptr()
-        }
-        None => {
-            if let Some(o) = unsafe { out_words.as_mut() } {
-                *o = 0;
-            }
-            core::ptr::null()
-        }
-    }
-}
-
-/// Validates and plans a GPU BCn-to-ASTC 4x4 compute dispatch (`format::plan_astc_dispatch`).
-/// Returns `false` and zeroes `*out` on invalid input, null pointers, or a panic.
-///
-/// # Safety
-/// `input` and `out` are null or valid, aligned pointers for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_tex_astc_dispatch_plan(
-    input: *const PnAstcDispatchIn,
-    out: *mut PnAstcDispatchPlan,
-) -> bool {
-    // SAFETY: caller passes null or a valid writable pointer.
-    let Some(out) = (unsafe { out.as_mut() }) else {
-        return false;
-    };
-    *out = PnAstcDispatchPlan::default();
-    // SAFETY: caller passes null or a valid readable pointer.
-    let Some(input) = (unsafe { input.as_ref() }) else {
-        return false;
-    };
-    match catch_unwind(AssertUnwindSafe(|| format::plan_astc_dispatch(input))) {
-        Ok(Some(plan)) => {
-            *out = plan;
-            true
-        }
-        _ => false,
-    }
 }
 
 /// Composes a guest `VkComponentSwizzle` mapping over the canonical ASTC-transcoded layout for
@@ -247,49 +123,10 @@ pub extern "C" fn pn_tex_astc_bl_add(addr: u64) -> bool {
     catch_unwind(AssertUnwindSafe(|| astc_state::bl_add(addr))).unwrap_or(false)
 }
 
-/// Returns `true` when `addr` is blacklisted or the table is full (fail-closed).
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_astc_bl_has(addr: u64) -> bool {
-    catch_unwind(AssertUnwindSafe(|| astc_state::bl_has(addr))).unwrap_or(true)
-}
-
 /// Clears the global ASTC demotion blacklist (for unit tests).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_tex_astc_bl_reset() {
     let _ = catch_unwind(AssertUnwindSafe(astc_state::bl_reset));
-}
-
-/// Records a skipped BCn->ASTC transcode decision for `reason`.
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_astc_note_skip(reason: u32) {
-    let _ = catch_unwind(AssertUnwindSafe(|| astc_state::note_skip(reason)));
-}
-
-/// Records an accepted BCn->ASTC transcode decision.
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_astc_note_ok(is_vpool: bool, saved_bytes: u64) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        astc_state::note_ok(is_vpool, saved_bytes)
-    }));
-}
-
-/// Formats the BCn->ASTC summary string into `out` once `decisions >= 64` (one-shot latch).
-///
-/// # Safety
-/// `out` is null or valid for writes of `cap` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_tex_astc_summary_due(out: *mut c_char, cap: usize) -> bool {
-    if out.is_null() || cap == 0 {
-        return false;
-    }
-    let Some(msg) = catch_unwind(AssertUnwindSafe(astc_state::summary_due))
-        .ok()
-        .flatten()
-    else {
-        return false;
-    };
-    write_c_buf(&msg, out, cap);
-    true
 }
 
 /// Formats the current BCn->ASTC summary string into `out` when any decision occurred.
@@ -446,116 +283,10 @@ pub unsafe extern "C" fn pn_tex_bcn_decode_rows(
     .unwrap_or(false)
 }
 
-/// The texture pool-read rewrite's flags for a module (`pool::flags`): `vtx_bit` when the
-/// device's vertex-pipeline modules report their pool reads (`vstores`, unless
-/// `DM_VK_FORCE_NO_VSTORES`), `early_bit` always. The switch is read once, at the first call
-/// (device init), so every module of a run gets the same answer and no compile thread reads the
-/// environment while the control channel may set it.
+/// Whether an image of `VkFormat` `a` may take views in `b`: two uncompressed colour formats of one texel size.
 #[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_pool_fb_flags(vstores: bool, vtx_bit: u32, early_bit: u32) -> u32 {
-    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let force = *FORCE.get_or_init(|| rt_config::pn_rt_config_force_no_vstores_env());
-    pool::flags(vstores, force, vtx_bit, early_bit)
-}
-
-// ---------- learned view formats (viewlearn.rs; vka_tex.c vl_*) ----------
-
-static VL: Mutex<Option<ViewLearn>> = Mutex::new(None);
-
-/// Runs `f` on the table (empty until `pn_tex_vl_open`); `fallback` when it refuses after a panic.
-fn vl<R>(fallback: R, f: impl FnOnce(&mut ViewLearn) -> R) -> R {
-    catch_unwind(AssertUnwindSafe(|| {
-        let mut g = VL.lock().ok()?;
-        Some(f(g.get_or_insert_with(|| ViewLearn::new(0))))
-    }))
-    .ok()
-    .flatten()
-    .unwrap_or(fallback)
-}
-
-/// Reads the pairs kept at `path` (`$DM_TEMP/vk_view_formats.txt`; null: none kept across runs)
-/// once: the number of pairs, into `*dropped` the lines it left out (the file is written again
-/// without them) and into `*unsaved` whether that write failed.
-///
-/// # Safety
-/// `path` is null or a NUL-terminated string; `dropped` and `unsaved` are null or valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_tex_vl_open(
-    path: *const c_char,
-    dropped: *mut u32,
-    unsaved: *mut bool,
-) -> i32 {
-    // SAFETY: as documented.
-    let p = (!path.is_null())
-        .then(|| {
-            unsafe { CStr::from_ptr(path) }
-                .to_string_lossy()
-                .into_owned()
-        })
-        .filter(|s| !s.is_empty());
-    let (n, d, bad) = vl((0, 0, false), |t| {
-        t.path = p.map(PathBuf::from);
-        let text = t
-            .path
-            .as_ref()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .unwrap_or_default();
-        let (n, d) = t.read(&text);
-        (n, d, d > 0 && !t.save())
-    });
-    // SAFETY: as documented.
-    if let Some(o) = unsafe { dropped.as_mut() } {
-        *o = d as u32;
-    }
-    // SAFETY: as documented.
-    if let Some(o) = unsafe { unsaved.as_mut() } {
-        *o = bad;
-    }
-    n as i32
-}
-
-/// The other formats an image of format `a` and size `w` x `h` takes (`img`: also the pairs kept
-/// for every size) into `out`, at most `max`: their number.
-///
-/// # Safety
-/// `out` holds `max` values or `max` is 0.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_tex_vl_formats(
-    a: i32,
-    w: u32,
-    h: u32,
-    img: bool,
-    out: *mut i32,
-    max: i32,
-) -> i32 {
-    if out.is_null() || max <= 0 {
-        return 0;
-    }
-    let v = vl(Vec::new(), |t| t.formats(a, w, h, img, max as usize));
-    // SAFETY: `out` holds `max` >= v.len() values.
-    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
-    v.len() as i32
-}
-
-/// Learns `b` as a view of images of format `a` and size `w` x `h` (`run`: for this run only, not
-/// written): `PN_TEX_VL_*` (a pair kept across runs is written at once).
-#[unsafe(no_mangle)]
-pub extern "C" fn pn_tex_vl_learn(a: i32, b: i32, w: u32, h: u32, run: bool) -> i32 {
-    vl(viewlearn::PN_TEX_VL_KNOWN, |t| {
-        match t.learn(a, b, w, h, run) {
-            Learned::Known => viewlearn::PN_TEX_VL_KNOWN,
-            Learned::ImageFull => viewlearn::PN_TEX_VL_IMAGE_FULL,
-            Learned::New { evicted } => {
-                if !run && !t.save() {
-                    viewlearn::PN_TEX_VL_NEW_UNSAVED
-                } else if evicted {
-                    viewlearn::PN_TEX_VL_NEW_EVICTED
-                } else {
-                    viewlearn::PN_TEX_VL_NEW
-                }
-            }
-        }
-    })
+pub extern "C" fn pn_tex_view_pair_ok(a: i32, b: i32) -> bool {
+    crate::viewlearn::pair_ok(a, b)
 }
 
 // ---------- adaptive hot texel buffer bypass (hot_tbuf.rs; vka_tex.c) ----------

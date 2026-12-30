@@ -6,15 +6,13 @@
 //!   the GPU (`vka_mem.c` lookup, `vka_addr`).
 //! - [`lifetime`]: images and views reached only through generation-checked handles, destroyed
 //!   only after the last submission that used them is done.
-//! - [`texlimit`]: the texture cache's limit and which images it may evict, in which order.
 //! - [`strategy`]: placed maps, the exported alias, the AHardwareBuffer alias or shadow buffers,
 //!   from the startup probes.
 //! - [`shadow`]: follows the C texture cache (`DM_VK_MEM_SHADOW`) and counts where the rules
 //!   here would have decided otherwise.
 //! - [`vwin`]: windows over an NVN virtual pool (one sparse buffer, or a mirror copy where
 //!   sparse buffers cannot take the guest memory), as `vka_mem.c` `vka_vwin_run` uses them.
-//! - [`trim`]: the HAL's memory advice (`cache_trim_level`) applied to the image cache and the
-//!   background pipeline work.
+//! - [`trim`]: the HAL's memory advice (`cache_trim_level`) applied to the background pipeline work and the uploads.
 //! - [`pool_policy`]: deferred pool materialization, zero-slack sizing under low RAM, and
 //!   `gmem_active` gating for addressed texture-only pools.
 //! - [`bounds`]: Tier-1 leaf-locked buffer bounds table to narrow unknown-length lookups without
@@ -39,6 +37,7 @@
 //! - [`sa_align`]: 64 KB alignment of the SDK allocator's large blocks, and its counters.
 //! - [`live_pools`]: the game's live memory pools, for threads that read a texture's pool later (`nvn_pool.c`, `vka_tex.c`).
 //! - [`flushed`]: what the CPU published with `nvnMemoryPoolFlushMappedRange` (`nvn_pool.c`, `vka_tex.c`).
+//! - `dirty`: what the CPU wrote since the GPU's copy of it was made, by write protection (`nvn_dirty.h`).
 //! - [`virtual_pools`]: the page tables of NVN virtual pools, and what the replay reads through them (`nvn_vpool.c`, `vka_mem.c`,
 //!   `vka_tex.c`).
 //! - [`ffi`]: the C ABI (`engine/include/pn_memory.h`), called per resource lifetime event, per
@@ -47,6 +46,8 @@
 pub mod app_pool;
 pub mod bounds;
 pub mod bss_fileback;
+#[cfg(unix)]
+pub mod dirty;
 pub mod extents;
 pub mod fb_set;
 #[cfg(unix)]
@@ -69,7 +70,6 @@ pub mod shadow;
 pub mod stats;
 pub mod strategy;
 pub mod tex_defer;
-pub mod texlimit;
 pub mod trim;
 #[cfg(unix)]
 pub mod virtual_pools;
@@ -126,7 +126,6 @@ pub use shadow::{
 pub use stats::*;
 pub use strategy::{PnMemChoice, PnMemProbe, ahb_fd_pick, ahb_probe_due, choose, fd_look};
 pub use tex_defer::{PN_MEM_TEX_DEFER_CAP, PnTexDeferRange, TexDefer};
-pub use texlimit::{PnEvictCand, PnPruneKept, PnTexLimitCfg, PnTexLimitIn};
 pub use vwin::{
     PN_MEM_VW_GRAN, PN_MEM_VW_MAX, PN_MEM_VW_MIRROR, PN_MEM_VW_MIRROR_CAP,
     PN_MEM_VW_MIRROR_CAP_LOW, PN_MEM_VW_MIRROR_CAP_MID, PN_MEM_VW_PIECES, PN_MEM_VW_RW_WIN_CAP,

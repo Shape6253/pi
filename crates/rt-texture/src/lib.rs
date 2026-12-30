@@ -4,20 +4,25 @@
 //!
 //! - [`format`]: the format plan, one per NVN format and device: the Vulkan format an image is
 //!   made in, the one it is viewed in, its block, and whether its blocks are decoded on the CPU.
+//! - [`image`]: the image of a texture and what the cache knows of it.
+//! - [`new_image`]: what a new image is made as: its size, the formats its views may take, its usage.
+//! - [`sparse`]: sparse textures: which of their levels an image holds.
 //! - [`layout`]: how a texture lies in the game's memory: its size, and where its levels start.
 //! - [`linear`]: linear textures in it: their rows, and `WriteTexels` into them.
 //! - [`bcn`]: the software BC1 to BC7 decoder, for the formats a driver cannot sample.
-//! - [`pool`]: whether vertex-pipeline modules report the textures they read through the pool.
+//! - [`pool`]: the texture pool shaders read by ID: the tables' lengths, what each slot holds, which IDs were read.
 //! - [`upload`]: the parallel texture upload's plan: whether the upload helper threads take a
 //!   texture, its pieces and the runs of block rows they deswizzle (and decode, for BCn).
 //! - [`viewlearn`]: the learned view formats: which other formats an image of a format and size
 //!   takes in its format list, learned from the views the game asks for, kept across runs.
+//! - [`content`]: where a new image's content comes from: its storage, once or followed, or the GPU.
 //! - [`gpu_writes`]: pending GPU writes into guest memory: ledger, chunk bloom filter, 4-KiB
 //!   span index, newest-first overlay, content reconstruction, and done-write draining.
 //! - [`read_texels`]: `nvnTextureReadTexels`: the region in blocks, and its texels from the storage.
 //! - [`region_writes`]: pending `WriteTexels` region-write queue, alignment validator, coalescer,
 //!   and prepare-time texel-overlap tracker.
 //! - [`texfollow`]: texture-follow policy (`DM_VK_TEX_FOLLOW`) and GPU-written guest range set.
+//! - [`texlimit`]: the texture cache's limit and which images it may evict, in which order.
 //! - [`texown`]: texture-serial ownership map and image-retirement fence helper.
 //! - [`live_images`]: the texture cache's live images: the list and its chains by storage address.
 //! - [`sampler`]: what an NVN sampler is in Vulkan's terms, and the sampler IDs the game registered.
@@ -34,15 +39,21 @@
 pub mod astc_spv;
 pub mod astc_state;
 pub mod bcn;
+/// cbindgen:ignore
+pub mod block_linear_spv;
+pub mod content;
 pub mod deswizzle;
 pub mod edge_hash;
 pub mod ffi;
 pub mod format;
 pub mod gpu_writes;
 pub mod hot_tbuf;
+pub mod image;
 pub mod layout;
 pub mod linear;
 pub mod live_images;
+/// cbindgen:ignore
+pub mod new_image;
 pub mod pool;
 pub mod read_texels;
 pub mod region_writes;
@@ -50,8 +61,10 @@ pub mod relist;
 pub mod sampler;
 pub mod serial_map;
 pub mod soft;
+pub mod sparse;
 pub mod tbuf;
 pub mod texfollow;
+pub mod texlimit;
 pub mod texown;
 pub mod upload;
 pub mod view_formats;

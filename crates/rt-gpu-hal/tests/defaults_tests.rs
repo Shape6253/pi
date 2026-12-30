@@ -35,8 +35,8 @@ fn today(driver_id: i32, driver_version: u32, _adreno_740: bool) -> PnBackendDef
         subgroup_gs: !t,                          // rt-pso module/subgroups.rs
         shuffle_lds: t,                           // rt-pso module/subgroups.rs
         one_lane_profile: q,                      // rt-pso module/chain.rs one_lane_forced
-        gs_fill: q,                               // vka_shader.c gs_fill
-        quad_shfl: t,                             // vka_shader.c quad_shfl
+        gs_fill: q,                               // rt-pso module/chain.rs gs_fill
+        quad_shfl: t,                             // rt-pso module/chain.rs quad_shfl
         img_decl: !old,                           // vka_shader.c idecl_views (enabled on Qualcomm >= 512.800)
         prewarm_threads: if old { 0 } else { 4 }, // vka_pso.c pso_prewarm_threads
         prewarm_startup: !old,                    // vka_pso.c startup wait
@@ -57,7 +57,7 @@ fn today(driver_id: i32, driver_version: u32, _adreno_740: bool) -> PnBackendDef
         scaled_formats_missing: q && old,         // vka_auto.h DM_VK_VIN_SCALED_CVT rule (probed on Qualcomm >= 512.800)
         turnip_debug_env: t,                      // vka_dev.c TU_DEBUG / IR3_SHADER_DEBUG
         skip_timeline_probe: driver_id == VK_DRIVER_ID_MESA_RADV, // vka_dev.c timelines
-        compile_lock: m && (driver_version >> 22) == 49, // vka_dev.c (new with compile_lock.rs)
+        compile_lock: m && (driver_version >> 22) == 49, // rt-vk-backend pipeline/compile.rs
         present_gate_wait_ms: if t { 30 } else { 0 }, // vka_present.c
         zshare_big_color: t,                      // vka_tex.c vkz_max
         fsr3_wave: t,                             // vka_fsr3.c

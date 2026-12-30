@@ -3,7 +3,7 @@
 //! The part of Vulkan the textures use: `vulkan_core.h`'s structures and numbers, and the device's functions as the
 //! replay's own table holds them (`vka.h` `vk`), with everything it put around the driver's.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr::null;
 
 /// A Vulkan function without its type (`PFN_vkVoidFunction`).
@@ -25,22 +25,59 @@ pub(super) const BUFFER_TRANSFER_DST: u32 = 2;
 pub(super) const POOL_RESET_COMMAND_BUFFER: u32 = 2;
 pub(super) const ONE_TIME_SUBMIT: u32 = 1;
 pub(super) const FEATURE_SAMPLED_LINEAR: u32 = 0x1000;
+pub(super) const DESCRIPTOR_SAMPLER: i32 = 0;
+pub(super) const DESCRIPTOR_SAMPLED_IMAGE: i32 = 2;
+pub(super) const DESCRIPTOR_STORAGE_IMAGE: i32 = 3;
+pub(super) const DESCRIPTOR_STORAGE_BUFFER: i32 = 7;
+/// `VK_SHADER_STAGE_COMPUTE_BIT`.
+pub(super) const STAGE_SHADER_COMPUTE: u32 = 0x20;
+/// `VK_SHADER_STAGE_ALL`.
+pub(super) const STAGE_SHADER_ALL: u32 = 0x7fff_ffff;
+pub(super) const SET_LAYOUT_PUSH: u32 = 1;
+pub(super) const SET_LAYOUT_UPDATE_AFTER_BIND_POOL: u32 = 2;
+pub(super) const POOL_UPDATE_AFTER_BIND: u32 = 2;
+pub(super) const BINDING_UPDATE_AFTER_BIND: u32 = 1;
+pub(super) const BINDING_UPDATE_UNUSED_WHILE_PENDING: u32 = 2;
+pub(super) const BINDING_PARTIALLY_BOUND: u32 = 4;
+pub(super) const BIND_COMPUTE: i32 = 1;
 pub(super) const FEATURE_UNIFORM_TEXEL_BUFFER: u32 = 0x8;
 pub(super) const FEATURE_STORAGE_TEXEL_BUFFER: u32 = 0x10;
 pub(super) const STAGE_TOP_OF_PIPE: u32 = 1;
 pub(super) const STAGE_TRANSFER: u32 = 0x1000;
+pub(super) const STAGE_VERTEX: u32 = 8;
+pub(super) const STAGE_FRAGMENT: u32 = 0x80;
+pub(super) const STAGE_COMPUTE: u32 = 0x800;
 pub(super) const STAGE_HOST: u32 = 0x4000;
 pub(super) const STAGE_ALL: u32 = 0x1_0000;
+pub(super) const ACCESS_SHADER_READ: u32 = 0x20;
+pub(super) const ACCESS_SHADER_WRITE: u32 = 0x40;
 pub(super) const ACCESS_TRANSFER_READ: u32 = 0x800;
 pub(super) const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
 pub(super) const ACCESS_HOST_READ: u32 = 0x2000;
 pub(super) const ACCESS_MEMORY_WRITE: u32 = 0x1_0000;
 /// Every read and every write.
 pub(super) const ACCESS_MEMORY: u32 = 0x1_8000;
+/// `VkImageType`.
+pub(super) const IMAGE_2D: i32 = 1;
+pub(super) const IMAGE_3D: i32 = 2;
+/// `VkImageCreateFlagBits`.
+pub(super) const CREATE_SPARSE_BINDING: u32 = 1;
+pub(super) const CREATE_SPARSE_RESIDENCY: u32 = 2;
 pub(super) const IMAGE_MUTABLE_FORMAT: u32 = 8;
+pub(super) const CREATE_CUBES: u32 = 0x10;
+pub(super) const CREATE_2D_ARRAY_VIEWS: u32 = 0x20;
+/// `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`.
+pub(super) const CREATE_BLOCK_VIEWS: u32 = 0x80;
+pub(super) const CREATE_EXTENDED_USAGE: u32 = 0x100;
+pub(super) const CREATE_ALIAS: u32 = 0x400;
+/// `VK_IMAGE_COMPRESSION_DISABLED_EXT`.
+pub(super) const COMPRESSION_DISABLED: u32 = 4;
 pub(super) const USAGE_TRANSFER_SRC: u32 = 1;
 pub(super) const USAGE_TRANSFER_DST: u32 = 2;
 pub(super) const USAGE_SAMPLED: u32 = 4;
+pub(super) const USAGE_STORAGE: u32 = 8;
+pub(super) const USAGE_COLOR: u32 = 0x10;
+pub(super) const USAGE_DEPTH: u32 = 0x20;
 const QUEUE_FAMILY_IGNORED: u32 = !0;
 
 macro_rules! info {
@@ -103,6 +140,14 @@ info!(
     FormatListInfo = 1_000_147_000 {
         count: u32,
         formats: *const i32,
+    }
+);
+info!(
+    /// `VkImageCompressionControlEXT`.
+    CompressionInfo = 1_000_338_001 {
+        flags: u32,
+        planes: u32,
+        rates: *const u32,
     }
 );
 info!(
@@ -202,6 +247,139 @@ info!(
     }
 );
 
+info!(
+    /// `VkDescriptorSetLayoutCreateInfo`.
+    SetLayoutInfo = 32 {
+        flags: u32,
+        count: u32,
+        bindings: *const SetLayoutBinding,
+    }
+);
+info!(
+    /// `VkDescriptorSetLayoutBindingFlagsCreateInfo`.
+    BindingFlagsInfo = 1_000_161_000 {
+        count: u32,
+        flags: *const u32,
+    }
+);
+info!(
+    /// `VkDescriptorPoolCreateInfo`.
+    DescriptorPoolInfo = 33 {
+        flags: u32,
+        sets: u32,
+        count: u32,
+        sizes: *const PoolSize,
+    }
+);
+info!(
+    /// `VkDescriptorSetAllocateInfo`.
+    SetInfo = 34 {
+        pool: u64,
+        count: u32,
+        layouts: *const u64,
+    }
+);
+info!(
+    /// `VkPipelineLayoutCreateInfo`.
+    PipelineLayoutInfo = 30 {
+        flags: u32,
+        sets: u32,
+        set_layouts: *const u64,
+        ranges: u32,
+        push: *const PushRange,
+    }
+);
+info!(
+    /// `VkShaderModuleCreateInfo`.
+    ShaderInfo = 16 {
+        flags: u32,
+        size: usize,
+        code: *const u32,
+    }
+);
+info!(
+    /// `VkPipelineShaderStageCreateInfo`.
+    ShaderStage = 18 {
+        flags: u32,
+        stage: u32,
+        module: u64,
+        name: *const c_char,
+        constants: *const c_void,
+    }
+);
+info!(
+    /// `VkComputePipelineCreateInfo`.
+    ComputePipelineInfo = 29 {
+        flags: u32,
+        stage: ShaderStage,
+        layout: u64,
+        base: u64,
+        base_index: i32,
+    }
+);
+info!(
+    /// `VkWriteDescriptorSet`.
+    WriteSet = 35 {
+        set: u64,
+        binding: u32,
+        element: u32,
+        count: u32,
+        kind: i32,
+        images: *const ImageUse,
+        buffers: *const BufferPart,
+        texel_views: *const u64,
+    }
+);
+
+/// `VkDescriptorSetLayoutBinding`.
+#[repr(C)]
+pub(super) struct SetLayoutBinding {
+    pub binding: u32,
+    pub kind: i32,
+    pub count: u32,
+    pub stages: u32,
+    pub samplers: *const u64,
+}
+
+/// `VkDescriptorPoolSize`.
+#[repr(C)]
+pub(super) struct PoolSize {
+    pub kind: i32,
+    pub count: u32,
+}
+
+/// `VkBufferCopy`.
+#[repr(C)]
+pub(super) struct BufferCopy {
+    pub from: u64,
+    pub to: u64,
+    pub size: u64,
+}
+
+/// `VkPushConstantRange`.
+#[repr(C)]
+pub(super) struct PushRange {
+    pub stages: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// `VkDescriptorBufferInfo`.
+#[repr(C)]
+pub(super) struct BufferPart {
+    pub buffer: u64,
+    pub offset: u64,
+    pub range: u64,
+}
+
+/// `VkDescriptorImageInfo`.
+#[repr(C)]
+pub(super) struct ImageUse {
+    pub sampler: u64,
+    pub view: u64,
+    pub layout: i32,
+}
+
 impl ImageBarrier {
     /// A layout change of the whole colour image within one queue family.
     pub fn layout(image: u64, from: i32, to: i32, access: u32) -> Self {
@@ -299,6 +477,17 @@ pub(super) struct MemoryRequirements {
     pub types: u32,
 }
 
+/// `VkImageFormatProperties`.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct ImageFormatProperties {
+    pub extent: [u32; 3],
+    pub levels: u32,
+    pub layers: u32,
+    pub samples: u32,
+    pub bytes: u64,
+}
+
 /// `VkFormatProperties`.
 #[repr(C)]
 #[derive(Default)]
@@ -313,7 +502,9 @@ const _: () = {
     assert!(size_of::<ReductionInfo>() == 24);
     assert!(size_of::<BufferViewInfo>() == 56);
     assert!(size_of::<FormatListInfo>() == 32);
+    assert!(size_of::<CompressionInfo>() == 32);
     assert!(size_of::<ImageInfo>() == 88);
+    assert!(size_of::<ImageFormatProperties>() == 32);
     assert!(size_of::<AllocateInfo>() == 32);
     assert!(size_of::<ImageViewInfo>() == 80);
     assert!(size_of::<ImageBarrier>() == 72);
@@ -325,6 +516,16 @@ const _: () = {
     assert!(size_of::<BeginInfo>() == 32);
     assert!(size_of::<MemoryBarrier>() == 24);
     assert!(size_of::<ImageBlit>() == 80);
+    assert!(size_of::<SetLayoutInfo>() == 32);
+    assert!(size_of::<BindingFlagsInfo>() == 32);
+    assert!(size_of::<DescriptorPoolInfo>() == 40);
+    assert!(size_of::<SetInfo>() == 40);
+    assert!(size_of::<PipelineLayoutInfo>() == 48);
+    assert!(size_of::<ShaderInfo>() == 40);
+    assert!(size_of::<ShaderStage>() == 48);
+    assert!(size_of::<ComputePipelineInfo>() == 96);
+    assert!(size_of::<WriteSet>() == 64);
+    assert!(size_of::<SetLayoutBinding>() == 24);
 };
 
 type Alloc = *const c_void;
@@ -338,6 +539,8 @@ type Destroy = unsafe extern "C" fn(Handle, u64, Alloc);
 #[derive(Clone, Copy)]
 pub struct PnVkbTexFns {
     pub format_properties: PnVkbFn,
+    pub image_format_properties: PnVkbFn,
+    pub sparse_format_properties: PnVkbFn,
     pub create_sampler: PnVkbFn,
     pub create_buffer_view: PnVkbFn,
     pub destroy_buffer_view: PnVkbFn,
@@ -365,6 +568,24 @@ pub struct PnVkbTexFns {
     pub end_command_buffer: PnVkbFn,
     pub cmd_blit_image: PnVkbFn,
     pub cmd_copy_image_to_buffer: PnVkbFn,
+    pub create_set_layout: PnVkbFn,
+    pub destroy_set_layout: PnVkbFn,
+    pub create_pipeline_layout: PnVkbFn,
+    pub destroy_pipeline_layout: PnVkbFn,
+    pub create_shader: PnVkbFn,
+    pub destroy_shader: PnVkbFn,
+    pub destroy_pipeline: PnVkbFn,
+    pub update_sets: PnVkbFn,
+    pub cmd_bind_pipeline: PnVkbFn,
+    pub cmd_bind_sets: PnVkbFn,
+    pub cmd_push_constants: PnVkbFn,
+    pub cmd_dispatch: PnVkbFn,
+    pub create_descriptor_pool: PnVkbFn,
+    pub allocate_sets: PnVkbFn,
+    pub cmd_copy_buffer: PnVkbFn,
+    pub cmd_fill_buffer: PnVkbFn,
+    /// Null: descriptors are not pushed on this device.
+    pub cmd_push_set: PnVkbFn,
 }
 
 macro_rules! functions {
@@ -393,6 +614,8 @@ macro_rules! functions {
 
 functions!(
     format_properties: unsafe extern "C" fn(Handle, i32, *mut FormatProperties),
+    image_format_properties: unsafe extern "C" fn(Handle, i32, i32, i32, u32, u32, *mut ImageFormatProperties) -> i32,
+    sparse_format_properties: unsafe extern "C" fn(Handle, i32, i32, u32, u32, i32, *mut u32, *mut c_void),
     create_sampler: Create<SamplerInfo>,
     create_buffer_view: Create<BufferViewInfo>,
     destroy_buffer_view: Destroy,
@@ -431,6 +654,22 @@ functions!(
     end_command_buffer: unsafe extern "C" fn(Handle) -> i32,
     cmd_blit_image: unsafe extern "C" fn(Handle, u64, i32, u64, i32, u32, *const ImageBlit, i32),
     cmd_copy_image_to_buffer: unsafe extern "C" fn(Handle, u64, i32, u64, u32, *const BufferImageCopy),
+    create_set_layout: Create<SetLayoutInfo>,
+    destroy_set_layout: Destroy,
+    create_pipeline_layout: Create<PipelineLayoutInfo>,
+    destroy_pipeline_layout: Destroy,
+    create_shader: Create<ShaderInfo>,
+    destroy_shader: Destroy,
+    destroy_pipeline: Destroy,
+    update_sets: unsafe extern "C" fn(Handle, u32, *const WriteSet, u32, *const c_void),
+    cmd_bind_pipeline: unsafe extern "C" fn(Handle, i32, u64),
+    cmd_bind_sets: unsafe extern "C" fn(Handle, i32, u64, u32, u32, *const u64, u32, *const u32),
+    cmd_push_constants: unsafe extern "C" fn(Handle, u64, u32, u32, u32, *const c_void),
+    cmd_dispatch: unsafe extern "C" fn(Handle, u32, u32, u32),
+    create_descriptor_pool: Create<DescriptorPoolInfo>,
+    allocate_sets: unsafe extern "C" fn(Handle, *const SetInfo, *mut u64) -> i32,
+    cmd_copy_buffer: unsafe extern "C" fn(Handle, u64, u64, u32, *const BufferCopy),
+    cmd_fill_buffer: unsafe extern "C" fn(Handle, u64, u64, u64, u32),
 );
 
 impl Vk {
@@ -443,4 +682,15 @@ impl Vk {
             r => Err(r),
         }
     }
+}
+
+/// `vkCmdPushDescriptorSetKHR`.
+pub(super) type PushSet = unsafe extern "C" fn(Handle, i32, u64, u32, u32, *const WriteSet);
+
+/// # Safety
+///
+/// `f` is null or that function.
+pub(super) unsafe fn push_set(f: PnVkbFn) -> Option<PushSet> {
+    // SAFETY: as documented; function pointers of the C ABI.
+    f.map(|f| unsafe { std::mem::transmute::<unsafe extern "C" fn(), PushSet>(f) })
 }

@@ -9,7 +9,7 @@ use super::{Tex, lock, tex};
 use crate::diag::cfmt::Hex;
 use rt_texture::read_texels::{Out, Plan, PnTexRead};
 use std::ffi::c_void;
-use std::ptr::{from_ref, null, null_mut};
+use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
@@ -266,8 +266,7 @@ impl Reader {
                 ..Default::default()
             };
         }
-        barrier(
-            t,
+        t.barrier(
             cmd,
             STAGE_ALL,
             STAGE_TRANSFER,
@@ -307,8 +306,7 @@ impl Reader {
         }
         // SAFETY: after `read_image`, by the same thread.
         unsafe { (t.host.read_recorded)() };
-        barrier(
-            t,
+        t.barrier(
             cmd,
             STAGE_TRANSFER,
             STAGE_HOST,
@@ -349,8 +347,7 @@ impl Reader {
             );
             (t.vk.cmd_blit_image)(cmd, from, general, to, general, 1, &blit, linear.into());
         }
-        barrier(
-            t,
+        t.barrier(
             cmd,
             STAGE_TRANSFER,
             STAGE_TRANSFER,
@@ -408,17 +405,6 @@ impl Reader {
     }
 }
 
-fn barrier(t: &Tex, cmd: Handle, from: u32, to: u32, src_access: u32, dst_access: u32) {
-    let all = MemoryBarrier {
-        src_access,
-        dst_access,
-        ..Default::default()
-    };
-    let all = from_ref(&all).cast();
-    // SAFETY: a command buffer being recorded.
-    unsafe { (t.vk.cmd_pipeline_barrier)(cmd, from, to, 0, 1, all, 0, null(), 0, null()) }
-}
-
 /// What was read, and from where (None: from nowhere).
 fn say(t: &Tex, r: &PnTexRead, from: Option<&str>) {
     static SAID: AtomicI32 = AtomicI32::new(0);
@@ -430,12 +416,12 @@ fn say(t: &Tex, r: &PnTexRead, from: Option<&str>) {
         "{}ReadTexels: texture serial {} {}x{}x{} target {} format {} flags {} level {} layer {}, region {x},{y},{z} {w}x{h}x{d}: read from its {}{}",
         if from.is_some() { "" } else { "[RED] " },
         r.serial,
-        r.width,
-        r.height,
-        r.depth,
-        r.target,
-        Hex(u64::from(r.format as u32)),
-        Hex(u64::from(r.flags as u32)),
+        r.d.width,
+        r.d.height,
+        r.d.depth,
+        r.d.target,
+        Hex(u64::from(r.d.format as u32)),
+        Hex(u64::from(r.d.flags as u32)),
         r.level,
         r.layer,
         from.unwrap_or("nothing readable"),

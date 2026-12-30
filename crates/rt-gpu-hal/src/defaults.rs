@@ -50,7 +50,7 @@ pub struct PnBackendDefaults {
     pub quad_shfl: bool,
     /// `DM_VK_IMG_DECL`: views of the formats a shader's images declare.
     pub img_decl: bool,
-    // Pipelines (vka_pso.c, vka_psogate.h)
+    // Pipelines (vka_pso.c, rt-pso pso_gate.rs)
     /// `DM_VK_PREWARM`: number of prewarm threads when the switch is unset.
     pub prewarm_threads: u32,
     /// The first start waits for the prewarm list even without a set switch.
@@ -93,7 +93,7 @@ pub struct PnBackendDefaults {
     pub turnip_debug_env: bool,
     /// The host-event timeline probe is skipped (the GPU signals timelines).
     pub skip_timeline_probe: bool,
-    /// Every call into the driver's shader compiler, on every thread, one at a time (`compile_lock.rs`). `DM_VK_PSO_SLOTS`
+    /// Every call into the driver's shader compiler, on every thread, one at a time (rt-pso `turn.rs`). `DM_VK_PSO_SLOTS`
     /// of 2 or more turns it off.
     pub compile_lock: bool,
     // Other replay files (present, textures, FSR 3)

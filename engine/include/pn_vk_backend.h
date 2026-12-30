@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include "pn_engine_config.h"
 #include "pn_gpu_hal.h"
+#include "pn_memory.h"
 #include "pn_pso.h"
 #include "pn_texture.h"
 
@@ -371,6 +372,39 @@
  * The base module with float outputs retyped for integer targets (`VKA_FS_RETYPE`).
  */
 #define PN_VKB_FS_RETYPE 4
+
+/**
+ * [`pn_compile_enter`]: compile without a record (the guard is off or every slot is taken).
+ */
+#define PN_COMPILE_OFF -1
+
+/**
+ * [`pn_compile_enter`]: do not compile.
+ */
+#define PN_COMPILE_LEFT_OUT -2
+
+/**
+ * [`pn_compile_enter`] with [`PN_COMPILE_NOWAIT`]: another compile holds the driver (`turn.rs`), so queue the
+ * pipeline; a cache-only try made all the same is answered as a miss.
+ */
+#define PN_COMPILE_BUSY -3
+
+/**
+ * Added to the kind: the caller can queue the pipeline instead of waiting for another thread's compile.
+ */
+#define PN_COMPILE_NOWAIT 256
+
+/**
+ * The bindings one stage has of the direct set (`DMSH_VK_STAGE_BINDINGS`), and those of the five graphics stages.
+ */
+#define PN_VKB_STAGE_BINDINGS 64
+
+/**
+ * The set of the pool reads' bitmap in every pipeline layout, and its binding there.
+ */
+#define PN_VKB_POOL_READS_SET 2
+
+#define PN_VKB_POOL_READS_BINDING 0
 
 /**
  * Maximum number of queued `(semaphore, value, fence)` entries in the ring.
@@ -1258,6 +1292,43 @@ typedef struct PnVkbModuleDevice {
 } PnVkbModuleDevice;
 
 /**
+ * What the gate goes by, looked at again after [`FRESH`].
+ */
+typedef struct PnVkbGateNow {
+    /**
+     * `MemAvailable` in MiB, the process's memory maps and how many it may have.
+     */
+    uint64_t available_mb;
+    int maps;
+    int maps_most;
+    /**
+     * `DM_VK_PSO_SLOTS` (live), below 0: not set; whether the player set it.
+     */
+    int slots;
+    bool set;
+    /**
+     * The driver's default is one at a time.
+     */
+    bool single;
+} PnVkbGateNow;
+
+/**
+ * The replay's side of the gate, constant for the process.
+ */
+typedef struct PnVkbGateHost {
+    void (*look)(struct PnVkbGateNow *now);
+    /**
+     * Returns when background work may go on; `ahead`: of work done ahead of the frames.
+     */
+    void (*pause)(bool ahead);
+    /**
+     * Pipelines draws wait for, and whether the start waits for the prewarm (two `_Atomic int`).
+     */
+    const int *waiting;
+    const int *starting;
+} PnVkbGateHost;
+
+/**
  * `vka_layout`: 0 where there is none.
  */
 typedef struct PnVkbLayout {
@@ -1326,6 +1397,88 @@ typedef struct PnVkbTexReadImage {
      */
     bool same_bytes;
 } PnVkbTexReadImage;
+
+/**
+ * Memory the CPU writes and the GPU reads and writes, kept as long as the process.
+ */
+typedef struct PnVkbKeptMemory {
+    uint64_t buffer;
+    uint64_t offset;
+    uint8_t *ptr;
+} PnVkbKeptMemory;
+
+/**
+ * What an image asks of the parts of the replay that are C. Each is callable under the cache's lock.
+ */
+typedef struct PnVkbImageHost {
+    /**
+     * The newest fence reserved.
+     */
+    uint64_t (*fence_last)(void);
+    /**
+     * The serial a pool was initialized with, 0 = it is not live; its flags and whether it is a sparse one, unless null.
+     */
+    uint64_t (*pool_live)(const void *pool, uint32_t *flags, int *sparse);
+    /**
+     * The pools finalized so far.
+     */
+    uint64_t (*pools_gone)(void);
+    /**
+     * Whether a movie is decoded into these bytes, and the bytes from one row to the next, 0 = not known.
+     */
+    int (*video)(const void *mem, uint64_t len, uint32_t *stride);
+    /**
+     * Whether these bytes of guest memory lie in one `VkBuffer`; and `at`'s offset in it.
+     */
+    int (*placed)(uint64_t at, uint64_t len, uint64_t *buffer, uint64_t *offset, uint64_t *address);
+    /**
+     * `vkAllocateMemory` and `vkBindImageMemory` for an image: an own run or allocation; the zeroed memory of the images
+     * with this key; the allocation of `whole` bytes the family with this key shares. `fresh`: this call allocated it.
+     */
+    int32_t (*bind_own)(uint64_t image, uint32_t kind, const void*, vka_imem *m);
+    int32_t (*bind_zeroed)(uint64_t image,
+                           uint32_t kind,
+                           const void *needs,
+                           const void *key,
+                           uint32_t key_len,
+                           vka_imem *m,
+                           int *fresh);
+    int32_t (*bind_family)(uint64_t image,
+                           uint32_t kind,
+                           const void *needs,
+                           uint64_t whole,
+                           const void *key,
+                           uint32_t key_len,
+                           vka_imem *m,
+                           int *fresh,
+                           uint64_t *grew);
+    /**
+     * Allocations images hold.
+     */
+    uint64_t (*allocations)(void);
+    /**
+     * So many bytes more are allocated.
+     */
+    void (*grew)(uint64_t bytes);
+    /**
+     * Sparse residency: whether there is any, its address space taken (0 = full) and given back, an image's tiles (null =
+     * make it dense), how many of its levels are bound by tile, and a line about all of it.
+     */
+    int (*sparse_on)(void);
+    int (*sparse_take)(uint64_t bytes);
+    void (*sparse_give)(uint64_t bytes);
+    vks_img *(*sparse_new)(uint64_t image,
+                           uint32_t kind,
+                           uint32_t w,
+                           uint32_t h,
+                           uint32_t levels,
+                           uint32_t layers,
+                           uint32_t tile_w,
+                           uint32_t tile_h,
+                           uint32_t tiled);
+    uint32_t (*sparse_tiled)(const vks_img *tiles);
+    void (*sparse_stats)(char *out, size_t size);
+} PnVkbImageHost;
 
 /**
  * What the textures ask the replay for. No callback may be null; each is callable from any thread.
@@ -1406,6 +1559,46 @@ typedef struct PnVkbTexHost {
      * Submits `cmd` and waits for its `fence`; 0 = it was not done.
      */
     int (*submit_and_wait)(void *cmd, uint64_t fence);
+    /**
+     * `vkCreateComputePipelines` for one pipeline, with the pipeline cache; its `VkResult` or -1, with the nanoseconds it
+     * took. `stop`: it waits for its turn among the background compiles and is not started once this is not zero any more;
+     * null: at once.
+     */
+    int (*compile)(const void *info,
+                   bool in_frame,
+                   const int *stop,
+                   uint64_t *pipeline,
+                   uint64_t *ns);
+    /**
+     * The calling thread works beside the frames from now on, under `name`.
+     */
+    void (*background)(const char *name);
+    /**
+     * A descriptor set of the submission being recorded for a `VkDescriptorSetLayout`, 0 = none.
+     */
+    uint64_t (*descriptor_set)(uint64_t layout);
+    /**
+     * These bytes of guest memory are written by what is being recorded.
+     */
+    void (*storage_written)(uint64_t addr, uint64_t len);
+    /**
+     * Host-visible memory for good; 0 = there is none.
+     */
+    int (*kept_memory)(uint64_t bytes, uint64_t align, struct PnVkbKeptMemory *out);
+    /**
+     * A shader read the texture `id` through the pool. 1: it has an image, now marked used in `frame` and by `fence`; 0: it
+     * has none; -1: no sampled texture is registered there any more.
+     */
+    int (*pool_read)(int id, uint64_t frame, uint64_t fence);
+    /**
+     * Its slot is to be written again at this submission.
+     */
+    void (*pool_slot_again)(int id);
+    /**
+     * Another pipeline was bound: the draws set all of their state again.
+     */
+    void (*pipeline_changed)(void);
+    struct PnVkbImageHost images;
 } PnVkbTexHost;
 
 /**
@@ -1420,6 +1613,8 @@ typedef void (*PnVkbFn)(void);
  */
 typedef struct PnVkbTexFns {
     PnVkbFn format_properties;
+    PnVkbFn image_format_properties;
+    PnVkbFn sparse_format_properties;
     PnVkbFn create_sampler;
     PnVkbFn create_buffer_view;
     PnVkbFn destroy_buffer_view;
@@ -1447,6 +1642,26 @@ typedef struct PnVkbTexFns {
     PnVkbFn end_command_buffer;
     PnVkbFn cmd_blit_image;
     PnVkbFn cmd_copy_image_to_buffer;
+    PnVkbFn create_set_layout;
+    PnVkbFn destroy_set_layout;
+    PnVkbFn create_pipeline_layout;
+    PnVkbFn destroy_pipeline_layout;
+    PnVkbFn create_shader;
+    PnVkbFn destroy_shader;
+    PnVkbFn destroy_pipeline;
+    PnVkbFn update_sets;
+    PnVkbFn cmd_bind_pipeline;
+    PnVkbFn cmd_bind_sets;
+    PnVkbFn cmd_push_constants;
+    PnVkbFn cmd_dispatch;
+    PnVkbFn create_descriptor_pool;
+    PnVkbFn allocate_sets;
+    PnVkbFn cmd_copy_buffer;
+    PnVkbFn cmd_fill_buffer;
+    /**
+     * Null: descriptors are not pushed on this device.
+     */
+    PnVkbFn cmd_push_set;
 } PnVkbTexFns;
 
 /**
@@ -1470,12 +1685,180 @@ typedef struct PnVkbTexDevice {
     uint32_t max_image_2d;
     uint32_t max_texel_elements;
     uint64_t texel_buffer_align;
+    uint64_t storage_buffer_align;
     /**
      * `samplerFilterMinmax`.
      */
     bool minmax;
+    /**
+     * A shader can write the blocks of an ASTC image.
+     */
+    bool astc_image;
+    /**
+     * ASTC 4x4 images can be sampled.
+     */
+    bool astc;
+    /**
+     * `VK_EXT_image_compression_control`.
+     */
+    bool compression_control;
+    /**
+     * Images whose views read raw bits go without lossless compression (`DM_VK_UBWC_RAWVIEW`); images of several sizes at
+     * one address share an allocation (`DM_VK_IMG_FAMILY`).
+     */
+    bool raw_views;
+    bool families;
+    /**
+     * `maxMemoryAllocationCount`.
+     */
+    uint32_t max_allocations;
+    /**
+     * The pool's tables can be written after they are bound, and what they can hold.
+     */
+    bool update_after_bind;
+    PnPoolLimit pool_images;
+    PnPoolLimit pool_samplers;
+    PnPoolLimit pool_storage_images;
+    PnPoolLimit pool_buffers;
+    /**
+     * The most sampler slots wanted (`DM_VK_SAMP_SLOTS`).
+     */
+    uint32_t sampler_slots;
+    /**
+     * `maxBoundDescriptorSets`.
+     */
+    uint32_t max_sets;
+    /**
+     * `DM_VK_POOL_FB`, `fragmentStoresAndAtomics`, `vertexPipelineStoresAndAtomics`.
+     */
+    bool pool_reads;
+    bool fragment_stores;
+    bool vertex_stores;
     struct PnVkbTexFns fns;
 } PnVkbTexDevice;
+
+/**
+ * One dispatch: a level of a layer.
+ */
+typedef struct PnVkbAstcDispatch {
+    /**
+     * The BCn blocks, in rows of `row_blocks`.
+     */
+    uint64_t src;
+    uint64_t src_off;
+    uint64_t src_size;
+    /**
+     * Where the ASTC blocks go: a buffer, or a view of the image's blocks; the other is 0.
+     */
+    uint64_t dst;
+    uint64_t dst_off;
+    uint64_t dst_view;
+    int nvn_format;
+    /**
+     * In texels.
+     */
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_blocks;
+    /**
+     * A copy or a shader reads the result next, after this dispatch.
+     */
+    bool barrier;
+} PnVkbAstcDispatch;
+
+/**
+ * What the rules ask about a texture's storage: each with the `storage` given beside it, and at most once.
+ */
+typedef struct PnVkbTexStorage {
+    /**
+     * It holds something other than zeros, as the GPU will see it.
+     */
+    bool (*has_data)(void *storage);
+    /**
+     * An image the GPU wrote starts at it; or lies anywhere over it.
+     */
+    bool (*image_at)(void *storage);
+    bool (*image_over)(void *storage);
+    /**
+     * The CPU flushed a range of it.
+     */
+    bool (*flushed)(void *storage);
+    /**
+     * Writes to all of it can be seen.
+     */
+    bool (*tracked)(void *storage);
+    /**
+     * A movie is decoded into it.
+     */
+    bool (*video)(void *storage);
+} PnVkbTexStorage;
+
+/**
+ * An image to make. Under the cache's lock.
+ */
+typedef struct PnVkbNewImage {
+    /**
+     * The texture: what it is, its storage and its pool.
+     */
+    const PnNvnTexture *t;
+    /**
+     * Its format on this device.
+     */
+    const PnFormatPlan *f;
+    /**
+     * The texture's level its image starts at.
+     */
+    uint32_t base;
+    /**
+     * The live images.
+     */
+    const PnTexLive *live;
+    /**
+     * The live descriptions image families are found by.
+     */
+    const PnMemIfCensus *families;
+    /**
+     * What a side of a render target scaled by `DM_RES_SCALE` is; null: made at the texture's size.
+     */
+    uint32_t (*scaled)(uint32_t side);
+    /**
+     * Its content is zeros and then the GPU's: it may share zeroed memory.
+     */
+    bool zeroed;
+    /**
+     * BCn blocks may be encoded as ASTC for it, and are for this device (`DM_VK_BCN_ASTC`).
+     */
+    bool may_astc;
+    bool bcn_as_astc;
+    /**
+     * Images must not alias memory on this device; colour images above 64 MB may share zeroed memory.
+     */
+    bool no_aliasing;
+    bool zeroed_big_color;
+    /**
+     * The memory type of the game's pools.
+     */
+    uint32_t guest_type;
+    /**
+     * For the log: the cache's bytes and images.
+     */
+    uint64_t cache_bytes;
+    int32_t cache_images;
+} PnVkbNewImage;
+
+/**
+ * What making an image added to the cache.
+ */
+typedef struct PnVkbNewImageBytes {
+    /**
+     * The bytes that are this image's own.
+     */
+    uint64_t own;
+    /**
+     * The bytes allocated for it, counted once for memory it shares.
+     */
+    uint64_t made;
+} PnVkbNewImageBytes;
 
 /**
  * A slot of the pool's sampler table and the `VkSampler` it is to hold.
@@ -1484,6 +1867,44 @@ typedef struct PnVkbSamplerSlot {
     uint32_t id;
     uint64_t sampler;
 } PnVkbSamplerSlot;
+
+/**
+ * An image's rendered levels on their way into the texture's storage.
+ */
+typedef struct PnVkbTiledWb {
+    uint64_t image;
+    /**
+     * The texture's storage in guest memory.
+     */
+    uint64_t storage;
+    /**
+     * A buffer the levels' rows are copied into first.
+     */
+    uint64_t staging;
+    uint64_t staging_off;
+    uint64_t staging_size;
+    const PnTiledWbLevelPlan *levels;
+    const PnTiledWbGroupPlan *groups;
+    uint32_t n_levels;
+    uint32_t n_groups;
+} PnVkbTiledWb;
+
+/**
+ * Rows in one buffer packed into one level's storage in another.
+ */
+typedef struct PnVkbTiledCopy {
+    uint64_t src;
+    uint64_t src_base;
+    uint64_t src_bytes;
+    uint64_t dst;
+    uint64_t dst_base;
+    uint64_t dst_bytes;
+    /**
+     * The shader's push constants, and its groups.
+     */
+    uint32_t push_g[9];
+    uint32_t groups_x;
+} PnVkbTiledCopy;
 
 /**
  * One queued host-signalled timeline submission awaiting its fence.
@@ -1835,6 +2256,65 @@ uint64_t pn_vkb_cache_library(void);
 uint64_t pn_vkb_cache_save_ns(void);
 
 /**
+ * Replaces the entries of the replay's function table that make pipelines, for the crash guard's record, and where the
+ * driver needs it (`on`: `PnBackendDefaults.compile_lock`) those of its pipeline caches too, all behind the lock.
+ * Before any other wrapper goes over them, so that both are around the driver's function alone.
+ *
+ * # Safety
+ * The five point to the table's entries for `vkCreateGraphicsPipelines`, `vkCreateComputePipelines`,
+ * `vkCreatePipelineCache`, `vkGetPipelineCacheData` and `vkMergePipelineCaches`, null or the driver's.
+ */
+void pn_compile_lock_install(bool on,
+                             void **graphics,
+                             void **compute,
+                             void **new_,
+                             void **data,
+                             void **merge_);
+
+/**
+ * `DM_VK_PSO_SLOTS` as the player set it, below 0 unset (`vka_pso.c` `gate_cap`, live).
+ */
+void pn_compile_lock_slots(int set);
+
+/**
+ * Whether a compile would have to wait for another now.
+ */
+bool pn_compile_busy(void);
+
+/**
+ * This thread is about to compile the `n` shaders at `shaders` (each a pointer to the shader's library key, null for a
+ * stage the pipeline lacks) with the pipeline state of `len` bytes at `state`. Returns the token for
+ * [`pn_compile_leave`], [`PN_COMPILE_OFF`], or [`PN_COMPILE_LEFT_OUT`]: the caller goes on without the pipeline, as it
+ * does without one the driver refused. The first refusal of each is one `[RED]` line. `kind` may carry
+ * [`PN_COMPILE_NOWAIT`], which adds the answer [`PN_COMPILE_BUSY`].
+ *
+ * # Safety
+ * `shaders` must hold `n` pointers, each null or to a readable `uint64_t`, and `state` `len` readable bytes (either may
+ * be null with a count of 0).
+ */
+int pn_compile_enter(uint32_t kind,
+                     const uint64_t *const *shaders,
+                     uint32_t n,
+                     const void *state,
+                     size_t len);
+
+/**
+ * How a pipeline is made whole ahead of its draws (the prewarm). With pipeline libraries (`libraries`) that is the same
+ * compile as the optimized twin a draw's linked pipeline gets later, so a crash in it leaves out the twin alone; a mesh
+ * pipeline is never linked.
+ */
+uint32_t pn_compile_kind(bool prewarm,
+                         bool libraries,
+                         bool mesh);
+
+/**
+ * The driver returned from the compile `token` stands for, the last one this thread entered. `done`: it compiled (made
+ * or refused), so a suspect is one no more; not after a cache-only try that missed, whose compile is still to come.
+ */
+void pn_compile_leave(int token,
+                      bool done);
+
+/**
  * Puts the module functions of this file into the replay's table, over the ones there. Once, before any module is made
  * and after [`rt_pso::module::pn_module_open`], whose log it uses.
  *
@@ -1844,6 +2324,74 @@ uint64_t pn_vkb_cache_save_ns(void);
 void pn_vkb_modules_install(const struct PnVkbModuleDevice *device,
                             void **create,
                             void **destroy);
+
+/**
+ * Lets a background compile through: `frame` one a draw waits for, `long` one whose shader is known to take long. The
+ * token for [`pn_vkb_gate_leave`]; -2: `abort` (null, or an `_Atomic int`) was set meanwhile.
+ *
+ * # Safety
+ * `host` is as [`PnVkbGateHost`] says, `abort` null or an `_Atomic int`.
+ */
+int pn_vkb_gate_enter(const struct PnVkbGateHost *host,
+                      bool frame,
+                      bool long_,
+                      const int *abort);
+
+/**
+ * `token` below 0: nothing.
+ */
+void pn_vkb_gate_leave(int token);
+
+/**
+ * Waits while the pipeline of shader `key` must not be made beside one that is ([`builds::hold`]); the time waited, ns.
+ * Any long build holds only a thread without a slot (`token` below 0): the slots follow the memory already, and else each
+ * of them waited for any compile of a second, which most of a whole scene's on Turnip take.
+ *
+ * # Safety
+ * As [`pn_vkb_gate_enter`].
+ */
+uint64_t pn_vkb_gate_hold(const struct PnVkbGateHost *host,
+                          int token,
+                          uint64_t key);
+
+/**
+ * Compiles at once now, and the time (ns) the frame's compiles and those made ahead waited so far.
+ *
+ * # Safety
+ * All three are writable.
+ */
+void pn_vkb_gate_waits(int *slots, uint64_t *frame, uint64_t *ahead);
+
+/**
+ * The driver is about to make `what`, a pipeline of the pre-rasterization (or compute) shader `vs` and the pixel shader
+ * `fs` (0: none). The token for [`pn_vkb_build_end`].
+ *
+ * # Safety
+ * `what` is a string literal.
+ */
+int pn_vkb_build_begin(const char *what,
+                       uint64_t vs,
+                       uint64_t fs);
+
+/**
+ * It is made. A shader whose pipeline took long is remembered beside the pipeline cache's file.
+ */
+void pn_vkb_build_end(int token);
+
+/**
+ * Reads the shaders earlier runs found long on this driver, once there is a cache file.
+ */
+void pn_vkb_long_load(void);
+
+/**
+ * Names the pipelines being made in the watchdog's dump (`crash.c`).
+ */
+void pn_vkb_builds_dump(void);
+
+/**
+ * The same in the log, with each thread's name: which compiles run while the memory maps climb (`DM_VK_MAPS_HIST`).
+ */
+void pn_vkb_builds_log(void);
 
 /**
  * The layout of the shaders of a draw (a dispatch: `compute`, the one at 5), when it was asked for before.
@@ -1992,6 +2540,30 @@ bool pn_vkb_tex_init(const struct PnVkbTexHost *host,
                      const struct PnVkbTexDevice *dev);
 
 /**
+ * Whether BCn textures can be encoded on the GPU: makes the pipeline this device uses if none is made yet. Any thread.
+ */
+bool pn_vkb_astc_ready(void);
+
+/**
+ * Makes that pipeline on a thread of its own, once.
+ */
+void pn_vkb_astc_prewarm(void);
+
+/**
+ * Gives the pipelines back before the device goes; none is made after it. The GPU is done with them.
+ */
+void pn_vkb_astc_destroy(void);
+
+/**
+ * Records one dispatch into `cmd`, outside a render pass. false: nothing was recorded.
+ *
+ * # Safety
+ *
+ * `cmd` is being recorded by this thread; `d` names buffers and a view of this device.
+ */
+bool pn_vkb_astc_dispatch(void *cmd, const struct PnVkbAstcDispatch *d);
+
+/**
  * The `VkBufferView` of buffer texture `id` over its guest memory; 0 = none (logged). `writes`: a storage texel buffer, whose
  * memory the shader may store into.
  */
@@ -2035,6 +2607,19 @@ uint64_t pn_vkb_tbuf_image_view(int id,
                                 int32_t *format);
 
 /**
+ * What the image of `u` holds at first. `counts`: texture follow's counters (`PN_TF_N` of them).
+ *
+ * # Safety
+ *
+ * `u`, `rules` and `of` are what they say, `of`'s functions take `storage`, `counts` has room and is the caller's alone.
+ */
+PnTexFirst pn_vkb_tex_first_use(const PnTexFirstUse *u,
+                                const PnTexFirstRules *rules,
+                                const struct PnVkbTexStorage *of,
+                                void *storage,
+                                uint64_t *counts);
+
+/**
  * What `NVNformat` `nvn` is on this device into `out`; 0 = nothing (logged once per format). Any thread.
  *
  * # Safety
@@ -2053,6 +2638,132 @@ uint32_t pn_vkb_tex_image_features(int32_t format);
  * `VkFormatFeatureFlags` of texel buffers in `format`.
  */
 uint32_t pn_vkb_tex_buffer_features(int32_t format);
+
+extern void *calloc(size_t n, size_t size);
+
+extern void free(void *p);
+
+/**
+ * Makes the image of a texture, from C's heap; null = there is none. `bytes` takes what it added to the cache.
+ *
+ * # Safety
+ *
+ * `a` is what it says, called under the cache's lock; `bytes` has room for the answer.
+ */
+vka_img *pn_vkb_tex_image_new(const struct PnVkbNewImage *a,
+                              struct PnVkbNewImageBytes *bytes);
+
+/**
+ * Whether the texture `t` of format `f` sees its storage through the live image `im`. `learn`: a pair of formats that
+ * keeps them apart is learned, `run`: for this run only.
+ *
+ * # Safety
+ *
+ * `im`, `t` and `f` are what they say; under the cache's lock.
+ */
+bool pn_vkb_tex_shares(const vka_img *im,
+                       const PnNvnTexture *t,
+                       const PnFormatPlan *f,
+                       bool learn,
+                       bool run);
+
+/**
+ * Makes the pool's set, once; any thread. Before the first pipeline layout: one made earlier would have the direct set
+ * alone, another layout than the same shaders' at a draw of a later run, and the pipelines compiled with it would never be
+ * found in the driver's cache again (Super Mario Odyssey: 9 of 267 fetches in the run after the one that prepared them).
+ */
+void pn_vkb_pool_ready(void);
+
+/**
+ * The pool's `VkDescriptorSet`, 0 = there is none.
+ */
+uint64_t pn_vkb_pool_set(void);
+
+/**
+ * Its `VkDescriptorSetLayout`.
+ */
+uint64_t pn_vkb_pool_layout(void);
+
+/**
+ * The length of the table at `binding`.
+ */
+uint32_t pn_vkb_pool_slots(uint32_t binding);
+
+/**
+ * Whether slot `id` of the table of sampled or storage (`storage`) images is to be written: it is to hold `view` of the
+ * image `serial` and holds another, which `old` takes (0: none known).
+ *
+ * # Safety
+ *
+ * `old` has room for one view.
+ */
+bool pn_vkb_pool_slot_put(bool storage,
+                          uint32_t id,
+                          uint64_t view,
+                          uint64_t serial,
+                          uint64_t *old);
+
+/**
+ * Slots written so far, and of them changes of a slot's view.
+ *
+ * # Safety
+ *
+ * Both have room for a number.
+ */
+void pn_vkb_pool_slot_counts(uint64_t *writes, uint64_t *changes);
+
+/**
+ * `PN_PSO_PFB_*` for every module made, 0 = pool reads are not reported. The first call decides it and makes the bitmap.
+ */
+uint32_t pn_vkb_pool_reads_flags(void);
+
+/**
+ * The `VkDescriptorSetLayout` of the bitmap's set, 0 = pool reads are not reported.
+ */
+uint64_t pn_vkb_pool_reads_layout(void);
+
+/**
+ * That set.
+ */
+uint64_t pn_vkb_pool_reads_set(void);
+
+/**
+ * The draw or dispatch being recorded reads the pool.
+ */
+void pn_vkb_pool_reads_draw(void);
+
+/**
+ * Records at the end of the submission `fence` the bitmap's copy to the host, for `ids` texture IDs, and its clearing, if
+ * anything in it read the pool.
+ *
+ * # Safety
+ *
+ * `cmd` is null or being recorded by this thread, outside a render pass.
+ */
+void pn_vkb_pool_reads_commit(void *cmd,
+                              uint64_t fence,
+                              uint32_t ids);
+
+/**
+ * Takes the IDs read in the submissions up to `done`: the images of those that have one are marked used in `frame` and by
+ * `fence`, the slots of the others are written again (`pool_read`, `pool_slot_again`).
+ */
+void pn_vkb_pool_reads_take(uint64_t done,
+                            uint64_t frame,
+                            uint64_t fence);
+
+/**
+ * Whether the image of `id` is to be made for a read, as its slot is written now.
+ */
+bool pn_vkb_pool_reads_wanted(uint32_t id);
+
+/**
+ * The slot of the sampled texture `id` holds the null view (`null`) or one of its image; `made`: the bytes of the image made
+ * for a read of it, -1 = none was.
+ */
+void pn_vkb_pool_reads_slot(uint32_t id,
+                            bool null,
+                            int64_t made);
 
 /**
  * Reads a region of a texture into `to`: rows of `row` bytes, slices of `slice`. What cannot be read is zeros. Any thread.
@@ -2148,6 +2859,62 @@ bool pn_vkb_samp_get(int id, PnTexSampler *out);
 void pn_vkb_samp_describe(int id,
                           char *out,
                           size_t size);
+
+/**
+ * Whether block-linear storage can be written by the GPU: makes the pipeline at the first call.
+ */
+bool pn_vkb_tiled_wb_ready(void);
+
+/**
+ * Records the levels' write-back into `cmd`, outside a render pass; the levels done, by bit. The caller made the staging
+ * buffer after [`pn_vkb_tiled_wb_ready`].
+ *
+ * # Safety
+ *
+ * `cmd` is being recorded by this thread; `w` is a plan for its image, with its arrays.
+ */
+uint32_t pn_vkb_tiled_wb_record(void *cmd,
+                                const struct PnVkbTiledWb *w);
+
+/**
+ * Records one level's rows from a buffer into its storage, outside a render pass and between full barriers. false: nothing
+ * was recorded.
+ *
+ * # Safety
+ *
+ * `cmd` is being recorded by this thread; `c` names buffers of this device.
+ */
+bool pn_vkb_tiled_wb_copy(void *cmd,
+                          const struct PnVkbTiledCopy *c);
+
+/**
+ * Images of `format` and this size made from now on are to take views in `view` (0 x 0: of every size, with image intent;
+ * `run`: for this run only, not written). true = that is new.
+ */
+bool pn_vkb_tex_learn_view(int32_t format,
+                           int32_t view,
+                           uint32_t w,
+                           uint32_t h,
+                           bool run);
+
+/**
+ * The learned formats an image of `format` and this size takes when it is made now (`any_size`: with image intent), into
+ * `out`; how many. For the comparison with the C alone (`tests/c_texture`).
+ *
+ * # Safety
+ *
+ * `out` holds `PN_TEX_VL_PER_IMAGE` formats.
+ */
+uint32_t pn_vkb_tex_view_formats(int32_t format,
+                                 uint32_t w,
+                                 uint32_t h,
+                                 bool any_size,
+                                 uint32_t *out);
+
+/**
+ * Whether `view` is among them.
+ */
+bool pn_vkb_tex_takes_view(int32_t format, int32_t view, uint32_t w, uint32_t h, bool any_size);
 
 /**
  * Returns `1` if `r` holds [`PN_VKB_TLSIG_N`] or more entries, else `0`.

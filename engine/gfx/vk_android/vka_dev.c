@@ -672,7 +672,7 @@ static int init_once(void) {
          p11.subgroupSupportedStages & VK_SHADER_STAGE_GEOMETRY_BIT ? "yes" : "NO", p11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT ? "yes" : "NO", p11.subgroupSupportedStages & VK_SHADER_STAGE_VERTEX_BIT ? "yes" : "NO",
          p11.subgroupSupportedOperations, p11.subgroupQuadOperationsInAllStages ? "yes" : "no", req_sg_stages);
     V.subgroup_stages = p11.subgroupSupportedStages;
-    V.subgroup_quad = !!(p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);   // PEANUTS: vka_shader.c quad_shfl
+    V.subgroup_quad = !!(p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);   // PEANUTS: rt-pso module/chain.rs quad_shfl
     V.cache_ctl = dev_v13 ? f13.pipelineCreationCacheControl : (x_pcc && f_pcc.pipelineCreationCacheControl);
     V.subgroup_req_stages = (dev_v13 ? f13.subgroupSizeControl : (x_ssc && f_ssc.subgroupSizeControl)) ? req_sg_stages : 0;
     V.subgroup_size = p11.subgroupSize; V.subgroup_min = min_sg ? min_sg : p11.subgroupSize; V.subgroup_max = max_sg ? max_sg : p11.subgroupSize;
@@ -716,6 +716,7 @@ static int init_once(void) {
     vka_gbar_install();   // on top of the encoder: sees every work command the replay records (vka_gbar.c)
     const VkPhysicalDeviceLimits *lim = &V.props.limits;
     V.ub_align = lim->minUniformBufferOffsetAlignment ? lim->minUniformBufferOffsetAlignment : 256; V.sb_align = lim->minStorageBufferOffsetAlignment ? lim->minStorageBufferOffsetAlignment : 256;
+    vka_tex_init();   // the textures (vka_tex.c). Of the wrappers only the shader modules' are not in the table yet: the textures' own compute modules read no pool and are made without them
     vka_shader_open(f2.features.shaderInt64);   // over the FPCR wrapper: the module it makes is the rewritten one. Texture pool reads decided (and their buffers made) here, before any module is made, so no module's hook makes them under a caller's lock
     V.ub_range = lim->maxUniformBufferRange; V.sb_range = lim->maxStorageBufferRange; V.max_vin_bindings = lim->maxVertexInputBindings;
 
@@ -788,7 +789,6 @@ static int init_once(void) {
     vka_shadow_init();
     if (vka_hal_mem_strategy() != VKA_MEM_SHADOW && !V.placed && !V.fd_alias) VRED("no placed maps or exported guest memory alias: guest memory stays anonymous and the GPU sees no memory pool");
     if (!swap) VRED("no VK_KHR_swapchain: nothing is presented");
-    vka_tex_init();   // the textures: every wrapper of a Vulkan function is in the table by now (vka_tex.c)
     vka_present_init();
     return 1;
 }
@@ -1061,10 +1061,8 @@ void vka_after_drain(void) {
         free(a);
     }
 }
-#pragma weak vka_bcn_astc_destroy
-void vka_bcn_astc_destroy(void);
 void vka_dev_teardown(void) {
-    if (vka_bcn_astc_destroy && !vka_hung()) vka_bcn_astc_destroy();
+    if (!vka_hung()) pn_vkb_astc_destroy();
 }
 // ---------- Gates ----------
 // A GPU wait for an event the CPU sets (vka_qsched.h "Waits for the CPU"): the replay records the waiting work at once and its next vkQueueSubmit waits for a value of the

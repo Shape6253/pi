@@ -675,7 +675,7 @@ static int detach(int i, segvec *v) {   // caller holds g_pl, and g_rw for writi
 // read-only: the completion thread writes events and counter reports into pools, and one that faults on this range would wait for the swap while the swap waits for it.
 // Memory the GPU is not known to be done with (the wait ran into the hang time, or a GPU hang was declared) is never freed: it stays allocated (leaked) behind the anonymous pages,
 // since a free under work the GPU still runs faults the GPU (freed anyway after 2 s before, on the way to a system restart on the phone)
-_Atomic uint32_t vka_seg_gen;   // bumped whenever a segment's buffer is destroyed: views made over segment buffers (vka_tbuf.c) are made again
+_Atomic uint32_t vka_seg_gen;   // bumped whenever a segment's buffer is destroyed: views made over segment buffers (rt-vk-backend texture/buffers.rs) are made again
 static void seg_free(const seg_t *s, int waited, uint64_t fence) {
     atomic_fetch_add(&vka_seg_gen, 1);
     if (s->shadow) { vka_shadow_free_seg(s->lo, s->hi, s->buf, s->mem, s->shadow, waited); if (waited) return; }
@@ -1963,11 +1963,11 @@ static void hand_over(const seglist *l) {
         }
     }
 }
-void gpb_pool_del(const void *mem) {
+void gpb_pool_del(const void *mem, uint64_t size) {   // (the size: a new pool may share its start with the one that ends. Two alike are the same range: either entry goes)
     pool_ent e = {0};
     sl_work work = {0};
     pthread_mutex_lock(&g_pmu);
-    for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == (uintptr_t)mem) {
+    for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == (uintptr_t)mem && g_pool[i].size == size) {
         if (g_pool[i].lazy == 2) { pthread_cond_wait(&g_lzcv, &g_pmu); i = -1; continue; }   // being placed (gpb_pool_need): its segments are given back below once it is
         e = g_pool[i]; g_pool[i] = g_pool[--g_npool];
         if (e.segs.n) sl_begin(&work, &e.segs);
@@ -2044,7 +2044,7 @@ static int join(int k0, int k1) {
     vk.vkUnmapMemory(V.dev, s.mem); unmap_note(p);
     // The old memory freed before the new is mapped over its range: the Adreno driver's vkFreeMemory takes the placed range down even after an unmap with
     // VK_MEMORY_UNMAP_RESERVE_BIT_EXT (unplace), so freed later it would take the new map down. The queue is idle: nothing on the GPU uses it
-    atomic_fetch_add(&vka_seg_gen, 1);   // (views over the old buffers are made again, vka_tbuf.c)
+    atomic_fetch_add(&vka_seg_gen, 1);   // (views over the old buffers are made again, rt-vk-backend texture/buffers.rs)
     for (int i = 0; i < cnt; i++) { unmap_placed(old[i].mem); vk.vkDestroyBuffer(V.dev, old[i].buf, NULL); vk.vkFreeMemory(V.dev, old[i].mem, NULL); }
     sw_hole_check(lo, n, 1, "joining pool memory");
     int ok = 0;
@@ -2465,7 +2465,7 @@ static void maps_hist_log(const mscan *m, int pct, int step, int hist_pct, uint6
         VLOG("%s", t_msg);
     }
     if (h->dropped) VLOG("  maps outside: %lld maps not sorted (more than %d groups)", (long long)h->dropped, (int)PN_MEM_MB_HCAP);
-    void vka_pso_builds_log(void); vka_pso_builds_log();
+    void pn_vkb_builds_log(void); pn_vkb_builds_log();
 }
 static void fb_sweep_aged_holes(void);
 static void maps_tick(int *line_due) {
