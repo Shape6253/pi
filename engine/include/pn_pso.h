@@ -45,6 +45,42 @@
 #define PN_PSO_PFB_EARLY 2
 
 /**
+ * Standard 64-bit FNV-1a offset basis.
+ */
+#define FNV1A_64_OFFSET 14695981039346656037ull
+
+/**
+ * Standard 64-bit FNV-1a prime.
+ */
+#define FNV1A_64_PRIME 1099511628211
+
+/**
+ * Default maximum pipelines prewarmed on startup.
+ */
+#define PN_PSO_PREWARM_CAP_DEFAULT 8192
+
+/**
+ * Bounded maximum pipelines prewarmed on tight-RAM devices (`< 6 GiB`).
+ */
+#define PN_PSO_PREWARM_CAP_LOW_MEM 4096
+
+/**
+ * Devices strictly below this total RAM (MiB) are treated as tight-RAM for startup prewarm.
+ */
+#define PN_PSO_PREWARM_TIGHT_RAM_MB 6144
+
+/**
+ * Minimum `MemAvailable` percentage of total RAM required to continue startup prewarm.
+ */
+#define PN_PSO_PREWARM_MIN_AVAIL_PCT 25
+
+/**
+ * Not a fold: the init's bit 4 (value 16) to lower early `OpKill` to `OpDemoteToHelperInvocation` when the device
+ * enables `shaderDemoteToHelperInvocation`.
+ */
+#define PN_PSO_INIT_DEMOTE_KILL 16
+
+/**
  * A pixel shader's facts for the pass planner.
  */
 typedef struct PnPsoFsFacts {
@@ -133,6 +169,15 @@ uint32_t *pn_pso_clip_dist_fragment_alloc(const uint32_t *w,
                                           size_t nw,
                                           uint32_t in_loc,
                                           size_t *out_nw);
+
+/**
+ * C ABI of [`demote_early_kill`]: returns a `malloc`'d buffer when rewritten (caller releases
+ * with `free`), or null when `has_demote` is false, the module is unchanged, or inputs are null.
+ *
+ * # Safety
+ * `w` must be null or point to `nw` readable words; `out_nw` must be null or writable.
+ */
+uint32_t *pn_pso_demote_kill_alloc(const uint32_t *w, size_t nw, bool has_demote, size_t *out_nw);
 
 /**
  * C ABI of [`dual_src`]. Writes the rewritten module into `out` (room for `out_cap` words: `nw + 4` is always
@@ -319,6 +364,55 @@ int32_t pn_pso_precise_depth(const uint32_t *w,
                              size_t *out_nw);
 
 /**
+ * C ABI of [`blob_hash`]: returns `0` when `data` is null or `len == 0`.
+ *
+ * # Safety
+ * `data` must be null or point to `len` readable bytes.
+ */
+uint64_t pn_pso_cache_blob_hash(const uint8_t *data, size_t len);
+
+/**
+ * C ABI of [`should_save_blob`]: returns `true` when the blob should be written and stores its
+ * hash in `*out_hash` (when non-null). Requires both `prev_hash == hash` and `prev_len == len`
+ * to skip a write.
+ *
+ * # Safety
+ * `data` must be null or point to `len` readable bytes; `out_hash` must be null or writable.
+ */
+bool pn_pso_cache_should_save(uint64_t prev_hash,
+                              size_t prev_len,
+                              const uint8_t *data,
+                              size_t len,
+                              uint64_t *out_hash);
+
+/**
+ * C ABI of [`mark_post_prewarm_save_due`].
+ */
+void pn_pso_cache_mark_post_prewarm_save(void);
+
+/**
+ * C ABI of [`take_post_prewarm_save_due`].
+ */
+bool pn_pso_cache_take_post_prewarm_save(void);
+
+/**
+ * C ABI of [`prewarm_cap_for_ram`].
+ */
+uint32_t pn_pso_prewarm_cap_for_ram(uint32_t configured, bool explicit_, uint64_t total_ram_mb);
+
+/**
+ * C ABI of [`prewarm_prefetch_mode_for_ram`].
+ */
+int32_t pn_pso_prewarm_prefetch_mode_for_ram(int32_t configured,
+                                             bool explicit_,
+                                             uint64_t total_ram_mb);
+
+/**
+ * C ABI of [`prewarm_should_stop`].
+ */
+bool pn_pso_prewarm_should_stop(uint64_t avail_mb, uint64_t total_ram_mb, uint64_t min_avail_mb);
+
+/**
  * C ABI: pixel module `early` has the twin `late` without EarlyFragmentTests; `kind` as [`crate::PoolFbOut::early`]
  * (1 right for every pipeline without alpha to coverage, 2 only with the alpha test off too). Null handles are
  * ignored; a second twin for the same module replaces the first.
@@ -346,7 +440,10 @@ uint64_t pn_pso_twin_take(uint64_t m);
  * the vertex outputs and pixel inputs allow, the callbacks that make and destroy modules, and `fold` (bit 0
  * `DM_VK_ALPHA_FREEZE`: alpha-tested pipelines take pixel modules with the function folded in; bit 1
  * `DM_VK_SPEC_FOLD`: every stage takes its module with its specialization folded in; bit 2 `DM_VK_POS_INVARIANT`:
- * position outputs made `Invariant`, [`crate::pos_invariant`]). Relay and the fold stay off without both callbacks.
+ * position outputs made `Invariant`, [`crate::pos_invariant`]; bit 3 `CLIP_DIST_LOWER`: lower `ClipDistance[0]`
+ * when the device lacks `shaderClipDistance`; bit 4 `PN_PSO_INIT_DEMOTE_KILL`: lower early `OpKill` to
+ * `OpDemoteToHelperInvocation` when the device enables `shaderDemoteToHelperInvocation`). Relay, the fold, and
+ * `ClipDistance` lowering stay off without both callbacks.
  */
 void pn_pso_relay_init(int32_t relay,
                        uint32_t pfb_flags,
@@ -508,6 +605,19 @@ int32_t pn_pso_spec_freeze(const uint32_t *w,
  * `w` must be null or point to `nw` readable words.
  */
 int32_t pn_pso_subgroup_rows(const uint32_t *w, size_t nw);
+
+/**
+ * C ABI of [`vin_format`]: returns the numeric `VkFormat` value (`0` = `VK_FORMAT_UNDEFINED`).
+ *
+ * # Safety
+ * `changed`, `retype`, and `cvt` must each be null or point to a writable `i32`.
+ */
+uint32_t pn_pso_vin_format(int32_t fmt,
+                           int32_t want,
+                           bool vin_scaled_cvt,
+                           int32_t *changed,
+                           int32_t *retype,
+                           int32_t *cvt);
 
 /**
  * C ABI of [`vin_retype`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when

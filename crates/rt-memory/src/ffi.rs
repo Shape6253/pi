@@ -9,8 +9,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use crate::bounds::{self, BoundsTable, PnBoundHit};
+use crate::bss_fileback::{self, HolePunchSweep, PnBssDecision, PnPunchRange};
 use crate::guest::{self, Found, GuestMap, PnHoles, PnMemRange, ReleasePlan, Segment};
 use crate::lifetime::{Lifetimes, PnResHandle, ReleaseError};
+use crate::pool_policy::{self, PnPoolKind, PnPoolPlan, PnPoolPolicyCfg, PnPoolState, PnRamTier};
 use crate::shadow::{MemShadow, PnMemShadowStats};
 use crate::strategy::{self, PnMemChoice, PnMemProbe};
 use crate::texlimit::{self, PnEvictCand, PnPruneKept, PnTexLimitCfg, PnTexLimitIn, PsiState};
@@ -1314,4 +1317,293 @@ pub unsafe extern "C" fn pn_mem_vw_copy(k: u32, out: *mut PnVwCopy) -> bool {
         *o = c;
     }
     c.is_some()
+}
+
+// ---------- deferred pool materialization and gmem_active policy (pool_policy.rs) ----------
+
+/// Classifies total device RAM in MiB into a [`PnRamTier`]. Unknown (`0`) returns `Mid`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_ram_tier(mem_total_mb: u64) -> PnRamTier {
+    pool_policy::classify_ram_tier(mem_total_mb)
+}
+
+/// Returns true when the RAM tier requires zero-slack allocations (`LowMem`, `< 6 GiB`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_zero_slack(tier: PnRamTier) -> bool {
+    pool_policy::zero_slack(tier)
+}
+
+/// Aligns `requested` to `align` using zero-slack sizing under `LowMem` (saturating arithmetic).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_alloc_size(requested: u64, align: u64, tier: PnRamTier) -> u64 {
+    pool_policy::allocation_size_with_slack(requested, align, tier)
+}
+
+/// Returns whether any shader has bound `gmem_map` in this session.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_gmem_active() -> bool {
+    pool_policy::gmem_active()
+}
+
+/// Sets the process-global `gmem_active` latch and returns the previous value.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_set_gmem_active(active: bool) -> bool {
+    pool_policy::set_gmem_active(active)
+}
+
+/// Marks `gmem_active` true; returns true only on the first `false -> true` transition.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_mark_gmem_active() -> bool {
+    pool_policy::mark_gmem_active()
+}
+
+/// Decides pool handling at initialization time. A null `cfg` returns a safe deferred plan.
+///
+/// # Safety
+/// `cfg` is null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_pool_decide_init(
+    kind: PnPoolKind,
+    size: u64,
+    cfg: *const PnPoolPolicyCfg,
+) -> PnPoolPlan {
+    // SAFETY: the caller passes null or a valid pointer.
+    let Some(c) = (unsafe { cfg.as_ref() }) else {
+        return PnPoolPlan::default();
+    };
+    guard(PnPoolPlan::default(), || {
+        pool_policy::decide_init(kind, size, c)
+    })
+}
+
+/// Decides pool handling at GPU lookup/residency time. A null `cfg` returns a safe deferred plan.
+///
+/// # Safety
+/// `cfg` is null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_pool_decide_lookup(
+    kind: PnPoolKind,
+    state: PnPoolState,
+    size: u64,
+    is_gmem_bind: bool,
+    is_tex_upload_only: bool,
+    cfg: *const PnPoolPolicyCfg,
+) -> PnPoolPlan {
+    // SAFETY: the caller passes null or a valid pointer.
+    let Some(c) = (unsafe { cfg.as_ref() }) else {
+        return PnPoolPlan::default();
+    };
+    guard(PnPoolPlan::default(), || {
+        pool_policy::decide_lookup(kind, state, size, is_gmem_bind, is_tex_upload_only, c)
+    })
+}
+
+/// Returns true when a pool in `state` can begin finalization immediately without waiting.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_can_finalize(state: PnPoolState) -> bool {
+    pool_policy::can_finalize_now(state)
+}
+
+/// Returns the state transition when finalization is requested for a pool in `state`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_pool_on_finalize(state: PnPoolState) -> PnPoolState {
+    pool_policy::next_on_finalize(state)
+}
+
+// ---------- Tier-1 leaf-locked buffer bounds table (bounds.rs) ----------
+
+static BOUNDS: RwLock<Option<BoundsTable>> = RwLock::new(None);
+
+/// Runs `f` on the global bounds table under a write lock (strict leaf lock: no callbacks).
+fn bounds_mut<R>(fallback: R, f: impl FnOnce(&mut BoundsTable) -> R) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = BOUNDS.write().ok()?;
+        Some(f(g.get_or_insert_with(BoundsTable::default)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(fallback)
+}
+
+/// Inserts or replaces the declared buffer bounds for `handle` covering `[addr, addr + len)`.
+/// Strict leaf lock: never acquires host or Vulkan locks.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_insert(
+    handle: u64,
+    addr: u64,
+    len: u64,
+    pool_base: u64,
+    generation: u64,
+) -> bool {
+    bounds_mut(false, |t| {
+        t.insert(handle, addr, len, pool_base, generation)
+    })
+}
+
+/// Removes the buffer bounds recorded for `handle`. Returns true if an entry existed.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_remove(handle: u64) -> bool {
+    bounds_mut(false, |t| t.remove(handle))
+}
+
+/// Removes all buffer bounds overlapping `[lo, hi)`. Returns how many were removed.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_remove_range(lo: u64, hi: u64) -> usize {
+    bounds_mut(0, |t| t.remove_range(lo, hi))
+}
+
+/// Narrows an address lookup (`max_len == 0` means unknown length) to the tightest live buffer
+/// whose generation is at least `min_gen`. Writes the match into `*out` when non-null.
+///
+/// # Safety
+/// `out` is null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_bounds_narrow(
+    addr: u64,
+    max_len: u64,
+    min_gen: u64,
+    out: *mut PnBoundHit,
+) -> bool {
+    let hit = catch_unwind(AssertUnwindSafe(|| {
+        let g = BOUNDS.read().ok()?;
+        g.as_ref()
+            .and_then(|t| t.narrow_lookup(addr, max_len, min_gen))
+    }))
+    .ok()
+    .flatten();
+    // SAFETY: the caller passes null or a valid writable pointer.
+    if let (Some(h), Some(o)) = (hit, unsafe { out.as_mut() }) {
+        *o = h;
+    }
+    hit.is_some()
+}
+
+/// Clears all entries from the buffer bounds table.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_clear() {
+    bounds_mut((), |t| t.clear())
+}
+
+/// Current number of live entries in the buffer bounds table.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_len() -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let g = BOUNDS.read().ok()?;
+        Some(g.as_ref().map_or(0, BoundsTable::len))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Total number of entries evicted due to capacity pressure.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_evictions() -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let g = BOUNDS.read().ok()?;
+        Some(g.as_ref().map_or(0, BoundsTable::evictions))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Returns true when a pool should be chunked against `max_alloc` or `big_min`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bounds_should_chunk(pool_size: u64, max_alloc: u64, big_min: u64) -> bool {
+    bounds::should_chunk_pool(pool_size, max_alloc, big_min)
+}
+
+// ---------- sparse .bss file-backing and aged hole-punch policy (bss_fileback.rs) ----------
+
+static BSS_SWEEP: Mutex<Option<HolePunchSweep>> = Mutex::new(None);
+
+fn bss_sweep_mut<R>(fallback: R, f: impl FnOnce(&mut HolePunchSweep) -> R) -> R {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut g = BSS_SWEEP.lock().ok()?;
+        Some(f(g.get_or_insert_with(HolePunchSweep::default)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(fallback)
+}
+
+/// Evaluates whether a sparse module `.bss` region should use an unlinked flash file backing.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bss_eval(
+    size_bytes: u64,
+    mem_total_mb: u64,
+    free_disk_bytes: u64,
+    dirty_est_bytes: u64,
+) -> PnBssDecision {
+    bss_fileback::evaluate_bss_fileback(size_bytes, mem_total_mb, free_disk_bytes, dirty_est_bytes)
+}
+
+/// Returns true when a sparse module `.bss` region should use an unlinked flash file backing.
+/// Fails closed when flash free space is unknown (`0`) or below headroom + safety reserve.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bss_should_fileback(
+    size_bytes: u64,
+    mem_total_mb: u64,
+    free_disk_bytes: u64,
+    dirty_est_bytes: u64,
+) -> bool {
+    bss_fileback::should_fileback_bss(size_bytes, mem_total_mb, free_disk_bytes, dirty_est_bytes)
+}
+
+/// Records an unmapped backing-file range `[off, off + len)` for aged hole-punching.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bss_record_unmap(off: u64, len: u64, now_ms: u64) -> bool {
+    bss_sweep_mut(false, |s| s.record_unmap(off, len, now_ms))
+}
+
+/// Cancels (removes, trims, or splits) any pending hole overlapping `[off, off + len)`.
+/// Returns the number of bytes cancelled.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bss_cancel_remap(off: u64, len: u64) -> u64 {
+    bss_sweep_mut(0, |s| s.cancel_remap(off, len))
+}
+
+/// Drains up to `out_cap` aged pending hole-punch ranges at `now_ms` into `out`.
+/// Returns how many ranges were written. Safe when `out` is null or `out_cap == 0`.
+///
+/// # Safety
+/// `out` is null or points to at least `out_cap` writable [`PnPunchRange`] slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_mem_bss_drain_aged(
+    now_ms: u64,
+    out: *mut PnPunchRange,
+    out_cap: usize,
+) -> usize {
+    if out.is_null() || out_cap == 0 {
+        return 0;
+    }
+    bss_sweep_mut(0, |s| {
+        let mut drained = Vec::new();
+        let n = s.drain_aged(now_ms, &mut drained);
+        if n > out_cap {
+            // Put overflow entries back with an immediate-eligible timestamp so none are lost.
+            for extra in drained.drain(out_cap..) {
+                let _ = s.record_unmap(extra.off, extra.len, now_ms.wrapping_sub(s.age_ms()));
+            }
+        }
+        let k = drained.len().min(out_cap);
+        if k > 0 {
+            // SAFETY: caller guarantees `out` has room for `out_cap >= k` elements.
+            unsafe { core::slice::from_raw_parts_mut(out, k) }.copy_from_slice(&drained[..k]);
+        }
+        k
+    })
+}
+
+/// Total bytes across all pending hole-punch ranges.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bss_pending_bytes() -> u64 {
+    bss_sweep_mut(0, |s| s.pending_bytes())
+}
+
+/// Updates the idle age threshold (in milliseconds) before pending holes are punched.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_bss_set_age_ms(age_ms: u64) {
+    bss_sweep_mut((), |s| s.set_age_ms(age_ms))
 }

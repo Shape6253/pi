@@ -15,21 +15,41 @@
 //!   sparse buffers cannot take the guest memory), as `vka_mem.c` `vka_vwin_run` uses them.
 //! - [`trim`]: the HAL's memory advice (`cache_trim_level`) applied to the image cache and the
 //!   background pipeline work.
+//! - [`pool_policy`]: deferred pool materialization, zero-slack sizing under low RAM, and
+//!   `gmem_active` gating for addressed texture-only pools.
+//! - [`bounds`]: Tier-1 leaf-locked buffer bounds table to narrow unknown-length lookups without
+//!   promoting chunked big pools.
+//! - [`bss_fileback`]: sparse module `.bss` unlinked flash file-backing guard and aged alias
+//!   hole-punch sweep tracker.
 //! - [`ffi`]: the C ABI (`engine/include/pn_memory.h`), called per resource lifetime event, per
 //!   prune and once at device setup.
 
+pub mod bounds;
+pub mod bss_fileback;
 pub mod ffi;
 pub mod guest;
 pub mod lifetime;
+pub mod pool_policy;
 pub mod shadow;
 pub mod strategy;
 pub mod texlimit;
 pub mod trim;
 pub mod vwin;
 
+pub use bounds::{BoundsTable, PN_MEM_BIG_POOL_MIN, PN_MEM_BOUNDS_DEFAULT_CAP, PnBoundHit};
+pub use bss_fileback::{
+    HolePunchSweep, PN_MEM_BSS_DISK_RESERVE, PN_MEM_BSS_MIN_BYTES, PN_MEM_BSS_PAGE,
+    PN_MEM_BSS_PUNCH_AGE_MS, PN_MEM_BSS_RAM_CEIL_MB, PN_MEM_BSS_SWEEP_DEFAULT_CAP, PnBssDecision,
+    PnPunchRange,
+};
+
 pub use ffi::*;
 pub use guest::{GuestMap, PnHoles, PnMemRange};
 pub use lifetime::{Fence, Lifetimes, PnResHandle, ReleaseError};
+pub use pool_policy::{
+    HIGH_MEM_FLOOR_MB, LOW_MEM_CEIL_MB, PnPoolKind, PnPoolPlan, PnPoolPolicyCfg, PnPoolState,
+    PnRamTier,
+};
 pub use shadow::{
     MemShadow, PN_MEM_SH_DROP_DEAD, PN_MEM_SH_DROP_PRESSURE, PN_MEM_SH_SHAPE_1D,
     PN_MEM_SH_SHAPE_3D, PN_MEM_SH_SHAPE_CUBE, PN_MEM_SH_SHAPE_RANGE, PnMemShadowStats,

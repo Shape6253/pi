@@ -229,6 +229,8 @@ static vka_pck_stamp g_pck;   // the shaders the file was read with that this li
 static uint64_t pck_hash_of(void *ctx, uint64_t key) { (void)ctx; return vka_shader_content(key); }
 static VkPipelineCache g_pc; static char g_pc_path[1024], g_pw_path[1100]; static uint64_t g_made, g_saved_at, g_save_ns; static double g_create_ms;
 static size_t g_pc_bytes;   // the pipeline cache file's size at its last read or save (vka_pso_save)
+static uint64_t g_pc_blob_hash;   // FNV-1a hash of the last successfully saved pipeline cache blob (0 = none)
+static size_t g_pc_blob_len;      // byte length of the last successfully saved pipeline cache blob
 static uint64_t g_ngfx, g_ncs, g_nfail, g_ncs_over, g_create_ns, g_frame_made;   // all pipelines made (frame path, background and prewarm); g_frame_made / g_create_ns: on the frame path only
 static uint64_t g_probe_hit, g_probe_miss, g_probe_miss_ns;          // GPL: the cache-only try before a link (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
 static _Atomic uint64_t g_save_ns_total, g_hy_draws, g_pw_wait_ns;
@@ -370,10 +372,19 @@ static void save_now(void) {
             gr = vk.vkGetPipelineCacheData(V.dev, g_pc, &n, d);
         }
         if (gr != VK_SUCCESS) { free(d); d = NULL; n = 0; static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("pipeline cache not saved: vkGetPipelineCacheData %d after 3 tries (pipelines being added meanwhile); the next save tries again", (int)gr); }
+        uint64_t bh = 0;
+        if (d) {
+            if (!pn_pso_cache_should_save(g_pc_blob_hash, g_pc_blob_len, d, n, &bh)) {
+                g_saved_at = made;
+                free(d); d = NULL; n = 0;
+            }
+        }
         if (d) {
             char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", g_pc_path);
             if (pc_write_atomic(g_pc_path, tmp, d, n)) {   // one close on every save path
                 g_saved_at = made; __atomic_store_n(&g_pc_bytes, n, __ATOMIC_RELAXED);   // g_pc_bytes
+                g_pc_blob_hash = bh;
+                g_pc_blob_len = n;
                 // Its stamp after it: the shaders it was read with that this library keeps, and those this run made. Written whole or not at all (a stamp that
                 // cannot be written is removed, and the next run starts empty)
                 char sp[1100], st[1200]; snprintf(sp, sizeof sp, "%s.lib", g_pc_path); snprintf(st, sizeof st, "%s.lib.tmp", g_pc_path);
@@ -409,6 +420,7 @@ static void *saver_main(void *a) {
 // 3.1 s in run p-sys1 five seconds after its last save, 2.3 s again in the warm run after it (2026-11-08)
 void vka_pso_save(int force) {
     if (!g_pc) return;
+    if (pn_pso_cache_take_post_prewarm_save()) force = 1;
     uint64_t t = now_ns();
     if (!force) pcl_maybe_reclaim(t);
     if (force != 1) {
@@ -1108,7 +1120,7 @@ static int gate_slots(void) {
         int cap = gate_cap(&explicit_slots), n = vkpg_slots(av, maps, mx, cap), was = atomic_exchange(&g_gate_slots, n);
         if ((n != was || !last) && atomic_fetch_add(&g_gate_slots_logged, 1) < 32)
             VLOG("background pipeline compiles: %d at once (was %d): MemAvailable %llu MiB, memory maps %d of %d (DM_VK_PSO_SLOTS at most %d%s)", n, was, (unsigned long long)av, maps, mx,
-                 cap, explicit_slots ? "" : vka_hal_defaults()->pso_single_slot ? ", 1 on Turnip by default" : "");
+                 cap, explicit_slots ? "" : vka_hal_defaults()->pso_single_slot ? ", 1 by default" : "");
     }
     return atomic_load(&g_gate_slots);
 }
@@ -1550,6 +1562,17 @@ static uint64_t mem_avail_mb(void) {
     if (f) fclose(f);
     return kb >> 10;
 }
+static uint64_t total_ram_mb(void) {
+    static _Atomic uint64_t cached;
+    uint64_t v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v) return v;
+    FILE *f = fopen("/proc/meminfo", "r"); char line[128]; uint64_t kb = 0;
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "MemTotal:", 9)) { kb = strtoull(line + 9, NULL, 10); break; }
+    if (f) fclose(f);
+    v = kb >> 10;
+    if (v) atomic_store_explicit(&cached, v, memory_order_relaxed);
+    return v;
+}
 static _Atomic uint64_t g_pw_memwait_ns, g_pw_heavywait_ns;
 // A record of a run that drew mesh draws through compute (vka_memu.c): a compute form or a vertex shader of a task / mesh shader, whose keys are no library keys
 static int pw_memu_rec(const pwrec *r) {
@@ -1578,6 +1601,7 @@ void vka_pso_watch(int out[4]) {
     int prewarm_set = 0;
     int ahead = pso_prewarm_threads(&prewarm_set) > 0;
     uint32_t max = PSO_CFG_GET(prewarm_max, 8192u), here = 0, all = 0;
+    max = pn_pso_prewarm_cap_for_ram(max, pn_env_get("DM_VK_PREWARM_MAX") != NULL, total_ram_mb());
     pthread_mutex_lock(&g_pw_mu);
     for (size_t o = 0; o + sizeof(pwrec) <= g_pw_len;) {
         pwrec r; memcpy(&r, g_pw_buf + o, sizeof r); const uint8_t *kb = g_pw_buf + o + sizeof r; o += pw_size(&r);
@@ -1639,7 +1663,17 @@ static void *pw_main(void *a) {
     for (;; sw_step(&sw_cur)) {   // PEANUTS: report each processed key while the start waits for them (sw_step, g_pw_counting)
         pause_point(!atomic_load(&g_pw_counting));
         vka_pwq_worker_yield(&g_pw_quiesce, &g_pp_skip);
-        if (g_sw_only && mem_mb) { uint64_t av = mem_avail_mb(); if (av && av < mem_mb) { static _Atomic int once; if (!atomic_exchange(&once, 1)) VLOG("Smoother next start: the prewarm stopped at %llu MB available (DM_VK_PREWARM_MEM_MB=%u): this driver holds memory for each pipeline", (unsigned long long)av, mem_mb); break; } }   // PEANUTS: on a driver that does not prewarm, every thread stops (before the wait below, which would wait for a thread that stopped)
+        // PEANUTS: on a driver that does not prewarm, every thread stops (before the wait below, which would wait for a thread that stopped)
+        if (g_sw_only) {
+            uint64_t av = mem_avail_mb();
+            if (pn_pso_prewarm_should_stop(av, total_ram_mb(), mem_mb)) {
+                static _Atomic int once;
+                if (!atomic_exchange(&once, 1))
+                    VLOG("Smoother next start: the prewarm stopped at %llu MB available (DM_VK_PREWARM_MEM_MB=%u or <25%% of %llu MB): this driver holds memory for each pipeline",
+                         (unsigned long long)av, mem_mb, (unsigned long long)total_ram_mb());
+                break;
+            }
+        }
         if (me > 0 && mem_mb && !g_sw_only) { uint64_t t0 = 0, av; while ((av = mem_avail_mb()) && av < mem_mb && nm < limit && atomic_load(&g_pw_next) < limit - nm) { if (!t0) t0 = now_ns(); usleep(250000); pause_point(!atomic_load(&g_pw_counting)); }   // PEANUTS: !g_sw_only
                                 if (t0) atomic_fetch_add(&g_pw_memwait_ns, now_ns() - t0); }
         if (g_sw_tf_n && !atomic_load(&g_pp_skip)) { uint32_t t = atomic_fetch_add(&g_sw_tf_next, 1); if (t < g_sw_tf_n) { if (!vka_pwq_worker_enter(&g_pw_quiesce, &g_pp_skip)) break; sw_tf_make(t); vka_pwq_worker_leave(&g_pw_quiesce); continue; } }   // Smoother next start's capture pipelines first (sw_tf_make)
@@ -1731,6 +1765,7 @@ static void pw_start(int wait) {
     int sw_only = nt <= 0 && !prewarm_set && sw_on() && g_sw_oldn && g_pw_load_n;   // PEANUTS: Smoother next start on a driver that does not prewarm
     if (sw_only) nt = (int)pn_guard_prewarm_threads(2);   // PEANUTS: the pipelines the runs before used, only, on two threads (sw_order; pw_main stops them when memory is short)
     uint32_t max = PSO_CFG_GET(prewarm_max, 8192u);
+    max = pn_pso_prewarm_cap_for_ram(max, pn_env_get("DM_VK_PREWARM_MAX") != NULL, total_ram_mb());
     if (nt <= 0 || !g_pw_load_n || !max) { if (g_pw_load_n) VLOG("prewarm: off (%s): %u keys not made ahead", prewarm_set ? "DM_VK_PREWARM=0" : "the HAL's default (Qualcomm's driver before 512.800) or the guard (DM_VK_ADAPT); DM_VK_PREWARM=4 on", g_pw_load_n); return; }
     g_pw_limit = max < g_pw_load_n ? max : g_pw_load_n;
     if (sw_on()) g_pw_limit = g_pw_load_n;   // Smoother next start: every record ordered, the cap after sw_order (the runs before's records are never the ones it cuts)
@@ -2068,12 +2103,19 @@ static int pl_add(uint64_t h) {   // 1 = new; under g_pl_mu
     g_pl_set[j] = h; g_pl_n++;
     return 1;
 }
+static const size_t PL_MAX_BYTES = (size_t)1024u << 20;
 static void *pl_slurp(const char *path, size_t *n) {
     *n = 0;
     FILE *f = path && *path ? fopen(path, "rb") : NULL; if (!f) return NULL;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz >= (1024l << 20)) VRED_ONCE("%s is %ld MiB: not read (over 1024 MiB)", path, sz >> 20);   // (never silently: a parts cache not read is prepared again at every start)
-    void *d = sz > 0 && sz < (1024l << 20) ? malloc((size_t)sz) : NULL;
+    if (sz >= (long)PL_MAX_BYTES) {
+        fclose(f);
+        int is_parts = (g_pcl_path[0] && !strcmp(path, g_pcl_path)) || (g_pcd_path[0] && !strcmp(path, g_pcd_path));
+        VRED_ONCE("%s is %ld MiB: not read (cap %zu MiB%s)", path, sz >> 20, PL_MAX_BYTES >> 20, is_parts ? ", removing" : "");
+        if (is_parts) unlink(path);
+        return NULL;
+    }
+    void *d = sz > 0 ? malloc((size_t)sz) : NULL;
     if (d && fread(d, 1, (size_t)sz, f) == (size_t)sz) *n = (size_t)sz; else { free(d); d = NULL; }
     fclose(f);
     return d;
@@ -2264,10 +2306,19 @@ static void pcl_save(int force) {
     }
     for (int tr = 0; tr < 3 && gr == VK_INCOMPLETE; tr++) {
         size_t q = 0; if (vk.vkGetPipelineCacheData(V.dev, c, &q, NULL) || !q) { gr = VK_ERROR_UNKNOWN; break; }
+        if (q >= PL_MAX_BYTES) {
+            VRED_ONCE("shader parts cache %s would be %zu MiB (cap %zu MiB): save refused", path, q >> 20, PL_MAX_BYTES >> 20);
+            gr = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+        }
         n = q + q / 4; free(d); d = malloc(n); if (!d) { gr = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
         gr = vk.vkGetPipelineCacheData(V.dev, c, &n, d);
     }
     if (!ig) pthread_rwlock_unlock(&g_pcl_rw);
+    if (gr == VK_SUCCESS && n >= PL_MAX_BYTES) {
+        VRED_ONCE("shader parts cache %s is %zu MiB (cap %zu MiB): save refused", path, n >> 20, PL_MAX_BYTES >> 20);
+        gr = VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     if (gr == VK_SUCCESS) {
         char tmp[1300], sp[1200], stt[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", path); snprintf(sp, sizeof sp, "%s.done", g_pcl_path); snprintf(stt, sizeof stt, "%s.done.tmp", g_pcl_path);
         if (!ig) unlink(sp);   // (a cache file without its stamp is walked again: never a stamp ahead of its file)   // a delta is written before its stamp instead (an older stamp holds less)
@@ -2512,6 +2563,7 @@ static void *pf_main(void *a) {
         pthread_mutex_unlock(&g_pf_mu);
         pf_drain();
         int pf_mode = PSO_LIVE_GET(pso_prefetch_mode, 1);
+        pf_mode = pn_pso_prewarm_prefetch_mode_for_ram(pf_mode, pn_env_get("DM_VK_PSO_PREFETCH") != NULL, total_ram_mb());
         if (!V.dev || !gpl_on() || !(g_pcl || (atomic_load(&g_pcl_ig) && g_pcl_dt)) || vka_classic_rp() || !pf_mode) continue;   // PEANUTS: drained into the learned list above, compiled only with dynamic rendering (#3127)
         pthread_mutex_lock(&g_pl_mu); size_t nl = g_nlearn; pthread_mutex_unlock(&g_pl_mu);
         if (atomic_load(&g_learn_done) >= nl) continue;

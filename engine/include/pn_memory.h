@@ -16,6 +16,46 @@
 /* DM_VK_MEM_LIFETIME's value: the live switch (-1, 0, 1) when set, else the GPU profile's default (mem_lifetime). */
 static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int hal_default) { return live >= 0 ? live != 0 : hal_default != 0; }
 
+/**
+ * Default bounded capacity for the process-global buffer bounds table.
+ */
+#define PN_MEM_BOUNDS_DEFAULT_CAP 16384
+
+/**
+ * Default minimum pool size (16 MiB) before chunking consideration applies.
+ */
+#define PN_MEM_BIG_POOL_MIN (16 << 20)
+
+/**
+ * Standard Android page size (4 KiB).
+ */
+#define PN_MEM_BSS_PAGE 4096
+
+/**
+ * Minimum `.bss` size (32 MiB) worth moving to an unlinked flash file.
+ */
+#define PN_MEM_BSS_MIN_BYTES (32 << 20)
+
+/**
+ * RAM ceiling (9 GiB): devices at or above this keep `.bss` anonymous by default.
+ */
+#define PN_MEM_BSS_RAM_CEIL_MB (9 * 1024)
+
+/**
+ * Flash safety reserve (512 MiB) kept free to avoid ENOSPC and `SIGBUS`.
+ */
+#define PN_MEM_BSS_DISK_RESERVE (512 << 20)
+
+/**
+ * Default idle delay (10 seconds) before punching an unmapped alias hole.
+ */
+#define PN_MEM_BSS_PUNCH_AGE_MS 10000
+
+/**
+ * Default bounded entry limit for the aged hole-punch sweep tracker.
+ */
+#define PN_MEM_BSS_SWEEP_DEFAULT_CAP 4096
+
 #define PN_MEM_ABI_VERSION 1
 
 #define PN_MEM_MIB 1048576
@@ -51,6 +91,16 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
 #define PN_MEM_GS_PART 1
 
 #define PN_MEM_GS_HOLE 2
+
+/**
+ * Devices below 6 GiB of total RAM use the low-memory zero-slack tier.
+ */
+#define LOW_MEM_CEIL_MB (6 * 1024)
+
+/**
+ * Devices at or above 10 GiB of total RAM use the high-memory tier.
+ */
+#define HIGH_MEM_FLOOR_MB (10 * 1024)
 
 /**
  * No view: its levels or layers are outside the image.
@@ -135,6 +185,110 @@ typedef enum PnMemChoice {
     PnMemChoice_ShadowBufferPool = 2,
     PnMemChoice_AhbAlias = 3,
 } PnMemChoice;
+
+/**
+ * Device RAM tier used to tune allocation slack and deferral strictness.
+ */
+typedef enum PnRamTier {
+    /**
+     * Under 6 GiB total RAM: zero-slack sizing and strict deferral.
+     */
+    PnRamTier_LowMem = 0,
+    /**
+     * 6 GiB to under 10 GiB total RAM (also the safe fallback when RAM total is unknown).
+     */
+    PnRamTier_Mid = 1,
+    /**
+     * 10 GiB or more total RAM.
+     */
+    PnRamTier_High = 2,
+} PnRamTier;
+
+/**
+ * Lifecycle state of a pool under deferred materialization.
+ */
+typedef enum PnPoolState {
+    /**
+     * Registered as guest anonymous memory; no GPU backing allocated yet.
+     */
+    PnPoolState_Deferred = 0,
+    /**
+     * Kept on temporary staging uploads while `gmem_active` is false.
+     */
+    PnPoolState_StagingOnly = 1,
+    /**
+     * Currently transitioning to GPU-resident memory on a worker or caller thread.
+     */
+    PnPoolState_Materializing = 2,
+    /**
+     * Backed by placed, exported, AHardwareBuffer, or shadow Vulkan memory.
+     */
+    PnPoolState_Resident = 3,
+    /**
+     * Finalization requested; waiting for in-flight materialization or GPU work.
+     */
+    PnPoolState_Finalizing = 4,
+    /**
+     * Finalized and released; must never be materialized again.
+     */
+    PnPoolState_Finalized = 5,
+} PnPoolState;
+
+/**
+ * Guest NVN memory pool category relevant to materialization policy.
+ */
+typedef enum PnPoolKind {
+    /**
+     * General buffer or mixed CPU/GPU pool.
+     */
+    PnPoolKind_Ordinary = 0,
+    /**
+     * Pool holding only texture storage (no buffers bound directly to shaders).
+     */
+    PnPoolKind_TextureOnly = 1,
+    /**
+     * Shader code pool (`NVN_MEMORY_POOL_FLAGS_SHADER_CODE`).
+     */
+    PnPoolKind_ShaderCode = 2,
+    /**
+     * Physical backing pool for NVN virtual pools (`GPU_NO_ACCESS`).
+     */
+    PnPoolKind_Physical = 3,
+    /**
+     * Virtual address range pool.
+     */
+    PnPoolKind_Virtual = 4,
+    /**
+     * Short-lived upload or replay scratch pool.
+     */
+    PnPoolKind_Scratch = 5,
+} PnPoolKind;
+
+/**
+ * Structured reason returned by [`evaluate_bss_fileback`].
+ */
+typedef enum PnBssDecision {
+    /**
+     * Region meets size, RAM, and flash headroom checks.
+     */
+    PnBssDecision_Allow = 0,
+    /**
+     * Region is smaller than [`PN_MEM_BSS_MIN_BYTES`].
+     */
+    PnBssDecision_TooSmall = 1,
+    /**
+     * Device RAM is at or above [`PN_MEM_BSS_RAM_CEIL_MB`].
+     */
+    PnBssDecision_HighRam = 2,
+    /**
+     * Free flash minus dirty estimate and safety reserve is smaller than `size_bytes`.
+     */
+    PnBssDecision_LowDisk = 3,
+    /**
+     * Available flash space could not be determined (`free_disk_bytes == 0`).
+     */
+    PnBssDecision_DiskUnknown = 4,
+} PnBssDecision;
 
 /**
  * The holes: ranges sorted by start, disjoint and not touching (two that touch or overlap are
@@ -354,6 +508,114 @@ typedef struct PnVwCopy {
     uint64_t dst_off;
     uint64_t size;
 } PnVwCopy;
+
+/**
+ * Decision returned by [`decide_init`] and [`decide_lookup`].
+ */
+typedef struct PnPoolPlan {
+    /**
+     * True when the caller should allocate/map GPU backing now.
+     */
+    bool should_materialize;
+    /**
+     * True when allocations should omit spare slack headroom (`LowMem`).
+     */
+    bool zero_slack;
+    /**
+     * True when texture uploads should stay on temporary staging buffers.
+     */
+    bool stay_staging;
+    /**
+     * True when the pool should be materialized in granules rather than as one block.
+     */
+    bool use_parts;
+    /**
+     * Granule size in bytes when `use_parts` is true.
+     */
+    uint64_t part_gran_bytes;
+    /**
+     * State the pool should transition to.
+     */
+    enum PnPoolState next_state;
+} PnPoolPlan;
+
+/**
+ * Policy configuration supplied by the host runtime.
+ */
+typedef struct PnPoolPolicyCfg {
+    /**
+     * Active guest memory strategy chosen by [`crate::strategy::choose`].
+     */
+    enum PnMemChoice strategy;
+    /**
+     * Device RAM tier from [`classify_ram_tier`].
+     */
+    enum PnRamTier ram_tier;
+    /**
+     * Whether any shader in this session has bound `gmem_map` (raw global memory).
+     */
+    bool gmem_active;
+    /**
+     * Defer ordinary pool backing until first GPU lookup/residency.
+     */
+    bool defer_ordinary;
+    /**
+     * Keep addressed texture-only pools on staging upload while `gmem_active` is false.
+     */
+    bool gate_tex_on_gmem;
+    /**
+     * Minimum pool size in bytes before placing by parts (0 disables part placement).
+     */
+    uint64_t part_min_bytes;
+    /**
+     * Granule size in bytes for part placement.
+     */
+    uint64_t part_gran_bytes;
+} PnPoolPolicyCfg;
+
+/**
+ * Result of a successful [`BoundsTable::narrow_lookup`].
+ */
+typedef struct PnBoundHit {
+    /**
+     * Start address of the matched buffer (`lo <= addr`).
+     */
+    uint64_t lo;
+    /**
+     * Effective exclusive end address (`hi > addr`, clamped to `addr + max_len` when `max_len > 0`).
+     */
+    uint64_t hi;
+    /**
+     * Effective remaining bytes from `addr` to `hi`.
+     */
+    uint64_t remaining;
+    /**
+     * Base address of the owning guest memory pool (0 if unknown).
+     */
+    uint64_t pool_base;
+    /**
+     * Opaque guest buffer handle recorded at insert time.
+     */
+    uint64_t handle;
+    /**
+     * Generation stamp recorded with the entry.
+     */
+    uint64_t generation;
+} PnBoundHit;
+
+/**
+ * Page-aligned file range emitted by [`HolePunchSweep::drain_aged`].
+ */
+typedef struct PnPunchRange {
+    /**
+     * Byte offset inside the backing file.
+     */
+    uint64_t off;
+    /**
+     * Length in bytes (`> 0`).
+     */
+    uint64_t len;
+} PnPunchRange;
 
 #ifdef __cplusplus
 extern "C" {
@@ -967,6 +1229,168 @@ void pn_mem_vw_copied(int32_t w, uint64_t batch);
  * `out` is null or valid.
  */
 bool pn_mem_vw_copy(uint32_t k, struct PnVwCopy *out);
+
+/**
+ * Classifies total device RAM in MiB into a [`PnRamTier`]. Unknown (`0`) returns `Mid`.
+ */
+enum PnRamTier pn_mem_pool_ram_tier(uint64_t mem_total_mb);
+
+/**
+ * Returns true when the RAM tier requires zero-slack allocations (`LowMem`, `< 6 GiB`).
+ */
+bool pn_mem_pool_zero_slack(enum PnRamTier tier);
+
+/**
+ * Aligns `requested` to `align` using zero-slack sizing under `LowMem` (saturating arithmetic).
+ */
+uint64_t pn_mem_pool_alloc_size(uint64_t requested, uint64_t align, enum PnRamTier tier);
+
+/**
+ * Returns whether any shader has bound `gmem_map` in this session.
+ */
+bool pn_mem_pool_gmem_active(void);
+
+/**
+ * Sets the process-global `gmem_active` latch and returns the previous value.
+ */
+bool pn_mem_pool_set_gmem_active(bool active);
+
+/**
+ * Marks `gmem_active` true; returns true only on the first `false -> true` transition.
+ */
+bool pn_mem_pool_mark_gmem_active(void);
+
+/**
+ * Decides pool handling at initialization time. A null `cfg` returns a safe deferred plan.
+ *
+ * # Safety
+ * `cfg` is null or a valid pointer.
+ */
+struct PnPoolPlan pn_mem_pool_decide_init(enum PnPoolKind kind,
+                                          uint64_t size,
+                                          const struct PnPoolPolicyCfg *cfg);
+
+/**
+ * Decides pool handling at GPU lookup/residency time. A null `cfg` returns a safe deferred plan.
+ *
+ * # Safety
+ * `cfg` is null or a valid pointer.
+ */
+struct PnPoolPlan pn_mem_pool_decide_lookup(enum PnPoolKind kind,
+                                            enum PnPoolState state,
+                                            uint64_t size,
+                                            bool is_gmem_bind,
+                                            bool is_tex_upload_only,
+                                            const struct PnPoolPolicyCfg *cfg);
+
+/**
+ * Returns true when a pool in `state` can begin finalization immediately without waiting.
+ */
+bool pn_mem_pool_can_finalize(enum PnPoolState state);
+
+/**
+ * Returns the state transition when finalization is requested for a pool in `state`.
+ */
+enum PnPoolState pn_mem_pool_on_finalize(enum PnPoolState state);
+
+/**
+ * Inserts or replaces the declared buffer bounds for `handle` covering `[addr, addr + len)`.
+ * Strict leaf lock: never acquires host or Vulkan locks.
+ */
+bool pn_mem_bounds_insert(uint64_t handle,
+                          uint64_t addr,
+                          uint64_t len,
+                          uint64_t pool_base,
+                          uint64_t generation);
+
+/**
+ * Removes the buffer bounds recorded for `handle`. Returns true if an entry existed.
+ */
+bool pn_mem_bounds_remove(uint64_t handle);
+
+/**
+ * Removes all buffer bounds overlapping `[lo, hi)`. Returns how many were removed.
+ */
+size_t pn_mem_bounds_remove_range(uint64_t lo, uint64_t hi);
+
+/**
+ * Narrows an address lookup (`max_len == 0` means unknown length) to the tightest live buffer
+ * whose generation is at least `min_gen`. Writes the match into `*out` when non-null.
+ *
+ * # Safety
+ * `out` is null or a valid writable pointer.
+ */
+bool pn_mem_bounds_narrow(uint64_t addr,
+                          uint64_t max_len,
+                          uint64_t min_gen,
+                          struct PnBoundHit *out);
+
+/**
+ * Clears all entries from the buffer bounds table.
+ */
+void pn_mem_bounds_clear(void);
+
+/**
+ * Current number of live entries in the buffer bounds table.
+ */
+size_t pn_mem_bounds_len(void);
+
+/**
+ * Total number of entries evicted due to capacity pressure.
+ */
+uint64_t pn_mem_bounds_evictions(void);
+
+/**
+ * Returns true when a pool should be chunked against `max_alloc` or `big_min`.
+ */
+bool pn_mem_bounds_should_chunk(uint64_t pool_size, uint64_t max_alloc, uint64_t big_min);
+
+/**
+ * Evaluates whether a sparse module `.bss` region should use an unlinked flash file backing.
+ */
+enum PnBssDecision pn_mem_bss_eval(uint64_t size_bytes,
+                                   uint64_t mem_total_mb,
+                                   uint64_t free_disk_bytes,
+                                   uint64_t dirty_est_bytes);
+
+/**
+ * Returns true when a sparse module `.bss` region should use an unlinked flash file backing.
+ * Fails closed when flash free space is unknown (`0`) or below headroom + safety reserve.
+ */
+bool pn_mem_bss_should_fileback(uint64_t size_bytes,
+                                uint64_t mem_total_mb,
+                                uint64_t free_disk_bytes,
+                                uint64_t dirty_est_bytes);
+
+/**
+ * Records an unmapped backing-file range `[off, off + len)` for aged hole-punching.
+ */
+bool pn_mem_bss_record_unmap(uint64_t off, uint64_t len, uint64_t now_ms);
+
+/**
+ * Cancels (removes, trims, or splits) any pending hole overlapping `[off, off + len)`.
+ * Returns the number of bytes cancelled.
+ */
+uint64_t pn_mem_bss_cancel_remap(uint64_t off, uint64_t len);
+
+/**
+ * Drains up to `out_cap` aged pending hole-punch ranges at `now_ms` into `out`.
+ * Returns how many ranges were written. Safe when `out` is null or `out_cap == 0`.
+ *
+ * # Safety
+ * `out` is null or points to at least `out_cap` writable [`PnPunchRange`] slots.
+ */
+size_t pn_mem_bss_drain_aged(uint64_t now_ms, struct PnPunchRange *out, size_t out_cap);
+
+/**
+ * Total bytes across all pending hole-punch ranges.
+ */
+uint64_t pn_mem_bss_pending_bytes(void);
+
+/**
+ * Updates the idle age threshold (in milliseconds) before pending holes are punched.
+ */
+void pn_mem_bss_set_age_ms(uint64_t age_ms);
 
 #ifdef __cplusplus
 }  // extern "C"
