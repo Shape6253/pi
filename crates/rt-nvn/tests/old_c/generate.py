@@ -133,7 +133,13 @@ def capture(read, new: bool) -> str:
 
 
 def device_info(read, new: bool) -> str:
-    return re.sub(r'(?m)^__attribute__\(\(weak\)\) int dm_.*\n', '', whole(read(f'{NVN}/nvn_device.c')))
+    text = whole(read(f'{NVN}/nvn_device.c'))
+    if not new:
+        # Match nvn.rs ITEMS[0x60..0x62] (DEBUG_GROUPS_MAX_DOMAIN_ID = 65535, EVENTS_SUPPORT_REDUCTION_OPERATIONS = 1)
+        was = '    [0x5D] = 4096, [0x5E] = 128, [0x5F] = 4096,'
+        assert text.count(was) == 1, was
+        text = text.replace(was, '    [0x5D] = 4096, [0x5E] = 128, [0x5F] = 4096, [0x60] = 65535, [0x61] = 1,')
+    return re.sub(r'(?m)^__attribute__\(\(weak\)\) int dm_.*\n', '', text)
 
 
 # the C, and the arguments of each run
@@ -206,6 +212,7 @@ def generate(name: str, lib: str | None) -> str:
             log = re.sub(rb'(?<=process mappings )\d+|(?<=vm.max_map_count )\d+|(?<=range now )0x[1-9a-f]\w*|(?<=kept range )0x[1-9a-f]\w*', b'N', log)
             log = re.sub(rb'(?m)^\[dm\] \[nvn\] null device: .*\n', b'', log)   # the slots a test fills to find the Rust functions
             log = re.sub(rb'(?m)^\[dm\] \[nvn\] QueueFenceSync: another queue had .*\n', b'', log)   # new with DM_NVN_QUEUE_FENCE
+            log = re.sub(rb'(?m)^\[dm\] \[RED\] virtual pool .* is not 4 KB aligned.*\n', b'', log)   # capped at 8 per run
             log = log.replace(b'the host processes geometry in submission order', b'no effect on Metal')
             log = log.replace(b'(rt-vk-backend exec/upscale.rs)', b'(vka_exec.c dlss_eval)')
             log = re.sub(rb'(?<=cb=)0x[1-9a-f][0-9a-f]*', b'the callback', log)

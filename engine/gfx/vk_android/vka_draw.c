@@ -1753,11 +1753,13 @@ static VkBufferView tbuf_view(const vka_shader *sh, int tid, const vka_res *r, i
     // through a copy the GPU makes here, after everything recorded so far (a full barrier before the first copy of the dispatch, one after the last: tbuf_gcopy_end)
     int tc = DRAW_LIVE_I32(tbuf_copy, -1);
     int copy_sw = tc >= 0 ? (tc != 0) : !DM_GAME_TBUF_COPY_OFF;   // PEANUTS: profile key tbuf_copy off forces in-place views; DM_VK_TBUF_COPY overrides
+    int writes = storage && (r->flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC)) != 0;
     int viewable = run >= bytes && !(o % al);
-    int gw = !storage && bytes && bytes <= PN_TBUF_COPY_MAX && (copy_sw || !viewable || g_tbuf_disp) && DRAW_LIVE_BOOL(tbuf_gw, 1) && vka_tex_gw_tbuf_pending(addr, bytes);
-    int path = pn_tex_tbuf_path(storage, bytes, run >= bytes, !(o % al), copy_sw, gw, !g_tbuf_disp);
+    int ro_unview = storage && !writes && !viewable;   // only unviewable read-only storage texel buffers take a scratch copy
+    int gw = (!storage || ro_unview) && bytes && bytes <= PN_TBUF_COPY_MAX && (copy_sw || !viewable || g_tbuf_disp) && DRAW_LIVE_BOOL(tbuf_gw, 1) && vka_tex_gw_tbuf_pending(addr, bytes);
+    int path = pn_tex_tbuf_path(storage && !ro_unview, bytes, run >= bytes, !(o % al), copy_sw, gw, !g_tbuf_disp);
     if (path == PnTbufPath_Cpu && !gw && viewable && copy_sw && g_tbs_on && tbuf_static(addr, bytes)) path = PnTbufPath_Place;   // PEANUTS: a static texel buffer (tbuf_static)
-    if (path == PnTbufPath_Place && viewable) ub_trk_add(storage ? PN_VKB_READ_TEXEL_RW : PN_VKB_READ_TEXEL, addr, bytes);
+    if (path == PnTbufPath_Place && viewable) ub_trk_add(writes ? PN_VKB_READ_TEXEL_RW : PN_VKB_READ_TEXEL, addr, bytes);
     if (path == PnTbufPath_Gpu) ovl_read(PN_VKB_READ_COPY, addr, bytes);
     if (gw) tbuf_gw_note(sh, r, addr, bytes, path, (uint32_t)(o % al), al);
     if (gw && path == PnTbufPath_Place && g_tbuf_disp) vka_disp_settle(g_cb);   // (a dispatch reading what a dispatch before it stored: the barrier the replay leaves pending after a dispatch is needed here, unless the game's own came since)
@@ -3266,12 +3268,13 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     VkPipeline p = vka_gfx_pipeline(sh, &lay, &k);
     int warm = !p && vka_pso_last_pending();   // PEANUTS: being made in the background, not refused (g_skip_warm)
     // PEANUTS begin: with DM_VK_PSO_ASYNC a pipeline the cache lacks is made in the background and its draws skipped until then. Not the draws whose result the game
-    // keeps (vka_psosync.h vkps_why: a draw into a target of at most 64x64 of the game's pixels, or 128x128 a layer for a layered one, a draw that writes memory
-    // or runs with the rasterizer off): theirs is made now, on the frame path (Super Mario Odyssey stayed black for a whole first run). Looked at only when a
-    // pipeline is missing. A fixed rule, no switch
+    // keeps (crates/rt-pso/src/pso_atlas.rs pn_pso_sync_miss_reason: a draw into a target of at most 64x64 of the game's pixels, or 128x128 a layer for a layered
+    // one, a draw that writes memory or runs with the rasterizer off, a draw into a block-compressed target drawn through its shadow and copied back at the pass
+    // end): theirs is made now, on the frame path (Super Mario Odyssey stayed black for a whole first run; Mario Golf: Super Rush kept a black Mii face). No switch
     if (!p && !mesh) {
         uint32_t qw, qh;
-        int why = pn_pso_sync_miss_reason(d->rast_discard || draw_writes(sh, d), vka_frame(), DRAW_LIVE_I32(pso_miss_budget_ms, -1), vka_hal_defaults()->pso_miss_frame_budget_ms,
+        int copyback = 0; for (int i = 0; i < R.nbc && !copyback; i++) if (!R.bc[i].zb) copyback = 1;   // (bcrt_attach's shadow, copied back by bcrt_flush; zrt_attach's staging buffer zb is not this kind)
+        int why = pn_pso_sync_miss_reason(d->rast_discard || draw_writes(sh, d), copyback, vka_frame(), DRAW_LIVE_I32(pso_miss_budget_ms, -1), vka_hal_defaults()->pso_miss_frame_budget_ms,
                                           R.first_square, R.full_w, R.full_h, R.rsf, R.layers, warm, &qw, &qh);
         if (why > 0) {
             uint64_t ts = now_ns();

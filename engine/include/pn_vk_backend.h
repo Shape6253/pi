@@ -2946,7 +2946,7 @@ typedef struct PnVkbConditionHost {
      */
     int (*counter)(uint64_t addr, uint64_t *device);
     /**
-     * `vka_rcgpu.c`: whether the GPU can decide, and how many predicates a submission has at most.
+     * `predicate.rs`: whether the GPU can decide, and how many predicates a submission has at most.
      */
     int (*ready)(void);
     uint32_t (*most)(void);
@@ -3290,6 +3290,66 @@ typedef struct PnVkbMeshDraw {
      */
     uint64_t (*stops)[10];
 } PnVkbMeshDraw;
+
+/**
+ * What the pass needs of the replay (`vka_rcgpu.h`). It is handed over as the library is loaded, so what the device decides
+ * is read where the replay keeps it.
+ */
+typedef struct PnVkbPredicateHost {
+    void *const *device;
+    /**
+     * The device has conditional rendering, and buffer device addresses.
+     */
+    const int *conditional_rendering;
+    const int *buffer_addresses;
+    /**
+     * Command buffer slots.
+     */
+    uint32_t slots;
+    /**
+     * The pass's shader.
+     */
+    struct PnVkbSpirv code;
+    uint32_t (*memory_type)(uint32_t types, uint32_t want, uint32_t avoid);
+    /**
+     * A full barrier, and one from stages and accesses to others; `line` of `file` says where.
+     */
+    void (*barrier)(void *cmd, const char *file, int line);
+    void (*barrier_stages)(void *cmd,
+                           uint32_t src,
+                           uint32_t src_access,
+                           uint32_t dst,
+                           uint32_t dst_access,
+                           const char *file,
+                           int line);
+    /**
+     * Another pipeline was bound: the draws set all of their state again.
+     */
+    void (*pipeline_changed)(void);
+    /**
+     * Has the encoder call `f` with a copy of `arg`, in order; 0 = it is off.
+     */
+    int (*encode)(void (*f)(const void *arg), const void *arg, size_t size);
+    /**
+     * The entries of the replay's function table, read at each call: a wrapper may go over one later.
+     */
+    const void *proc_addr;
+    const void *create_buffer;
+    const void *destroy_buffer;
+    const void *buffer_requirements;
+    const void *allocate_memory;
+    const void *free_memory;
+    const void *bind_buffer_memory;
+    const void *buffer_address;
+    const void *create_layout;
+    const void *destroy_layout;
+    const void *create_shader;
+    const void *destroy_shader;
+    const void *create_pipelines;
+    const void *bind_pipeline;
+    const void *push_constants;
+    const void *dispatch;
+} PnVkbPredicateHost;
 
 /**
  * What DrawTexture samples: `vka_draw_source`.
@@ -5699,6 +5759,11 @@ extern "C" {
 #endif // __cplusplus
 
 /**
+ * Marks are taken: the replay tests it before it calls anything here for a draw, a pass or a barrier.
+ */
+extern int pn_vkb_gp_active;
+
+/**
  * The textures' images. Under the cache's lock, but for its atomics.
  */
 extern PnTexCache pn_vkb_tex_cache;
@@ -6285,6 +6350,88 @@ void pn_vkb_enc_stats(const struct PnVkbEncStats *t, double frames, char *to, si
 void pn_vkb_fault_report(void *device,
                          const void *get,
                          const char *off);
+
+/**
+ * Hands over what the profile needs of the replay beside what [`crate::exec`] has: after the device, before the first
+ * submission that has one. The first call counts.
+ *
+ * # Safety
+ * The functions and the counter `passes` are the replay's and stay.
+ */
+void pn_vkb_gp_install(float period,
+                       uint64_t (*debug_flags)(void),
+                       void (*draws)(uint64_t *draws,
+                                     uint64_t *skipped,
+                                     uint64_t *dispatches,
+                                     uint64_t *pipelines),
+                       const uint64_t *passes,
+                       void (*counts)(uint64_t *ops, uint64_t *subs, uint64_t *rec_ns),
+                       uint64_t (*done)(void),
+                       void (*enc_sync)(void));
+
+/**
+ * The replay worker: the game frame of the submission it replays next.
+ *
+ * # Safety
+ * On the replay's thread, as all that follow but [`pn_vkb_gp_mark`].
+ */
+void pn_vkb_gp_sub_frame(uint64_t frame);
+
+/**
+ * A submission begins, its command buffer has begun: reports a profile that is done, and begins one at a new frame. Returns
+ * after how many draws a pass is split (`DM_VK_GPUPROF_SPLIT`), 0 when the frame is not profiled.
+ *
+ * # Safety
+ * As [`pn_vkb_gp_sub_frame`].
+ */
+int pn_vkb_gp_sub_begin(void *cmd,
+                        uint64_t frame);
+
+/**
+ * The submission goes on in another command buffer.
+ *
+ * # Safety
+ * As [`pn_vkb_gp_sub_frame`].
+ */
+void pn_vkb_gp_part(void *cmd);
+
+/**
+ * The submission ends, `fence` is its own.
+ *
+ * # Safety
+ * As [`pn_vkb_gp_sub_frame`].
+ */
+void pn_vkb_gp_commit(void *cmd, uint64_t fence);
+
+/**
+ * A full barrier was recorded into `cmd`, at `line` of `file`: a step ends. Any thread may say so of a command buffer of its
+ * own.
+ *
+ * # Safety
+ * The profiled command buffer on the replay's thread only; `file` stays.
+ */
+void pn_vkb_gp_mark(void *cmd,
+                    const char *file,
+                    int line);
+
+/**
+ * A pass begins: what it is, for the step it ends.
+ *
+ * # Safety
+ * As [`pn_vkb_gp_sub_frame`]; `desc` is a string.
+ */
+void pn_vkb_gp_pass(const char *desc);
+
+/**
+ * A draw (`k` 'v', or 'm' for a mesh draw) or dispatch ('c') of `work` vertices or workgroups is recorded in the open step.
+ *
+ * # Safety
+ * As [`pn_vkb_gp_sub_frame`].
+ */
+void pn_vkb_gp_recorded(char k,
+                        uint64_t key,
+                        uint64_t pkey,
+                        uint64_t work);
 
 /**
  * A draw (`k` 'v', or 'm' for a mesh draw) or dispatch ('c') recorded in the open step.
@@ -7376,6 +7523,15 @@ void pn_vkb_mesh_end_barrier(bool rw,
                              uint32_t *src_access,
                              uint32_t *dst_stage,
                              uint32_t *dst_access);
+
+/**
+ * Hands over what the pass needs of the replay. The first call counts.
+ *
+ * # Safety
+ *
+ * `h` points to it; what it names lives as long as the process, and the entries are the Vulkan functions they are named after.
+ */
+void pn_vkb_predicate_host(const struct PnVkbPredicateHost *h);
 
 /**
  * Whether samples are counted on the GPU (1), or every report is the constant 1 (0). Decided at the first call.
@@ -10368,7 +10524,7 @@ void pn_vkb_samp_describe(int id,
 
 /**
  * The depth attachment (`VkRenderingAttachmentInfo`) of the pass about to begin in `cmd`: `depth`, its own. For a pass
- * with none that draws into one image of [`FORMATS`] it is a scratch one (`DM_VK_SCRATCH_DEPTH`; unset, the driver's
+ * with none that draws into images of [`FORMATS`] only it is a scratch one (`DM_VK_SCRATCH_DEPTH`; unset, the driver's
  * default), and `pass.scratch` is its format. `keep`: `depth` as it is. The result is read before the next call.
  *
  * # Safety

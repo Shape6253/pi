@@ -384,7 +384,18 @@ int vka_addr(uint64_t a, uint64_t n, VkBuffer *b, VkDeviceSize *o, VkDeviceAddre
     return 1;
 }
 uint64_t vka_done(void) { return passed; }
+// (exec_setup hands these to the GPU profile, which is off)
+uint64_t vka_n_rp;
+uint64_t vka_rt_debug_flags(void) { return 0; }
+void vka_enc_sync(void) {}
+void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {}
+void vka_exec_counts(uint64_t *ops, uint64_t *subs, uint64_t *rec_ns) {}
 static int gpu_can;
+int vka_enc_call(void (*f)(const void *), const void *arg, size_t n) { return 0; }
+#define vka_rcg_ready own_rcg_ready   // (the library has these too: src/exec/predicate.rs)
+#define vka_rcg_per own_rcg_per
+#define vka_rcg_pred own_rcg_pred
+#define vka_rcg_cmd own_rcg_cmd
 int vka_rcg_ready(void) { EVENT(83, "ready"); return gpu_can; }
 uint32_t vka_rcg_per(void) { return 3; }
 int vka_rcg_pred(VkCommandBuffer cb, unsigned slot, uint32_t i, uint32_t f, uint64_t a, uint64_t b, uint64_t ka, uint64_t kb, uint32_t *off) {
@@ -472,7 +483,6 @@ void vka_rtlog_skip(const p_set_rt *rt, int has_rt, const vka_dstate *d, const c
 #define mesh_before_draw(p, d) ((void)(p))
 #define oq_skipped() 0
 #define oq_lost(n) ((void)(n))
-#define vka_draw_stats(...) ((void)0)
 static uint64_t g_oq_lost;
 #ifdef NEW
 static bool g_memu_cover;

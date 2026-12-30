@@ -6,7 +6,7 @@
 # The launcher APK builds one host per game instead: -DNX_GAMES=<title ID>,<title ID>,… makes libnxhost_<title ID>.so for each (the same sources, each with its own
 # profile header), and no plain nxhost or nxreplay (app/src/main/cpp/CMakeLists.txt links a libnxlaunch_<title ID>.so to each)
 # The Apple-only sources are left out. NVN replays on Vulkan (engine/gfx/vk_android); audio output, AAC, H.264 and input are Android implementations (engine/host/android,
-# engine/host/plat/movie_avc_android.c). The rest of their entry points are the Vulkan replay's (engine/gfx/vk_android; what it does not do yet logs [RED] lines).
+# crates/rt-horizon/src/movie_avc). The rest of their entry points are the Vulkan replay's (engine/gfx/vk_android; what it does not do yet logs [RED] lines).
 cmake_minimum_required(VERSION 3.22)
 project(nxhost C ASM)
 
@@ -55,8 +55,9 @@ endforeach()
 
 # The host: every C file of engine/host but the Apple-only ones (the same wildcard as the Makefile, so a new hle_*.c needs no change here)
 file(GLOB HOST_C CONFIGURE_DEPENDS ${HOST}/*.c)
-list(REMOVE_ITEM HOST_C ${HOST}/hle_movie_avc.c)   # VideoToolbox: engine/host/plat/movie_avc_android.c stands in
-list(APPEND HOST_C ${HOST}/plat/plat_android.c ${HOST}/plat/movie_avc_android.c ${HOST}/plat/front_android.c)
+set_property(SOURCE ${HOST}/hle_movie.c ${HOST}/hle_codec_video.c APPEND PROPERTY COMPILE_DEFINITIONS PN_ANDROID_AVC)
+list(REMOVE_ITEM HOST_C ${HOST}/hle_movie_avc.c)   # VideoToolbox: crates/rt-horizon/src/movie_avc stands in
+list(APPEND HOST_C ${HOST}/plat/plat_android.c)
 # Local wireless (nn::ldn) over IP: pokopia-native's portable co-op module, wired by engine/host/hle_coop.c and inert unless DM_COOP is set. The module is a pinned
 # third-party source the tree vendors separately (third_party/pokopia-coop by default; -DNX_COOP_VENDOR_DIR=<dir> builds against a copy elsewhere). Where it is absent
 # the host builds as before: NX_COOP_VENDOR=0, dm_coop_node() is NULL and every hook keeps its offline answer
@@ -82,7 +83,9 @@ function(pn_rt_link tgt)
   endforeach()
   target_link_libraries(${tgt} PRIVATE "${PN_RT_HOST_LIB}")
   # The VM and libnxlaunch look these up by name and the present's reference is weak, so no C reference pulls them from the archive.
-  foreach(sym Java_dev_peanuts_Bridge_frameTimes Java_dev_peanuts_Bridge_frameTimesSeq Java_dev_peanuts_Bridge_power Java_dev_peanuts_Bridge_graphRect Java_dev_peanuts_Bridge_graphPlain
+  # The launcher resolves nxhost_* dynamically. The applets have weak defaults in C.
+  foreach(sym nxhost_main nxhost_env_get front_user_select front_controller_support front_text_input
+      Java_dev_peanuts_Bridge_frameTimes Java_dev_peanuts_Bridge_frameTimesSeq Java_dev_peanuts_Bridge_power Java_dev_peanuts_Bridge_graphRect Java_dev_peanuts_Bridge_graphPlain
       Java_dev_peanuts_Bridge_graphSolid Java_dev_peanuts_Bridge_graphBars Java_dev_peanuts_Bridge_overlayCorner
       Java_dev_peanuts_Bridge_shaderWatch Java_dev_peanuts_Bridge_shaderWatchLearn peanuts_ovl_block peanuts_ovl_corner)
     target_link_options(${tgt} PRIVATE -Wl,-u,${sym})
@@ -245,7 +248,7 @@ endfunction()
 # one libnxhost.so for every title (-PnxGenericHost=true), no per-title game_profile.h/vk_prewarm_seed.h custom
 # command: the include path points at engine/peanuts/profile's fixed stand-ins instead (game_profile_generic.h, vk_prewarm_seed_generic.h, both named
 # game_profile.h / vk_prewarm_seed.h on that path so dm.h's #include "game_profile.h" and vka_pso.c's #include "vk_prewarm_seed.h" need no edit), and
-# engine/peanuts/profile/profile_rt.c (the runtime loader) plus a schema stamp (one per build, not per title) are compiled in.
+# rt-config (the runtime loader) plus a schema stamp (one per build, not per title) are compiled in.
 function(nxhost_add_generic tgt)
   set(PROFILE_DIR ${ROOT}/engine/peanuts/profile)
   set(GEN_INC ${GEN}/generic)
@@ -258,7 +261,7 @@ function(nxhost_add_generic tgt)
     COMMAND ${Python3_EXECUTABLE} ${PROFILE_DIR}/gen_runtime_profile.py schema-stamp ${SCHEMA_H}
     DEPENDS ${PROFILE_DIR}/gen_runtime_profile.py ${ROOT}/games/game.py
     COMMENT "generic host schema stamp")
-  add_library(${tgt} SHARED ${HOST_C} ${GFX_C} ${ASM_OUT} ${PROFILE_DIR}/profile_rt.c ${SCHEMA_H})
+  add_library(${tgt} SHARED ${ROOT}/crates/rt-config/profile_storage.c ${HOST_C} ${GFX_C} ${ASM_OUT} ${SCHEMA_H})
   target_link_libraries(${tgt} PRIVATE peanuts_rt)
   nxhost_zerofg(${tgt})
   if(TESTLAB_INJECT_DEFINE)

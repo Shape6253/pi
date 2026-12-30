@@ -6,7 +6,7 @@
 //! inside them, and [`completion`] is what the CPU does for a submission once the GPU has done it. [`clears`] clears the
 //! textures, in the pass over them where it can, and [`copies`] copies buffers, and between buffers and textures. [`blits`] copies between textures.
 //! [`sampled`] draws rectangles out of a texture: DrawTexture, and the depth copies a blit cannot make. [`upscale`] stands in for NVN2's DLSS.
-//! [`conditions`] decides whether the draws under a render condition are made, and [`meshes`] looks ahead for
+//! [`conditions`] decides whether the draws under a render condition are made, or leaves it to the GPU ([`predicate`]), and [`meshes`] looks ahead for
 //! what a pass's mesh draws need before it opens.
 //! [`gbar`] records the game's barriers as the narrowest that keep NVN's order.
 //! [`kept_targets`] keeps a queue's render targets between its submissions, and [`targets_once`] attaches a view once that
@@ -33,6 +33,7 @@ pub mod gbar;
 pub mod instance;
 pub mod kept_targets;
 pub mod meshes;
+pub mod predicate;
 pub mod queries;
 mod ran;
 mod rect;
@@ -43,7 +44,7 @@ pub mod sampled;
 pub mod targets_once;
 pub mod times;
 pub mod upscale;
-mod vk;
+pub(crate) mod vk;
 pub mod writes;
 
 use crate::diag::PnVkbEffect;
@@ -288,12 +289,17 @@ static EXEC: Exec = Exec::new(queries::Proofs::RULE_L6);
 static HOST: OnceLock<PnVkbExecHost> = OnceLock::new();
 static DEVICE: OnceLock<Device> = OnceLock::new();
 
-fn host() -> Option<&'static PnVkbExecHost> {
+pub(crate) fn host() -> Option<&'static PnVkbExecHost> {
     HOST.get()
 }
 
 fn device() -> Option<&'static Device> {
     DEVICE.get()
+}
+
+/// The device and its `vkGetDeviceProcAddr`.
+pub(crate) fn proc_addr() -> Option<(*mut c_void, PnVkbFn)> {
+    device().map(|d| (d.d.device, d.d.proc_addr))
 }
 
 impl PnVkbExecHost {
