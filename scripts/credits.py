@@ -78,11 +78,11 @@ def contributors(root=ROOT, fold=True):
         else:
             name = f'[@{login}](https://github.com/{login}) | {role[login]}' if login in role else person(login)
             lines = [f'#### {name}', '']
-        if login in brought:
-            lines.append(f'- **Brought to Peanuts Native:** {", ".join(brought[login])}')
         for area, feature, text, prs in made[login]:
             if text:
                 lines.append(f'- **{feature or area}:** {text}' + (f' ({prs})' if prs else ''))
+        if login in brought:
+            lines.append(f'- **Brought to Peanuts Native:** {", ".join(brought[login])}')
         if folded:
             lines += ['', '</details>']
         return '\n'.join(lines)
