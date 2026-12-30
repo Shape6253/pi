@@ -465,9 +465,9 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<AtomicBool>(), size_of::<bool>());
         assert_eq!(align_of::<AtomicBool>(), align_of::<bool>());
 
-        // PnLiveControls layout lock (936 bytes, align 8; covers opt-in bool toggles).
+        // PnLiveControls layout lock (944 bytes, align 8; covers opt-in bool toggles).
         assert_eq!(align_of::<PnLiveControls>(), 8);
-        assert_eq!(size_of::<PnLiveControls>(), 936);
+        assert_eq!(size_of::<PnLiveControls>(), 944);
 
         assert_eq!(size_of::<PnEpochGateId>(), size_of::<u32>());
         assert_eq!(size_of::<PnEpochSubsystem>(), size_of::<u8>());
@@ -728,5 +728,39 @@ thermal_cap_30fps = true
         assert!(parse_mailbox(Some("true")));
         assert!(!parse_mailbox(Some("0")));
         assert!(!parse_mailbox(Some("invalid")));
+    }
+
+    #[test]
+    fn ts_gain_pct_defaults_and_clamps() {
+        let ctl = PnLiveControls::new();
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 100);
+        assert!(ctl.apply_kv("DM_VK_TS_GAIN", Some("53")));
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 53);
+        ctl.apply_kv("DM_VK_TS_GAIN", Some("1"));
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 10);
+        ctl.apply_kv("DM_VK_TS_GAIN", Some("-5"));
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 10);
+        ctl.apply_kv("DM_VK_TS_GAIN", Some("999"));
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 400);
+        ctl.apply_kv("DM_VK_TS_GAIN", None);
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 100);
+        ctl.apply_kv("DM_VK_TS_GAIN", Some("bad"));
+        assert_eq!(ctl.ts_gain_pct.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn cube_every_defaults_and_clamps() {
+        let ctl = PnLiveControls::new();
+        assert_eq!(ctl.cube_every.load(Ordering::Relaxed), 1);
+        assert!(ctl.apply_kv("DM_VK_CUBE_EVERY", Some("2")));
+        assert_eq!(ctl.cube_every.load(Ordering::Relaxed), 2);
+        ctl.apply_kv("DM_VK_CUBE_EVERY", Some("0"));
+        assert_eq!(ctl.cube_every.load(Ordering::Relaxed), 1);
+        ctl.apply_kv("DM_VK_CUBE_EVERY", Some("-3"));
+        assert_eq!(ctl.cube_every.load(Ordering::Relaxed), 1);
+        ctl.apply_kv("DM_VK_CUBE_EVERY", None);
+        assert_eq!(ctl.cube_every.load(Ordering::Relaxed), 1);
+        ctl.apply_kv("DM_VK_CUBE_EVERY", Some("bad"));
+        assert_eq!(ctl.cube_every.load(Ordering::Relaxed), 1);
     }
 }

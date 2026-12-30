@@ -258,8 +258,8 @@ enum PnEpochGateId
      */
     PnEpochGateId_VkUbInc = 15,
     /**
-     * Epoch 4 (Vulkan): a pixel shader's quad shuffles through fine derivatives where the fragment stage has no
-     * subgroup operations (`DM_VK_QUAD_DERIV`).
+     * Epoch 4 (Vulkan): a pixel shader's quad shuffles through fine derivatives where the fragment stage runs
+     * as one lane (`DM_VK_QUAD_DERIV`).
      */
     PnEpochGateId_VkQuadDeriv = 16,
 };
@@ -1440,6 +1440,14 @@ typedef struct PnLiveControls {
      * `DM_VK_REUP_LOG`: texture re-upload log interval in ms (`<= 0` = off, default `0`).
      */
     PN_ATOMIC(int32_t) reup_log_ms;
+    /**
+     * `DM_VK_TS_GAIN`: percentage scale for GPU segment timestamp deltas (`10..=400`, default `100`).
+     */
+    PN_ATOMIC(uint32_t) ts_gain_pct;
+    /**
+     * `DM_VK_CUBE_EVERY`: cubemap face update stride (`1` = off, `>= 2` draws each face every Nth visit).
+     */
+    PN_ATOMIC(uint32_t) cube_every;
     /**
      * `DM_VK_PSO_MISS_BUDGET_MS`: frame time in ms a frame may spend making pipelines that background threads
      * were to make, instead of skipping their draws (unset or negative = the HAL's per-backend default, `0` = off).
@@ -2793,7 +2801,7 @@ typedef struct PnShaderConfig {
     int32_t precise_pos;
     /**
      * `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
-     * where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through
+     * where the fragment stage runs as one lane, a pixel shader's quad shuffles and lane reads go through
      * fine derivatives.
      */
     bool quad_deriv;

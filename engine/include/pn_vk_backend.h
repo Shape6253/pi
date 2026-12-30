@@ -872,7 +872,17 @@ extern int g_vattr_clear;
 /**
  * Frames in flight: descriptor sets, FSR's images and the overlay's uploads are there once for each (`NFRAME`).
  */
-#define PN_VKB_PRESENT_SLOTS 3
+#define PN_VKB_PRESENT_SLOTS 6
+
+/**
+ * Number of host-cached staging slots in the capture ring.
+ */
+#define PANE_SLOTS 3
+
+/**
+ * Maximum output dimension in pixels per side.
+ */
+#define PANE_SIDE 640
 
 /**
  * The most images a swapchain has here (`MAXIMG`).
@@ -5480,6 +5490,18 @@ void pn_vkb_bind_reuse_stats_append(char *buf, size_t cap);
 void pn_vkb_bind_reuse_stats(char *buf, size_t cap);
 
 /**
+ * Returns `true` when draws into this render target should be skipped under `DM_VK_CUBE_EVERY`.
+ */
+bool pn_vkb_cube_face_rest(uint32_t every,
+                           uint64_t frame,
+                           int32_t n_color,
+                           bool has_depth,
+                           uint32_t w,
+                           uint32_t h,
+                           uint64_t mem,
+                           uint32_t layer);
+
+/**
  * Hands over the replay's callbacks. The first call counts; null is ignored.
  *
  * # Safety
@@ -8043,6 +8065,41 @@ bool pn_vkb_present_overlay_set(int slot,
 int pn_vkb_present_overlay_state(void);
 
 /**
+ * Promotes any pane capture recorded on frame slot `slot` to `Ready` after its fence signalled.
+ */
+void pn_vkb_pane_slot(uint32_t slot);
+
+/**
+ * Records one scaled live-crop capture into `cmd` if a consumer is actively polling.
+ *
+ * # Safety
+ * `present` is null or from [`super::pn_vkb_present_new`], `cmd` is a primary command buffer
+ * being recorded on the present thread outside a render pass, and `image` is null or a live
+ * [`PnTexImg`] in `GENERAL` layout.
+ */
+void pn_vkb_pane_record(struct PnVkbPresent *present,
+                        void *cmd,
+                        uint32_t slot,
+                        const vka_img *image,
+                        int cx,
+                        int cy,
+                        int cw,
+                        int ch,
+                        bool bottom_up,
+                        bool swap_rb);
+
+/**
+ * Polls the newest live-crop pane frame into `px` (RGBA8, `most_w * most_h * 4` bytes).
+ *
+ * Returns `(width << 16) | height`, or `0` when no new frame is ready. Passing `rate < 1` disables
+ * further captures immediately.
+ *
+ * # Safety
+ * `px` must be null or point to at least `most_w.min(640) * most_h.min(640) * 4` writable bytes.
+ */
+int nxhost_pane(float x, float y, float w, float h, int most_w, int most_h, int rate, void *px);
+
+/**
  * The surface on the launcher's `window`, for a swapchain that has none. false = the window cannot be presented to.
  *
  * # Safety
@@ -8067,7 +8124,8 @@ bool pn_vkb_swapchain_make(struct PnVkbPresent *present,
                            struct PnVkbSwapchain *swapchain,
                            void *window,
                            bool own_queue,
-                           bool fsr);
+                           bool fsr,
+                           bool framegen);
 
 /**
  * Waits until nothing uses the swapchain, and destroys it; with `surface_too` the surface goes, too, and what was made at
