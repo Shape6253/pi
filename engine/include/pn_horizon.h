@@ -8,6 +8,21 @@
 #include <stdbool.h>
 
 /**
+ * The console's limit.
+ */
+#define PN_USERS_MAX 8
+
+/**
+ * [`PnUserOffer::pick`]: the player chooses.
+ */
+#define PN_USER_ASK -2
+
+/**
+ * [`PnUserOffer::pick`]: the game offers nobody. [`pn_hz_users_picked`]: the player closed the selector.
+ */
+#define PN_USER_NOBODY -1
+
+/**
  * The header layout was taken from this list: SDK 6's, or SDK 21's (SDK 8–20's is not reported).
  */
 #define PN_AUDREN_HEADER_SDK6 1
@@ -432,6 +447,50 @@ typedef enum PnKeyDiagKind {
  * A cheat file and its meta file, read.
  */
 typedef struct PnCheatFile PnCheatFile;
+
+/**
+ * nn::account::Uid; all 0 is nobody.
+ */
+typedef struct PnUid {
+    uint64_t v[2];
+} PnUid;
+
+/**
+ * A user; the name is UTF-8 and ends with a 0.
+ */
+typedef struct PnUser {
+    struct PnUid uid;
+    char name[33];
+} PnUser;
+
+/**
+ * The console's users, at least one, and which of them the game starts with (the console's preselected user).
+ */
+typedef struct PnUsers {
+    struct PnUser user[PN_USERS_MAX];
+    int count;
+    int start;
+} PnUsers;
+
+/**
+ * Takes a line for the log.
+ */
+typedef void (*PnUserLog)(const char *line);
+
+/**
+ * Whom the user selector offers.
+ */
+typedef struct PnUserOffer {
+    /**
+     * 1 for each user the game offers.
+     */
+    int offered[PN_USERS_MAX];
+    int count;
+    /**
+     * The user taken without asking, [`PN_USER_ASK`] or [`PN_USER_NOBODY`].
+     */
+    int pick;
+} PnUserOffer;
 
 /**
  * What is known of the SDK's command lists, one for all renderers, and what the last list showed for the log. Zeroed at the
@@ -993,6 +1052,54 @@ typedef struct PnMiiInfo {
 } PnMiiInfo;
 
 /**
+ * A signed permutation from a source's axes to the Switch's.
+ */
+typedef struct PnMotionMap {
+    /**
+     * The source's axis (0 to 2) each of the Switch's comes from.
+     */
+    int32_t src[3];
+    /**
+     * 1 or -1 for each.
+     */
+    float sign[3];
+    /**
+     * -1 for a source that reports the specific force (+1 G up at rest) instead of the direction of gravity.
+     */
+    float acc_sign;
+    /**
+     * The permutation's determinant, 1 or -1.
+     */
+    float det;
+} PnMotionMap;
+
+/**
+ * One source's motion after its latest sample.
+ */
+typedef struct PnMotion {
+    /**
+     * The orientation, controller to world: the columns are the controller's axes in the world.
+     */
+    float to_world[3][3];
+    /**
+     * Revolutions about each axis, summed up.
+     */
+    float angle[3];
+    /**
+     * The latest acceleration, in G.
+     */
+    float acc[3];
+    /**
+     * The latest angular velocity, in revolutions/s.
+     */
+    float gyro[3];
+    /**
+     * A sample has set the first orientation.
+     */
+    bool primed;
+} PnMotion;
+
+/**
  * What the game finds on one npad.
  */
 typedef struct PnPad {
@@ -1128,6 +1235,74 @@ typedef struct PnUeFns {
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * The console's users: `list` is `DM_USERS`, `start` `DM_USER`, each null when not set. What is wrong with them and who starts go
+ * to `log`.
+ *
+ * # Safety
+ * The two are null or end with a 0.
+ */
+struct PnUsers pn_hz_users_read(const char *list,
+                                const char *start,
+                                PnUserLog log);
+
+/**
+ * Which user has the Uid; -1 for none of them, and for null.
+ *
+ * # Safety
+ * `users` is from [`pn_hz_users_read`]; `uid` is null or a Uid at any address.
+ */
+int pn_hz_users_index(const struct PnUsers *users, const struct PnUid *uid);
+
+/**
+ * The Uid as 32 hex digits and a 0: the name of the user's files.
+ *
+ * # Safety
+ * `uid` is a Uid at any address; `out` has room for 33 bytes.
+ */
+void pn_hz_uid_hex(const struct PnUid *uid, char *out);
+
+/**
+ * The save directory of a user, cut to `cap` bytes with its 0: `base` itself (true) for the first user and for nobody (null too:
+ * the device save), `<base>_user_<uid>` for another. The launcher names it the same (`Users.saveDir`).
+ *
+ * # Safety
+ * `uid` is null or a Uid at any address, `base` ends with a 0; `out` has room for `cap` bytes and does not overlap it.
+ */
+bool pn_hz_user_save_dir(const struct PnUid *uid,
+                         const char *base,
+                         char *out,
+                         size_t cap);
+
+/**
+ * Whom the user selector offers.
+ *
+ * # Safety
+ * `users` is from [`pn_hz_users_read`]; `settings` is null or an nn::account::UserSelectionSettings: eight Uids not to offer, and
+ * at 0x80 whether the only one offered is taken without asking.
+ */
+struct PnUserOffer pn_hz_users_offer(const struct PnUsers *users,
+                                     const uint8_t *settings);
+
+/**
+ * The user the selector gives the game after the front end's picker answered (`front_user_select`), or [`PN_USER_NOBODY`].
+ *
+ * # Safety
+ * `users` is from [`pn_hz_users_read`], `offer` from [`pn_hz_users_offer`] of them.
+ */
+int pn_hz_users_picked(const struct PnUsers *users,
+                       const struct PnUserOffer *offer,
+                       int answer);
+
+/**
+ * What is wrong with a user's picture, for the log, or null when a game can decode it. The first two bytes are not looked at.
+ *
+ * # Safety
+ * `image` has `n` readable bytes.
+ */
+const char *pn_hz_user_image_why(const uint8_t *image,
+                                 size_t n);
 
 /**
  * The error number and texts of the ApplicationErrorArg at `arg` as one line in `out`, cut to `n` bytes with its 0.
@@ -1355,6 +1530,20 @@ int16_t pn_hz_efd_events(const struct PnEventFds *table, int32_t fd, int16_t eve
  * `polls` has `n` elements.
  */
 int pn_hz_efd_poll(const struct PnEventFds *table, struct PnPollFd *polls, uint64_t n);
+
+/**
+ * Nanoseconds on a clock that only goes forward, for [`pn_hz_poll_left`].
+ */
+uint64_t pn_hz_clock(void);
+
+/**
+ * What is left of a Poll's timeout of `ms` milliseconds after it waited `ns`, 0 when it is over. The waits come in slices, one
+ * of which ends at every change of any counter. An endless wait (`ms` < 0) goes on after a change and is over after a slice
+ * without one: the caller looks around then, and asks again.
+ */
+int64_t pn_hz_poll_left(int32_t ms,
+                        uint64_t ns,
+                        bool changed);
 
 /**
  * What Select waits for, as a list for Poll: how many, 0 when no descriptor is in any set, -1 when one is neither an eventfd nor
@@ -1690,6 +1879,122 @@ void pn_hz_mii_texture_file(uint8_t *out);
  * `out` has room for `PN_MII_SHAPE_FILE` bytes.
  */
 void pn_hz_mii_shape_file(uint8_t *out);
+
+/**
+ * Reads a frame map such as `x,-z,y` (`DM_MOTION_AXES`) into `map`. Null or empty is the identity; a malformed one is
+ * too, and gives false.
+ *
+ * # Safety
+ *
+ * `text` must be null or a C string, and `map` must be valid for writes.
+ */
+bool pn_hz_motion_map(const char *text,
+                      struct PnMotionMap *map);
+
+/**
+ * A source before its first sample: flat and still.
+ */
+struct PnMotion pn_hz_motion_start(void);
+
+/**
+ * Takes the dead zone (rad/s) off a rotation rate and multiplies it by the sensitivity.
+ *
+ * # Safety
+ *
+ * `rate` must point to 3 values nothing else uses during the call.
+ */
+void pn_hz_motion_shape(float *rate, float sens, float dead_zone);
+
+/**
+ * One sample: acceleration (G) and rotation rate (rad/s) in the source's frame, `dt` seconds after the one before (0 for
+ * the first). `gain` is the tilt correction's, in rad/s per unit of error.
+ *
+ * # Safety
+ *
+ * `motion` and `map` must be valid, `motion` used by nothing else during the call, and `acc` and `rot` must each point
+ * to 3 values.
+ */
+void pn_hz_motion_update(struct PnMotion *motion,
+                         const struct PnMotionMap *map,
+                         const float *acc,
+                         const float *rot,
+                         float dt,
+                         float gain);
+
+/**
+ * The fields of SixAxisSensorState: acceleration, angular velocity, angle, and the controller's x, y and z axes in the
+ * world, one after the other.
+ *
+ * # Safety
+ *
+ * `motion` must be valid, and `acc`, `gyro` and `angle` must each be valid for writes of 3 values and `direction` of 9.
+ */
+void pn_hz_motion_fill(const struct PnMotion *motion,
+                       float *acc,
+                       float *gyro,
+                       float *angle,
+                       float *direction);
+
+/**
+ * The picture size a VP9 key frame declares; false, with `w` and `h` as they were, for any other packet.
+ *
+ * # Safety
+ * `packet` is readable for `n` bytes; `w` and `h` are writable.
+ */
+bool pn_hz_movie_vp9_size(const uint8_t *packet,
+                          size_t n,
+                          int32_t *w,
+                          int32_t *h);
+
+/**
+ * The picture size a VP8 key frame declares; false, with `w` and `h` as they were, for any other packet.
+ *
+ * # Safety
+ * `packet` is readable for `n` bytes; `w` and `h` are writable.
+ */
+bool pn_hz_movie_vp8_size(const uint8_t *packet,
+                          size_t n,
+                          int32_t *w,
+                          int32_t *h);
+
+/**
+ * The sequence header OBU of an AV1 temporal unit, `len` bytes from the address given back; null when it has none.
+ *
+ * # Safety
+ * `unit` is readable for `n` bytes; `len` is writable.
+ */
+const uint8_t *pn_hz_movie_av1_sequence(const uint8_t *unit,
+                                        size_t n,
+                                        size_t *len);
+
+/**
+ * The 4 bytes an av1C record has before the sequence header OBU `obu` (with its header and size), and the picture size; false,
+ * with nothing written, when the OBU cannot be read.
+ *
+ * # Safety
+ * `obu` is readable for `n` bytes; `record` is writable for 4 bytes, `w` and `h` are writable.
+ */
+bool pn_hz_movie_av1c(const uint8_t *obu,
+                      size_t n,
+                      uint8_t *record,
+                      int32_t *w,
+                      int32_t *h);
+
+/**
+ * `packet` as an Ogg page of its own at `out`, which has `room` bytes; `first`: the stream's first page. The page's length (up
+ * to 27 + 255 more than the packet's), or 0 with nothing written when it has no room or the packet is over 65,024 bytes, more
+ * than a page holds.
+ *
+ * # Safety
+ * `packet` is readable for `n` bytes; `out` is writable for `room` bytes and apart from them.
+ */
+size_t pn_hz_movie_ogg_page(uint8_t *out,
+                            size_t room,
+                            const uint8_t *packet,
+                            size_t n,
+                            uint32_t sequence,
+                            int64_t granule,
+                            bool first);
 
 /**
  * What the game finds on npad `id`.

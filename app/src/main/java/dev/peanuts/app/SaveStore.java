@@ -404,6 +404,21 @@ public final class SaveStore {
         return new Backup(dir, want);
     }
 
+    /** Whether the newest backup of this save's user holds just what the save of the running game holds now. False when that cannot be told: the save is being written, or does not read */
+    static boolean backedUp(File save, File backups) {
+        try {
+            if (pending(save)) return false;
+            String user = userOf(save);
+            for (Backup b : list(backups)) {   // newest first
+                if (!b.user.equals(user)) continue;
+                Map<String, File> parts = parts(save);
+                if (!save.isDirectory()) parts.remove(MAIN);
+                return readManifest(new File(backups, b.name + MANIFEST)).diff(scanParts(parts)) == null && !pending(save);
+            }
+        } catch (IOException | RuntimeException e) { /* a backup is made, and says what is wrong */ }
+        return false;
+    }
+
     /** A source's parts and their manifest: a backup's own (its files checked against it: a damaged backup is refused), else a folder to import (with a <folder>_device beside it, if any) */
     static final class Source {
         final Map<String, File> parts = new LinkedHashMap<>();
@@ -837,7 +852,7 @@ public final class SaveStore {
     // <save>_user_<uid> beside it), and the device save (<save>_device) is the game's, every user's, as on the console: another user's save is their account
     // save alone. A backup records its user in its manifest (Manifest.user); UserSaves names them on the Saves tab, UserSaveDirs lists the folders. Here, not
     // there, so this class still needs no other file (its JVM tests compile it alone)
-    static final String FIRST_USER = "78626c000000000153574e4154495645";   // Users.FIRST (hle_account.c k_uid): Users has Android classes
+    static final String FIRST_USER = "78626c000000000153574e4154495645";   // Users.FIRST (account.rs FIRST): Users has Android classes
     static final String USER_SUFFIX = "_user_";
     private static final java.util.regex.Pattern UID = java.util.regex.Pattern.compile("[0-9a-f]{32}");
 

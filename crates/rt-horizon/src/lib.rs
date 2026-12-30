@@ -3,6 +3,7 @@
 //! `rt-horizon`: what Horizon does for a game, its services and the rules of its processes, part by part as it leaves
 //! `engine/host`. Guest memory itself is `rt-memory`'s, threads and pace are `rt-scheduler`'s.
 //!
+//! - [`account`]: the console's users, their saves and pictures, and whom the user selector offers (`hle_account.c`).
 //! - [`app_error`]: what a game's own error screen says, for the log (`hle_offline.c`).
 //! - [`audren`]: the SDK audio renderer's work buffer size and command lists (`hle_audren.c`).
 //! - [`audren_mix`]: its output, from the mix buffers to 48 kHz stereo (`hle_audren.c`).
@@ -16,6 +17,9 @@
 //!   in it (`hle_fs.c`).
 //! - [`keys`]: the `DM_KEYS` and `DM_CTL` scripted input parser and step order (`hle_hid.c`).
 //! - [`mii`]: the Miis a game sees, and the stand-in for the data their heads are built from (`hle_mii.c`).
+//! - [`motion`]: a controller's or the phone's motion as the six-axis sensor reports it (`motion_fusion.h`).
+//! - [`movie_stream`]: what is read of a movie's streams: picture sizes, AV1 sequence headers, Ogg pages (`hle_movie.c`,
+//!   `hle_movie_av1.c`).
 //! - [`pads`]: which player sits on which npad, and what a controller read adds up to (`hle_hid.c`).
 //! - [`save_notice`]: the player told that the game could not save (`hle_fs.c`).
 //! - [`swkbd`]: what the software keyboard reads of a game and writes back (`hle_swkbd.c`).
@@ -23,6 +27,7 @@
 //!
 //! The C side reaches this crate through `engine/include/pn_horizon.h`.
 
+pub mod account;
 pub mod app_error;
 pub mod audren;
 pub mod audren_mix;
@@ -35,6 +40,8 @@ pub mod fps_rows;
 pub mod fs_paths;
 pub mod keys;
 pub mod mii;
+pub mod motion;
+pub mod movie_stream;
 pub mod pads;
 mod rows;
 pub mod save_notice;
