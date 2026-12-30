@@ -147,7 +147,7 @@
       "platform_exception": "x86_64 desktop replay (testlab level 2): wait_change() without WFE, enc_cnt() and the counter frequency without the ARM64 counter"
     },
     "engine/gfx/vk_android/vka_exec.c": {
-      "ceiling": 1564,
+      "ceiling": 1268,
       "exception": "DM_VK_MSAA_DOWN: a resolve of a 2x texture made with one sample is a copy of the same region"
     },
     "engine/gfx/vk_android/vka_fd_alias.h": 46,
@@ -157,8 +157,8 @@
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/gfx/vk_android/vka_fileback.h": {
-      "ceiling": 198,
-      "exception": "statvfs free-bytes helper; vkfb_take rollback reserve, unknown_lo/hi guard, and overflow-safe vkfb_fresh"
+      "ceiling": 158,
+      "exception": "statvfs free-bytes helper"
     },
     "engine/gfx/vk_android/vka_fpenv.h": 52,
     "engine/gfx/vk_android/vka_framegen.c": 540,
@@ -187,7 +187,7 @@
       "exception": "pass ASTC 4x4 probe fields to rt-gpu-hal and expose vka_hal_bcn_astc"
     },
     "engine/gfx/vk_android/vka_hal.h": 238,
-    "engine/gfx/vk_android/vka_imgmem.c": 302,
+    "engine/gfx/vk_android/vka_imgmem.c": 295,
     "engine/gfx/vk_android/vka_mclear_spv.h": 44,
     "engine/gfx/vk_android/vka_mem.c": 2523,
     "engine/gfx/vk_android/vka_memu.c": 220,
@@ -203,7 +203,7 @@
     "engine/gfx/vk_android/vka_ndsr_sgsr.h": 1726,
     "engine/gfx/vk_android/vka_oqsys.h": 23,
     "engine/gfx/vk_android/vka_perf.c": 473,
-    "engine/gfx/vk_android/vka_present.c": 925,
+    "engine/gfx/vk_android/vka_present.c": 790,
     "engine/gfx/vk_android/vka_present_rot.h": 132,
     "engine/gfx/vk_android/vka_presentpin.h": 9,
     "engine/gfx/vk_android/vka_pso.c": 373,
@@ -229,17 +229,13 @@
     },
     "engine/gfx/vk_android/vka_selftest_spv.h": 444,
     "engine/gfx/vk_android/vka_shader.c": 365,
-    "engine/gfx/vk_android/vka_shadow.c": 990,
+    "engine/gfx/vk_android/vka_shadow.c": 84,
     "engine/gfx/vk_android/vka_shlib.h": 38,
     "engine/gfx/vk_android/vka_sparse.c": 337,
     "engine/gfx/vk_android/vka_sparse_plain.h": 13,
-    "engine/gfx/vk_android/vka_tex.c": 3644,
+    "engine/gfx/vk_android/vka_tex.c": 3200,
     "engine/gfx/vk_android/vka_tf.c": 313,
     "engine/gfx/vk_android/vka_tf.h": 23,
-    "engine/gfx/vk_android/vka_treg.h": {
-      "ceiling": 32,
-      "exception": "upstream/dev intake ba5eb6f58a"
-    },
     "engine/gfx/vk_android/vka_warmnote.h": 29,
     "engine/gfx/vk_android/vka_worker.c": 468,
     "engine/gfx/vk_android/zerofg/zerofg_c.cc": {

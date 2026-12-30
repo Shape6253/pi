@@ -19,6 +19,9 @@
 #include "pn_engine_config.h"
 #include "pn_gpu_hal.h"
 #include "pn_memory.h"
+#ifdef NEW
+#include "pn_nvn.h"
+#endif
 #include "pn_texture.h"
 #include "pn_vk_backend.h"
 
@@ -241,6 +244,10 @@ static vka_img *live_first(const uint8_t *mem, int *k), *live_next(const vka_img
 #define linger_prune_locked pn_vkb_tex_linger_prune
 #define cancel_region_writes(im) do {} while (0)   // (none wait here: tests/c_writes)
 #define redo_add_locked pn_vkb_tex_read_again
+static void wb_queue_locked(vka_img *im) {   // (a GPU write queues it: tests/c_writes)
+    if (!im->wb_pending && pn_tex_wb_queue_push(g_tc.write_backs, (uint64_t)(uintptr_t)im)) im->wb_pending = 1, im->refs++;
+}
+#define wb_get() g_tc.write_backs
 #define prune_now(urgent) pn_vkb_tex_prune(urgent)
 static int mem_lifetime(void) { return profile.mem_lifetime; }
 static void log_said(const char *line) { log_line("%s", line); }
@@ -253,10 +260,10 @@ static void setup(void) {
     for (void (**f)(void) = (void *)&host; f < (void (**)(void))(&host + 1); f++) *f = unused;
     for (PnVkbFn *f = (void *)&dev.fns; f < (PnVkbFn *)(&dev.fns + 1); f++) *f = unused;
     host.log = host.red = log_said, host.frame = vka_frame, host.after = (void *)vka_after, host.retire_fence = vka_retire_fence, host.memory_type = memory_type;
-    host.images.fence_last = vka_fence_last, host.images.sparse_give = vks_va_give, host.images.bind_own = bind_own;
+    host.images.fence_last = vka_fence_last, host.images.sparse_give = vks_va_give, host.images.bind_own = bind_own, host.images.pool_live = nvn_pool_live;
     host.lifetime = (PnVkbLifetimeHost){vka_done, vka_imem_free, vks_free, mem_lifetime, tex_obj_holds};
     host.limit = (PnVkbLimitHost){now_ns, memory_sample, limit_heap, trim_advice, vka_hal_tex_cache_cap_bytes, vka_hal_tex_cache_budget_mb, vka_hal_mem_avail_mb, vka_imem_zbytes, vka_fileback_bytes,
-                                  dm_movie_playing, limit_mark_registered, (int (*)(enum PnEpochGateId))tex_epoch_default};
+                                  dm_movie_playing, (int (*)(enum PnEpochGateId))tex_epoch_default};
     dev.fns.destroy_image_view = (PnVkbFn)destroy_view, dev.fns.destroy_image = (PnVkbFn)destroy_image, dev.fns.create_image = (PnVkbFn)create_image, dev.fns.create_image_view = (PnVkbFn)create_view;
     dev.fns.image_requirements = (PnVkbFn)image_requirements, dev.fns.cmd_pipeline_barrier = (PnVkbFn)barrier, dev.fns.cmd_clear_color_image = (PnVkbFn)clear;
     dev.fns.image_format_properties = (PnVkbFn)format_properties;

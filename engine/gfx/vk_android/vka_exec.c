@@ -226,6 +226,8 @@ static const PnVkbClearHost clear_host;   // (Clears)
 // Through the table at each call: the watchdog can be put around the driver's function while the game runs (vka_dev.c wd_install)
 static VkResult exec_pipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *i, const VkAllocationCallbacks *a, VkPipeline *p) { return vk.vkCreateGraphicsPipelines(d, c, n, i, a, p); }
 static const PnVkbCopyHost copy_host;   // (Copies)
+static const PnVkbSampledHost sampled_host;
+static const PnVkbUpscaleHost upscale_host;
 static void exec_setup(void) {   // the callbacks, and the device once there is one
     static int host, dev;
     if (!host) {
@@ -236,6 +238,8 @@ static void exec_setup(void) {   // the callbacks, and the device once there is 
         pn_vkb_exec_host(&h);
         pn_vkb_clear_host(&clear_host);
         pn_vkb_copy_host(&copy_host);
+        pn_vkb_sampled_host(&sampled_host);
+        pn_vkb_upscale_host(&upscale_host);
         host = 1;
     }
     if (dev || !vka_ok()) return;
@@ -249,7 +253,8 @@ static void exec_setup(void) {   // the callbacks, and the device once there is 
         .device = V.dev, .host_query_reset = f12.hostQueryReset, .precise = f2.features.occlusionQueryPrecise, .feedback_loops = V.fb_loop != 0, .system_memory = vka_hal_defaults()->oq_sysmem != 0, .tick_ns = V.qf < nq && qp[V.qf].timestampValidBits ? V.props.limits.timestampPeriod : 0,
         .depth_clear = vka_hal_defaults()->ds_clear_pass, .triangle = {vka_rot_vert, sizeof vka_rot_vert},
         .fills = {{vka_mclr_float_frag, sizeof vka_mclr_float_frag}, {vka_mclr_uint_frag, sizeof vka_mclr_uint_frag}, {vka_mclr_sint_frag, sizeof vka_mclr_sint_frag}},
-        .proc_addr = (PnVkbFn)vk.vkGetDeviceProcAddr,
+        .turn = {vka_rot_frag, sizeof vka_rot_frag}, .depth_copy = {vka_depthcopy_frag, sizeof vka_depthcopy_frag}, .depth_resolve = {vka_depthresolve_frag, sizeof vka_depthresolve_frag},
+        .push_descriptors = V.push_desc != 0, .proc_addr = (PnVkbFn)vk.vkGetDeviceProcAddr,
         .fns = {
 #define FN(f) (PnVkbFn)vk.f
             .begin_query = FN(vkCmdBeginQuery), .end_query = FN(vkCmdEndQuery), .begin_rendering = FN(vkCmdBeginRendering), .end_rendering = FN(vkCmdEndRendering),
@@ -259,6 +264,8 @@ static void exec_setup(void) {   // the callbacks, and the device once there is 
             .create_pipelines = (PnVkbFn)exec_pipelines,
             .copy_buffer = FN(vkCmdCopyBuffer), .fill_buffer = FN(vkCmdFillBuffer), .copy_buffer_to_image = FN(vkCmdCopyBufferToImage),
             .copy_image_to_buffer = FN(vkCmdCopyImageToBuffer), .copy_image = FN(vkCmdCopyImage), .blit_image = FN(vkCmdBlitImage), .resolve_image = FN(vkCmdResolveImage),
+            .create_set_layout = FN(vkCreateDescriptorSetLayout), .drop_set_layout = FN(vkDestroyDescriptorSetLayout), .drop_pipeline_layout = FN(vkDestroyPipelineLayout), .create_sampler = FN(vkCreateSampler),
+            .update_sets = FN(vkUpdateDescriptorSets), .push_sets = FN(vkCmdPushDescriptorSetKHR), .bind_sets = FN(vkCmdBindDescriptorSets),
 #undef FN
         },
     };
@@ -670,7 +677,6 @@ void gpb_drain(void) { vka_pso_pause(1); vka_pso_save(1); gpb_present_flush(); g
 
 // ---------- Clears ----------
 uint32_t vka_fmt_chan_mask(VkFormat v) { return pn_tex_channel_mask(v); }
-static void level_size(const vka_img *im, uint32_t lv, uint32_t *w, uint32_t *h) { *w = im->w >> lv ? im->w >> lv : 1; *h = im->h >> lv ? im->h >> lv : 1; }
 // The clears are crates/rt-vk-backend/src/exec/clears.rs; this is what they need of the replay
 _Static_assert(sizeof(PnVkbClear) == sizeof(vka_pclear) && offsetof(PnVkbClear, image) == offsetof(vka_pclear, im) && offsetof(PnVkbClear, level) == offsetof(vka_pclear, lv) && offsetof(PnVkbClear, rect) == offsetof(vka_pclear, rc)
                && offsetof(PnVkbClear, whole) == offsetof(vka_pclear, whole) && offsetof(PnVkbClear, outside) == offsetof(vka_pclear, out) && offsetof(PnVkbClear, inside) == offsetof(vka_pclear, in), "a clear, as the pass and the Rust read it");
@@ -715,9 +721,6 @@ static void cleared(uint32_t did) {   // what a clear or a copy did, counted
     if (did & PN_VKB_COPY_RESCALED) vka_rs_st.conv++;
 }
 void vka_clear_outside(const vka_pclear *c) { pn_vkb_clear_outside((const PnVkbClear *)c); }
-static int scissored(const vka_img *im, uint32_t lv, VkRect2D *rc) {   // 1 = the scissor leaves part of the level out; rc = what is left (may be empty)
-    return pn_vkb_scissored(im, lv, S.has_sc ? &S.sc : NULL, vka_rs_q, (PnVkbRect *)rc);
-}
 
 // ---------- Copies ----------
 _Atomic uint64_t vka_swbcn_n[VKA_SWBCN_N];
@@ -736,15 +739,11 @@ static vka_img *cpy_image(const PnNvnTexture *t, void *cb, int how) {
 }
 static int cpy_plain(vka_img *im, void *cb, const char *why) { return vka_tex_demote_astc(im, cb, why); }
 static int cpy_unscale(vka_img *im, void *cb, uint32_t why) {
-    static const int whys[] = {[PN_VKB_UNSCALE_INTO] = RS_WHY_B2T, [PN_VKB_UNSCALE_FROM] = RS_WHY_T2B, [PN_VKB_UNSCALE_RESOLVE] = RS_WHY_RESOLVE, [PN_VKB_UNSCALE_KIND] = RS_WHY_COPY_KIND};
+    static const int whys[] = {[PN_VKB_UNSCALE_INTO] = RS_WHY_B2T, [PN_VKB_UNSCALE_FROM] = RS_WHY_T2B, [PN_VKB_UNSCALE_RESOLVE] = RS_WHY_RESOLVE, [PN_VKB_UNSCALE_KIND] = RS_WHY_COPY_KIND, [PN_VKB_UNSCALE_STANDIN] = RS_WHY_STANDIN};
     return vka_tex_rs_down(im, cb, whys[why]);
 }
 static int cpy_scale(vka_img *im, void *cb) { return vka_tex_rs_up(im, cb); }
 static int cpy_mirror_copy(const void *c, vka_img *s, vka_img *d) { return vka_tex_mirror_mip(c, s, d); }
-static int t2t_depth_draw(vka_img *s, vka_img *d, VkImageSubresourceLayers ss, VkImageSubresourceLayers ds, int x0, int y0, int x1, int y1, VkRect2D dr, int st);
-static int cpy_draw_depth(vka_img *s, vka_img *d, const PnVkbLayers *ss, const PnVkbLayers *ds, const int32_t (*at)[4], const PnVkbRect *r, int st) {
-    return t2t_depth_draw(s, d, *(const VkImageSubresourceLayers *)ss, *(const VkImageSubresourceLayers *)ds, (*at)[0], (*at)[1], (*at)[2], (*at)[3], *(const VkRect2D *)r, st);
-}
 static void cpy_written_part(vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl, const PnVkbRect *r, const char *file, int line) {
     vka_img_written_rect_at(im, -1, lv, l0, nl, (uint32_t)r->x, (uint32_t)r->y, r->width, r->height, file, line);
 }
@@ -757,17 +756,11 @@ static int cpy_decode(int nf, uint32_t w, uint32_t h, const uint8_t *src, size_t
 static const PnVkbCopyHost copy_host = {
     .gpu_run = cpy_run, .scratch = cpy_scratch, .gpu_copies = vka_tex_gw_copy, .gpu_fills = vka_tex_gw_fill, .gpu_updates = vka_tex_gw_update, .gpu_writes = vka_tex_gw_opaque,
     .read_as_gpu = vka_tex_gw_read, .read_now = vka_cpu_read_gpu, .shadow_reads = vka_shadow_note_read, .shadow_writes = vka_shadow_note_write, .image = cpy_image, .make_plain = cpy_plain,
-    .unscale = cpy_unscale, .scale = cpy_scale, .mirror_copy = cpy_mirror_copy, .draw_depth = cpy_draw_depth, .written_part = cpy_written_part, .lay_out = cpy_lay_out, .complete = cpy_complete, .mirror = cpy_mirror, .decode = cpy_decode, .pass_open = vka_rp_is_open, .flush_updates = vka_ub_flush,
+    .unscale = cpy_unscale, .scale = cpy_scale, .mirror_copy = cpy_mirror_copy, .written_part = cpy_written_part, .lay_out = cpy_lay_out, .complete = cpy_complete, .mirror = cpy_mirror, .decode = cpy_decode, .pass_open = vka_rp_is_open, .flush_updates = vka_ub_flush,
     .submit_and_wait = vka_rp_flush_wait, .decoded = vka_swbcn_n,
 };
 static void buf_tex(const void *c, bool into) { cleared(pn_vkb_buffer_texture(c, into, S.copy_stride, S.copy_img_stride)); }
 
-// A scaled or mirrored depth copy into a format the driver has no blit destination for (vka_t2tpath.h T2T_DEPTH_DRAW): per layer, a full-viewport triangle over the destination rectangle (the present's rot.vert, its texture coordinates an affine map onto the source rectangle, so a mirror is a negative scale) whose fragment shader samples the source level (nearest, as the blit) and writes gl_FragDepth, the depth test ALWAYS. One pipeline per depth format. Mario Tennis Fever fills its 7168x7168 static shadow map's level 1 with a scaled copy of level 0 (into a 3584x3584 texture over level 1); blitted on a driver without BLIT_DST for D32, that level stayed unwritten and shadows beyond about 50 units were lost key dcp_pipeline by (format, ms) and select sampler2DMS shader for multisample depth resolve
-static struct { VkFormat f; int ms; VkPipeline p; } g_dcp[16]; static int g_ndcp;
-static VkPipelineLayout g_dcp_lay; static VkDescriptorSetLayout g_dcp_dsl; static VkShaderModule g_dcp_vs, g_dcp_fs, g_dcpm_fs, g_scp_fs; static VkSampler g_dcp_smp;
-static VkResult rect_pipeline(VkShaderModule fs, VkSampleCountFlagBits samples, VkFormat f, VkFormat stencil, const VkPipelineColorBlendAttachmentState *color, VkPipeline *out) {
-    return pn_vkb_rect_pipeline((uint64_t)g_dcp_lay, (uint64_t)g_dcp_vs, (uint64_t)fs, samples, f, stencil, (const uint32_t (*)[8])color, (uint64_t *)out);
-}
 enum { AUX_MAXPOOLS = 10 };
 static VkDescriptorPool g_aux_pool[NSLOT][AUX_MAXPOOLS]; static int g_aux_npool[NSLOT], g_aux_cur_pool[NSLOT];
 static void aux_sub_reset(unsigned k) {
@@ -806,323 +799,34 @@ VkDescriptorSet vka_aux_desc_alloc(VkDescriptorSetLayout dsl) {
         g_aux_cur_pool[k]++;
     }
 }
-static VkResult sample_rect_init(void) {
-    VkResult r = 0;
-    if (!g_dcp_vs) {
-        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-        VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = V.push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = 1, .pBindings = &b};
-        VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 7 * sizeof(float)};
-        VkShaderModuleCreateInfo mv = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_rot_vert, .pCode = vka_rot_vert};
-        if (!(r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &g_dcp_dsl))) {
-            VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_dcp_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
-            r = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_dcp_lay);
-        }
-        if (!r) r = vk.vkCreateShaderModule(V.dev, &mv, NULL, &g_dcp_vs);
-        if (r) {
-            if (g_dcp_lay) vk.vkDestroyPipelineLayout(V.dev, g_dcp_lay, NULL);
-            if (g_dcp_dsl) vk.vkDestroyDescriptorSetLayout(V.dev, g_dcp_dsl, NULL);
-            g_dcp_lay = VK_NULL_HANDLE; g_dcp_dsl = VK_NULL_HANDLE;
-        }
-    }
-    return r;
-}
-
-static int begin_sample_rect(const VkRenderingInfo *ri, VkPipeline p, VkSampler sampler, VkImageView view,
-                             const float pc[6], const VkViewport *viewport, const VkRect2D *rect) {
-    VkDescriptorImageInfo ii = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
-    VkDescriptorSet dcp_set = VK_NULL_HANDLE;
-    if (!V.push_desc) {
-        dcp_set = vka_aux_desc_alloc(g_dcp_dsl);
-        if (!dcp_set) return 0;
-        wr.dstSet = dcp_set;
-        vk.vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
-    }
-    vk.vkCmdBeginRendering(g_cb, ri);
-    vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    if (V.push_desc) vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dcp_lay, 0, 1, &wr);
-    else vk.vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dcp_lay, 0, 1, &dcp_set, 0, NULL);
-    vk.vkCmdPushConstants(g_cb, g_dcp_lay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 6 * sizeof(float), pc);
-    vk.vkCmdSetViewport(g_cb, 0, 1, viewport); vk.vkCmdSetScissor(g_cb, 0, 1, rect);
-    return 1;
-}
-
-static VkPipeline dcp_pipeline(VkFormat f, int ms) {
-    for (int i = 0; i < g_ndcp; i++) if (g_dcp[i].f == f && g_dcp[i].ms == ms) return g_dcp[i].p;
-    if (g_ndcp == 16) return VK_NULL_HANDLE;
-    VkResult r = sample_rect_init();
-    if (!r && !g_dcp_smp) {
-        VkShaderModuleCreateInfo mf = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_depthcopy_frag, .pCode = vka_depthcopy_frag};
-        VkShaderModuleCreateInfo mm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_depthresolve_frag, .pCode = vka_depthresolve_frag};
-        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                  .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-        if (!g_dcp_fs) r = vk.vkCreateShaderModule(V.dev, &mf, NULL, &g_dcp_fs);
-        if (!r && !g_dcpm_fs) r = vk.vkCreateShaderModule(V.dev, &mm, NULL, &g_dcpm_fs);
-        if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &g_dcp_smp);
-    }
-    if (!r && ms == 2 && !g_scp_fs) {
-        size_t len = 0;
-        const uint32_t *code = pn_rg_t2t_stencil_spv(&len);
-        VkShaderModuleCreateInfo ms_ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = len, .pCode = code};
-        r = code && len ? vk.vkCreateShaderModule(V.dev, &ms_ci, NULL, &g_scp_fs) : VK_ERROR_INITIALIZATION_FAILED;
-    }
-    VkPipeline p = VK_NULL_HANDLE;
-    VkShaderModule fs = ms == 2 ? g_scp_fs : ms ? g_dcpm_fs : g_dcp_fs;
-    if (!r) r = rect_pipeline(fs, VK_SAMPLE_COUNT_1_BIT, f, ms == 2 ? f : VK_FORMAT_UNDEFINED, NULL, &p);
-    if (r) { VRED_ONCE("scaled depth/stencil copy pipeline: %d", r); return VK_NULL_HANDLE; }
-    g_dcp[g_ndcp++] = (typeof(g_dcp[0])){f, ms, p};
-    return p;
-}
-
-// ss, ds: the copy's subresources (image levels); x0..y1: the source rectangle (swapped for a mirror); dr: the destination rectangle; st: 1 = stencil bit-plane pass. 0 = not done
-static int t2t_depth_draw(vka_img *s, vka_img *d, VkImageSubresourceLayers ss, VkImageSubresourceLayers ds, int x0, int y0, int x1, int y1, VkRect2D dr, int st) {
-    if (!(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(d->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || s->depth > 1 || d->depth > 1) {
-        VRED_ONCE("scaled depth copy (serial %llu → %llu): the source cannot be sampled or the destination cannot be a depth attachment: not done", (unsigned long long)s->serial, (unsigned long long)d->serial); return 0; }
-    if (s->img == d->img && ss.mipLevel == ds.mipLevel) { VRED_ONCE("scaled depth copy within one level of one image: not done"); return 0; }
-    int mode = st ? 2 : s->samples > 1;
-    VkPipeline p = dcp_pipeline(d->f.vk, mode);
-    if (!p) { VRED_ONCE("scaled depth/stencil copy (format %d): no pipeline (push descriptors: %d): not done", d->f.vk, V.push_desc); return 0; }
-    uint32_t sw, sh; level_size(s, ss.mipLevel, &sw, &sh);
-    float pc[6] = {(float)(x1 - x0) / sw, 0, 0, (float)(y1 - y0) / sh, (float)x0 / sw, (float)y0 / sh};   // uv = m * p + t, p = 0..1 over the viewport
-    VkViewport v = {(float)dr.offset.x, (float)dr.offset.y, (float)dr.extent.width, (float)dr.extent.height, 0, 1};
-    vka_barrier(g_cb);
-    for (uint32_t i = 0; i < ds.layerCount; i++) {
-        VkImageView sv = vka_view(s, st ? s->f.vk : (s->f.view ? s->f.view : s->f.vk), VK_IMAGE_VIEW_TYPE_2D,
-                                  st ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, ss.mipLevel, 1, ss.baseArrayLayer + i, 1, NULL);
-        VkImageView dv = vka_view(d, d->f.vk, VK_IMAGE_VIEW_TYPE_2D, st ? d->aspect : VK_IMAGE_ASPECT_DEPTH_BIT, ds.mipLevel, 1, ds.baseArrayLayer + i, 1, NULL);
-        if (!sv || !dv) { if (i > 0) vka_dyn_invalidate(); return 0; }
-        VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = dr, .layerCount = 1, .pDepthAttachment = &a, .pStencilAttachment = st ? &a : NULL};
-        if (!begin_sample_rect(&ri, p, g_dcp_smp, sv, pc, &v, &dr)) {
-            if (i > 0) vka_dyn_invalidate();
-            return 0;
-        }
-        if (st) {
-            VkClearAttachment ca = {.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT};
-            VkClearRect cr = {dr, 0, 1};
-            vk.vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
-            for (uint32_t bit = 1; bit < 256; bit <<= 1) {
-                vk.vkCmdPushConstants(g_cb, g_dcp_lay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 24, sizeof bit, &bit);
-                vk.vkCmdSetStencilWriteMask(g_cb, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
-                vk.vkCmdSetStencilReference(g_cb, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
-                vk.vkCmdDraw(g_cb, 3, 1, 0, 0);
-            }
-        } else {
-            vk.vkCmdDraw(g_cb, 3, 1, 0, 0);
-        }
-        vk.vkCmdEndRendering(g_cb);
-    }
-    vka_dyn_invalidate();   // its pipeline replaced the draws' state
-    // log the first copy of each kind
-    static _Atomic int n[3]; if (!atomic_exchange(&n[mode], 1)) VLOG("%s (format %d): serial %llu level %u → serial %llu level %u, %ux%u",
-                                                            st ? "scaled stencil copy drawn" : mode ? "depth resolve drawn" : "scaled depth copy drawn (format has no BLIT_DST)", d->f.vk,
-                                                            (unsigned long long)s->serial, ss.mipLevel, (unsigned long long)d->serial, ds.mipLevel, dr.extent.width, dr.extent.height);
-
-    return 1;
-}
-
-static VkPipeline draw_texture_pipeline(VkFormat format, VkSampleCountFlagBits samples, uint32_t mask) {
-    static struct { VkFormat format; VkSampleCountFlagBits samples; uint32_t mask; VkPipeline pipe; } *cache;
-    static size_t count, capacity;
-    static VkShaderModule fs;
-    for (size_t i = 0; i < count; i++)
-        if (cache[i].format == format && cache[i].samples == samples && cache[i].mask == mask) return cache[i].pipe;
-    if (count == capacity) {
-        size_t next = capacity ? 2 * capacity : 16;
-        typeof(cache) entries = realloc(cache, next * sizeof *cache);
-        if (!entries) {
-            VRED_ONCE("DrawTexture pipeline cache allocation failed");
-            return VK_NULL_HANDLE;
-        }
-        cache = entries;
-        capacity = next;
-    }
-    VkResult r = sample_rect_init();
-    VkShaderModuleCreateInfo mf = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_rot_frag, .pCode = vka_rot_frag};
-    if (!r && !fs) r = vk.vkCreateShaderModule(V.dev, &mf, NULL, &fs);
-    VkPipeline p = VK_NULL_HANDLE;
-    VkPipelineColorBlendAttachmentState color = {.colorWriteMask = mask};
-    if (!r) r = rect_pipeline(fs, samples, format, VK_FORMAT_UNDEFINED, &color, &p);
-    if (r) {
-        VRED_ONCE("DrawTexture pipeline for format %d, samples %u, mask %#x: %d", format, samples, mask, r);
-        return VK_NULL_HANDLE;
-    }
-    cache[count++] = (typeof(cache[0])){format, samples, mask, p};
-    return p;
-}
-
-// The scissor in the target's pixels. On a scaled target it takes pn_rg_draw_axis's edge rule, so a strip in the last guest column or row is not cut away;
-// clears keep the draws' rule (scissored).
-static VkRect2D draw_texture_scissor(const vka_img *im, uint32_t lv) {
-    VkRect2D rc;
-    if (!im->rsc || !S.has_sc) { scissored(im, lv, &rc); return rc; }
-    int32_t x = S.sc.x, y = S.sc.y, w = S.sc.w, h = S.sc.h;
-    if (!pn_tex_rs_region(&x, &w, im->d.width, vka_rs_q) || !pn_tex_rs_region(&y, &h, im->d.height, vka_rs_q)) return (VkRect2D){0};
-    return (VkRect2D){{x, y}, {(uint32_t)w, (uint32_t)h}};
-}
-
+// Rectangles drawn out of a texture, DrawTexture and the depth copies a blit cannot make, are crates/rt-vk-backend/src/exec/sampled.rs
+_Static_assert(sizeof(PnVkbDrawSource) == sizeof(vka_draw_source) && offsetof(PnVkbDrawSource, range) == offsetof(vka_draw_source, range) && offsetof(PnVkbDrawSource, sampler) == offsetof(vka_draw_source, sampler)
+               && offsetof(PnVkbDrawSource, size) == offsetof(vka_draw_source, extent), "what DrawTexture samples, as the Rust reads it");
+static uint64_t smp_source(int tid, int sid, void *cb, PnVkbDrawSource *out) { return (uint64_t)(uintptr_t)vka_tex_draw_source(tid, sid, cb, (vka_draw_source *)out); }
+static uint64_t smp_target(vka_img *im, int fmt, uint32_t lv, uint32_t layer) { return (uint64_t)(uintptr_t)vka_tex_draw_target(im, fmt, lv, layer); }
+static const PnVkbSampledHost sampled_host = {
+    .descriptor_set = (uint64_t (*)(uint64_t))vka_aux_desc_alloc, .source = smp_source, .target = smp_target, .written = vka_img_written_at, .condition_begin = vka_rcg_begin, .condition_end = vka_rcg_close,
+};
 static int draw_texture(const p_draw_tex *c) {
-    if (!S.has_rt) return 1;
-    if (!isfinite(c->d.x0) || !isfinite(c->d.y0) || !isfinite(c->d.x1) || !isfinite(c->d.y1) ||
-        !isfinite(c->s.x0) || !isfinite(c->s.y0) || !isfinite(c->s.x1) || !isfinite(c->s.y1)) return 0;
-    if (c->d.x0 == c->d.x1 || c->d.y0 == c->d.y1) return 1;
-    // Disjoint guest rectangles can round to the same physical pixel below native resolution.
-    if (S.has_sc && (S.sc.w <= 0 || S.sc.h <= 0 ||
-        fmax(c->d.x0, c->d.x1) <= S.sc.x || fmin(c->d.x0, c->d.x1) >= (double)S.sc.x + S.sc.w ||
-        fmax(c->d.y0, c->d.y1) <= S.sc.y || fmin(c->d.y0, c->d.y1) >= (double)S.sc.y + S.sc.h)) return 1;
-    // Scaling can replace an image shared with the source. Resolve its view afterwards.
-    if (vka_rs_on() && vka_rp_rs(&S.rt, S.has_rt) < 0) { vka_rs_st.skip++; return 0; }
-    uint32_t handle = (uint32_t)c->h;
-    int tid = (int)(handle & 0xfffff), sid = (int)(handle >> 20);
-    const vka_bstate *pools = &S.d.b;
-    tid = tid && tid >= pools->tex_first ? tid + pools->tex_base : 0;
-    sid = sid && sid >= pools->samp_first ? sid + pools->samp_base : 0;
-    vka_draw_source source;
-    VkImageView sv = vka_tex_draw_source(tid, sid, g_cb, &source);
-    if (!sv) {
-        VRED_ONCE("DrawTexture has no sampled 2D colour view or sampler for handle %#llx", (unsigned long long)c->h);
-        return 0;
-    }
-    int complete = 1, drawn = 0;
-    for (int i = 0; i < S.rt.n && i < 8; i++) {
-        const tex_t *t = S.rt.color[i];
-        uint32_t mask = S.d.chmask.mask >> (4 * i) & 0xf;
-        if (!t || (!mask && (!pn_vkb_oq_counting() || drawn))) continue;
-        if (mask && (S.d.color.blend_en & (1u << i)))
-            VRED_ONCE("DrawTexture with blending enabled: drawing without blending");
-        const view_t *view = &S.rt.cview[i];
-        int has_view = S.rt.has_cview[i];
-        vka_img *dst = vka_tex_get(t, g_cb);
-        vka_fmt f;
-        if (!dst || !(dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-            !vka_fmt_of(has_view && view->set_format ? view->format : t->d.format, &f) || f.kind || f.bw != 1 || f.bh != 1) {
-            VRED_ONCE("DrawTexture colour target %d (format %#x) cannot be drawn into", i, t->d.format);
-            complete = 0;
-            continue;
-        }
-        uint32_t lv, layer, layers;
-        vka_img_rt_range(dst, view, has_view, &lv, &layer, &layers);
-        if (!layers) continue;
-        const VkImageSubresourceRange *range = &source.range;
-        if (dst->img == source.image && lv >= range->baseMipLevel && lv - range->baseMipLevel < range->levelCount &&
-            layer == range->baseArrayLayer) {
-            VRED_ONCE("DrawTexture colour target %d overlaps the sampled view", i);
-            complete = 0;
-            continue;
-        }
-        VkRect2D sc = draw_texture_scissor(dst, lv);
-        uint32_t w, h;
-        level_size(dst, lv, &w, &h);
-        uint32_t q = dst->rsc ? vka_rs_q : 0;
-        PnDrawAxis x = pn_rg_draw_axis(c->d.x0, c->d.x1, c->s.x0, c->s.x1, t->d.width, w, source.extent.width, q, sc.offset.x, sc.extent.width);
-        PnDrawAxis y = pn_rg_draw_axis(c->d.y0, c->d.y1, c->s.y0, c->s.y1, t->d.height, h, source.extent.height, q, sc.offset.y, sc.extent.height);
-        if (!x.len || !y.len) continue;
-        VkRect2D rect = {{x.start, y.start}, {x.len, y.len}};
-        VkViewport vp = {x.start, y.start, x.len, y.len, 0, 1};
-        float pc[6] = {x.scale, 0, 0, y.scale, x.bias, y.bias};
-        if (mask) {
-            vka_tex_own(dst, g_cb);
-            if (dst->m.z) { complete = 0; continue; }
-        }
-        VkImageView dv = vka_tex_draw_target(dst, f.view, lv, layer);
-        if (!dv) { complete = 0; continue; }
-        VkPipeline p = draw_texture_pipeline(f.view, dst->samples, mask);
-        if (!p) { complete = 0; continue; }
-        // A render condition the GPU decides can drop the draw but not the pass's load operation: the target must then keep its contents.
-        int whole = g_rcg_cur < 0 && mask == 0xf && !rect.offset.x && !rect.offset.y && rect.extent.width == w && rect.extent.height == h;
-        VkRenderingAttachmentInfo color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .loadOp = whole ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
-            .storeOp = mask ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE};
-        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = rect, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color};
-        vka_barrier(g_cb);
-        if (!begin_sample_rect(&ri, p, source.sampler, sv, pc, &vp, &rect)) { complete = 0; continue; }
-        vka_rcg_begin();   // DM_VK_RC_GPU: under the render condition the GPU decides; ended in this pass
-        // The separate colour passes represent one NVN draw for the sample counter.
-        if (!drawn) pn_vkb_oq_draw(g_cb);
-        vk.vkCmdDraw(g_cb, 3, 1, 0, 0);
-        pn_vkb_oq_pass_end(g_cb);
-        drawn = 1;
-        vka_rcg_close();
-        vk.vkCmdEndRendering(g_cb);
-        vka_dyn_invalidate();
-        if (mask) {
-            if (atomic_load_explicit(&vka_rb_track, memory_order_relaxed) && !dst->is_video) vka_rb_color = (uint8_t)(1 + (f.srgb != 0));
-            vka_img_color_written(dst, lv);
-        }
-        g_stat_ops++;
-        vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    }
-    return complete || drawn;
+    uint32_t did = pn_vkb_draw_texture(targets(), c, (const PnVkbState *)&S.d, g_rcg_cur >= 0);
+    cleared(did);
+    return (did & PN_VKB_TEXTURE_DRAWN) != 0;
 }
 
-// NVN2's DLSS (OP_DLSS, crates/rt-nvn/src/record/nvn2.rs): the network has no Vulkan counterpart, so the replay writes the output texture itself, so the game's post chain reads a
-// picture (Fire Emblem Fortune's Weave's 3D was black with the evaluation dropped). DM_VK_DLSS (live) picks how: 4 = FSR 3.1 (vka_fsr3.c), 3 = Snapdragon GSR2 3-pass (the default), 2 = FSR 1 with
-// the jitter taken out, both in vka_dlss.c; 1 = a bilinear blit of the input subrectangle to the output size (also what 2 and 3 fall back to); 0 leaves the output unwritten (A/B).
-// The colour's and the output's sRGB-ness is the textures' (NVN formats), not their images': the replay stores an sRGB texture as its UNORM twin, and one image may be shared
-// by a texture and its twin. An sRGB input is read through its decoding view and an sRGB output written encoded, as DLSS reads and writes them on the console; a blit, which
-// moves the stored values as they are, is used only where both textures agree
-static void dlss_eval(const p_dlss *o) {
-    static uint64_t n;
-    int mode = EXEC_LIVE_I32(dlss_mode, 3);
-    if (mode <= 0) return;
-    const tex_t *ct = o->tex[DLSS_COLOR], *ot = o->tex[DLSS_OUTPUT];
-    if (!ct || !ot) { VRED_ONCE("DLSS evaluation without an input colour or an output texture: skipped"); return; }
-    vka_img *s = vka_tex_get(ct, g_cb), *d = vka_tex_get(ot, g_cb);
-    if (!s || !d) return;
-    // DM_RES_SCALE: an upscaler stand-in works in the texels the game sized its input and output for: both at 1x (vka_resscale.inc)
-    if (vka_rs_on() && ((s->rsc && !vka_tex_rs_down(s, g_cb, RS_WHY_STANDIN)) || (d->rsc && !vka_tex_rs_down(d, g_cb, RS_WHY_STANDIN)))) { vka_rs_st.skip++; return; }
-    if ((s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0 || (d->aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0 || d->f.bw > 1 || d->samples > 1) {
-        VRED_ONCE("DLSS stand-in: formats %#x → %#x: no colour input or an output a blit cannot write (compressed, depth or multisampled): the output stays unwritten", ct->d.format, ot->d.format); return; }
-    vka_tex_own(d, g_cb);
-    uint32_t sl = 0, dl = 0; if (!vka_img_lv(s, &sl) || !vka_img_lv(d, &dl)) return;
-    PnRgRectPair rp = {o->base[DLSS_COLOR][0], o->base[DLSS_COLOR][1], o->iw > 0 ? o->iw : (int)s->w, o->ih > 0 ? o->ih : (int)s->h,
-                       o->base[DLSS_OUTPUT][0], o->base[DLSS_OUTPUT][1], o->ow > 0 ? o->ow : (int)d->w, o->oh > 0 ? o->oh : (int)d->h};
-    PnRgRectPair orig = rp;
-    int cl = pn_rg_clamp_rect_pair(&rp, s->w, s->h, d->w, d->h);
-    if (cl) VRED_ONCE("DLSS stand-in: rectangles past the textures (input %d,%d %dx%d of %ux%u, output %d,%d %dx%d of %ux%u): clamped", orig.sx, orig.sy, orig.iw, orig.ih, s->w, s->h, orig.dx, orig.dy, orig.ow, orig.oh, d->w, d->h);
-    if (cl < 0) return;
-    vka_fmt cf, of;
-    if (!vka_fmt_of(ct->d.format, &cf)) cf = s->f;
-    if (!vka_fmt_of(ot->d.format, &of)) of = d->f;
-    const VkFormat sfmt = cf.vk == s->f.vk ? cf.view : VK_FORMAT_UNDEFINED;   // the texture's view format over its image (a format of its own: the image's view)
-    const int in_srgb = sfmt != VK_FORMAT_UNDEFINED ? cf.srgb : s->f.srgb, enc = of.vk == d->f.vk ? of.srgb : d->f.srgb;
-    {   // once per change: what the game hands DLSS (NGX's feature flags: 1 IsHDR, 2 MVLowRes, 4 MVJittered, 8 DepthInverted, 0x20 DoSharpening, 0x40 AutoExposure)
-        static uint64_t last; uint64_t sig = (uint64_t)ct->d.format << 48 | (uint64_t)ot->d.format << 32 | o->flags;
-        if (sig != last) { last = sig;
-            VLOG("DLSS stand-in: colour NVN format %#x (VkFormat %d, %s), output NVN format %#x (VkFormat %d, %s), flags %#x (%s, auto exposure %s), pre-exposure %.3f",
-                 ct->d.format, s->f.vk, in_srgb ? "sRGB: read decoded" : "linear", ot->d.format, d->f.vk, enc ? "sRGB: written encoded" : "linear", o->flags,
-                 o->flags & 1 ? "HDR" : "LDR", o->flags & 0x40 ? "on" : "off", o->pre_exposure); }
-    }
-    if (mode == 4) {   // FSR 3.1 (vka_fsr3.c): its inputs as a copy record's rectangles; FSR 1 / bilinear when it cannot run
-        p_dlss_t2t f = {0};
-        f.c.src = ct; f.c.dst = ot; f.c.sr = (NVNcopyRegion){rp.sx, rp.sy, 0, rp.iw, rp.ih, 1}; f.c.dr = (NVNcopyRegion){rp.dx, rp.dy, 0, rp.ow, rp.oh, 1};
-        f.depth = o->tex[DLSS_DEPTH]; f.motion = o->tex[DLSS_MOTION]; memcpy(f.jitter, o->jitter, sizeof f.jitter); memcpy(f.mv, o->mv, sizeof f.mv); f.reset = o->reset;
-        vka_img *z = f.depth ? vka_tex_get(f.depth, g_cb) : NULL, *m = f.motion ? vka_tex_get(f.motion, g_cb) : NULL;
-        if (vka_rs_on()) { if (z && z->rsc && !vka_tex_rs_down(z, g_cb, RS_WHY_STANDIN)) z = NULL; if (m && m->rsc && !vka_tex_rs_down(m, g_cb, RS_WHY_STANDIN)) m = NULL; }   // DM_RES_SCALE: its depth and motion at 1x too, or left out
-        if (!o->base[DLSS_DEPTH][0] && !o->base[DLSS_DEPTH][1] && !o->base[DLSS_MOTION][0] && !o->base[DLSS_MOTION][1] && vka_dlss_fsr3(g_cb, s, sfmt, d, enc, z, m, &f)) { vka_img_written(d); g_stat_ops++; return; }
-        mode = 2;
-    }
-    if (mode >= 2 && vka_dlss_run(g_cb, o, mode, s, sl, sfmt, rp.sx, rp.sy, rp.iw, rp.ih, d, dl, enc, rp.dx, rp.dy, rp.ow, rp.oh)) { vka_img_written(d); g_stat_ops++; return; }
-    if (in_srgb != enc) {   // the bilinear scale through the decoding view, encoded for an sRGB output: a blit would carry one texture's encoding into the other
-        VkImageView v = (s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && s->samples == 1 && !s->f.kind ? vka_view(s, sfmt ? sfmt : s->f.view, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, sl, 1, 0, 1, NULL) : VK_NULL_HANDLE;
-        uint32_t tw = s->w >> sl ? s->w >> sl : 1, th = s->h >> sl ? s->h >> sl : 1;
-        if (vka_dlss_scale(g_cb, v, rp.sx, rp.sy, rp.iw, rp.ih, tw, th, d, dl, rp.dx, rp.dy, rp.ow, rp.oh, enc)) { vka_img_written(d); g_stat_ops++; return; }
-        VRED_ONCE("DLSS stand-in: input and output differ in sRGB (NVN formats %#x → %#x) and the encoding copy cannot run: a blit, whose picture is off in brightness", ct->d.format, ot->d.format);
-    }
-    if ((s->f.kind && s->f.kind < 3) || s->f.kind != d->f.kind || s->f.bw > 1 || s->samples > 1) {
-        VRED_ONCE("DLSS stand-in: formats %#x → %#x cannot be blitted (integer, compressed or multisampled): the output stays unwritten", ct->d.format, ot->d.format); return; }
-    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, sl, 0, 1}, {{rp.sx, rp.sy, 0}, {rp.sx + rp.iw, rp.sy + rp.ih, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, dl, 0, 1}, {{rp.dx, rp.dy, 0}, {rp.dx + rp.ow, rp.dy + rp.oh, 1}}};
-    VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, s->f.vk, &fp);
-    VkFilter fl = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    vk.vkCmdBlitImage(g_cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, fl);
-    vka_img_written(d); g_stat_ops++;
-    vka_barrier(g_cb);
-    n++;
-    if (n == 1 || (!(n & (n - 1)) && n <= 4096))
-        VLOG("DLSS stand-in (%s): %dx%d at %d,%d of %#x %ux%u → %dx%d at %d,%d of %#x %ux%u, reset %u, jitter %.3f %.3f (%llu evaluations)", fl == VK_FILTER_LINEAR ? "bilinear" : "nearest",
-             rp.iw, rp.ih, rp.sx, rp.sy, ct->d.format, s->w, s->h, rp.ow, rp.oh, rp.dx, rp.dy, ot->d.format, d->w, d->h, o->reset, o->jitter[0], o->jitter[1], (unsigned long long)n);
+// NVN2's DLSS (OP_DLSS) is crates/rt-vk-backend/src/exec/upscale.rs, over the upscalers of vka_dlss.c and vka_fsr3.c
+static int ups_fsr3(void *cb, const void *c, vka_img *s, int sfmt, vka_img *d, int enc, vka_img *z, vka_img *m, const PnRgRectPair *r) {   // its inputs as a copy record's rectangles
+    const p_dlss *o = c;
+    p_dlss_t2t f = {.c = {.src = o->tex[DLSS_COLOR], .dst = o->tex[DLSS_OUTPUT], .sr = {r->sx, r->sy, 0, r->iw, r->ih, 1}, .dr = {r->dx, r->dy, 0, r->ow, r->oh, 1}},
+                    .depth = o->tex[DLSS_DEPTH], .motion = o->tex[DLSS_MOTION], .jitter = {o->jitter[0], o->jitter[1]}, .mv = {o->mv[0], o->mv[1]}, .reset = o->reset};
+    return vka_dlss_fsr3(cb, s, sfmt, d, enc, z, m, &f);
 }
+static int ups_run(void *cb, const void *c, int mode, vka_img *s, uint32_t sl, int sfmt, vka_img *d, uint32_t dl, int enc, const PnRgRectPair *r) {
+    return vka_dlss_run(cb, c, mode, s, sl, sfmt, r->sx, r->sy, r->iw, r->ih, d, dl, enc, r->dx, r->dy, r->ow, r->oh);
+}
+static int ups_scale(void *cb, uint64_t v, uint32_t w, uint32_t h, vka_img *d, uint32_t dl, int enc, const PnRgRectPair *r) {
+    return vka_dlss_scale(cb, (VkImageView)(uintptr_t)v, r->sx, r->sy, r->iw, r->ih, w, h, d, dl, r->dx, r->dy, r->ow, r->oh, enc);
+}
+static const PnVkbUpscaleHost upscale_host = {.fsr3 = ups_fsr3, .run = ups_run, .scale = ups_scale};
 
 static int rc_known(uint64_t a, uint64_t *v) {   // a counter at a: 1 = known (*v), 0 = unknown (the condition draws; Render conditions, above)
     PnVkbRcEntry ent;
@@ -1482,7 +1186,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_COPY_B2T: if (g_cb) buf_tex(a, true); break;
         case OP_COPY_T2B: mdx_write(); if (g_cb) { vka_ub_trk_mark_all(); vka_rw_pre(g_cb); buf_tex(a, false); vka_rw_point(g_cb, 't', 0, 0, 0); } break;
         case OP_COPY_T2T: if (g_cb) cleared(pn_vkb_texture_copy(a, vka_rs_on() != 0, vka_rs_q)); break;
-        case OP_DLSS: if (!S.rc_skip && g_cb) dlss_eval(a); break;
+        case OP_DLSS: if (!S.rc_skip && g_cb) cleared(pn_vkb_upscale(a, vka_rs_on() != 0)); break;
         case OP_BARRIER: if (g_cb && !bar_kept) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)
         case OP_DRAW: rcg_settle(); if (draw_skip()) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");   // draw_skip, rcg_*: DM_VK_RC_GPU
                       if (!draw_skip() && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = oq_skipped();

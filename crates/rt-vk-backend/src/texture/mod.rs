@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-//! The textures' Vulkan objects: samplers ([`samplers`]) and buffer textures ([`buffers`]), and what the device makes of a
-//! format ([`formats`]); the images ([`images`]) what a new one holds at first ([`first_use`]) their content from the game's memory ([`upload`]) or an earlier image ([`contents`]), what the game writes into it later ([`cpu_writes`], [`follow`]) and what of the GPU's goes into its block-compressed aliases ([`aliases`]), how long they live ([`lifetime`]) and how much they may take ([`limit`]); the textures' own compute passes ([`compute`]): BCn encoded as ASTC ([`astc`]) and levels packed into block-linear storage ([`tiled_wb`]); and what the game reads back from a texture ([`read`]).
+//! What a texture ID stands for ([`registry`]), and the textures' Vulkan objects: samplers ([`samplers`]) and buffer textures ([`buffers`]), and what the device makes of a
+//! format ([`formats`]); the images ([`images`]) what a new one holds at first ([`first_use`]) their content from the game's memory ([`upload`]) or an earlier image ([`contents`]), what the game writes into it later ([`cpu_writes`], [`follow`]) and what of the GPU's goes into its block-compressed aliases ([`aliases`]) and back into its storage ([`write_back`]), how long they live ([`lifetime`]) and how much they may take ([`limit`]); the textures' own compute passes ([`compute`]): BCn encoded as ASTC ([`astc`]) and levels packed into block-linear storage ([`tiled_wb`]); and what the game reads back from a texture ([`read`]).
 //!
 //! What to make, and what is kept of it, `rt-texture` decides; here it is made, recorded and given back. The replay hands
 //! over the device once ([`pn_vkb_tex_init`]).
@@ -21,13 +21,16 @@ mod lifetime;
 mod limit;
 mod pool;
 mod read;
+mod registry;
 mod rest;
 mod samplers;
 mod scratch;
+mod starved;
 mod tiled_wb;
 mod upload;
 mod view_formats;
 pub(crate) mod vk;
+mod write_back;
 
 pub use aliases::*;
 pub use astc::*;
@@ -44,12 +47,14 @@ pub use limit::*;
 pub(crate) use pool::tail_begins;
 pub use pool::*;
 pub use read::*;
+pub use registry::*;
 pub use samplers::*;
 pub(crate) use scratch::key_ahead;
 pub use tiled_wb::*;
 pub use upload::*;
 pub use view_formats::*;
 pub use vk::{PnVkbFn, PnVkbTexFns};
+pub use write_back::*;
 
 use rt_config::PnLiveControls;
 use rt_texture::pool::PnPoolLimit;
@@ -93,13 +98,6 @@ pub struct PnVkbTexHost {
     pub gpu_writes: unsafe extern "C" fn(addr: u64, len: u64),
     /// Whether `NVNformat` `format`, a BCn one, is decoded on the CPU here: the driver has none or takes it wrongly.
     pub bcn_fallback: unsafe extern "C" fn(nvn_format: c_int) -> c_int,
-    /// The buffer texture registered as `id`: where its elements are, how many and their `NVNformat`; 0 = there is none.
-    pub buffer_texture: unsafe extern "C" fn(
-        id: c_int,
-        addr: *mut u64,
-        elems: *mut u32,
-        nvn_format: *mut c_int,
-    ) -> c_int,
     /// The image of the texture `serial` and its level `level` in it, kept alive until `drop_image`; null = it has none.
     pub hold_image:
         unsafe extern "C" fn(serial: u64, level: u32, out: *mut PnVkbTexReadImage) -> *mut c_void,
@@ -139,14 +137,12 @@ pub struct PnVkbTexHost {
     /// Host-visible memory for good; 0 = there is none.
     pub kept_memory:
         unsafe extern "C" fn(bytes: u64, align: u64, out: *mut PnVkbKeptMemory) -> c_int,
-    /// A shader read the texture `id` through the pool. 1: it has an image, now marked used in `frame` and by `fence`; 0: it
-    /// has none; -1: no sampled texture is registered there any more.
-    pub pool_read: unsafe extern "C" fn(id: c_int, frame: u64, fence: u64) -> c_int,
     /// Another pipeline was bound: the draws set all of their state again.
     pub pipeline_changed: unsafe extern "C" fn(),
     pub images: PnVkbImageHost,
     pub upload: PnVkbUploadHost,
     pub writes: PnVkbWriteHost,
+    pub write_back: PnVkbWriteBackHost,
     pub lifetime: PnVkbLifetimeHost,
     pub limit: PnVkbLimitHost,
 }
@@ -169,6 +165,9 @@ pub struct PnVkbTexDevice {
     pub max_texel_elements: u32,
     pub texel_buffer_align: u64,
     pub storage_buffer_align: u64,
+    /// `maxStorageBufferRange`, and `maxComputeWorkGroupCount` across.
+    pub storage_buffer_range: u32,
+    pub max_groups: u32,
     /// `samplerFilterMinmax`.
     pub minmax: bool,
     /// A shader can write the blocks of an ASTC image.
@@ -182,6 +181,9 @@ pub struct PnVkbTexDevice {
     /// one address share an allocation (`DM_VK_IMG_FAMILY`).
     pub raw_views: bool,
     pub families: bool,
+    /// `DM_VK_MSAA_DOWN`, and the sample counts both colour and depth can be drawn with ([`rt_texture::new_image::msaa_down`]).
+    pub msaa_down: i32,
+    pub target_samples: u32,
     /// `maxMemoryAllocationCount`.
     pub max_allocations: u32,
     /// The pool's tables can be written after they are bound, and what they can hold.
@@ -248,6 +250,8 @@ pub unsafe extern "C" fn pn_vkb_tex_init(
     };
     // SAFETY: as documented.
     let push = unsafe { push_set(dev.fns.cmd_push_set) };
+    // SAFETY: the cache, which nothing uses before its device is there; without a lock the queue is only read (`is_empty`).
+    unsafe { (*lifetime::cache()).write_backs() };
     // kept for good: another thread may be using the one before, and a process sets up one device
     TEX.store(
         Box::into_raw(Box::new(Tex {
@@ -307,6 +311,22 @@ impl Tex {
     fn retire(&self, done: unsafe extern "C" fn(*mut c_void), arg: *mut c_void) {
         // SAFETY: the callback takes the argument it is given here.
         unsafe { (self.host.after)((self.host.retire_fence)(), Some(done), arg) }
+    }
+}
+
+/// `text` cut to what `out` has room for (`size` bytes with the NUL).
+///
+/// # Safety
+/// `out` has that room.
+unsafe fn write_text(text: &str, out: *mut c_char, size: usize) {
+    let Some(room) = size.checked_sub(1) else {
+        return;
+    };
+    let n = text.len().min(room);
+    // SAFETY: at most `size` bytes with the NUL.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr().cast(), out, n);
+        *out.add(n) = 0;
     }
 }
 

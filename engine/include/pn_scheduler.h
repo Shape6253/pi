@@ -162,6 +162,11 @@
 #define PN_ACQ_FENCE_RESET 2
 
 /**
+ * The bit of `DM_VK_PRESENT_ORDER` in the pacing options.
+ */
+#define PN_SCHED_PRESENT_ORDER 16
+
+/**
  * Logical queues with a place of their own.
  */
 #define PN_QUEUE_COUNT 16
@@ -1163,6 +1168,30 @@ typedef struct PnWatchdogInput {
 } PnWatchdogInput;
 
 /**
+ * Belongs to the present thread. All zero at the start.
+ */
+typedef struct PnWindowRate {
+    /**
+     * The panel's refresh period in ns, 0 = not known.
+     */
+    uint64_t refresh;
+    /**
+     * The rate the window was given last, 0 = none yet.
+     */
+    int32_t fps;
+    /**
+     * Presents since the panel may have changed its rate, 0 = settled.
+     */
+    uint32_t reads;
+    /**
+     * The highest rate within the hold, and when the game last ran at it.
+     */
+    int32_t top;
+    uint64_t top_at;
+    uint32_t later;
+} PnWindowRate;
+
+/**
  * `DM_SPIN`, a comma list: `0` (the spin gate returns at once), `poll=<µs>`, `backoff=0` (off) or
  * `<cap µs>[:<start µs>]` (the longest sleep and the run length after which it starts), `pace=0` (no yield pacing),
  * `sites=<1-4>` (the yields one wait may loop over).
@@ -1247,6 +1276,12 @@ typedef struct PnYieldWait {
      * When the last yield or timed-out short wait returned.
      */
     uint64_t ret;
+    /**
+     * The last step was a wait with a timeout of 0; what it asked with, and the one before it.
+     */
+    bool asked;
+    uint64_t ask_sig;
+    uint64_t ask_sig2;
     /**
      * The spin wait: the SVC count at its passes, when it began, when the last pass returned.
      */
@@ -2038,6 +2073,23 @@ bool pn_sched_gate_wait_note(uint64_t waited_ns,
 bool pn_sched_present_prewait(int32_t env, bool tl_host, bool tl_no_prewait, bool frame_generation);
 
 /**
+ * How many semaphores the submission of the present's copy waits for: 2 the acquired image's and the frame's timeline
+ * value `fence` (0 = none), 1 the image's alone.
+ *
+ * With [`PN_SCHED_PRESENT_ORDER`] among the `options`, a present that did not wait on the CPU (`prewaited`) leaves the
+ * frame's value out when its last submission is on the queue already (`queued`): the queue runs its work in order and the
+ * copy begins with a barrier. A wait for a value that is still to come can block the submission with the queue lock held
+ * (Turnip on KGSL), and a wait on the CPU lets the next frame's work reach the queue before the copy. Not while a gate holds
+ * the queue (`gated`): the driver would hold the copy back behind it while Android shows the image.
+ * After Asterwake by Link-248 (GPL-3.0, 6d0b947028f3).
+ */
+uint32_t pn_sched_present_waits(uint32_t options,
+                                bool prewaited,
+                                bool gated,
+                                uint64_t fence,
+                                uint64_t queued);
+
+/**
  * The width a crop of `cw x ch` is fitted as: `ch` times `DM_VK_PICTURE_ASPECT`
  * (`width << 16 | height`), or `cw` when either half of it is `0` (not set).
  */
@@ -2241,6 +2293,18 @@ enum PnWatchdogAction pn_sched_watchdog_look(struct PnWatchdog *w,
                                              const struct PnWatchdogInput *input);
 
 uint32_t pn_sched_watchdog_slice_ms(bool on, bool test_period_set);
+
+/**
+ * [`PnWindowRate::vote`]; 0 = the window has that rate.
+ *
+ * # Safety
+ *
+ * `rate` is null or points to the present thread's own.
+ */
+int32_t pn_sched_window_rate(struct PnWindowRate *rate,
+                             double period,
+                             uint32_t hold_ms,
+                             uint64_t now);
 
 /**
  * The rules of `DM_SPIN`'s value (null: not set).

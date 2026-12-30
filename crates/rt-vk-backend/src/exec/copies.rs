@@ -5,7 +5,6 @@
 //! What a copy writes into guest memory is told to those who follow it: the textures' uploads (`gpu_*`), and the shadowed
 //! pools (`shadow_*`). A texture whose image holds decoded blocks takes its copies through the CPU's decoder.
 
-use super::blits::PnVkbLayers;
 use super::clears::{
     PN_VKB_CLEAR_UNSCALED, PnVkbClearHost, image_level, level_size, record_view, slices,
 };
@@ -41,11 +40,12 @@ pub const PN_VKB_COPY_INTO_PLAIN: c_int = 1;
 pub const PN_VKB_COPY_FROM: c_int = 2;
 
 /// Why a scaled image is made 1x ([`PnVkbCopyHost::unscale`]): a buffer is copied into it, or it into a buffer; it is resolved
-/// into an image that is not scaled; it is copied to or from one, and a blit cannot convert it.
+/// into an image that is not scaled; it is copied to or from one, and a blit cannot convert it; an upscaler reads or writes it.
 pub const PN_VKB_UNSCALE_INTO: u32 = 0;
 pub const PN_VKB_UNSCALE_FROM: u32 = 1;
 pub const PN_VKB_UNSCALE_RESOLVE: u32 = 2;
 pub const PN_VKB_UNSCALE_KIND: u32 = 3;
+pub const PN_VKB_UNSCALE_STANDIN: u32 = 4;
 
 /// What a copy needs of the replay beside [`PnVkbClearHost`].
 #[repr(C)]
@@ -99,17 +99,6 @@ pub struct PnVkbCopyHost {
     /// A copy between textures (its record) that takes a whole level, into the destination's storage, too; 0 = it is not one.
     pub mirror_copy:
         unsafe extern "C" fn(copy: *const c_void, from: *mut PnTexImg, to: *mut PnTexImg) -> c_int,
-    /// Copies depth, or the stencil, by a draw that samples the source: a rectangle's corners (x, y of the first and of the
-    /// last, swapped where the copy mirrors) into a rectangle; 0 = not done.
-    pub draw_depth: unsafe extern "C" fn(
-        from: *mut PnTexImg,
-        to: *mut PnTexImg,
-        part: *const PnVkbLayers,
-        into: *const PnVkbLayers,
-        corners: *const [i32; 4],
-        rect: *const PnVkbRect,
-        stencil: c_int,
-    ) -> c_int,
     /// The GPU writes a rectangle of some layers of a level; `line` of `file` says where.
     pub written_part: unsafe extern "C" fn(
         image: *mut PnTexImg,
@@ -166,7 +155,7 @@ const CPU_BYTES: u64 = 64 << 20;
 const DECODED_BYTES: u64 = 128 << 20;
 
 /// C's `%#llx`.
-struct Address(u64);
+pub(super) struct Address(pub u64);
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1036,7 +1025,7 @@ pub unsafe extern "C" fn pn_vkb_copy_host(p: *const PnVkbCopyHost) {
     }
 }
 
-fn copying<T: Default>(t: Scale, f: impl FnOnce(&Copying<'_>) -> T) -> T {
+pub(super) fn copying<T: Default>(t: Scale, f: impl FnOnce(&Copying<'_>) -> T) -> T {
     let (Some(h), Some(c), Some(p), Some(d)) = (
         super::host(),
         super::clears::host(),

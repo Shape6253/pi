@@ -56,8 +56,6 @@ pub struct PnVkbLimitHost {
     pub file_backed: Option<unsafe extern "C" fn() -> u64>,
     /// A movie is playing.
     pub movie: unsafe extern "C" fn() -> c_int,
-    /// `DM_VK_EAGER_TEX=1`: marks the images registered in the texture pool with this frame (`pool_frame`); how many.
-    pub mark_registered: unsafe extern "C" fn(frame: u64) -> c_int,
     /// The default of a rule that newer games have.
     pub gate: unsafe extern "C" fn(gate: PnEpochGateId) -> c_int,
 }
@@ -446,6 +444,8 @@ impl Tex {
             return;
         }
         // SAFETY: the cache, here to the end. Dead targets go whatever the cache's size.
+        let urgent = unsafe { self.feed(c, frame) } || urgent;
+        // SAFETY: as above.
         unsafe { self.sweep_dead(c, frame, urgent) };
         let cfg = self.limit_cfg();
         // SAFETY: as above.
@@ -504,9 +504,9 @@ impl Tex {
         let eager = self.live().is_some_and(|l| {
             l.debug_flags.load(Relaxed) & DEBUG_EAGER != 0 && l.eager_tex.load(Relaxed)
         });
-        // SAFETY: a callback that only writes the images' `pool_frame`.
         let registered = if eager {
-            unsafe { (host.mark_registered)(frame) }
+            // SAFETY: the lock is held.
+            unsafe { self.mark_registered(frame) }
         } else {
             0
         };

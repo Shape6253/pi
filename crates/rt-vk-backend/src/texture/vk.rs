@@ -16,6 +16,7 @@ pub(super) const LAYOUT_UNDEFINED: i32 = 0;
 pub(super) const LAYOUT_GENERAL: i32 = 1;
 pub(super) const ASPECT_COLOR: u32 = 1;
 pub(super) const ASPECT_DEPTH: u32 = 2;
+pub(super) const OUT_OF_HOST_MEMORY: i32 = -1;
 pub(super) const OUT_OF_DEVICE_MEMORY: i32 = -2;
 pub(super) const MEMORY_DEVICE_LOCAL: u32 = 1;
 pub(super) const MEMORY_HOST_VISIBLE: u32 = 2;
@@ -98,7 +99,7 @@ macro_rules! info {
     ($(#[$doc:meta])* $name:ident = $stype:literal { $($field:ident: $type:ty,)* }) => {
         $(#[$doc])*
         #[repr(C)]
-        pub(super) struct $name {
+        pub(crate) struct $name {
             pub stype: i32,
             pub next: *const c_void,
             $(pub $field: $type,)*
@@ -366,7 +367,7 @@ info!(
 
 /// `VkDescriptorSetLayoutBinding`.
 #[repr(C)]
-pub(super) struct SetLayoutBinding {
+pub(crate) struct SetLayoutBinding {
     pub binding: u32,
     pub kind: i32,
     pub count: u32,
@@ -376,7 +377,7 @@ pub(super) struct SetLayoutBinding {
 
 /// `VkDescriptorPoolSize`.
 #[repr(C)]
-pub(super) struct PoolSize {
+pub(crate) struct PoolSize {
     pub kind: i32,
     pub count: u32,
 }
@@ -391,7 +392,7 @@ pub(crate) struct BufferCopy {
 
 /// `VkPushConstantRange`.
 #[repr(C)]
-pub(super) struct PushRange {
+pub(crate) struct PushRange {
     pub stages: u32,
     pub offset: u32,
     pub size: u32,
@@ -399,7 +400,7 @@ pub(super) struct PushRange {
 
 /// `VkDescriptorBufferInfo`.
 #[repr(C)]
-pub(super) struct BufferPart {
+pub(crate) struct BufferPart {
     pub buffer: u64,
     pub offset: u64,
     pub range: u64,
@@ -407,7 +408,7 @@ pub(super) struct BufferPart {
 
 /// `VkDescriptorImageInfo`.
 #[repr(C)]
-pub(super) struct ImageUse {
+pub(crate) struct ImageUse {
     pub sampler: u64,
     pub view: u64,
     pub layout: i32,
@@ -432,7 +433,7 @@ impl ImageBarrier {
 /// `VkImageSubresourceRange`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct Range {
+pub(crate) struct Range {
     pub aspect: u32,
     pub level: u32,
     pub levels: u32,

@@ -34,9 +34,6 @@ const SPARSE: i32 = 0x20;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PnVkbWriteHost {
-    /// Whether a sampled texture is registered as `id` whose storage starts at `mem` and whose pool is still there; its
-    /// serial.
-    pub registered: unsafe extern "C" fn(id: c_int, mem: *const c_void, serial: *mut u64) -> c_int,
     /// Makes an image whose BCn blocks are encoded as ASTC an uncompressed one, with its content in `cmd` when the GPU wrote
     /// it; whether it is one now.
     pub uncompress: unsafe extern "C" fn(im: *mut PnTexImg, cmd: *mut c_void) -> c_int,
@@ -68,6 +65,9 @@ pub struct PnVkbMipCopy {
     pub to: PnTexStored,
     pub from_pool: *const c_void,
     pub to_pool: *const c_void,
+    /// The textures' own numbers: an image may still have that of the texture it was made for.
+    pub from_serial: u64,
+    pub to_serial: u64,
     /// The game's flushes of the destination are looked for.
     pub to_registered: bool,
     /// Layers and sparse textures of plain pools, too (`DM_VK_SPARSE_PLAIN_ALL`: Unreal's landscape height maps), and the latter follow their storage
@@ -474,7 +474,7 @@ impl Tex {
             if some(&SAID, 8) {
                 self.log(format!(
                     "streamed mip: serial {} level {} -> serial {} level {} ({}x{}): copied into guest storage too; destination keeps following CPU writes",
-                    (*from).serial, m.from.level, (*to).serial, m.to.level, m.to.extent[0], m.to.extent[1]
+                    m.from_serial, m.from.level, m.to_serial, m.to.level, m.to.extent[0], m.to.extent[1]
                 ));
             }
         }

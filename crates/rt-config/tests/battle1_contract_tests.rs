@@ -165,6 +165,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_CS_ASYNC",
     "DM_VK_SKIP_NDVE",
     "DM_VK_CS_ASYNC_RETYPE",
+    "DM_VK_PSO_ORDER",
     // vka_draw.c
     "DM_VK_DRAW",
     "DM_VK_SAMP_LOG",
@@ -631,6 +632,7 @@ fn the_pacing_options_are_a_bit_each_and_off_by_default() {
         ("DM_VK_PRESENT_EARLY", 2),
         ("DM_VK_INPUT_PREDICT", 4),
         ("DM_VK_PRESENT_DRAIN", 8),
+        ("DM_VK_PRESENT_ORDER", 16),
     ] {
         for (value, want) in [("1", bit), ("0", 0), ("", 0)] {
             let mut cfg = PnEngineConfig::cool_baseline();
@@ -641,8 +643,15 @@ fn the_pacing_options_are_a_bit_each_and_off_by_default() {
 }
 
 #[test]
+fn the_seventh_latency_mode_brings_the_queues_order() {
+    let mut cfg = PnEngineConfig::cool_baseline();
+    cfg.apply_env_with(|k| (k == "DM_VK_LATENCY").then(|| "7".to_owned()));
+    assert_eq!((cfg.present.latency, cfg.present.pacing), (7, 16));
+}
+
+#[test]
 fn an_unknown_latency_mode_is_off() {
-    for value in ["0", "7", "-1", "on", ""] {
+    for value in ["0", "8", "-1", "on", ""] {
         let mut cfg = PnEngineConfig::cool_baseline();
         cfg.apply_env_with(|k| (k == "DM_VK_LATENCY").then(|| value.to_owned()));
         assert_eq!(cfg.present.latency, 0, "{value}");
@@ -1251,6 +1260,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_PSO_FIRST_ATLAS", "1"),
         ("DM_VK_CS_ASYNC", "0"),
         ("DM_VK_CS_ASYNC_RETYPE", "0"),
+        ("DM_VK_PSO_ORDER", "0"),
         ("DM_VK_SKIP_NDVE", "0"),
         ("DM_VK_PUSH_DESC", "0"),
         ("DM_VK_DRAW", "0"),

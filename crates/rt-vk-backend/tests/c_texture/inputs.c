@@ -99,6 +99,9 @@ static void buffers(void) {
     uint8_t dim = dims[below(3) ? below(4) : below(11)];
     VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)(below(30) == 0 ? 0 : 0x40);
     VkFormat f = 12345;
+#ifdef NEW
+    buffer_registered(id);
+#endif
     switch (below(14)) {
     case 0: texture(); break;
     case 1: frame += below(3); retire_fence++; break;
@@ -554,6 +557,7 @@ static void upload(void) {
     if (in_pages && below(4) == 0) t.d.width = 1024 << below(2), t.d.height = 1024, t.d.levels = 1 + below(11);
     vka_fmt f;
     if (!vka_fmt_of(t.d.format, &f)) return;
+    if (f.bw == 1 && (t.d.format == 0x41 || t.d.format == 0x45)) t.d.format++;   // (BC1 without an alpha was decoded with four colours always: bcn_tests.rs)
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t.d.format, &bw, &bh);
     if (kind == 0 && below(4)) t.d.stride = (t.d.width + bw - 1) / bw * bpb + below(3) * 64 - (below(20) == 0 ? 4 : 0);
     if (kind == 0 && !t.d.stride && bw > 1 && f.bw == 1) {   // (the C took blocks to be decoded by the length of their rows, whatever the layout's stride: padded_blocks)
@@ -692,12 +696,6 @@ static void passes(void) {
     int p_samples = (int)(below(20) ? 1 : 4), p_pgen = (int)(below(15) != 0), p_track = (int)(below(9) != 0), p_tf = (int)(below(9) == 0), p_tf_key = (int)(below(3) == 0), p_astc_transcode = (int)(below(30) == 0);   // (one after another: C leaves the order of an initializer open)
     image = (vka_img){.img = p_img, .d = t.d, .L = t.L, .mem = t.mem, .serial = t.serial, .samples = p_samples, .levels = t.d.levels, .layers = t.L.layers, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .w = t.d.width, .h = t.d.height, .pool = &pool, .pgen = p_pgen, .track = p_track, .tf = p_tf, .tf_key = p_tf_key, .astc_transcode = p_astc_transcode};
     image.f.vk = 37, image.f.bpb = bpb, image.f.bw = bw, image.f.bh = bh;
-    if (below(2)) {
-        uint32_t miss = 0;
-        put(tiled_wb_record(cb, &image, below(1u << t.d.levels), below(2) ? &miss : NULL));
-        put(miss);
-        return;
-    }
     unsigned level = below(t.d.levels + (below(9) == 0)), layer = below(t.L.layers);
     uint32_t w = t.d.width >> level ? t.d.width >> level : 1, h = t.d.height >> level ? t.d.height >> level : 1;
     NVNcopyRegion r = {.width = (int)w - (below(9) == 0), .height = (int)h, .depth = 1};
@@ -718,6 +716,9 @@ static void pools(void) {
         memset(&pool_image[id], 0, sizeof pool_image[id]);
         pool_image[id].bytes = below(3) ? 0 : 1 + below(1 << 24);
         pool_image[id].last_frame = below(2) ? frame + 5 : 0;
+#ifdef NEW
+        image_follows(id);
+#endif
         if (atomic_load(&g_gpu_end) <= id) atomic_store(&g_gpu_end, id + 1);
         break;
     case 1:
@@ -734,6 +735,7 @@ static void pools(void) {
         pool_done = below(12) ? pool_fence - below(3) : 0;
         frame += below(2);
 #ifdef NEW
+        pool_registered();
         pn_vkb_pool_reads_take(vka_done(), vka_frame(), vka_fence_last());
 #else
         pfb_consume_locked();
@@ -759,6 +761,7 @@ static void pools(void) {
             if (want && below(4)) im->bytes = 1 + below(1 << 22);
             int has = im->bytes != 0, null = !has || below(9) == 0;
 #ifdef NEW
+            image_follows((int)i);
             pn_vkb_pool_reads_slot((uint32_t)i, null, want && has ? (int64_t)im->bytes : -1);
 #else
             if (g_pfb_st) {
@@ -771,7 +774,12 @@ static void pools(void) {
         g_ntd = 0;
 #endif
         break;
-    case 5: pool_image[id].bytes = 0; break;   // evicted
+    case 5:   // evicted
+        pool_image[id].bytes = 0;
+#ifdef NEW
+        image_follows(id);
+#endif
+        break;
     case 6:   // a view for a slot
     case 7: {
         int storage = below(4) == 0;
@@ -897,6 +905,9 @@ static void times(void) {
     for (int i = 1; i < TEXTURES; i++, at += 1 << 16) {   // all of it placed
         for (VkBuffer b; vka_gpu_addr_run(at, 4000, &b, &(VkDeviceSize){0}) < 4000;) at += 1 << 16;
         textures[i].addr = at, textures[i].elems = 1000, textures[i].format = 0x25;
+#ifdef NEW
+        buffer_registered(i);
+#endif
     }
     for (int id = 1; id < 300; id++) { samp_par p = sampler(); gpb_reg_samp(id, &p); }
     TIME("sampler of a view", 5000000, keep += (uintptr_t)CALL(vka_samp_id_rec)(1 + i % 64, VK_FORMAT_R8G8B8A8_UNORM));
