@@ -1,6 +1,6 @@
 // Peanuts Native — On-Device Pack Service
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (C) 2026 igawa6, davdxpx and Peanuts Native contributors
+// Copyright (C) 2026 davdxpx
 // Based on upstream Peanuts Native on-device packer by igawa6.
 
 package dev.peanuts.app;
@@ -1602,6 +1602,7 @@ public final class PackService extends Service {
         synchronized (PackEngine.ENV) {
             envSnapshot = new LinkedHashMap<>(PackEngine.ENV);
         }
+        File profileMap = new File(PackNative.repo(), "games/" + j.titleId() + "/shader_map.tsv");
         RustPackCutover.Outcome outcome = RustPackCutover.trySplit(
                 new RustPackBridge(),
                 splitIn,
@@ -1611,6 +1612,7 @@ public final class PackService extends Service {
                 hasExtraAddons,
                 engine.simulated(),
                 j.tryAnyway(),
+                profileMap,
                 line -> stepLog(j, line));
         if (outcome.usedRust) {
             if (!j.tryAnyway() && !engine.simulated() && !splitOutputMatchesProfile(j, split)) {

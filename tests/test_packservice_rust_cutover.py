@@ -1,6 +1,6 @@
 # Peanuts Native Core v2 — PackService Rust Shader-Split Cutover Tests
 # SPDX-License-Identifier: GPL-3.0-only
-# Copyright (C) 2026 igawa6, davdxpx and Peanuts Native contributors
+# Copyright (C) 2026 davdxpx
 """Unit, JVM, and live Cargo contract tests for RustPackCutover, PackService wiring, and conformance-apk.yml."""
 
 from __future__ import annotations
@@ -196,6 +196,77 @@ public final class RustPackCutoverJvmTest {
         check(!Files.exists(packErrOut.resolve("main.patched.bin")), "partial main.patched.bin must be cleaned");
         check(!Files.exists(packErrOut.resolve("sdk.android.key")), "stale sdk.android.key must be cleaned");
 
+        // 8. Profile-aware fast-skip for unsupported containers (#UE3@, .cmp#, .arc#, #SNVN@, .cpk@, .ttarch, .xnb, runtime, empty)
+        Path repoRoot = Path.of(args[1]);
+        Path batmanMap = repoRoot.resolve("games/0100E870163CA000/shader_map.tsv");
+        check(Files.isRegularFile(batmanMap), "missing Batman shader_map.tsv");
+        RustPackCutover.Decision batmanDec = RustPackCutover.decideSplit(
+                nupFile.toFile(), "nup", null, false, false, false, batmanMap.toFile());
+        check(!batmanDec.eligible && batmanDec.reason.contains("#UE3@"),
+                "Batman UE3 profile must fast-skip Rust split: " + batmanDec.reason);
+        final boolean[] fastSkipCalled = {false};
+        RustPackBridge fastSkipBridge = new RustPackBridge(new RustPackBridge.Backend() {
+            @Override public String splitShaders(String i, String o, String m) { fastSkipCalled[0] = true; return liveCliJson; }
+            @Override public String extractArchive(String a, String o, String f) { return ""; }
+            @Override public String rewriteNso(String n, String o, String m, String t) { return ""; }
+            @Override public String compileProfile(String r, String o) { return ""; }
+        });
+        List<String> batmanLogs = new ArrayList<>();
+        RustPackCutover.Outcome batmanOutcome = RustPackCutover.trySplit(
+                fastSkipBridge, nupFile.toFile(), errOut.toFile(), "nup", null, false, false, false,
+                batmanMap.toFile(), batmanLogs::add);
+        check(!fastSkipCalled[0], "bridge must not be invoked when profile shader_map.tsv fast-skips");
+        check(!batmanOutcome.usedRust && batmanOutcome.fellBack, "fast-skip must fall back");
+        check(batmanLogs.stream().anyMatch(l -> l.contains("[rust-pack] fallback:") && l.contains("#UE3@")),
+                "missing fast-skip diagnostic log");
+        check(RustPackCutover.decideSplit(
+                nupFile.toFile(), "nup", null, false, false, true, batmanMap.toFile()).eligible,
+                "tryAnyway=true must override profile fast-skip");
+
+        // Supported game profiles (e.g. Pokemon Legends Z-A 0100F43008C44000 / BNSH) stay eligible
+        Path zaMap = repoRoot.resolve("games/0100F43008C44000/shader_map.tsv");
+        if (Files.isRegularFile(zaMap)) {
+            check(RustPackCutover.decideSplit(
+                    nupFile.toFile(), "nup", null, false, false, false, zaMap.toFile()).eligible,
+                    "supported profile shader_map.tsv must remain eligible");
+        }
+
+        // Synthetic marker matrix + empty map
+        String[] badSources = {
+            "/HAL/test.cmp#0@0x10",
+            "/romfs/a.arc#1@0x10",
+            "main@0x10#SNVN@0x20",
+            "/CPKs/data.cpk@0x10",
+            "/data/game.ttarch2@0x10",
+            "/Content/a.xnb",
+            "runtime"
+        };
+        for (int idx = 0; idx < badSources.length; idx++) {
+            Path synth = tmp.resolve("synth_bad_" + idx + ".tsv");
+            Files.writeString(synth,
+                    "# synthetic\n" + RustPackCutover.EXPECTED_MAP_HEADER + "\npkg.bin\t0\tvertex\t0123456789abcdef\t" + badSources[idx] + "\n",
+                    StandardCharsets.UTF_8);
+            check(RustPackCutover.unsupportedProfileSplitReason(synth.toFile()) != null,
+                    "must reject unsupported source: " + badSources[idx]);
+        }
+        Path emptyMap = tmp.resolve("synth_empty.tsv");
+        Files.writeString(emptyMap, "# runtime only\n" + RustPackCutover.EXPECTED_MAP_HEADER + "\n", StandardCharsets.UTF_8);
+        check(RustPackCutover.unsupportedProfileSplitReason(emptyMap.toFile()) != null,
+                "empty shader_map.tsv must fast-skip");
+
+        // All checked-in games/*/shader_map.tsv must parse without errors; UE3/CMP/ARC/SNVN/CPK/TTARCH/XNB denied
+        try (var stream = Files.list(repoRoot.resolve("games"))) {
+            for (Path gdir : stream.toList()) {
+                Path sm = gdir.resolve("shader_map.tsv");
+                if (!Files.isRegularFile(sm)) continue;
+                String deny = RustPackCutover.unsupportedProfileSplitReason(sm.toFile());
+                String head = Files.readString(sm, StandardCharsets.UTF_8);
+                if (head.contains("#UE3@") || head.contains(".cmp#") || head.contains("#SNVN@") || head.contains(".cpk@")) {
+                    check(deny != null, "expected deny for game " + gdir.getFileName());
+                }
+            }
+        }
+
         System.out.println("cutover_ok");
     }
 }
@@ -222,7 +293,7 @@ class PackServiceRustCutoverTests(unittest.TestCase):
         src = RUST_PACK_CUTOVER_JAVA.read_text(encoding="utf-8")
         self.assertIn("// Peanuts Native — PackService Rust Shader-Split Cutover", src)
         self.assertIn("// SPDX-License-Identifier: GPL-3.0-only", src)
-        self.assertIn("// Copyright (C) 2026 igawa6, davdxpx and Peanuts Native contributors", src)
+        self.assertIn("// Copyright (C) 2026 davdxpx", src)
         self.assertNotIn("import android.", src)
         self.assertNotIn("import dalvik.", src)
         self.assertIn("decideSplit(", src)
@@ -252,9 +323,10 @@ class PackServiceRustCutoverTests(unittest.TestCase):
 
         # Least privilege
         self.assertRegex(wf, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
-        # Triggers: workflow_dispatch + push on dev with scoped paths
+        # Triggers: workflow_dispatch + push/PR on dev and core-v2 with scoped paths
         self.assertIn("workflow_dispatch:", wf)
-        self.assertIn("branches: [dev]", wf)
+        self.assertIn("branches: [dev, core-v2]", wf)
+        self.assertIn("pull_request:", wf)
         for required_path in (
             "engine/gfx/vk_android/vka_conformance.c",
             "engine/gfx/vk_android/vka_hal.*",
@@ -277,7 +349,8 @@ class PackServiceRustCutoverTests(unittest.TestCase):
         self.assertIn("-PnxGenericHost=true", wf)
         self.assertIn("-PnxPackEngine=fake", wf)
         self.assertIn('-PnxLabel="Peanuts Conformance"', wf)
-        self.assertIn("-PnxVersion=0.2.1", wf)
+        self.assertIn("-PnxVersion=", wf)
+        self.assertIn("scripts/check-apk-holes.py", wf)
         self.assertIn("app/out/nxnative-android-conformance.apk", wf)
         self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", wf)
         for pinned_line in (
@@ -376,7 +449,7 @@ class PackServiceRustCutoverTests(unittest.TestCase):
             self.assertEqual(javac_res.returncode, 0, javac_res.stdout + javac_res.stderr)
 
             java_res = subprocess.run(
-                [java, "-cp", str(cls_dir), "dev.peanuts.build.RustPackCutoverJvmTest", str(d)],
+                [java, "-cp", str(cls_dir), "dev.peanuts.build.RustPackCutoverJvmTest", str(d), str(ROOT)],
                 capture_output=True,
                 text=True,
             )

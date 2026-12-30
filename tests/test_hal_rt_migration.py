@@ -1,6 +1,6 @@
 # Peanuts Native Core v2 — HAL & Runtime Migration Verification Tests
 # SPDX-License-Identifier: GPL-3.0-only
-# Copyright (C) 2026 igawa6, davdxpx and Peanuts Native contributors
+# Copyright (C) 2026 davdxpx
 """Verification tests for Track B: HAL/BCn Rust FFI wiring, ctl->PnLiveControls sync,
 vka_framegen HAL flow scale, vka_tex/vka_draw routing, and expanded hot-path env lint."""
 
@@ -122,7 +122,8 @@ class HalRtMigrationTests(unittest.TestCase):
         tex_c = (VKA_DIR / "vka_tex.c").read_text(encoding="utf-8")
         draw_c = (VKA_DIR / "vka_draw.c").read_text(encoding="utf-8")
 
-        self.assertIn("vka_hal_get()", tex_c)
+        self.assertIn("vka_hal_bcn_needs_fallback(", tex_c)
+        self.assertIn("vka_hal_quirks()", tex_c)
         self.assertIn("PN_QUIRK_NO_NATIVE_BCN", tex_c)
         self.assertIn("vka_rt_cfg()", tex_c)
         self.assertIn("vka_rt_epoch_active(", tex_c)
@@ -238,6 +239,24 @@ class HalRtMigrationTests(unittest.TestCase):
                         0,
                         f"{label} failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
                     )
+
+    def test_live_adapt_shadow_telemetry_and_radv_timeline_skip(self) -> None:
+        vka_hal_h = (VKA_DIR / "vka_hal.h").read_text(encoding="utf-8")
+        vka_hal_c = (VKA_DIR / "vka_hal.c").read_text(encoding="utf-8")
+        vka_perf_c = (VKA_DIR / "vka_perf.c").read_text(encoding="utf-8")
+        vka_fg_c = (VKA_DIR / "vka_framegen.c").read_text(encoding="utf-8")
+        vka_dev_c = (VKA_DIR / "vka_dev.c").read_text(encoding="utf-8")
+
+        for sym in ("vka_hal_live_adapt_tick", "vka_hal_live_lsfg_flow_pct", "vka_hal_live_lsfg_paused"):
+            self.assertIn(sym, vka_hal_h)
+            self.assertIn(sym, vka_hal_c)
+
+        self.assertIn("vka_hal_live_adapt_tick(", vka_perf_c)
+        self.assertIn("vka_shadow_stats(", vka_perf_c)
+        self.assertIn("vka_hal_live_lsfg_flow_pct()", vka_fg_c)
+        self.assertIn("vka_hal_live_lsfg_paused()", vka_fg_c)
+        self.assertIn("VK_DRIVER_ID_MESA_RADV", vka_dev_c)
+        self.assertIn("skipped host-event probe on Mesa RADV", vka_dev_c)
 
 
 if __name__ == "__main__":

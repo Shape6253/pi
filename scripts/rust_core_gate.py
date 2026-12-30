@@ -16,6 +16,8 @@ UNITTEST_MODULES = [
     "tests/test_check_no_hotpath_env.py",
     "tests/test_no_new_c_subsystems.py",
     "tests/test_no_internal_reflection.py",
+    "tests/test_copyright_headers.py",
+    "tests/test_core_purity.py",
     "tests/test_conformance_hal.py",
     "tests/test_pnk_importer.py",
     "tests/test_rust_pack_bridge.py",
@@ -73,11 +75,16 @@ LF_CHECK_ROOTS = [
     "scripts/check_no_hotpath_env.py",
     "scripts/check_no_new_c_subsystems.py",
     "scripts/check_no_internal_reflection.py",
+    "scripts/check_copyright_headers.py",
+    "scripts/check_core_purity.py",
+    "scripts/check_game_ids.py",
     "scripts/c_subsystem_baseline.json",
     "scripts/rust_core_gate.py",
     "tests/test_check_no_hotpath_env.py",
     "tests/test_no_new_c_subsystems.py",
     "tests/test_no_internal_reflection.py",
+    "tests/test_copyright_headers.py",
+    "tests/test_core_purity.py",
     "tests/test_conformance_hal.py",
     "tests/test_pnk_importer.py",
     "tests/test_rust_pack_bridge.py",
@@ -91,6 +98,11 @@ LF_CHECK_ROOTS = [
     "tests/test_wp20_companion_and_rewrite.py",
     ".github/workflows/rust-core.yml",
     ".github/workflows/conformance-apk.yml",
+    ".github/workflows/policy.yml",
+    ".github/workflows/docs.yml",
+    ".github/workflows/release-preview.yml",
+    ".github/CODEOWNERS",
+    ".github/pull_request_template.md",
 ]
 
 
@@ -204,6 +216,30 @@ def main() -> int:
     rc = run_step(
         "3c. No-internal-reflection guardrail",
         [py, "scripts/check_no_internal_reflection.py"],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    rc = run_step(
+        "3d. Maintainer copyright header guardrail",
+        [py, "scripts/check_copyright_headers.py"],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    rc = run_step(
+        "3e. Shared code game-ID & core purity guardrails",
+        [py, "scripts/check_game_ids.py", "--new"],
+        env,
+    )
+    if rc != 0:
+        return rc
+
+    rc = run_step(
+        "3f. Core tree purity & LF guardrail",
+        [py, "scripts/check_core_purity.py", "--check-tree"],
         env,
     )
     if rc != 0:
