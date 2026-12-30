@@ -689,6 +689,9 @@ impl PnEngineConfig {
         if let Some(v) = get_nonempty("DM_VK_PSO_LINK_NOW") {
             self.pso.pso_link_now = parse_c_bool(&v).unwrap_or(true);
         }
+        if let Some(v) = get_nonempty("DM_VK_PSO_CAREFUL") {
+            self.pso.pso_careful = parse_c_bool(&v).unwrap_or(true);
+        }
         if let Some(v) = get_nonempty("DM_VK_PSO_PREP")
             && let Some(i) = parse_c_i32(&v)
         {
@@ -1342,10 +1345,8 @@ impl PnEngineConfig {
         self.display.movie_nv12_colorspace = profile.display_defaults.movie_nv12_colorspace;
 
         let gpu = &profile.policies.gpu;
-        // pnk-profile keeps the keys it has no field for
-        let extra = |key: &str| gpu.extra.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
-        self.draw.tail_declared_sizes = extra("tail_declared_sizes");
-        self.draw.tail_release = extra("tail_release");
+        self.draw.tail_declared_sizes = gpu.tail_declared_sizes;
+        self.draw.tail_release = gpu.tail_release;
         self.gpu.tex_residency = match gpu.tex_residency.as_str() {
             "standard" => PnTexResidencyPolicy::Standard,
             "preserve_gpu_once" => PnTexResidencyPolicy::PreserveGpuOnce,

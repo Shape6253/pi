@@ -43,6 +43,14 @@ typedef struct PnBackendDefaults PnBackendDefaults;   // pn_gpu_hal.h
 #define PN_COMPILE_COMPUTE 3
 
 /**
+ * What is made in place of a graphics or a compute pipeline that is left out, with less for the compiler to do. It is
+ * recorded as one of its own: a crash in it leaves it out too.
+ */
+#define PN_COMPILE_CAREFUL 4
+
+#define PN_COMPILE_CAREFUL_COMPUTE 5
+
+/**
  * Compiles recorded at once; the engine has fewer threads that compile.
  */
 #define PN_COMPILE_SLOTS 32
@@ -50,7 +58,7 @@ typedef struct PnBackendDefaults PnBackendDefaults;   // pn_gpu_hal.h
 /**
  * Pipelines left out or suspected at most, the oldest out first.
  */
-#define PN_COMPILE_LIST_MAX 64
+#define PN_COMPILE_LIST_MAX 256
 
 /**
  * Hits at which a pipeline is left out: what a crash in the driver's code on its own thread gives at once.
@@ -552,6 +560,12 @@ typedef struct PnModuleRecipe {
      */
     uint64_t vs;
     uint64_t fs;
+    /**
+     * For a careful pipeline: no names, and the specialization constants set, the stage's own (GL depth, or a pixel
+     * shader's alpha test) to `constant`, 0: as it is.
+     */
+    bool careful;
+    uint32_t constant;
 } PnModuleRecipe;
 
 /**
@@ -883,14 +897,8 @@ void pn_compile_ended(void);
 void pn_compile_hold(bool on);
 
 /**
- * C ABI: a program was resolved or released, or whether its vertex shader captures (`vka_tf.c`)
- * may have changed. Called after the change, or with the lock held that a reader of it takes.
- */
-void pn_pso_facts_changed(void);
-
-/**
- * C ABI: a count that moves with every such change: a program's facts read after it was hold as
- * long as it stays.
+ * C ABI: a count that moves with every change of the facts kept, before a reader can see it: facts
+ * read after the count hold as long as it stays.
  */
 uint64_t pn_pso_facts_stamp(void);
 

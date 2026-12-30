@@ -1083,7 +1083,7 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) mesh_prepass_skip;
     /**
-     * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass, `-1` = auto (`1` on Turnip, `2` on Qualcomm's driver, else `0`), `0` = image clear, `1` = in a pass of its own, `2` = by that pass's load op.
+     * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass, `-1` = auto (`1` on Turnip, `2` on Qualcomm's driver from 512.800 on, else `0`), `0` = image clear, `1` = in a pass of its own, `2` = by that pass's load op.
      */
     PN_ATOMIC(int32_t) ds_clear_pass;
     /**
@@ -2362,6 +2362,10 @@ typedef struct PnPsoConfig {
      * `DM_VK_PSO_LINK_NOW`: link cached shader parts synchronously on frame miss (default `true`).
      */
     bool pso_link_now;
+    /**
+     * `DM_VK_PSO_CAREFUL`: a pipeline left out because the driver's compiler crashed in it is made once more without optimization and with its constants set (default `true`).
+     */
+    bool pso_careful;
     /**
      * `DM_VK_PSO_PREP_COVER`: include pixel-input cover pairs in prepare step (default `true`).
      */

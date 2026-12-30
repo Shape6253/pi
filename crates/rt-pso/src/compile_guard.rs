@@ -37,16 +37,24 @@ pub const PN_COMPILE_PIPELINE: u32 = 0;
 pub const PN_COMPILE_OPTIMIZED: u32 = 1;
 pub const PN_COMPILE_PARTS: u32 = 2;
 pub const PN_COMPILE_COMPUTE: u32 = 3;
-const KINDS: [&str; 4] = [
+/// What is made in place of a graphics or a compute pipeline that is left out, with less for the compiler to do. It is
+/// recorded as one of its own: a crash in it leaves it out too.
+pub const PN_COMPILE_CAREFUL: u32 = 4;
+pub const PN_COMPILE_CAREFUL_COMPUTE: u32 = 5;
+const KINDS: [&str; 6] = [
     "graphics pipeline",
     "optimized graphics pipeline",
     "shader parts",
     "compute pipeline",
+    "careful graphics pipeline",
+    "careful compute pipeline",
 ];
 /// Compiles recorded at once; the engine has fewer threads that compile.
 pub const PN_COMPILE_SLOTS: usize = 32;
 /// Pipelines left out or suspected at most, the oldest out first.
-pub const PN_COMPILE_LIST_MAX: usize = 64;
+pub const PN_COMPILE_LIST_MAX: usize = 256;
+/// Careful pipelines left out after which no more are tried, unless one was made on this driver: each costs a start.
+const CAREFUL_TRIES: usize = 2;
 /// Hits at which a pipeline is left out: what a crash in the driver's code on its own thread gives at once.
 pub const PN_COMPILE_HITS: u32 = 2;
 /// A pipeline's stages at most.
@@ -55,6 +63,8 @@ const STAGES: usize = 5;
 /// "PNPSOCG1". Raise the digit when a pass that edits modules at draw time changes what it makes: the lists of the
 /// pipelines the driver refused before are then dropped, as with a new library.
 const MAGIC: u64 = 0x3147_434f_5350_4e50;
+/// Set in a list's first word: a careful pipeline was made.
+const CAREFUL_MADE: u64 = 1 << 63;
 /// The page: magic, stamp, state, crash (signal and thread), the crash's place, whether compiles overlapped where they
 /// must not, 2 free; then the slots.
 pub const PN_COMPILE_WORDS: usize = 512;
@@ -217,24 +227,28 @@ pub fn merge(list: &mut Vec<Entry>, found: &[(Compile, u32)]) {
     list.drain(..list.len().saturating_sub(PN_COMPILE_LIST_MAX));
 }
 
-/// A `.skip` file's entries: whole and undamaged ones only, none for another stamp.
-pub fn read_list(b: &[u8], stamp: u64) -> Vec<Entry> {
+/// A `.skip` file's entries, whole and undamaged ones only, and whether a careful pipeline was made; none for another stamp.
+pub fn read_list(b: &[u8], stamp: u64) -> (Vec<Entry>, bool) {
     let w: Vec<u64> = words(b).take(2 + PN_COMPILE_LIST_MAX * SLOT).collect();
-    if w.len() < 2 || w[0] != MAGIC || w[1] != stamp {
-        return Vec::new();
+    if w.len() < 2 || w[0] & !CAREFUL_MADE != MAGIC || w[1] != stamp {
+        return (Vec::new(), false);
     }
     let entries = w[2..].chunks_exact(SLOT).filter_map(Compile::unpack);
-    entries
-        .map(|(what, hits)| Entry {
-            what,
-            hits: hits.min(PN_COMPILE_HITS),
-            told: false,
-        })
-        .collect()
+    let entries = entries.map(|(what, hits)| Entry {
+        what,
+        hits: hits.min(PN_COMPILE_HITS),
+        told: false,
+    });
+    (entries.collect(), w[0] != MAGIC)
 }
 
-pub fn list_bytes(list: &[Entry], stamp: u64) -> Vec<u8> {
-    let mut w = vec![MAGIC, stamp];
+pub fn list_bytes(list: &[Entry], careful_made: bool, stamp: u64) -> Vec<u8> {
+    let first = if careful_made {
+        MAGIC | CAREFUL_MADE
+    } else {
+        MAGIC
+    };
+    let mut w = vec![first, stamp];
     w.extend(list.iter().flat_map(|e| e.what.pack(e.hits)));
     bytes(&w)
 }
@@ -334,26 +348,40 @@ static DRIVER_ENTRY: AtomicU64 = AtomicU64::new(0);
 static LOOK_AGAIN: AtomicBool = AtomicBool::new(false);
 static LIST: Mutex<Live> = Mutex::new(Live {
     list: Vec::new(),
+    careful_made: false,
     path: String::new(),
     stamp: 0,
     driver: String::new(),
 });
 /// Whether the list has entries: a compile with none looks no further.
 static LISTED: AtomicBool = AtomicBool::new(false);
+/// The driver crashes in the careful pipelines too ([`careful`]).
+static HOPELESS: AtomicBool = AtomicBool::new(false);
 
 struct Live {
     list: Vec<Entry>,
+    careful_made: bool,
     path: String,
     stamp: u64,
     driver: String,
 }
 
 impl Live {
-    fn save(&self) {
+    fn show(&self) {
+        let out = self.list.iter().filter(|e| {
+            matches!(e.what.kind, PN_COMPILE_CAREFUL | PN_COMPILE_CAREFUL_COMPUTE)
+                && e.hits >= PN_COMPILE_HITS
+        });
+        let hopeless = !self.careful_made && out.count() >= CAREFUL_TRIES;
+        HOPELESS.store(hopeless, Ordering::Release);
         LISTED.store(!self.list.is_empty(), Ordering::Release);
+    }
+
+    fn save(&self) {
+        self.show();
         // A rename replaces the file whole: a death between the two calls leaves the old one.
         let tmp = format!("{}.tmp", self.path);
-        if let Err(e) = std::fs::write(&tmp, list_bytes(&self.list, self.stamp))
+        if let Err(e) = std::fs::write(&tmp, list_bytes(&self.list, self.careful_made, self.stamp))
             .and_then(|()| std::fs::rename(&tmp, &self.path))
         {
             say(&format!(
@@ -542,14 +570,15 @@ pub fn open(base: &str, stamp: u64, driver: String, lock: fn(&File) -> bool) {
     PAGE.store(std::ptr::null_mut(), Ordering::Release);
     let Ok(mut live) = LIST.lock() else { return };
     let path = format!("{base}.skip");
-    let list = read_list(&std::fs::read(&path).unwrap_or_default(), stamp);
+    let (list, careful_made) = read_list(&std::fs::read(&path).unwrap_or_default(), stamp);
     *live = Live {
         list,
+        careful_made,
         path,
         stamp,
         driver,
     };
-    LISTED.store(!live.list.is_empty(), Ordering::Release);
+    live.show();
     let name = format!("{base}.inflight");
     let Some(f) = open_rw(&name) else {
         return say(&format!(
@@ -583,6 +612,11 @@ pub fn open(base: &str, stamp: u64, driver: String, lock: fn(&File) -> bool) {
                 .join(", "),
             live.list.len() - out,
             live.path
+        ));
+    }
+    if !careful() {
+        say(&format!(
+            "[RED] vk: compile guard: the driver crashes in careful pipelines too ({CAREFUL_TRIES} left out, none made): no more are tried"
         ));
     }
     // The whole page is written before it is mapped: a store into a hole of the file is a SIGBUS on a full disk.
@@ -683,8 +717,9 @@ pub fn thread() -> u32 {
     os::thread()
 }
 
-/// Whether `what` is not to be compiled; the first time it is asked that is said in the log.
-pub fn left_out(what: &Compile) -> bool {
+/// Whether `what` is not to be compiled; the first time it is asked that is said in the log. `again`: a careful one is
+/// made in its place.
+pub fn left_out(what: &Compile, again: bool) -> bool {
     if !LISTED.load(Ordering::Acquire) {
         return false;
     }
@@ -700,12 +735,22 @@ pub fn left_out(what: &Compile) -> bool {
     };
     if !std::mem::replace(&mut e.told, true) {
         say(&format!(
-            "[RED] vk: {} left out: earlier runs ended while the driver compiled it ({driver}); its draws or dispatches are skipped. To try again: Settings > Storage > \
+            "[RED] vk: {} left out: earlier runs ended while the driver compiled it ({driver}); {}. To try again: Settings > Storage > \
              Game temporary files, or one run with DM_VK_PSO_PREP_GUARD=0",
-            what.name()
+            what.name(),
+            if again {
+                "it is made without optimization and with its constants set (DM_VK_PSO_CAREFUL=0: skipped)"
+            } else {
+                "its draws or dispatches are skipped"
+            }
         ));
     }
     true
+}
+
+/// Whether careful pipelines are worth a try on this driver ([`CAREFUL_TRIES`]).
+pub fn careful() -> bool {
+    !HOPELESS.load(Ordering::Acquire)
 }
 
 /// The driver made or refused `what`: a suspect is one no more.
@@ -716,6 +761,14 @@ pub fn made(what: &Compile) {
     let Ok(mut live) = LIST.lock() else { return };
     if let Some(at) = live.list.iter().position(|e| e.what.key == what.key) {
         live.list.remove(at);
+        live.save();
+    }
+}
+
+/// The driver made a careful pipeline: they are worth a try from now on.
+pub fn careful_made() {
+    let Ok(mut live) = LIST.lock() else { return };
+    if !std::mem::replace(&mut live.careful_made, true) {
         live.save();
     }
 }
@@ -830,7 +883,7 @@ mod tests {
         let what = Compile::of(PN_COMPILE_PIPELINE, &[1], &[]);
         start();
         for _ in 0..2 {
-            assert!(!left_out(&what));
+            assert!(!left_out(&what, false));
             let slot = claim(&what).unwrap();
             hung(thread());
             hung(thread()); // (once)
@@ -840,7 +893,7 @@ mod tests {
             let _ = slot;
         }
         assert!(
-            left_out(&what),
+            left_out(&what, false),
             "the second start that hung in it was the last"
         );
         // one that comes back after all is no suspect
