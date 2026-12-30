@@ -323,6 +323,7 @@ DM_UID	internal	Game			text			both						set by Play together
 DM_USER	developer	Game			text			both						
 DM_USERS	developer	Game			text			both						
 DM_USER_IMAGES	developer	Game			text			both						
+DM_VK_ACQ_CPU_WAIT	developer	Performance			toggle		0 (off), 1 on	both						
 DM_VK_ADAPT	developer	Graphics			text			both						
 DM_VK_ADPF	developer	Graphics			text			both						
 DM_VK_ADPF_GPU	developer	Graphics			text			both						
@@ -564,6 +565,7 @@ DM_VK_PSO_SKIP_MIN_AVAIL_MB	developer	Performance			text			both
 DM_VK_PSO_SLOTS	developer	Performance			text		1 with Turnip, 4 with other drivers	both						
 DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip and Qualcomm, 0 on other drivers	both						
 DM_VK_PUSH_DESC	developer	Diagnostics			text		Per profile: 0 (off) with Qualcomm's driver before 512.800 when the game profile asks for it, 1 (on) otherwise	both						
+DM_VK_PUSH_STORAGE	developer	Diagnostics			text		On with Qualcomm's driver before 512.800, off elsewhere	both						
 DM_VK_QS_TRACE	developer	Diagnostics			text			both						
 DM_VK_QUAD_DERIV	developer	Graphics			text		1	both						
 DM_VK_QUAD_SHFL	developer	Graphics			text		1 with Turnip, 0 with other drivers	both						

@@ -345,6 +345,21 @@
 #define PN_VK_PRESENT_MODE_FIFO_KHR 2
 
 /**
+ * The acquire gets no fence, and nothing waits for the image on the CPU.
+ */
+#define PN_HAL_ACQ_FENCE_NONE 0
+
+/**
+ * The acquire gets the slot's fence as it is (unsignalled, no acquire has it).
+ */
+#define PN_HAL_ACQ_FENCE_TAKE 1
+
+/**
+ * The acquire gets the slot's fence once the caller has reset it.
+ */
+#define PN_HAL_ACQ_FENCE_RESET 2
+
+/**
  * Maximum number of queued `(semaphore, value, fence)` entries in the ring.
  */
 #define PN_HAL_TLSIG_N 256
@@ -1859,6 +1874,17 @@ uint64_t pn_hal_panel_near(uint64_t anchor, uint64_t r, uint64_t t);
 uint64_t pn_hal_panel_up(uint64_t anchor, uint64_t r, uint64_t t);
 
 /**
+ * Count how many refreshes of `refresh_ms` each of the `n` on-screen intervals `iv_ms` lasted, into
+ * `out`: `[0]` no timing (`0` or NaN), `[1..=4]` shown for 1 / 2 / 3 / 4 or more refreshes, `[5]`
+ * discarded (negative). Clears `out` first; does nothing more if `iv_ms` is null.
+ *
+ * # Safety
+ * `iv_ms` must be null or point to `n` readable `f64`s; `out` must be null or point to 6 writable
+ * `u32`s.
+ */
+void pn_hal_panel_spread(const double *iv_ms, uint32_t n, double refresh_ms, uint32_t *out);
+
+/**
  * Return the frame-rate period to vote for a game capped at `lim` fps on a panel
  * refreshing every `refresh_ns` ns (`0` = unknown).
  *
@@ -1983,6 +2009,57 @@ uint32_t pn_hal_pick_present_mode(bool want_mailbox, bool has_mailbox);
 bool pn_hal_acq_timeout(int32_t *n, bool timed_out);
 
 /**
+ * What an acquire does with its slot's fence (`DM_VK_ACQ_CPU_WAIT`): one of `PN_HAL_ACQ_FENCE_*`.
+ *
+ * `taken` says that an earlier acquire took the fence since its last reset ([`pn_hal_acq_took`]);
+ * `status` is then its `vkGetFenceStatus`, and only a signalled fence is reset. One still pending
+ * (a wait that ran out) or on a lost device stays untouched, and the acquire goes without.
+ */
+int32_t pn_hal_acq_fence_use(bool on, bool taken, int32_t status);
+
+/**
+ * Whether an acquire that returned `result` took its semaphore and fence: only one that acquired an
+ * image did. A timeout, an out-of-date swapchain, a lost surface and every other error leave both
+ * as they were.
+ */
+bool pn_hal_acq_took(int32_t result);
+
+/**
+ * The next step in ns of the CPU wait for an acquired image, `0` = go on to the submission.
+ *
+ * `result` is the last step's `vkWaitForFences` result (`VK_TIMEOUT` before the first). The wait
+ * ends with the image free, with an error, with a GPU hang, and after 100 ms in all.
+ */
+uint64_t pn_hal_acq_wait_step(int32_t result, uint64_t waited_ns, bool hung);
+
+/**
+ * Note one CPU wait for an acquired image, `unfinished` when the image was not free at its end.
+ */
+void pn_hal_acq_wait_note(uint64_t waited_ns, bool unfinished);
+
+/**
+ * Write the waits noted since the last call into `b[..n]` as a part of the `panel` line (empty when
+ * there were none) and start over. NUL-terminated when `b` is non-null and `n > 0`.
+ *
+ * # Safety
+ * `b` must be null or point to `n` writable bytes.
+ */
+void pn_hal_acq_wait_text(char *b, uintptr_t n);
+
+/**
+ * Whether the present thread waits on the CPU for the frame's timeline value before it takes the
+ * queue lock: `env` (`DM_VK_PRESENT_PREWAIT`) decides when it is not negative; else always, except
+ * with host-signalled timelines, `DM_VK_PRESENT_TL_NO_PREWAIT` and no frame generation.
+ */
+bool pn_hal_present_prewait(int32_t env, bool tl_host, bool tl_no_prewait, bool frame_generation);
+
+/**
+ * The width a crop of `cw x ch` is fitted as: `ch` times `DM_VK_PICTURE_ASPECT`
+ * (`width << 16 | height`), or `cw` when either half of it is `0` (not set).
+ */
+int32_t pn_hal_fit_width(uint32_t aspect_packed, int32_t cw, int32_t ch);
+
+/**
  * Normalize a picture-size percentage into `[50, 100]`.
  *
  * Values `<= 0` or `> 100` mean unset and resolve to `100`; values in
@@ -2012,6 +2089,30 @@ void pn_hal_fit_rect(int32_t ew,
                      int32_t place_x,
                      int32_t place_y,
                      int32_t *out_r);
+
+/**
+ * Gives every command pool made from here on `push_storage.rs`'s callbacks, by replacing `vkCreateCommandPool` and
+ * `vkDestroyCommandPool` in the replay's function table, and logs the choice. Call it before the first pool is made.
+ * `sw` is `DM_VK_PUSH_STORAGE`: 0 off, 1 on with any driver, 2 check mode, -1 unset (on where `qcom_old`). Unset with
+ * another driver it does nothing and logs nothing.
+ *
+ * # Safety
+ * `create` and `destroy` point to the table's entries for those two functions, which are null or the driver's.
+ */
+void pn_hal_push_storage_install(void **create,
+                                 void **destroy,
+                                 int32_t sw,
+                                 bool qcom_old);
+
+/**
+ * Appends the counters since the start to the text in `out` (the log's `descriptors:` line); nothing while the
+ * callbacks are not in use. In check mode it compares the blocks held back first.
+ *
+ * # Safety
+ * `out` is null or holds `cap` bytes with a NUL-terminated text.
+ */
+void pn_hal_push_storage_stats(char *out,
+                               uintptr_t cap);
 
 /**
  * Returns `1` if `r` holds [`PN_HAL_TLSIG_N`] or more entries, else `0`.

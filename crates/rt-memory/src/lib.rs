@@ -23,6 +23,8 @@
 //!   hole-punch sweep tracker.
 //! - [`nvn_cmd_rooms`]: rooms for command memory grants from an empty pool (`nvn_cmdmem.c`).
 //! - [`nvn_desc_pools`]: the descriptor pools' ranges in the host's texture and sampler tables (`nvn_dpool.c`).
+//! - [`nvn_flush_index`]: the registered textures by address, for a flush of CPU-written memory (`nvn_texture.c`).
+//! - [`pool_parts`]: large memory pools placed by parts, and joining the parts (`vka_mem.c`).
 //! - [`gmem_radix`]: 3-level (`9+9+9`) radix page table for 39-bit `gmem_map` guest-to-BDA
 //!   translation with sink fallback.
 //! - [`gml_coalesce`]: guest-memory range coalescing with gap/size caps and single-tenant alias
@@ -57,6 +59,8 @@ pub mod lifetime;
 pub mod mapbudget;
 pub mod nvn_cmd_rooms;
 pub mod nvn_desc_pools;
+pub mod nvn_flush_index;
+pub mod pool_parts;
 pub mod pool_policy;
 pub mod sa_align;
 pub mod seg_linger;
@@ -106,7 +110,7 @@ pub use pool_policy::{
     PnRamTier, effective_part_min_bytes, low_mem_join_floor_mb,
 };
 pub use sa_align::{
-    PN_MEM_SA_BIG_ALIGN, PnSaCounts, PnSaResult, pn_mem_sa_align_on, pn_mem_sa_note,
+    PnSaCounts, PnSaResult, pn_mem_sa_align_for, pn_mem_sa_align_on, pn_mem_sa_note,
 };
 pub use seg_linger::{
     PN_MEM_LINGER_MAP_PRESSURE_CUTOFF, PN_MEM_LINGER_TRIM_CUTOFF, PnSegLingerCfg,

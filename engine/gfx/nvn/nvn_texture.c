@@ -68,16 +68,11 @@ static int ft_on(void) { return tfu_key() || nvn_tex_follow(); }
 static _Atomic uint64_t g_ft_marks;   // flushes that marked a registered texture (either path): nvn_ft_stats
 typedef struct { const uint8_t *mem; uint64_t size; tex_t t; } flush_tex;
 static flush_tex *g_ft; static size_t g_nft, g_cft; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
-// g_ft's positions by address (vka_spanix.h: 64 KiB cells, textures over 16 MiB in the wide list), kept in step with it under g_ft_mu, so a flush tests the textures near
-// it instead of every registered one: DOOM Eternal registers about 13,000 and flushes from its job threads, which spent most of their time in ft_flush, one at a time
-static vksx g_ftix = {.shift = 16, .max_cells = 256};
-static uint64_t *g_ftbits;   // a flush's candidates (sized with g_ft)
+static PnFlushIndex *g_ftix;   // g_ft's positions by address (crates/rt-memory/src/nvn_flush_index.rs), kept in step with it under g_ft_mu; made with the first entry
 static uint64_t ft_lo(size_t i) { return (uint64_t)(uintptr_t)g_ft[i].mem; }
 static void ft_remove(size_t i) {   // g_ft[i] leaves: the last entry takes its place
-    size_t last = g_nft - 1;
-    vksx_remove(&g_ftix, (uint32_t)i, ft_lo(i), ft_lo(i) + g_ft[i].size);
-    if (i != last) { vksx_remove(&g_ftix, (uint32_t)last, ft_lo(last), ft_lo(last) + g_ft[last].size); vksx_insert(&g_ftix, (uint32_t)i, ft_lo(last), ft_lo(last) + g_ft[last].size); }
-    g_ft[i] = g_ft[last]; g_nft = last;
+    pn_mem_fi_remove(g_ftix, i);
+    g_ft[i] = g_ft[--g_nft];
 }
 static void ft_add(const tex_t *t) {
     // Buffer textures are views onto the pool buffer the GPU reads directly (vka_tex.c); an upload would push Age of Calamity's 1,048,576-texel R32F one through tex_desc, past the 2D size limit
@@ -86,9 +81,10 @@ static void ft_add(const tex_t *t) {
     if (!ft_on() || !t->mem || !t->pool || t->pool->vp || t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE))) return;
     pthread_mutex_lock(&g_ft_mu);
-    if (g_nft == g_cft && (!(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft)) || !(g_ftbits = realloc(g_ftbits, (g_cft + 63) / 64 * sizeof *g_ftbits)))) die("flush_tex allocation failed");
+    if (g_nft == g_cft && !(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft))) die("flush_tex allocation failed");
     g_ft[g_nft++] = (flush_tex){t->mem, t->L.size, *t};
-    vksx_insert(&g_ftix, (uint32_t)(g_nft - 1), ft_lo(g_nft - 1), ft_lo(g_nft - 1) + t->L.size);
+    if (!g_ftix) g_ftix = pn_mem_fi_new();
+    pn_mem_fi_add(g_ftix, ft_lo(g_nft - 1), t->L.size);
     pthread_mutex_unlock(&g_ft_mu);
 }
 static void ft_del(uint64_t serial) {
@@ -124,14 +120,14 @@ void ft_flush(const uint8_t *a, uint64_t n) {
     if (!a || !n || !ft_on()) return;
     int key = tfu_key();
     pthread_mutex_lock(&g_ft_mu);
-    // the candidates from the highest position down, so the entry ft_remove moves into a position is one already looked at
-    vksx_query(&g_ftix, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)a + n, (uint32_t)g_nft, g_ftbits);
-    for (int i = vksx_prev(g_ftbits, (int)g_nft - 1); i >= 0; i = vksx_prev(g_ftbits, i - 1))
-        if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) {
-            if (key) gpb_tex_cpu_written(&g_ft[i].t); else gpb_tex_flushed(&g_ft[i].t);
-            atomic_fetch_add_explicit(&g_ft_marks, 1, memory_order_relaxed);
-            ft_remove((size_t)i);
-        }
+    // from the highest position down, so the entry ft_remove moves into a position is one already looked at
+    size_t found; const uint32_t *at = pn_mem_fi_find(g_ftix, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)a + n, &found);
+    for (size_t k = 0; k < found; k++) {
+        flush_tex *f = &g_ft[at[k]];
+        if (key) gpb_tex_cpu_written(&f->t); else gpb_tex_flushed(&f->t);
+        atomic_fetch_add_explicit(&g_ft_marks, 1, memory_order_relaxed);
+        ft_remove(at[k]);
+    }
     pthread_mutex_unlock(&g_ft_mu);
 }
 void nvn_ft_stats(uint64_t *registered, uint64_t *marks) {   // textures registered now, and flushes that marked one so far
@@ -439,28 +435,28 @@ HLE_FORCE("_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage
 // Non-3D textures: only the bytes inside the region are written, by block-linear address, without decoding the whole level. Metroid Dread's minimap (main+0x160e80) calls WriteTexels once per texel (a 1×1 region);
 // previously every call decoded, patched and re-encoded the whole level, and after a few minutes the main thread spent whole frames there (frames stopped from 175 s). Returns −1 when the region is out of range or the format unsupported, falling back to the whole-level path
 static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, const uint8_t *src, size_t row, int bw, int bh, int bpb) {
-    uint32_t row_bytes, rows, slices, gbpb; uint64_t base; unsigned th, td;
-    if (nvn_deswizzle_geom(&t->d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &gbpb) || (int)gbpb != bpb || r->xoffset < 0 || r->yoffset < 0 || r->width < 0 || r->height < 0) return -1;   // bounded WriteTexels dirty prep, #403 (0.1.8)
+    PnTiledLevel g = nvn_tiled_level(&t->d, level, layer);
+    if (!g.bpb || (int)g.bpb != bpb || r->xoffset < 0 || r->yoffset < 0 || r->width < 0 || r->height < 0) return -1;   // bounded WriteTexels dirty prep, #403 (0.1.8)
     uint32_t x0 = (uint32_t)(r->xoffset / bw) * (uint32_t)bpb, y0 = (uint32_t)(r->yoffset / bh);
     size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh);
-    if (x0 + wb > row_bytes || y0 + hb > rows) return -1;
+    if (x0 + wb > g.row_bytes || y0 + hb > g.rows) return -1;
     if (!wb || !hb) return 0;
-    uint32_t lb = nvn_tex_level_gobs(&t->d, level) * 64; if (lb < row_bytes) lb = row_bytes;   // the row as laid out (padded in a sparse texture's tiled levels)
-    uint64_t off_lo = nvn_bl_offset(x0, y0, 0, lb, rows, th, td);
+    uint32_t lb = g.gobs * 64;   // includes sparse tile padding
+    uint64_t off_lo = nvn_bl_offset(x0, y0, 0, lb, g.rows, g.th, g.td);
     if (hb == 1 && (x0 >> 4) == ((x0 + (uint32_t)wb - 1) >> 4)) {
         // single 16-byte GOB segment (all 1x1 texel writes): prepare and copy just those bytes
-        if (base + off_lo + wb > t->L.size) return -1;
-        dm_guest_write_prepare(t->mem + base + off_lo, wb);
-        memcpy(t->mem + base + off_lo, src, wb);
+        if (g.base + off_lo + wb > t->L.size) return -1;
+        dm_guest_write_prepare(t->mem + g.base + off_lo, wb);
+        memcpy(t->mem + g.base + off_lo, src, wb);
         return 0;
     }
-    uint64_t off_hi = nvn_bl_offset(x0 + (uint32_t)wb - 1, y0 + (uint32_t)hb - 1, 0, lb, rows, th, td) + 1;
-    if (off_hi < off_lo || base + off_hi > t->L.size) return -1;
-    dm_guest_write_prepare(t->mem + base + off_lo, (size_t)(off_hi - off_lo));
+    uint64_t off_hi = nvn_bl_offset(x0 + (uint32_t)wb - 1, y0 + (uint32_t)hb - 1, 0, lb, g.rows, g.th, g.td) + 1;
+    if (off_hi < off_lo || g.base + off_hi > t->L.size) return -1;
+    dm_guest_write_prepare(t->mem + g.base + off_lo, (size_t)(off_hi - off_lo));
     for (size_t y = 0; y < hb; y++)
         for (size_t x = 0; x < wb;) {   // 16-byte runs are contiguous within a GOB
             uint32_t bx = x0 + (uint32_t)x; size_t n = 16 - bx % 16; if (n > wb - x) n = wb - x;
-            memcpy(t->mem + base + nvn_bl_offset(bx, y0 + (uint32_t)y, 0, lb, rows, th, td), src + y * row + x, n); x += n;
+            memcpy(t->mem + g.base + nvn_bl_offset(bx, y0 + (uint32_t)y, 0, lb, g.rows, g.th, g.td), src + y * row + x, n); x += n;
         }
     return 0;
 }

@@ -1518,6 +1518,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) present_grid;
     /**
+     * `DM_VK_ACQ_CPU_WAIT`: the present thread waits on the CPU until the acquired swapchain image is free, before its copy goes to the queue (default `false`).
+     */
+    PN_ATOMIC(bool) acq_cpu_wait;
+    /**
      * `DM_VK_PRESENT_TRACE`: log display timing feedback per present (default `false`).
      */
     PN_ATOMIC(bool) present_trace;
@@ -2058,6 +2062,10 @@ typedef struct PnVulkanDevConfig {
      * `DM_VK_DESC_LOCK`: `-1` = auto (the HAL's `desc_lock`), `0` = off, `1` = on.
      */
     int32_t desc_lock;
+    /**
+     * `DM_VK_PUSH_STORAGE`: `-1` = auto (Qualcomm's driver before 512.800), `0` = off, `1` = on, `2` = check mode.
+     */
+    int32_t push_storage;
     /**
      * `DM_VK_MESH`: `-1` = auto (`!(mesh_ext && driver_id == QCOM)`), `0` = off, `1` = on.
      */
