@@ -854,14 +854,6 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(uint32_t) generation;
     /**
-     * `DM_FPS_LIMIT`: 0 = uncapped / game own.
-     */
-    PN_ATOMIC(uint32_t) fps_limit;
-    /**
-     * `DM_FPS_TARGET`: 0 = game own, else 15/20/30/40/45/60.
-     */
-    PN_ATOMIC(uint32_t) fps_target;
-    /**
      * `DM_LSFG_MULT`: fixed frame multiplier (2..4).
      */
     PN_ATOMIC(uint32_t) lsfg_mult;
@@ -966,6 +958,10 @@ typedef struct PnLiveControls {
      * `DM_VK_PRESENT_QUEUE`: with frame generation, present on a queue of its own (`< 0` = the driver's default, on with Turnip). The queue is made with the device: `0` at the start leaves none to switch on.
      */
     PN_ATOMIC(int32_t) present_queue;
+    /**
+     * `DM_VK_SWAP_RB`: the present swaps red and blue, `-1` = as the profile says (default `-1`).
+     */
+    PN_ATOMIC(int32_t) swap_rb;
     /**
      * `DM_VK_HANG_S`: IEEE-754 f32 bits for GPU hang timeout in seconds (default `6.0`).
      */
@@ -1460,18 +1456,6 @@ typedef struct PnLiveControls {
      * `DM_VK_TF_PASS`: transform feedback captures share a pass (`0` = off, `1` = on, `2` = on and checked, default `0`).
      */
     PN_ATOMIC(int32_t) tf_pass;
-    /**
-     * `DM_FPS_HOLD`: allow late frames to raise hold above vsync target.
-     */
-    PN_ATOMIC(bool) fps_hold;
-    /**
-     * `DM_FPS_HOLD60`: hold fixed-step frameworks at one step per frame at 60 fps.
-     */
-    PN_ATOMIC(bool) fps_hold60;
-    /**
-     * `DM_FPS_DECOUPLE`: feed measured FPS into `sead` rate controller.
-     */
-    PN_ATOMIC(bool) fps_decouple;
     /**
      * `DM_LSFG`: enable frame generation.
      */
@@ -2242,10 +2226,6 @@ typedef struct PnPresentConfig {
      */
     int32_t selftest_frames;
     /**
-     * `DM_VK_SWAP_RB`: `-1` = profile `DM_GAME_SWAP_RB` or `0`, else explicit int.
-     */
-    int32_t swap_rb;
-    /**
      * `DM_VK_TEST_HANG`: hang test mode (`0` = off, `1` = next fence, `2` = unreachable).
      */
     int32_t test_hang_mode;
@@ -2381,7 +2361,7 @@ typedef struct PnPsoConfig {
     bool pso_prep_guard;
     /**
      * `DM_VK_PSO_PREP_STUCK_S`: a preparing-step thread compiling one program for longer than this many seconds no
-     * longer holds the step: the program is left out (`.skip`) and the step goes on (default `90`; `0` = never).
+     * longer holds the step: the program is left out (`.skip`) and the step ends (default `90`; `0` = never).
      */
     uint32_t pso_prep_stuck_s;
     /**
@@ -3006,24 +2986,6 @@ uint64_t pn_live_controls_debug_flags(const struct PnLiveControls *ctl);
  * `ctl` must be either null or a valid, aligned pointer to a live `PnLiveControls`.
  */
 uint32_t pn_live_controls_generation(const struct PnLiveControls *ctl);
-
-/**
- * Sets `ctl->fps_limit` atomically and bumps generation.
- *
- * # Safety
- *
- * `ctl` must be either null or a valid, aligned pointer to a live `PnLiveControls`.
- */
-void pn_live_controls_set_fps_limit(struct PnLiveControls *ctl, uint32_t fps);
-
-/**
- * Reads `ctl->fps_limit` atomically. Returns 0 if `ctl` is null.
- *
- * # Safety
- *
- * `ctl` must be either null or a valid, aligned pointer to a live `PnLiveControls`.
- */
-uint32_t pn_live_controls_get_fps_limit(const struct PnLiveControls *ctl);
 
 /**
  * Resolves startup configuration from environment overrides + `(baseline, holds_mask)`.

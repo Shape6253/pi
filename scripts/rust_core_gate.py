@@ -57,7 +57,9 @@ UNITTEST_MODULES = [
     "tests/test_audren_old_c.py",
     "tests/test_fs_paths_old_c.py",
     "tests/test_fs_sd_overlay.py",
+    "tests/test_mount_root.py",
     "tests/test_pads_old_c.py",
+    "tests/test_placed_memory_probe.py",
     "tests/test_hal_rt_migration.py",
     "tests/test_rust_libs_mandatory.py",
     "tests/test_pso_c_shader.py",
@@ -80,6 +82,7 @@ UNITTEST_MODULES = [
     "packer/tests/test_android_recommend.py",
     "packer/tests/test_android_stop_paths.py",
     "packer/tests/test_env_switches.py",
+    "packer/tests/test_vk_present_deadline.py",
 ]
 
 LF_CHECK_ROOTS = [
@@ -189,7 +192,9 @@ LF_CHECK_ROOTS = [
     "tests/test_audren_old_c.py",
     "tests/test_fs_paths_old_c.py",
     "tests/test_fs_sd_overlay.py",
+    "tests/test_mount_root.py",
     "tests/test_pads_old_c.py",
+    "tests/test_placed_memory_probe.py",
     "tests/test_hal_rt_migration.py",
     "tests/test_rust_libs_mandatory.py",
     "tests/test_pso_c_shader.py",

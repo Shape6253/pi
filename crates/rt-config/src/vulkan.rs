@@ -311,8 +311,6 @@ impl Default for PnVulkanDevConfig {
 pub struct PnPresentConfig {
     /// `NXHOST_VK_SELFTEST`: selftest frame count (default `0`).
     pub selftest_frames: i32,
-    /// `DM_VK_SWAP_RB`: `-1` = profile `DM_GAME_SWAP_RB` or `0`, else explicit int.
-    pub swap_rb: i32,
     /// `DM_VK_TEST_HANG`: hang test mode (`0` = off, `1` = next fence, `2` = unreachable).
     pub test_hang_mode: i32,
     /// `DM_VK_TEST_HANG`: present ticket at which to trigger hang test (default `600`).
@@ -333,7 +331,6 @@ impl Default for PnPresentConfig {
     fn default() -> Self {
         Self {
             selftest_frames: 0,
-            swap_rb: -1,
             test_hang_mode: 0,
             test_hang_at: 600,
             dm_fps: 0,
@@ -400,7 +397,7 @@ pub struct PnPsoConfig {
     /// `DM_VK_PSO_PREP_GUARD`: track `.inflight`/`.skip` guard files (default `true`).
     pub pso_prep_guard: bool,
     /// `DM_VK_PSO_PREP_STUCK_S`: a preparing-step thread compiling one program for longer than this many seconds no
-    /// longer holds the step: the program is left out (`.skip`) and the step goes on (default `90`; `0` = never).
+    /// longer holds the step: the program is left out (`.skip`) and the step ends (default `90`; `0` = never).
     pub pso_prep_stuck_s: u32,
     /// `DM_GLSLC_CAPTURE`: non-empty runtime GLSLC capture directory set (disables prewarm/pcache).
     pub glslc_capture: bool,

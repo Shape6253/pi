@@ -150,7 +150,7 @@
       "ceiling": 1564,
       "exception": "DM_VK_MSAA_DOWN: a resolve of a 2x texture made with one sample is a copy of the same region"
     },
-    "engine/gfx/vk_android/vka_fd_alias.h": 149,
+    "engine/gfx/vk_android/vka_fd_alias.h": 46,
     "engine/gfx/vk_android/vka_fg_backend.h": 27,
     "engine/gfx/vk_android/vka_fg_zerofg.c": {
       "ceiling": 103,
@@ -161,7 +161,7 @@
       "exception": "statvfs free-bytes helper; vkfb_take rollback reserve, unknown_lo/hi guard, and overflow-safe vkfb_fresh"
     },
     "engine/gfx/vk_android/vka_fpenv.h": 52,
-    "engine/gfx/vk_android/vka_framegen.c": 546,
+    "engine/gfx/vk_android/vka_framegen.c": 540,
     "engine/gfx/vk_android/vka_fsr3.c": 428,
     "engine/gfx/vk_android/vka_gbar.c": {
       "ceiling": 151,
@@ -189,7 +189,7 @@
     "engine/gfx/vk_android/vka_hal.h": 238,
     "engine/gfx/vk_android/vka_imgmem.c": 302,
     "engine/gfx/vk_android/vka_mclear_spv.h": 44,
-    "engine/gfx/vk_android/vka_mem.c": 2606,
+    "engine/gfx/vk_android/vka_mem.c": 2523,
     "engine/gfx/vk_android/vka_memu.c": 220,
     "engine/gfx/vk_android/vka_memu.h": 34,
     "engine/gfx/vk_android/vka_memu_abi.h": 57,
@@ -202,16 +202,9 @@
     "engine/gfx/vk_android/vka_ndsr_fsr.h": 3528,
     "engine/gfx/vk_android/vka_ndsr_sgsr.h": 1726,
     "engine/gfx/vk_android/vka_oqsys.h": 23,
-    "engine/gfx/vk_android/vka_ovl.h": 31,
     "engine/gfx/vk_android/vka_perf.c": 473,
-    "engine/gfx/vk_android/vka_present.c": {
-      "ceiling": 1495,
-      "exception": "input latency options (DM_VK_PRESENT_QUEUE_LIMIT and others): what they ask rt-scheduler before a present"
-    },
-    "engine/gfx/vk_android/vka_present_crt.h": 399,
-    "engine/gfx/vk_android/vka_present_fsr.h": 1238,
+    "engine/gfx/vk_android/vka_present.c": 925,
     "engine/gfx/vk_android/vka_present_rot.h": 132,
-    "engine/gfx/vk_android/vka_present_sgsr.h": 844,
     "engine/gfx/vk_android/vka_presentpin.h": 9,
     "engine/gfx/vk_android/vka_pso.c": 1835,
     "engine/gfx/vk_android/vka_qsched.h": 271,
@@ -356,7 +349,7 @@
     "engine/host/hle_svc.c": 1047,
     "engine/host/hle_swkbd.c": 402,
     "engine/host/hle_table.c": 14,
-    "engine/host/hle_thread.c": 2032,
+    "engine/host/hle_thread.c": 1940,
     "engine/host/hle_time.c": 253,
     "engine/host/hle_touch.c": 210,
     "engine/host/hle_uecvar.c": 43,
@@ -445,7 +438,6 @@
     "engine/host/tests/t_android_memu.c": 187,
     "engine/host/tests/t_android_memuahead.c": 15,
     "engine/host/tests/t_android_oqsys.c": 37,
-    "engine/host/tests/t_android_ovl.c": 78,
     "engine/host/tests/t_android_pace.c": 56,
     "engine/host/tests/t_android_panel.c": 258,
     "engine/host/tests/t_android_presentpin.c": 33,

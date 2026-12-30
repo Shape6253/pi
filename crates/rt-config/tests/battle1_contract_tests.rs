@@ -489,7 +489,6 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
 
     // PnPresentConfig
     assert_eq!(cfg.present.selftest_frames, 0);
-    assert_eq!(cfg.present.swap_rb, -1);
     assert_eq!(cfg.present.test_hang_mode, 0);
     assert_eq!(cfg.present.test_hang_at, 600);
     assert_eq!(cfg.present.dm_fps, 0);
@@ -822,7 +821,6 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
 
     // Present assertions
     assert_eq!(cfg.present.selftest_frames, 12);
-    assert_eq!(cfg.present.swap_rb, 1);
     assert_eq!(cfg.present.test_hang_mode, 2);
     assert_eq!(cfg.present.test_hang_at, 42);
     assert_eq!(cfg.present.dm_fps, 30);
@@ -1156,11 +1154,6 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert!(live.overlay_visible.load(Ordering::Acquire));
 
     let overrides = [
-        ("DM_FPS_LIMIT", "45"),
-        ("DM_FPS_TARGET", "60"),
-        ("DM_FPS_HOLD", "0"),
-        ("DM_FPS_HOLD60", "1"),
-        ("DM_FPS_DECOUPLE", "0"),
         ("DM_LSFG", "1"),
         ("DM_LSFG_MULT", "3"),
         ("DM_LSFG_TARGET", "120"),
@@ -1204,6 +1197,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_PRESENT_PREWAIT", "1"),
         ("DM_VK_ACQ_CPU_WAIT", "1"),
         ("DM_VK_PRESENT_QUEUE", "0"),
+        ("DM_VK_SWAP_RB", "1"),
         ("DM_VK_FG_GRID", "1"),
         ("DM_VK_PRESENT_TRACE", "1"),
         ("DM_VK_PRESENT_BY_STORAGE", "0"),
@@ -1411,9 +1405,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     live.apply_env_with(|k| env_map.get(k).cloned());
 
     // Spot-check critical live fields across all categories
-    assert_eq!(live.fps_limit(), 45);
     assert_eq!(f32::from_bits(live.watchdog_s_bits.load(Ordering::Acquire)), 5.0);
-    assert_eq!(live.fps_target.load(Ordering::Acquire), 60);
     assert!(!live.overlay_visible.load(Ordering::Acquire));
     assert!(live.picture_stretch.load(Ordering::Acquire));
     assert_eq!(live.picture_size_pct.load(Ordering::Acquire), 80);
@@ -1547,6 +1539,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.vmirror.load(Ordering::Acquire), 1);
     assert!(live.acq_cpu_wait.load(Ordering::Acquire));
     assert_eq!(live.present_queue.load(Ordering::Acquire), 0);
+    assert_eq!(live.swap_rb.load(Ordering::Acquire), 1);
     assert!(live.fg_grid.load(Ordering::Acquire));
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), 1);
     assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), 1);
@@ -1599,6 +1592,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.vmirror.load(Ordering::Acquire), -1);
     assert!(!live.acq_cpu_wait.load(Ordering::Acquire));
     assert_eq!(live.present_queue.load(Ordering::Acquire), -1);
+    assert_eq!(live.swap_rb.load(Ordering::Acquire), -1);
     assert!(!live.fg_grid.load(Ordering::Acquire));
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), -1);
     assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), -1);
@@ -1882,7 +1876,7 @@ fn pre_init_non_latching_env_helpers_work() {
     // vka_rt_lsfg_env reads the live controls instead once one changed (generation > 2): made from
     // the same unset environment they give what it gives, so frame generation keeps its flow (auto, 0)
     let live = PnLiveControls::from_env_with(|_| None);
-    assert!(live.apply_kv("DM_FPS_LIMIT", Some("30")));
+    assert!(live.apply_kv("DM_VK_CRT", Some("1")));
     assert_eq!(live.lsfg_enabled.load(Ordering::Acquire), on);
     assert_eq!(live.lsfg_mult.load(Ordering::Acquire) as i32, mult);
     assert_eq!(live.lsfg_target.load(Ordering::Acquire) as i32, target);
