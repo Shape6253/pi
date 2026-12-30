@@ -3114,9 +3114,9 @@ typedef struct PnVkbMeshHost {
     void (*state_takes)(uint32_t op, const void *record);
     /**
      * A phase of the batch, for draw `index` of the look (`p_draw` and its record) under that state, `barriers` behind its
-     * begin, or (null) for all. 0 = the draw is not taken.
+     * begin, and `rc` non-zero when a render condition may skip it, or (null) for all. 0 = the draw is not taken.
      */
-    int (*batch)(int phase, const void *draw, const uint8_t *record, int index, int barriers);
+    int (*batch)(int phase, const void *draw, const uint8_t *record, int index, int barriers, int rc);
     /**
      * Whether the batch has the draw of a record, and that the replay has come to it.
      */
@@ -3126,6 +3126,10 @@ typedef struct PnVkbMeshHost {
      * A pass was split for a draw the batch had not (for the statistics).
      */
     void (*split)(void);
+    /**
+     * Whether an `OP_SET_RT` payload names the same targets as the pass's (pass stays open). Null stops at `OP_SET_RT`.
+     */
+    int (*targets_same)(const void *record);
 } PnVkbMeshHost;
 
 /**
@@ -4415,6 +4419,37 @@ typedef struct PnVkbPresentPicture {
      */
     bool linear;
 } PnVkbPresentPicture;
+
+/**
+ * The shown part of a buffer, as Android's `ARect`; all zero for the whole buffer.
+ */
+typedef struct PnVkbGuestCrop {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} PnVkbGuestCrop;
+
+/**
+ * `VkExtensionProperties`.
+ */
+typedef struct PnVkbVkExtension {
+    char name[256];
+    uint32_t version;
+} PnVkbVkExtension;
+
+/**
+ * `VkApplicationInfo`. Zeroed, it is one that says nothing (`VK_STRUCTURE_TYPE_APPLICATION_INFO` is 0).
+ */
+typedef struct PnVkbVkAppInfo {
+    uint32_t kind;
+    const void *next;
+    const char *app_name;
+    uint32_t app_version;
+    const char *engine_name;
+    uint32_t engine_version;
+    uint32_t api_version;
+} PnVkbVkAppInfo;
 
 /**
  * The surface and the swapchain of the launcher's window. Belongs to the present thread; all zero = there is none.
@@ -6921,6 +6956,28 @@ bool pn_vkb_mesh_direct_dims(const void *draw,
 uint64_t pn_vkb_mesh_memu_copy_bytes(int32_t instances);
 
 /**
+ * Classifies a task/mesh shader binding (`DMSH_VK_KIND_*`, `DMSH_VK_BF_*`):
+ * - bit 0 (`1`): not hoistable past an intra-pass game barrier (writes memory or samples texture/image/tbuf)
+ * - bit 1 (`2`): writes memory (`memu_bar(1)` must keep `VK_PIPELINE_STAGE_ALL_COMMANDS_BIT`)
+ */
+uint8_t pn_vkb_mesh_bind_flags(uint8_t kind,
+                               uint8_t flags);
+
+/**
+ * Fills the Vulkan pipeline barrier stage and access masks for the end of a compute-mesh emulation batch (`memu_bar(1)`).
+ *
+ * # Safety
+ *
+ * Each non-null output pointer must be valid and writable for one `u32`.
+ */
+void pn_vkb_mesh_end_barrier(bool rw,
+                             bool did_transfer,
+                             uint32_t *src_stage,
+                             uint32_t *src_access,
+                             uint32_t *dst_stage,
+                             uint32_t *dst_access);
+
+/**
  * Whether samples are counted on the GPU (1), or every report is the constant 1 (0). Decided at the first call.
  */
 int pn_vkb_oq_on(void);
@@ -8385,6 +8442,66 @@ bool pn_vkb_fg_phase_slot_complete(uint32_t slot,
 void pn_vkb_fg_phase_slots_reset(void);
 
 /**
+ * The part of a guest's image of `width` x `height` that VI's crop `xywh` (x, y, width, height) shows. A crop that is not set or
+ * not within the image is the whole image, as is one of the image's size.
+ *
+ * # Safety
+ * `xywh` must point to 4 values.
+ */
+struct PnVkbGuestCrop pn_vkb_guest_crop(const int32_t *xywh,
+                                        uint32_t width,
+                                        uint32_t height);
+
+/**
+ * Tells `window`, an `ANativeWindow`, the part of the next buffers it shows; the whole buffer also takes an earlier part back.
+ * 0, or a negative error: the window's own, or `-EINVAL` for one that is not laid out as expected.
+ *
+ * # Safety
+ * `window` must be a live `ANativeWindow` and `crop` valid.
+ */
+int32_t pn_vkb_guest_crop_set(void *window,
+                              const struct PnVkbGuestCrop *crop);
+
+/**
+ * Whether the switch names this game: `selected` is its title ID. Null or empty names none.
+ *
+ * # Safety
+ * `selected` must be null or a string, `title` a string.
+ */
+bool pn_vkb_guest_title(const char *selected, const char *title);
+
+/**
+ * The extension Android's loader is asked for when the game asks for `name`: `name` itself, but for VI's surface.
+ *
+ * # Safety
+ * `name` must be a string.
+ */
+const char *pn_vkb_guest_extension(const char *name);
+
+/**
+ * Android's `count` instance extensions as the game is told of them: its surface as Nintendo's.
+ *
+ * # Safety
+ * `extensions` must point to `count` extensions, as the loader filled them in.
+ */
+void pn_vkb_guest_extensions(struct PnVkbVkExtension *extensions, uint32_t count);
+
+/**
+ * The application info for Android's loader, whose highest version is `loader`: the game's own, or that with version 1.1 in `raised`
+ * if the game asks for less and the loader has it.
+ *
+ * Android 17's `libvulkan.so` calls `vkGetPhysicalDeviceImageFormatProperties2` from `vkGetPhysicalDeviceSurfaceFormatsKHR` without a
+ * look at whether the driver has it (Android issue 558150893), and Mesa's drivers, as the specification says, have no 1.1 function on
+ * a 1.0 instance.
+ *
+ * # Safety
+ * `info` must be null or valid, and `raised` writable; it need not be initialised.
+ */
+const struct PnVkbVkAppInfo *pn_vkb_guest_app_info(const struct PnVkbVkAppInfo *info,
+                                                   uint32_t loader,
+                                                   struct PnVkbVkAppInfo *raised);
+
+/**
  * Sets block `slot` from `h` rows of `w` premultiplied RGBA8 pixels, `stride` bytes apart; null or an odd size = no
  * block. false = the launcher draws it itself.
  *
@@ -8437,6 +8554,25 @@ void pn_vkb_pane_record(struct PnVkbPresent *present,
  * `px` must be null or point to at least `most_w.min(640) * most_h.min(640) * 4` writable bytes.
  */
 int nxhost_pane(float x, float y, float w, float h, int most_w, int most_h, int rate, void *px);
+
+/**
+ * Computes aspect-preserving target dimensions capped at `(surface_w, surface_h)` when
+ * `device_mode` is true (`DM_VK_PRESENT_SCALE=device`).
+ *
+ * Writes the resulting dimensions to `out_w` and `out_h` and returns `true` when the output was
+ * clamped down from `(guest_w, guest_h)`. Returns `false` if pointers are null or unchanged.
+ *
+ * # Safety
+ *
+ * `out_w` and `out_h` must be null or valid writable pointers to `u32`.
+ */
+bool pn_vkb_present_scale_clamp(uint32_t guest_w,
+                                uint32_t guest_h,
+                                uint32_t surface_w,
+                                uint32_t surface_h,
+                                bool device_mode,
+                                uint32_t *out_w,
+                                uint32_t *out_h);
 
 /**
  * The surface on the launcher's `window`, for a swapchain that has none. false = the window cannot be presented to.
