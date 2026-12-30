@@ -626,6 +626,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Frame rate
 
+- The Android overlay line moves twice a second, a graph alone can have zero width, or the GPU row shows time without utilization. → [Frame time graph and GPU usage](../reference/frame-rate.md#frame-time-graph-and-gpu-usage)
 - clang reports division by zero in `fstep_tick` (`nvn_present.c`). → [Frame cap checked and used from the same sample](../reference/frame-rate.md#frame-cap-checked-and-used-from-the-same-sample)
 - a 30 fps game to run at 60; after the floor was lowered, slow motion on a GPU-bound device (GitHub issue #9). → [sead's dynamic present interval, `ksys::VFR` and the host's frame step](../reference/frame-rate.md#seads-dynamic-present-interval-ksysvfr-and-the-hosts-frame-step)
 - otherwise stationary gameplay benchmarks show roughly 125–135 ms frame spikes at their verification screenshots; adaptive-cap results vary between runs. → [Benchmark captures perturb the measured frame pacing](../reference/frame-rate.md#benchmark-captures-perturb-the-measured-frame-pacing)
@@ -1443,6 +1444,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - Android ends the `:pack` process at "Finding the shaders" of a Unity game whose shaders sit in one large UnityFS bundle, even with one worker: free memory falls by several GB within seconds of the scan of that file, and each sticky restart ends the same way until the build stops with "Android closed the build 3 times". → [A UnityFS bundle read whole by the split (Android)](../reference/shaders.md#a-unityfs-bundle-read-whole-by-the-split-android)
 - Android's low-memory killer terminates the `:pack` process during `shader_split.py` on 8 GB devices when splitting large titles, both on fresh runs and when resuming from `DM_SPLIT_RESUME`. → [Build-time OOM during shader_split.py on large titles (Android)](../reference/shaders.md#build-time-oom-during-shader_splitpy-on-large-titles-android)
 - a build stops at "Finding the shaders" with "Android closed the build 3 times" or "its process ended (it crashed)", and each restart in `split.log` reads `the build process ended (crash_native, status 6, …); resuming with the same workers`. The logcat has `Fatal signal 6 (SIGABRT)` in the `:pack` process (thread `nxpack-job`) and `Abort message: 'Scudo ERROR: internal map failure (error desc=Out of memory)'`, or on older Scudo `(NO MEMORY) requesting 4KB`. Or the step fails with `the worker (pid …) ended with exit code -9 instead of answering`, and Retry runs as many workers as before. → [Out-of-memory aborts of the packer kept its workers (Android)](../reference/shaders.md#out-of-memory-aborts-of-the-packer-kept-its-workers-android)
+- A pipeline that takes a long time to build can fall outside the startup limit even when the game uses it regularly. → [Pipeline prewarming under a limited startup budget (Android)](../reference/shaders.md#pipeline-prewarming-under-a-limited-startup-budget-android)
 
 ## Cheats on a Switch
 

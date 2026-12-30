@@ -29,6 +29,7 @@
 //! - [`fps_rows`]: where a game's profile says a main keeps its frame rate limits (`hle_fpslock.c`).
 //! - [`fs_paths`]: how a guest path is read, the size of a RomFS's file table, and a folder deleted with all
 //!   in it (`hle_fs.c`).
+//! - [`gamepad`]: an Android gamepad's keys and axes as a Switch controller's buttons and sticks (`input_map.c`).
 //! - [`haptics`]: controller motor state and the phone rumble mix.
 //! - [`hipc`]: the requests of a game's own service clients, and the answers they read (`hle_sf.c`).
 //! - `host_os`: the clocks, the suspended application, the entropy, the environment and the guest object table, in the
@@ -97,6 +98,7 @@ pub mod fps_lock;
 pub mod fps_memory;
 pub mod fps_rows;
 pub mod fs_paths;
+pub mod gamepad;
 pub mod haptics;
 pub mod hipc;
 #[cfg(unix)]
@@ -113,6 +115,9 @@ pub mod keys;
 pub mod language;
 pub mod local_room;
 pub mod mii;
+/// cbindgen:ignore
+#[cfg(any(target_os = "android", all(unix, feature = "mod-host")))]
+mod mods;
 pub mod motion;
 pub mod movie_aac;
 /// cbindgen:ignore
@@ -121,6 +126,9 @@ mod movie_avc;
 pub mod movie_colour;
 pub mod movie_picture;
 pub mod movie_stream;
+#[cfg(any(target_os = "android", all(test, unix)))]
+/// cbindgen:ignore
+mod npns;
 // The host links the importer section reader on Android. Standalone tests
 // include the same module from engine/host/tests/nsp_host.rs.
 /// cbindgen:ignore

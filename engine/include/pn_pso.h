@@ -424,7 +424,9 @@ typedef struct PnCompileDriver {
  */
 typedef struct PnPsoFsFacts {
     /**
-     * `OpKill`, `OpTerminateInvocation` or `OpDemoteToHelperInvocation` anywhere in the module.
+     * `OpKill`, `OpTerminateInvocation` or `OpDemoteToHelperInvocation` reachable when the
+     * synthetic `SPEC_ALPHA_FUNC` (`SpecId 1`) alpha test is off (`0`) or `ALWAYS` (`8`).
+     * Callers check `alpha_func` separately.
      */
     bool discard;
     /**
@@ -474,6 +476,10 @@ typedef struct PnModuleHost {
      * Quad operations in subgroups.
      */
     bool subgroup_quad;
+    /**
+     * Ballot operations (broadcasts) in subgroups.
+     */
+    bool subgroup_ballot;
     bool geometry;
     bool tessellation;
     /**
@@ -664,9 +670,15 @@ typedef struct PnPrewarmHost {
     size_t seed_len;
     bool use_seed;
     /**
-     * The shader library played.
+     * The shader library played, the driver build's pipeline cache (`pn_vkb_cache_identity`), and whether one was read.
      */
     uint64_t library;
+    uint64_t cache;
+    bool warm;
+    /**
+     * Only what is worth it is made ahead ([`priority`], `DM_VK_PREWARM_PICK`).
+     */
+    bool pick;
     /**
      * The device has no vertex input dynamic state; mesh draws go through compute.
      */

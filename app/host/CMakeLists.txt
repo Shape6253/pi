@@ -84,11 +84,13 @@ function(pn_rt_link tgt)
   endforeach()
   target_link_libraries(${tgt} PRIVATE "${PN_RT_HOST_LIB}")
   target_link_options(${tgt} PRIVATE -Wl,-u,pn_nvdrv_force) # swforce table
+  target_link_options(${tgt} PRIVATE -Wl,-u,pn_npns_force) # pnforce table
   # The VM and libnxlaunch look these up by name and the present's reference is weak, so no C reference pulls them from the archive.
   # The launcher resolves nxhost_* dynamically. The applets have weak defaults in C.
   foreach(sym pn_voice_force nxhost_main nxhost_env_get front_user_select front_controller_support front_text_input
       Java_dev_peanuts_Bridge_frameTimes Java_dev_peanuts_Bridge_frameTimesSeq Java_dev_peanuts_Bridge_power Java_dev_peanuts_Bridge_graphRect Java_dev_peanuts_Bridge_graphPlain
       Java_dev_peanuts_Bridge_graphSolid Java_dev_peanuts_Bridge_graphBars Java_dev_peanuts_Bridge_overlayCorner
+      Java_dev_peanuts_Bridge_graphColumns Java_dev_peanuts_Bridge_systemLatency
       Java_dev_peanuts_Bridge_shaderWatch Java_dev_peanuts_Bridge_shaderWatchLearn peanuts_ovl_block peanuts_ovl_corner)
     target_link_options(${tgt} PRIVATE -Wl,-u,${sym})
   endforeach()
@@ -137,7 +139,7 @@ set_source_files_properties(${PN_NET_C} ${PN_MBEDTLS_C} PROPERTIES INCLUDE_DIREC
 list(APPEND HOST_C ${PN_NET_C} ${PN_MBEDTLS_C})   # see above
 add_subdirectory(${ROOT}/engine/peanuts/rt ${CMAKE_CURRENT_BINARY_DIR}/peanuts_rt)   # the companion runtime (C++), linked into every host below
 # Mod libraries: each folder engine/mods/<name> is libpn_mod_<name>.so of its own (its .c files; its tests/ stay out), beside the host in the APK. The host links
-# none of them: it opens one only for an observation gate that the loaded modules name and nothing serves (engine/host/hle_mod.c, dm_mod.h), from the names given
+# none of them: it opens one only for an observation gate that the loaded modules name and nothing serves (crates/rt-horizon/src/mods.rs, dm_mod.h), from the names given
 # here (DM_MOD_LIBS). A library reaches the host only through dm_mod.h's table, so it links against libc and libm alone
 file(GLOB NX_MOD_DIRS LIST_DIRECTORIES true CONFIGURE_DEPENDS ${ROOT}/engine/mods/*)
 set(NX_MOD_LIBS)
@@ -155,7 +157,7 @@ foreach(d ${NX_MOD_DIRS})
   endif()
 endforeach()
 string(REPLACE ";" ":" NX_MOD_LIBS_STR "${NX_MOD_LIBS}")
-set_source_files_properties(${HOST}/hle_mod.c PROPERTIES COMPILE_DEFINITIONS "DM_MOD_LIBS=\"${NX_MOD_LIBS_STR}\"")
+set_source_files_properties(${HOST}/main.c PROPERTIES COMPILE_DEFINITIONS "DM_MOD_LIBS=\"${NX_MOD_LIBS_STR}\"")
 # engine/gfx without Metal: the NVN front (nvn/*.c), nn::vi, nvdrv, the CPU texture code; the Vulkan replay (engine/gfx/vk_android) answers for the rest
 file(GLOB GFX_C CONFIGURE_DEPENDS ${GFX}/*.c ${GFX}/nvn/*.c ${GFX}/tex/*.c ${GFX}/vk_android/*.c)   # vk_android: the NVN → Vulkan replay
 # Both host variants use -O2 for Vulkan replay, guest memory reads and SVC dispatch, and NVN texture transfers.
