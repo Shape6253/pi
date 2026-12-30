@@ -1351,6 +1351,15 @@ typedef struct PnCheatFault {
     char why[32];
 } PnCheatFault;
 
+/**
+ * User time and the steady clock projected from one anchored host reading.
+ */
+typedef struct PnClockReading {
+    int64_t user;
+    int64_t nanos;
+    int64_t steady;
+} PnClockReading;
+
 typedef struct PnClockChange {
     int64_t seconds;
     int64_t nanoseconds;
@@ -3035,6 +3044,19 @@ int32_t pn_hz_audren_svc_render(struct PnAudrenSvc *mixer,
  */
 struct PnChatCameraLayout pn_hz_chat_camera_layout(int32_t w, int32_t h, int32_t n);
 
+ * Width of a compiled cheat's eight-byte metadata field, also used by the live editor.
+ *
+ * # Safety
+ * The type must be a NUL-terminated string in the host cheat record.
+ */
+uint32_t pn_hz_cheat_width(const char *value_type);
+
+/**
+ * A never-decrease cheat writes its previous maximum back only on a strict
+ * decrease. In particular neither a new nor a remembered NaN triggers a write.
+ */
+bool pn_hz_cheat_less(uint8_t kind, uint32_t width, uint64_t current, uint64_t previous);
+
 /**
  * Reads a cheat file of `n` bytes, called `path` in the log, and its meta file of `meta_n` bytes (NULL: it has none) for `build`,
  * main's first 16 hex digits. The result goes back to [`pn_hz_cheat_file_close`].
@@ -3130,6 +3152,12 @@ bool pn_hz_cheat_waits_on_keys(const uint32_t *ins, size_t n);
 bool pn_hz_cheat_value_word(const uint32_t *ins,
                             size_t n,
                             size_t k);
+
+/**
+ * A replay can pin user time to a nonnegative second. Neither a replay
+ * nor a custom user clock changes the steady point in a snapshot.
+ */
+struct PnClockReading pn_clock_reading(int64_t now_ns, int64_t offset, int64_t fixed);
 
 /**
  * Compare steady points first. Across sources both network times must be present.
@@ -3331,6 +3359,14 @@ int pn_hz_select_polls(const struct PnEventFds *table,
 bool pn_hz_select_answer(struct PnFdSets sets,
                          const struct PnPollFd *polls,
                          size_t n);
+
+/**
+ * Find a button glyph in an OpenType cmap, or zero when absent.
+ *
+ * # Safety
+ * The caller supplies a cmap table of size readable bytes.
+ */
+uint32_t pn_hz_font_glyph(const uint8_t *cmap, size_t size, uint32_t cp);
 
 /**
  * Why the SDK's font engine cannot be handed this font file, for the log; NULL when it can: a single font, not a

@@ -2840,6 +2840,18 @@ typedef struct PnVkbRcEntry {
     uint32_t kind;
 } PnVkbRcEntry;
 
+typedef struct PnVkbEncPool {
+    uint64_t layout;
+    uint64_t pool;
+    uint64_t feedback;
+    uint32_t count;
+} PnVkbEncPool;
+
+typedef struct PnVkbEncBinds {
+    uint64_t compute;
+    struct PnVkbEncPool pools[2];
+} PnVkbEncBinds;
+
 /**
  * Draw limits for one submission. Only the current part's limit changes on a split.
  * The live in-pass override is still read before each draw, even when the default is zero.
@@ -6386,6 +6398,25 @@ double pn_vkb_conf_rss_peak(int64_t page_bytes);
 
 struct PnVkbConfMemInfo pn_vkb_conf_meminfo(void);
 
+ * Degrees Celsius of the first matching zone, zero when unavailable.
+ */
+double pn_vkb_conf_temp_c(void);
+
+/**
+ * Magnitude in watts, independent of the kernel's current sign convention.
+ */
+double pn_vkb_conf_power_w(void);
+
+/**
+ * The runner's battery percentage, otherwise the kernel's, or -1.
+ */
+int32_t pn_vkb_conf_battery_pct(int64_t value);
+
+/**
+ * The runner's charging state, otherwise whether sysfs says Charging or Full.
+ */
+bool pn_vkb_conf_charging(int64_t value);
+
 /**
  * `mem.alias`: a buffer copied, one cleared and copied, and the first copied again after the CPU wrote it; then a page that
  * the CPU writes and the GPU clears one half of, in one submission. A shadow pool copies by pages: the CPU's half has to
@@ -7221,6 +7252,30 @@ bool pn_vkb_rc_done(uint64_t sub,
  * `out` is valid.
  */
 bool pn_vkb_rc_find(uint64_t addr, struct PnVkbRcEntry *out);
+
+/**
+ * Only compute pipelines can be elided. Preserve graphics rebind workarounds.
+ */
+bool pn_vkb_enc_pipeline(struct PnVkbEncBinds *b, uint32_t point, uint64_t pipeline);
+
+/**
+ * A write through a different layout may disturb higher-numbered sets.
+ */
+void pn_vkb_enc_write(struct PnVkbEncBinds *b, uint32_t point, uint64_t layout, uint32_t first);
+
+/**
+ * Skip only an exact repeat of set 1 and its optional feedback set.
+ *
+ * # Safety
+ * For a supported bind, sets must point to count readable 64-bit Vulkan handles.
+ */
+bool pn_vkb_enc_sets(struct PnVkbEncBinds *b,
+                     uint32_t point,
+                     uint64_t layout,
+                     uint32_t first,
+                     uint32_t count,
+                     const void *sets,
+                     uint32_t dynamic);
 
 /**
  * Whether mid-submission chunk splitting is suppressed for the remainder of this submission.
@@ -8537,6 +8592,49 @@ const uint8_t *pn_vkb_shadow_page(size_t at, size_t len);
  * Before a captured frame is replayed again: every copy is made anew. No submission is under way.
  */
 void pn_vkb_shadow_reset(void);
+
+/**
+ * Where the uniforms `[addr, addr + len)` of a stage's register are, if a range remembered for it holds them all.
+ *
+ * # Safety
+ * On the replay's thread; `buffer` and `offset` are writable.
+ */
+bool pn_vkb_ubo_slot_find(uint32_t stage,
+                          uint32_t register_,
+                          uint64_t addr,
+                          uint64_t len,
+                          uint64_t segments,
+                          uint64_t pools,
+                          uint64_t *buffer,
+                          uint64_t *offset);
+
+/**
+ * Record a successful lookup under its original segment and virtual map generations.
+ * A change to either generation makes the entry ineligible for reuse.
+ *
+ * # Safety
+ * Only the replay thread may call this. The callback must take the segment
+ * read lock, initialize the answer and return the result of pn_mem_gs_lookup.
+ * The sparse callback follows the nvn_sparse_run contract.
+ */
+void pn_vkb_ubo_remember(uint32_t stage,
+                         uint32_t register_,
+                         uint64_t addr,
+                         uint64_t len,
+                         uint64_t buffer,
+                         uint64_t offset,
+                         uint64_t segments,
+                         uint64_t pools,
+                         uint32_t (*lookup)(uint64_t, PnMemGsAnswer*),
+                         uint64_t (*sparse)(uint64_t, uint64_t, uint64_t*));
+
+/**
+ * Forgets all: the replay begins a submission.
+ *
+ * # Safety
+ * On the replay's thread.
+ */
+void pn_vkb_ubo_slots_reset(void);
 
 /**
  * Whether a mirror holds writes of the GPU's that the memory has not.

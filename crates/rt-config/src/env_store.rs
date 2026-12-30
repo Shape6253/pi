@@ -364,6 +364,16 @@ fn pn_env_get(key: &str) -> Option<&'static CStr> {
     (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) })
 }
 
+/// Clock-poll backoff is opt-in and fixed for the lifetime of the game.
+pub fn yield_clock_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| match pn_env_get("DM_YIELD_CLOCK").map(CStr::to_bytes) {
+        Some(b"1") => 1,
+        Some(b"2") => 2,
+        _ => 0,
+    })
+}
+
 /// `DM_DETCLOCK`, read once: the guest clock's step per present in ns, 0 without it (`rt-horizon` `host_os`).
 pub fn det_clock_step() -> u64 {
     unsafe extern "C" {
@@ -501,6 +511,33 @@ pub fn prewarm_policy() -> (bool, u32, u32) {
         .min(100);
     let ms = number("DM_VK_RAM_SAVER_PREWARM_MS").unwrap_or(50).max(0);
     (enabled, percent as u32, ms as u32)
+}
+
+/// Read once when opening the graphics pipelines. Mode 2 verifies hits against the full table.
+pub fn pipe_fast() -> i32 {
+    pipe_fast_mode(get_var("DM_VK_PIPE_FAST").as_deref())
+}
+
+fn pipe_fast_mode(value: Option<&str>) -> i32 {
+    value
+        .and_then(crate::parse::parse_c_i32)
+        .unwrap_or(0)
+        .clamp(0, 2)
+}
+
+#[test]
+fn pipe_fast_is_opt_in() {
+    assert_eq!(pipe_fast_mode(None), 0);
+    for (value, mode) in [
+        ("bad", 0),
+        ("-1", 0),
+        ("0", 0),
+        ("1", 1),
+        ("2", 2),
+        ("3", 2),
+    ] {
+        assert_eq!(pipe_fast_mode(Some(value)), mode);
+    }
 }
 
 /// Restart-only size override for the blocks shared by Vulkan images.

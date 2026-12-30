@@ -994,6 +994,7 @@ pub unsafe extern "C" fn pn_vkb_pipelines_open(host: *const PnVkbPipelineHost) {
         #[cfg(test)]
         make_part: None,
     });
+    super::table::open();
 }
 
 /// # Safety

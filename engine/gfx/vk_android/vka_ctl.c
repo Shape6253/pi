@@ -31,7 +31,6 @@ static double gate_default(const char *key, double def) {   // legacy default (r
 #include <zlib.h>
 #include <math.h>
 #include <sys/stat.h>
-
 _Atomic uint32_t vka_env_gen = 1;   // 1: call sites' zeroed caches read their switch on the first call
 static void ctl_sync_live_all(void);
 // The launcher's environment set (nxlaunch.c, after its setenv lines): a switch read before it (the present thread starts with the window, before the game's environment:
@@ -69,11 +68,11 @@ double vka_env_slow(vka_envc *c, const char *key, double def) {
 // Switches read once (at start, or when a device object is made): a live change is logged as taking effect at the next start
 static const char *const g_restart[] = {"DM_RES_SCALE", "DM_RES_SCALE_POT", /* PEANUTS: the resolution scale (vka_resscale.inc) */ "DM_VK_VALIDATE", "DM_VK_DRIVER", "DM_VK_HOOKDIR", "DM_VK_PLACED", "DM_VK_PREFAULT", "DM_VK_PCACHE", "DM_VK_GUEST_FPCR", "DM_VK_COMPILE_TRACE", /* PEANUTS: compile wrappers are installed at device creation */ "DM_VK_SHLIB", "DM_VK_SHLIB_CHECK", "DM_VK_GS_CLAIM", "DM_VK_DEMOTE_KILL", "DM_VK_GS_FILL", "DM_VK_QUAD_SHFL", "DM_VK_QUAD_DERIV", "DM_VK_GUARDED_LOG2", "DM_VK_VS_LAYER", "DM_VK_GS_FIXED_TOPOLOGY", "DM_VK_PRECISE_POS", "DM_VK_MSAA_DOWN", /* PEANUTS */ "DM_VK_ADAPT", "DM_VK_POOL_RELAY", "DM_COMPAT", "DM_COMPAT_SKIP", "DM_VK_FB_LOOP", /* PEANUTS: the device extensions (vka_dev.c) */ "DM_VK_SUBGROUP_PIN", "DM_VK_GPL", "DM_VK_MESH", "DM_VK_SUBGROUP_GS", "DM_VK_SHUFFLE_LDS", "DM_VK_ONE_LANE", "DM_VK_ONE_LANE_BASE", "DM_VK_ADPF", "DM_VK_ADPF_PIPELINE", "DM_VK_NANSCAN",
                                         "DM_VK_NANSCAN_STEP", "DM_VK_NANSCAN_DRAWS", "DM_VK_NANSCAN_SERIAL", "DM_VK_NANSCAN_FS", "DM_VK_WORKER",
-                                        "DM_VK_WORKER_FRAMES", "DM_VK_TEST_HANG", "DM_LSFG_DLL", "DM_FPS", "NXHOST_VK_SELFTEST", "DM_CTL", "DM_VK_PREWARM", "DM_VK_PREWARM_MAX", "DM_VK_PREWARM_FILE", "DM_VK_RAM_SAVER_PREWARM_PCT", "DM_VK_RAM_SAVER_PREWARM_MS", "DM_VK_PREWARM_PICK", "DM_VK_IMGMEM_BLOCK_MB", "DM_VK_LC_GLOBAL",
+                                        "DM_VK_WORKER_FRAMES", "DM_VK_TEST_HANG", "DM_LSFG_DLL", "DM_FPS", "NXHOST_VK_SELFTEST", "DM_CTL", "DM_VK_PREWARM", "DM_VK_PREWARM_MAX", "DM_VK_PREWARM_FILE", "DM_VK_RAM_SAVER_PREWARM_PCT", "DM_VK_RAM_SAVER_PREWARM_MS", "DM_VK_PREWARM_PICK", "DM_VK_PIPE_FAST", "DM_VK_IMGMEM_BLOCK_MB", "DM_VK_LC_GLOBAL",
                                         "DM_VK_PSO_ASYNC", "DM_VK_SPV_OVERRIDE", "DM_VK_TL_HOST", "DM_VK_TABLE_POOL", /* handle tables through the pool (rt-pso module/tables.rs) */ "DM_VK_CS_IMG_UBO", /* compute UBO_PTR storage images (rt-pso module/images.rs) */ "DM_VK_XFB", /* transform feedback (vka_tf.c) */ "DM_VK_UBWC_RAWVIEW", /* the device extension (vka_dev.c) */ "DM_VK_RC_GPU", /* the device extension (vka_dev.c, vka_exec.c) */ "DM_VK_DEPTH_ONLY_BLEND", /* read at pipeline creation (vka_pso.c pstate_fill) */
                                         "DM_VK_FD_ALIAS", /* the exported alias, chosen when the device is made (vka_fd_alias.h) */ "DM_VK_DISP_OBJ", /* its table is made at the first dispatch (crates/rt-vk-backend diag/dispatch.rs) */ "DM_VK_MESH_PAYLOAD_DIRECT", /* read when a mesh shader's compute form is made (vka_memu.c) */ NULL};
 // Switches the replay reads again after a change (VKA_ENV, or at use); a table, so the log line can say which kind a key is
-static const char *const g_live[] = {"DM_VK_TBUF_KEEP_PASS", "DM_VK_TABLE_PREMAKE", /* PEANUTS: a table's first textures made at the draw (vka_draw.c make_images) */ "DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S", "DM_VK_HANG_EXIT", "DM_VK_FRAME_RATE", "DM_VK_FRAME_RATE_HOLD", "DM_VK_PCACHE_SAVE_S", "DM_VK_GPL_GIVEUP", "DM_VK_GPL_PROBE", "DM_VK_PREWARM_KEEP", "DM_VK_PRETRANSFORM", "DM_VK_FSR", "DM_VK_FSR_SHARP", "DM_VK_TEX_TRACK",
+static const char *const g_live[] = {"DM_VK_UB_SLOT_MEMO", "DM_VK_ENC_BINDS", "DM_VK_TBUF_KEEP_PASS", "DM_VK_TABLE_PREMAKE", /* PEANUTS: a table's first textures made at the draw (vka_draw.c make_images) */ "DM_VK_DRAW", "DM_VK_STATS", "DM_VK_HANG_S", "DM_VK_HANG_EXIT", "DM_VK_FRAME_RATE", "DM_VK_FRAME_RATE_HOLD", "DM_VK_PCACHE_SAVE_S", "DM_VK_GPL_GIVEUP", "DM_VK_GPL_PROBE", "DM_VK_PREWARM_KEEP", "DM_VK_PRETRANSFORM", "DM_VK_FSR", "DM_VK_FSR_SHARP", "DM_VK_TEX_TRACK",
                                      "DM_VK_CHUNK", "DM_VK_ARM_RES_ATOMIC", "DM_VK_PASS_CLEARS", "DM_VK_DS_CLEAR_PASS", "DM_VK_SCRATCH_DEPTH", "DM_VK_PASS_KEEP", "DM_VK_DYN_FILTER", "DM_VK_DS_PASS" /* PEANUTS(upstream-candidate) */, "DM_VK_PROF", "DM_VK_ROWS", "DM_VK_SYNCLOG", "DM_VK_UBWC", "DM_VK_RGBA8UI_PLAIN", "DM_VK_IMG_UPGRADE", "DM_VK_DONE_LAST", "DM_VK_AFF_REPLAY", "DM_VK_AFF_ALL",
                                      "DM_VK_NANSCAN_DUMP", "DM_VK_TEX_STATS", "DM_VK_TEX_STATS_LINES", "DM_VK_TEX_STATS_DRAWS", "DM_VK_TEX_STATS_TABLE", "DM_VK_RT_LOG", "DM_VK_RT_LOG_LINES", "DM_VK_VB_FILTER", "DM_VK_ENC_BATCH", "DM_VK_ENC_SPIN", "DM_VK_BAR_KEEP", "DM_VK_BLEND_COPY" /* PEANUTS */, "DM_VK_DRV_MEMO", "DM_VK_PUSH_DELTA", "DM_VK_UPLOAD_MT", "DM_VK_UPLOAD_MT_MIN", "DM_VK_UPLOAD_MT_BCN",
                                      "DM_LSFG", "DM_LSFG_MULT", "DM_LSFG_TARGET", "DM_LSFG_FLOW", "DM_FPS_LIMIT", /* the host's limiter (hle_fpslock.c) */ "DM_VK_DISPATCH_ORDER",
@@ -110,7 +109,6 @@ static uint32_t ctl_f32_bits(float v) {
     memcpy(&bits, &v, sizeof bits);
     return bits;
 }
-
 static bool ctl_parse_bool(const char *val, bool def) {
     if (!val || !*val) return def;
     if (!strcasecmp(val, "0") || !strcasecmp(val, "false") || !strcasecmp(val, "off") || !strcasecmp(val, "no")) return false;
@@ -127,7 +125,6 @@ static uint32_t ctl_parse_f32_bits(const char *val, float def) {
     if (!val || !*val) return ctl_f32_bits(def);
     return ctl_f32_bits(strtof(val, NULL));
 }
-
 static void ctl_sync_live_key(struct PnLiveControls *live, const char *key, const char *val) {
     if (!live || !key) return;
     if (!strcmp(key, "DM_LSFG")) {
