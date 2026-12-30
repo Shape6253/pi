@@ -10,6 +10,8 @@ use super::container::{Container, Entry};
 use super::crypto::Aes128Key;
 use super::crypto::{ctr_apply, ctr_for, ecb_decrypt, xts_decrypt};
 use super::keys::{KAEK_NAMES, Keys};
+pub use super::maps_raw::Reloc;
+use super::maps_raw::{self, Bad, CompEntry, Subsec, find_by_start};
 use super::read_at::{ReadAt, u32le, u64le};
 use super::{NxError, Result};
 use sha2::{Digest, Sha256};
@@ -43,26 +45,10 @@ pub struct Section {
     bktr: Option<Bktr>,
 }
 
-/// A range of virtual offsets [virt, end) read from phys of a storage (patch: 0 the base or the body, 1 the patch or zeros)
-#[derive(Clone, Debug)]
-pub struct Reloc {
-    pub virt: u64,
-    pub phys: u64,
-    pub end: u64,
-    pub patch: u32,
-}
-
 #[derive(Clone, Debug)]
 pub struct Sparse {
     pub r: Vec<Reloc>,
     pub phys_base: u64,
-}
-
-#[derive(Clone, Debug)]
-struct Subsec {
-    off: u64,
-    end: u64,
-    ctr_val: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -71,26 +57,10 @@ struct Bktr {
     s: Vec<Subsec>,
 }
 
-#[derive(Clone, Debug)]
-struct CompEntry {
-    virt: u64,
-    end: u64,
-    phys: u64,
-    psize: u32,
-    /// 0 stored, 1 zeros, 3 LZ4
-    kind: u8,
-}
-
 #[derive(Debug)]
 struct Comp {
     e: Vec<CompEntry>,
     total: u64,
-}
-
-/// The entry of `v`: the last whose start is at or before it
-fn find_by_start<T>(v: &[T], at: u64, start: impl Fn(&T) -> u64) -> Option<&T> {
-    let i = v.partition_point(|x| start(x) <= at);
-    if i == 0 { None } else { Some(&v[i - 1]) }
 }
 
 /// Decoded LZ4 blocks of this NCA, the least recently used dropped first beyond 16 MiB (nx_nca.c NX_SHCACHE_BYTES)
@@ -369,46 +339,17 @@ impl Nca {
             .ok_or_else(|| NxError(format!("{}: no section {sec}", self.id)))
     }
 
-    /// The bucket tree of a BKTR table (a 0x4000 header node: set count @4, end @8; then sets of 0x4000: count @4, end @8, entries @0x10 of `es`
-    /// bytes): its entries' (first u64, second u64, u32 at +16) with each one's end, sorted by start
-    fn relocs(&self, tb: &[u8], max_per_set: u32, what: &str) -> Result<(Vec<Reloc>, u64)> {
-        let nb = u32le(tb, 4);
-        let total = u64le(tb, 8);
-        if nb == 0 || 0x4000 * (nb as u64 + 1) > tb.len() as u64 {
-            return Err(NxError(format!("{}: bad {what}", self.id)));
-        }
-        let mut r = Vec::new();
-        for i in 0..nb as usize {
-            let bk = &tb[0x4000 * (i + 1)..0x4000 * (i + 2)];
-            let (ne, vend) = (u32le(bk, 4), u64le(bk, 8));
-            if ne > max_per_set {
-                return Err(NxError(format!("{}: bad {what} entry set {i}", self.id)));
-            }
-            for j in 0..ne as usize {
-                let e = &bk[0x10 + 0x14 * j..];
-                let end = if j + 1 < ne as usize {
-                    u64le(bk, 0x10 + 0x14 * (j + 1))
-                } else {
-                    vend
-                };
-                r.push(Reloc {
-                    virt: u64le(e, 0),
-                    phys: u64le(e, 8),
-                    patch: u32le(e, 16),
-                    end,
-                });
-            }
-        }
-        r.sort_by_key(|x| x.virt);
-        for i in 0..r.len().saturating_sub(1) {
-            if r[i].end > r[i + 1].virt {
-                r[i].end = r[i + 1].virt;
-            }
-        }
-        if let Some(l) = r.last_mut() {
-            l.end = total;
-        }
-        Ok((r, total))
+    /// A relocation or sparse table's entries (maps_raw.rs)
+    fn relocs(&self, tb: &[u8], what: &str) -> Result<Vec<Reloc>> {
+        let n = maps_raw::count(tb, 0x3FF0 / 0x14).map_err(|e| {
+            NxError(match e {
+                Bad::Set(i) => format!("{}: bad {what} entry set {i}", self.id),
+                _ => format!("{}: bad {what}", self.id),
+            })
+        })?;
+        let mut r = vec![Reloc::default(); n];
+        maps_raw::relocs(tb, &mut r);
+        Ok(r)
     }
 
     /// A sparse section's table (SparseInfo @0x148: table offset and size from physical_offset, BucketTree header @0x158, physical_offset @0x168,
@@ -449,13 +390,13 @@ impl Nca {
         };
         let mut tb = vec![0u8; tsize as usize];
         if s.crypt_type == CRYPT_NONE {
-            self.file.read_at(self.base_off + at, &mut tb)?;
+            self.raw_read(at, &mut tb)?;
         } else {
             let mut tmpl = s.ctr;
             tmpl[4..8].copy_from_slice(&(generation << 16).to_be_bytes());
             self.ctr_read(self.key()?, &tmpl, at, at, &mut tb)?;
         }
-        let (r, _) = self.relocs(&tb, 0x3FF0 / 0x14, "sparse table (wrong key or counter?)")?;
+        let r = self.relocs(&tb, "sparse table (wrong key or counter?)")?;
         if r.len() != cnt as usize {
             return Err(NxError(format!(
                 "{}: section {sec}: the sparse table has {} entries, its header {cnt}",
@@ -509,10 +450,9 @@ impl Nca {
         let (mut rb, mut sb) = (vec![0u8; rsize as usize], vec![0u8; ssize as usize]);
         self.plain_read(sec, roff, &mut rb)?;
         self.plain_read(sec, soff, &mut sb)?;
-        let (r, _) = self.relocs(&rb, 0x3FF0 / 0x14, "relocation block")?;
-        // the subsection block: the same shape, entries of 0x10 (offset @0, ctr_val @0xC); after the patch data, the tables use the section's own counter
-        let nb = u32le(&sb, 4);
-        if nb == 0 || 0x4000 * (nb as u64 + 1) > ssize {
+        let r = self.relocs(&rb, "relocation block")?;
+        let n = maps_raw::count(&sb, 0x3FF);
+        if n == Err(Bad::Root) {
             return Err(NxError(format!("{}: bad subsection block", self.id)));
         }
         let data_end = u64le(&sb, 8);
@@ -522,30 +462,9 @@ impl Nca {
                 self.id
             )));
         }
-        let mut subs = Vec::new();
-        for i in 0..nb as usize {
-            let bk = &sb[0x4000 * (i + 1)..0x4000 * (i + 2)];
-            let ne = u32le(bk, 4) as usize;
-            if ne > 0x3FF {
-                return Err(NxError(format!("{}: bad subsection bucket", self.id)));
-            }
-            for j in 0..ne {
-                subs.push(Subsec {
-                    off: u64le(bk, 0x10 + 0x10 * j),
-                    ctr_val: u32le(bk, 0x10 + 0x10 * j + 0xC),
-                    end: 0,
-                });
-            }
-        }
-        subs.push(Subsec {
-            off: data_end,
-            ctr_val: ctr_low,
-            end: s.size,
-        });
-        subs.sort_by_key(|x| x.off);
-        for i in 0..subs.len() - 1 {
-            subs[i].end = subs[i + 1].off;
-        }
+        let n = n.map_err(|_| NxError(format!("{}: bad subsection bucket", self.id)))?;
+        let mut subs = vec![Subsec::default(); n + 1];
+        maps_raw::subsecs(&sb, &mut subs, data_end, ctr_low, s.size);
         self.sections[sec].as_mut().unwrap().bktr = Some(Bktr { r, s: subs });
         self.base = Some((sec, Box::new(base), base_sec));
         Ok(())
@@ -594,62 +513,20 @@ impl Nca {
             )));
         }
         let total = u64le(&tb, 8);
-        let mut e = Vec::with_capacity(cnt as usize);
-        for i in 0..sets as usize {
-            let bk = &tb[0x4000 * (i + 1)..0x4000 * (i + 2)];
-            let ne = u32le(bk, 4);
-            let want = if (i as u32) + 1 < sets {
-                per
-            } else {
-                cnt - per * i as u32
-            };
-            if ne != want {
-                return Err(NxError(format!(
-                    "{}: section {sec}: bad compression entry set {i}",
-                    self.id
-                )));
-            }
-            for j in 0..ne as usize {
-                let x = &bk[0x10 + 0x18 * j..];
-                e.push(CompEntry {
-                    virt: u64le(x, 0),
-                    phys: u64le(x, 8),
-                    kind: x[0x10],
-                    psize: u32le(x, 0x14),
-                    end: 0,
-                });
-            }
-        }
-        e.sort_by_key(|x| x.virt);
-        for i in 0..e.len() {
-            e[i].end = if i + 1 < e.len() {
-                e[i + 1].virt
-            } else {
-                total
-            };
-            let x = &e[i];
-            let vs = x.end.wrapping_sub(x.virt);
-            // a stored entry is read in place, any size; an LZ4 block is decompressed whole, so it is bounded, and its bytes lie before the table and
-            // are no more than LZ4 can make of vs bytes (LZ4_compressBound)
-            let mut bad = x.end <= x.virt || (i == 0 && x.virt != 0);
-            match x.kind {
-                0 => bad |= x.phys > toff || vs > toff - x.phys,
-                3 => {
-                    bad |= vs > 64 << 20
-                        || x.phys > toff
-                        || x.psize as u64 > toff - x.phys
-                        || x.psize as u64 > vs + vs / 255 + 16
+        let mut e = vec![CompEntry::default(); cnt as usize];
+        maps_raw::comps(&tb, &mut e, toff).map_err(|bad| {
+            NxError(match bad {
+                Bad::Entry(i) => {
+                    let x = &e[i];
+                    format!(
+                        "{}: section {sec}: bad compression entry {i} (virtual {:#x}..{:#x}, physical {:#x}+{:#x}, type {})",
+                        self.id, x.virt, x.end, x.phys, x.psize, x.kind
+                    )
                 }
-                1 => {}
-                _ => bad = true,
-            }
-            if bad {
-                return Err(NxError(format!(
-                    "{}: section {sec}: bad compression entry {i} (virtual {:#x}..{:#x}, physical {:#x}+{:#x}, type {})",
-                    self.id, x.virt, x.end, x.phys, x.psize, x.kind
-                )));
-            }
-        }
+                Bad::Set(i) => format!("{}: section {sec}: bad compression entry set {i}", self.id),
+                Bad::Root => format!("{}: section {sec}: bad compression table", self.id),
+            })
+        })?;
         self.sections[sec].as_mut().unwrap().comp = Some(Arc::new(Comp { e, total }));
         Ok(())
     }
@@ -664,6 +541,16 @@ impl Nca {
             s.as_ref().is_some_and(|s| {
                 s.fs_type == fs_type && s.sparse.as_ref().is_none_or(|sp| !sp.r.is_empty())
             })
+        })
+    }
+
+    /// Where the bytes `read` gives end: a patched image's or a decompressed section's end, which `size`, what the NCA stores, can lie far before
+    pub fn read_end(&self, sec: usize) -> Result<u64> {
+        let s = self.sec(sec)?;
+        Ok(match (&s.comp, &s.bktr) {
+            (Some(c), _) => s.data_off.saturating_add(c.total),
+            (_, Some(b)) => b.r.last().map_or(0, |r| r.end),
+            _ => s.size,
         })
     }
 
@@ -701,6 +588,15 @@ impl Nca {
         }
     }
 
+    /// The NCA's own bytes at `at`, which a damaged table may put anywhere
+    fn raw_read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        let pos = self
+            .base_off
+            .checked_add(at)
+            .ok_or_else(|| NxError(format!("{}: offset {at:#x} is outside the file", self.id)))?;
+        Ok(self.file.read_at(pos, buf)?)
+    }
+
     /// A section's own bytes (a patch section's too, its tables: with its own counter)
     fn plain_read(&self, sec: usize, off: u64, buf: &mut [u8]) -> Result<()> {
         let s = self.sec(sec)?;
@@ -717,7 +613,7 @@ impl Nca {
         }
         let abs = s.off + off; // the position in the NCA, which the counter counts
         match s.crypt_type {
-            CRYPT_NONE => Ok(self.file.read_at(self.base_off + abs, buf)?),
+            CRYPT_NONE => self.raw_read(abs, buf),
             CRYPT_CTR | CRYPT_BKTR => self.ctr_read(self.key()?, &s.ctr, abs, abs, buf),
             t => Err(NxError(format!(
                 "{}: section {sec} uses encryption type {t} (not supported)",
@@ -764,7 +660,7 @@ impl Nca {
                         ))
                     })?;
                 match s.crypt_type {
-                    CRYPT_NONE => self.file.read_at(self.base_off + abs, part)?,
+                    CRYPT_NONE => self.raw_read(abs, part)?,
                     CRYPT_CTR => self.ctr_read(self.key()?, &s.ctr, abs, s.off + off, part)?,
                     t => {
                         return Err(NxError(format!(
@@ -925,8 +821,7 @@ impl Nca {
         };
         if head > 0 {
             let mut b = [0u8; 16];
-            self.file
-                .read_at(self.base_off + abs - skip as u64, &mut b)?;
+            self.raw_read(abs - skip as u64, &mut b)?;
             ctr_apply(key, ctr_for(tmpl, cabs - skip as u64), &mut b);
             buf[..head].copy_from_slice(&b[skip..skip + head]);
         }
@@ -934,14 +829,14 @@ impl Nca {
         let (at, cat) = (abs + head as u64, cabs + head as u64);
         if mid > 0 {
             let m = &mut buf[head..head + mid];
-            self.file.read_at(self.base_off + at, m)?;
+            self.raw_read(at, m)?;
             ctr_apply(key, ctr_for(tmpl, cat), m);
         }
         let tail = buf.len() - head - mid;
         if tail > 0 {
             let (at, cat) = (at + mid as u64, cat + mid as u64);
             let mut b = [0u8; 16];
-            self.file.read_at(self.base_off + at, &mut b)?;
+            self.raw_read(at, &mut b)?;
             ctr_apply(key, ctr_for(tmpl, cat), &mut b);
             buf[head + mid..].copy_from_slice(&b[..tail]);
         }
@@ -1169,8 +1064,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_sparse_section() {
+    /// Sparse section 0 of an NCA: `data`'s halves with zeros between; the first half's entry says it lies at `first` (0: where it does)
+    fn sparse_nca(data: &[u8], first: u64, crypt_type: u8) -> Vec<u8> {
         // virtual 0..0x200 from body 0, 0x200..0x400 zeros (the update's), 0x400..0x600 from body 0x200: each decrypted with its virtual position's
         // counter; the table after the data, with the section's counter whose generation half is the sparse generation << 16
         use super::super::crypto::xts_encrypt;
@@ -1179,8 +1074,7 @@ mod tests {
         let mut tmpl = [0u8; 16];
         tmpl[..8].copy_from_slice(&tmpl_hi.to_be_bytes());
         let key = Aes128Key::new(&testdump::BODY_KEY);
-        let data: Vec<u8> = (0..0x400u32).map(|i| (i * 13 + 1) as u8).collect();
-        let mut body = data.clone();
+        let mut body = data.to_vec();
         ctr_apply(&key, ctr_for(&tmpl, 0xC00), &mut body[..0x200]); // virtual 0 at section offset 0xC00
         ctr_apply(&key, ctr_for(&tmpl, 0xC00 + 0x400), &mut body[0x200..]); // virtual 0x400
         let mut table = vec![0u8; 0x8000];
@@ -1189,7 +1083,7 @@ mod tests {
         let set = &mut table[0x4000..];
         set[4..8].copy_from_slice(&3u32.to_le_bytes());
         set[8..16].copy_from_slice(&0x600u64.to_le_bytes());
-        for (j, (virt, phys, patch)) in [(0u64, 0u64, 0u32), (0x200, 0, 1), (0x400, 0x200, 0)]
+        for (j, (virt, phys, patch)) in [(0u64, first, 0u32), (0x200, 0, 1), (0x400, 0x200, 0)]
             .iter()
             .enumerate()
         {
@@ -1200,7 +1094,9 @@ mod tests {
         }
         let mut gtmpl = tmpl;
         gtmpl[4..8].copy_from_slice(&((generation as u32) << 16).to_be_bytes());
-        ctr_apply(&key, ctr_for(&gtmpl, pbase + toff), &mut table);
+        if crypt_type == CRYPT_CTR {
+            ctr_apply(&key, ctr_for(&gtmpl, pbase + toff), &mut table);
+        }
         let mut hdr = vec![0u8; 0xC00];
         hdr[0x200..0x204].copy_from_slice(b"NCA3");
         let total = pbase + toff + table.len() as u64;
@@ -1216,7 +1112,7 @@ mod tests {
         hdr[0x244..0x248].copy_from_slice(&9u32.to_le_bytes());
         let fh = 0x400;
         hdr[fh + 2] = FS_ROMFS;
-        hdr[fh + 4] = CRYPT_CTR;
+        hdr[fh + 4] = crypt_type;
         hdr[fh + 0x140..fh + 0x148].copy_from_slice(&tmpl_hi.to_le_bytes());
         hdr[fh + 0x148..fh + 0x150].copy_from_slice(&toff.to_le_bytes());
         hdr[fh + 0x150..fh + 0x158].copy_from_slice(&(table.len() as u64).to_le_bytes());
@@ -1235,6 +1131,13 @@ mod tests {
         );
         hdr.extend(body);
         hdr.extend(table);
+        hdr
+    }
+
+    #[test]
+    fn a_sparse_section() {
+        let data: Vec<u8> = (0..0x400u32).map(|i| (i * 13 + 1) as u8).collect();
+        let hdr = sparse_nca(&data, 0, CRYPT_CTR);
         let nca = open(
             testdump::nsp(&[("s.nca", &hdr)]),
             "s.nca",
@@ -1258,6 +1161,31 @@ mod tests {
             &data[0x200..0x218],
             "a read across two entries, the second one relocated"
         );
+    }
+
+    /// An entry 16 bytes before 2^64: past it once the NCA's place in its file is added. A whole block, the end of one, the start of one, and plain bytes
+    #[test]
+    fn a_sparse_entry_that_wraps() {
+        let first = u64::MAX - 0xF - 0xC00;
+        for (crypt_type, off, len) in [
+            (CRYPT_CTR, 0, 16),
+            (CRYPT_CTR, 3, 13),
+            (CRYPT_CTR, 0, 5),
+            (CRYPT_NONE, 0, 16),
+        ] {
+            let nca = sparse_nca(&[0; 0x400], first, crypt_type);
+            let nca = open(
+                testdump::nsp(&[("s.nca", &nca)]),
+                "s.nca",
+                &testdump::keys(),
+            )
+            .unwrap();
+            let e = nca.read(0, off, &mut vec![0; len]).unwrap_err();
+            assert!(
+                e.0.contains("0xfffffffffffffff0 is outside the file"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,9 @@
 // Copyright (C) 2026 davdxpx
 //! Vulkan cache headers, numbered parts and NXVKPW2 prewarm records.
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 /// # Safety
 /// For a file larger than 32 bytes, header and uuid must point to at least
@@ -108,10 +110,71 @@ pub(crate) fn retain_newest(
 /// `data` as the whole of the file at `path`, by way of `<path>.tmp`: on disk before it takes the old one's place, so a
 /// power loss leaves no empty or torn file. `false`: the old file is as it was, and no other is left.
 pub fn write_whole(path: &str, data: &[u8]) -> bool {
+    replace(path, |f| f.write_all(data))
+}
+
+/// Whether the file at `path` is `data`, byte for byte.
+pub fn holds(path: &str, data: &[u8]) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    if f.metadata().map_or(true, |m| m.len() != data.len() as u64) {
+        return false;
+    }
+    let mut piece = vec![0; PIECE.min(data.len())];
+    data.chunks(PIECE).all(|d| {
+        let p = &mut piece[..d.len()];
+        f.read_exact(p).is_ok() && p == d
+    })
+}
+
+/// What a paced write hands to the storage at a time.
+const PIECE: usize = 1 << 20;
+
+/// [`write_whole`] while the game plays: a piece at a time, each on the storage before the next, with rests between them
+/// that leave the storage to the game's own reads. Written in one go, a cache of 110 MB kept a microSD card busy for 3-9 s,
+/// and a game that read a file meanwhile stood still. No more rests while `hurry` is not 0: somebody waits for this write.
+/// Also the time it rested.
+pub fn write_paced(path: &str, data: &[u8], hurry: &AtomicU32) -> (bool, Duration) {
+    let mut rested = Duration::ZERO;
+    let written = replace(path, |f| {
+        let mut pieces = data.chunks(PIECE).peekable();
+        while let Some(piece) = pieces.next() {
+            let t = Instant::now();
+            f.write_all(piece)?;
+            if pieces.peek().is_some() && hurry.load(Relaxed) == 0 {
+                // (not `sync_file_range`: through FUSE, as an app's own folder is mounted, it returns at once and does nothing)
+                f.sync_data()?;
+                rested += pause(rest(t.elapsed()), hurry);
+            }
+        }
+        Ok(())
+    });
+    (written, rested)
+}
+
+/// How long the storage is left alone after a piece that took `took`: writing takes a quarter of the time.
+fn rest(took: Duration) -> Duration {
+    (took * 3).clamp(Duration::from_millis(2), Duration::from_secs(1))
+}
+
+/// Sleeps for `rest`, or until `hurry` is not 0: how long that was.
+fn pause(rest: Duration, hurry: &AtomicU32) -> Duration {
+    let t = Instant::now();
+    while hurry.load(Relaxed) == 0
+        && let Some(left) = rest.checked_sub(t.elapsed()).filter(|d| !d.is_zero())
+    {
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+    t.elapsed()
+}
+
+/// `fill` writes the file that takes the place of the one at `path`: see [`write_whole`].
+fn replace(path: &str, fill: impl FnOnce(&mut File) -> std::io::Result<()>) -> bool {
     let tmp = format!("{path}.tmp");
     let write = || {
         let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
+        fill(&mut f)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)
@@ -155,6 +218,62 @@ mod tests {
         assert!(!write_whole(&taken, b"new"));
         assert!(std::fs::metadata(format!("{taken}.tmp")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_holds_its_bytes_and_no_others() {
+        let dir = std::env::temp_dir().join(format!("holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin").to_str().unwrap().to_owned();
+        assert!(!holds(&path, b""), "no file");
+        for n in [0, 1, PIECE, PIECE + 1, 2 * PIECE] {
+            let mut data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            assert!(holds(&path, &data), "{n}");
+            data.push(0);
+            assert!(!holds(&path, &data), "{n}: a longer one");
+            data.pop();
+            if let Some(last) = data.last_mut() {
+                *last ^= 1;
+                assert!(!holds(&path, &data), "{n}: its last byte");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_paced_write_is_whole_and_rests_until_somebody_waits() {
+        let dir = std::env::temp_dir().join(format!("write-paced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin").to_str().unwrap().to_owned();
+        let hurry = AtomicU32::new(0);
+        for n in [0, 1, PIECE, PIECE + 1, 3 * PIECE] {
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            let (written, rested) = write_paced(&path, &data, &hurry);
+            assert!(written && std::fs::read(&path).unwrap() == data);
+            let rests = n.div_ceil(PIECE).saturating_sub(1) as u32;
+            assert!(rested >= rest(Duration::ZERO) * rests, "{n}: {rested:?}");
+            assert_eq!(rested.is_zero(), rests == 0);
+        }
+        hurry.store(1, Relaxed);
+        let data = vec![7; 3 * PIECE];
+        assert_eq!(write_paced(&path, &data, &hurry), (true, Duration::ZERO));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(std::fs::metadata(format!("{path}.tmp")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rest_ends_when_somebody_waits() {
+        let ms = Duration::from_millis;
+        assert_eq!([0, 10, 5000].map(|t| rest(ms(t))), [2, 30, 1000].map(ms));
+        let hurry = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            let t = s.spawn(|| pause(Duration::from_secs(60), &hurry));
+            std::thread::sleep(ms(20));
+            hurry.store(1, Relaxed);
+            assert!(t.join().unwrap() < Duration::from_secs(30));
+        });
     }
 
     #[test]
