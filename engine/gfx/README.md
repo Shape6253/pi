@@ -21,7 +21,7 @@ For the Android port as a whole see [PORTING.md](../../peanuts-docs/development/
   - The visible effects of "GPU completion" (sync objects becoming ready, events writing their value, counters) happen only after the submission's timeline semaphore has passed it, on the completion thread (`vka_dev.c`, `vka_exec.c`).
   - Textures are Vulkan images in memory of their own: the game's packaged textures are in Tegra block-linear layout and are deswizzled on the CPU before upload (`vka_tex_upload.c`, [tex/README.md](tex/README.md)); the texture, sampler and image pools are update-after-bind descriptor tables.
   - Pipelines are keyed by the shaders, the layout and the state extended dynamic state 3 would have covered, and kept in a pipeline cache file; the profile's prewarm seed (`vk_prewarm.bin`, compiled into the host) and the programs the profile's `pso_manifest.tsv` recorded are built ahead (`vka_pso.c`).
-  - Presentation: a present thread copies the game's window texture into a FIFO swapchain on the app's `ANativeWindow`, scaled into the aspect-fitted rectangle, with optional FSR 1, frame generation and the upscalers that stand in for NVN2's DLSS (`vka_present.c`, `vka_framegen.c`, `vka_dlss.c`, `vka_fsr3.c`). Presentation timing is scheduled by the pacer in `nvn/nvn_pace.h`.
+  - Presentation: a present thread copies the game's window texture into a FIFO swapchain on the app's `ANativeWindow`, scaled into the aspect-fitted rectangle, with optional FSR 1, frame generation and the upscalers that stand in for NVN2's DLSS (`vka_present.c`, `vka_framegen.c`, `vka_dlss.c`, `vka_fsr3.c`). Presentation timing is scheduled by the pacer in `crates/rt-scheduler/src/present.rs`.
 
 ### Shader translation chain
 
@@ -75,7 +75,7 @@ Binding conventions followed during translation (the NVN driver's layout, the sa
 | `nvn/nvn_tex.c`, `nvn/nvn_tex.h` | Storage size, alignment and per-level offsets of block-linear textures (ported from deko3d) |
 | `nvn/nvn_dirty.c`, `nvn/nvn_dirty.h` | Tracks dirty pages of game memory with write protection, to decide whether texture contents have changed and need re-uploading |
 | `nvn/nvn_capture.c`, `nvn/nvn_capture.h` | The frame capture file format and record relocation, shared by the capture (`vk_android/vka_capture.c`) and the replayer on the phone (`vk_android/vka_replay.c`) |
-| `nvn/nvn_hmap.h`, `nvn/nvn_pace.h`, `nvn/nvn_gpu_ts.h`, `nvn/nvn_progkeys.h`, `nvn/nvn_shpcache.h` | Hash table, presentation pacer, what a timestamp report records, a program's stage keys, the shader-code pool lookup's remembered answers |
+| `nvn/nvn_hmap.h`, `nvn/nvn_progkeys.h`, `nvn/nvn_shpcache.h` | Hash table, a program's stage keys, the shader-code pool lookup's remembered answers |
 | `nvn/dmsh_abi.h`, `nvn/dmsh_abi_vk.h`, `nvn/dmsh_chain.h`, `nvn/dmsh_chain_vk.h` | The shader library ABI and the chain versions (see above) |
 | `nvn/include/nvn.h` | NVN interface declarations (third party; for the license see the file header) |
 | `nvn/names.txt` | The NVN API name list. The per-game tables described above belong to the game profile `games/<id>/`, the three large ones in the store (see above). The profile is named after the base game's title ID; tools pick it with `DM_GAME`, make with `GAME`; there is no default game |
@@ -105,8 +105,7 @@ The tests in `engine/gfx/tests` compile the production code in directly; on Linu
 
 | Test | What it checks |
 |---|---|
-| `t_hmap`, `t_pace` | Hash table, presentation pacer |
-| `t_gpu_ts`, `t_timestamp` | What a counter timestamp report records (`nvn_gpu_ts.h`), the raw timestamp ABI |
+| `t_hmap` | Hash table |
 | `t_fstep` | The frame step controller (`nvn/nvn_fstep.h`) |
 | `t_sparse_layout`, `t_tex_layout` | Texture storage sizes and layouts (`nvn_tex.c`) against what the original driver and the games' packaged data give |
 | `t_nvn`, `t_capture`, `t_dirty_*`, `t_gfx_suspend`, `t_thermal`, `t_host_stubs`, `t_present_rescue_focus` | Kept as sources, not run (see `NOT_RUN`) |

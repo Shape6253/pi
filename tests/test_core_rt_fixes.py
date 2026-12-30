@@ -84,6 +84,13 @@ class CoreRtSyntaxCompileTests(unittest.TestCase):
 
 
 class CoreRtStructuralTests(unittest.TestCase):
+    def test_ub_hazard_checks_texel_buffers_under_every_rule_mask(self) -> None:
+        draw_c = (ROOT / "engine/gfx/vk_android/vka_draw.c").read_text(encoding="utf-8")
+        m = re.search(r"static int ub_hazard\(.*?\n\}", draw_c, re.DOTALL)
+        self.assertIsNotNone(m)
+        self.assertIn("if (texel && r[i].tid && tbuf_overlaps(&r[i]))", m.group(0))
+        self.assertNotIn("keep", m.group(0))
+
     def test_vka_rt_config_expansion_and_no_env(self) -> None:
         vka_h = (ROOT / "engine/gfx/vk_android/vka.h").read_text(encoding="utf-8")
         rt_c = (ROOT / "engine/gfx/vk_android/vka_rt_config.c").read_text(encoding="utf-8")
@@ -483,7 +490,7 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertIn("aux_sub_reset(k);", m_sub.group(0))
         self.assertIn("vka_aux_desc_alloc(g_dcp_dsl)", exec_c)
 
-        # vka_tex.c: tiled_wb_pipeline, tiled_wb_record, vka_tex_b2t_mirror, img_written_core
+        # vka_tex.c: tiled_wb_pipeline, wb_bind_descs, tiled_wb_record, vka_tex_b2t_mirror, img_written_core
         m_twp = re.search(r"static int tiled_wb_pipeline\(void\) \{.*?\n\}", tex_c, re.DOTALL)
         self.assertIsNotNone(m_twp)
         self.assertIn("V.push_desc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0", m_twp.group(0))
@@ -491,18 +498,20 @@ class CoreRtStructuralTests(unittest.TestCase):
         m_twr = re.search(r"static uint32_t tiled_wb_record\(VkCommandBuffer cb,.*?\n\}", tex_c, re.DOTALL)
         self.assertIsNotNone(m_twr)
         twr = m_twr.group(0)
-        self.assertIn("vka_aux_desc_alloc(g_tiled_wb_dsl)", twr)
-        self.assertIn("vk.vkUpdateDescriptorSets(V.dev, 2, writes, 0, NULL);", twr)
-        self.assertIn("vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_tiled_wb_layout, 0, 1, &dset, 0, NULL);", twr)
+        m_wb = re.search(r"static int wb_bind_descs\(.*?\n\}", tex_c, re.DOTALL)
+        self.assertIsNotNone(m_wb)
+        wb = m_wb.group(0)
+        self.assertIn("if (!V.push_desc && !(dset = vka_aux_desc_alloc(g_tiled_wb_dsl))) return 0;", wb)
+        self.assertIn("vk.vkUpdateDescriptorSets(V.dev, 2, w, 0, NULL);", wb)
+        self.assertIn("vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_tiled_wb_layout, 0, 1, &dset, 0, NULL);", wb)
+        self.assertIn("wb_bind_descs(cb, staging.buf, staging.off, out.staging_size, (VkBuffer)(uintptr_t)gp_p[gi].dst_buf, gp_p[gi].bind_base, gp_p[gi].bind_size)", twr)
         self.assertIn("vka_dyn_invalidate();", twr)
 
         m_b2t = re.search(r"int vka_tex_b2t_mirror\(.*?\n\}", tex_c, re.DOTALL)
         self.assertIsNotNone(m_b2t)
         b2t = m_b2t.group(0)
         self.assertNotIn('B2T_SKIP("no push descriptors")', b2t)
-        self.assertIn("vka_aux_desc_alloc(g_tiled_wb_dsl)", b2t)
-        self.assertIn("vk.vkUpdateDescriptorSets(V.dev, 2, writes, 0, NULL);", b2t)
-        self.assertIn("vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_tiled_wb_layout, 0, 1, &dset, 0, NULL);", b2t)
+        self.assertIn("wb_bind_descs(cb, sbuf, plan.src_base, plan.src_bytes, g.dst, plan.dst_base, plan.dst_bytes)", b2t)
         self.assertIn("vka_dyn_invalidate();", b2t)
 
         m_iwc = re.search(r"static void img_written_core\(.*?\n\}", tex_c, re.DOTALL)

@@ -181,16 +181,16 @@ pub unsafe extern "C" fn pn_rg_format_end_stats(
             s.push_str("none");
         }
         let mut na = 0u32;
-        for c in 0..3 {
+        for (c, kind_name) in ATT_KIND_NAMES.iter().enumerate() {
             let mut d = [0u64; 5];
             let mut db = [0u64; 2];
-            for j in 0..5 {
+            for (j, slot) in d.iter_mut().enumerate() {
                 let idx = c * 5 + j;
-                d[j] = delta(at[idx], &mut prev.att[idx]);
+                *slot = delta(at[idx], &mut prev.att[idx]);
             }
-            for j in 0..2 {
+            for (j, slot) in db.iter_mut().enumerate() {
                 let idx = c * 2 + j;
-                db[j] = delta(ab[idx], &mut prev.att_b[idx]);
+                *slot = delta(ab[idx], &mut prev.att_b[idx]);
             }
             if d[3].wrapping_add(d[4]) != 0 {
                 s.push_str(if na == 0 { "; attachments " } else { ", " });
@@ -198,7 +198,7 @@ pub unsafe extern "C" fn pn_rg_format_end_stats(
                 let _ = write!(
                     s,
                     "{} load={}/{:.1}MB clear={} dont_care={} store={}/{:.1}MB store_dont_care={}",
-                    ATT_KIND_NAMES[c],
+                    kind_name,
                     d[0],
                     db[0] as f64 / 1e6,
                     d[1],
@@ -677,7 +677,10 @@ pub unsafe extern "C" fn pn_rg_format_draw_pace(
                 "vertex buffers+dynamic",
                 "draw",
             ];
-            let _ = write!(s, "draw path {draw_us:.2} us a draw (1 in {timed_every} timed:");
+            let _ = write!(
+                s,
+                "draw path {draw_us:.2} us a draw (1 in {timed_every} timed:"
+            );
             for i in 0..8 {
                 let sep = if i < 7 { "," } else { "" };
                 let _ = write!(s, " {} {:.2}{sep}", PT_NM[i], pt[i]);
@@ -842,6 +845,53 @@ pub unsafe extern "C" fn pn_rg_format_tbuf_stats(
     }));
 }
 
+/// Append a render-condition clear note to `buf[cur_len..cap]` (`vka_exec.c` `rcl_clear_note`).
+///
+/// Returns the updated length (unchanged when `buf` is null or lacks 48 bytes of headroom).
+///
+/// # Safety
+/// `buf` must be null or writable for `cap` bytes; `what` must be null or a NUL-terminated C string.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_rg_append_rcl_clear_note(
+    buf: *mut c_char,
+    cap: usize,
+    cur_len: usize,
+    what: *const c_char,
+    has_tex: bool,
+    serial: u64,
+    w: u32,
+    h: u32,
+    d: u32,
+    fmt: u32,
+) -> usize {
+    if buf.is_null() || cap < 48 || cur_len >= cap - 48 {
+        return cur_len;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let what_s = if what.is_null() {
+            ""
+        } else {
+            // SAFETY: caller guarantees NUL-terminated C string when non-null.
+            unsafe { core::ffi::CStr::from_ptr(what) }
+                .to_str()
+                .unwrap_or("")
+        };
+        let mut s = String::new();
+        let _ = write!(s, " {what_s}");
+        if has_tex {
+            let _ = write!(s, "(ser {serial} {w}x{h}x{d} fmt {fmt:#x})");
+        }
+        // SAFETY: `cur_len < cap - 48` and `buf` is writable for `cap` bytes.
+        let dst = unsafe { buf.add(cur_len) };
+        let avail = cap - cur_len;
+        unsafe { write_cstr(&s, dst, avail) };
+        let wrote = s.len().min(avail - 1);
+        cur_len + wrote
+    }))
+    .unwrap_or(cur_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,15 +927,37 @@ mod tests {
         let name = c"storage buffer";
         let c0 = [1u64, 2, 3, 4, 5, 6];
         let _ = UNP_PREV.lock().map(|mut p| *p = [0; 6]);
-        unsafe { pn_rg_format_unplaced(c0.as_ptr(), name.as_ptr(), 0x1000, buf.as_mut_ptr(), buf.len()) };
-        let s1 = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        unsafe {
+            pn_rg_format_unplaced(
+                c0.as_ptr(),
+                name.as_ptr(),
+                0x1000,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        let s1 = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap();
         assert!(s1.contains("4 (4) storage buffers not bound"));
         assert!(s1.contains("the last: storage buffer at 0x1000"));
-        unsafe { pn_rg_format_unplaced(c0.as_ptr(), name.as_ptr(), 0x1000, buf.as_mut_ptr(), buf.len()) };
+        unsafe {
+            pn_rg_format_unplaced(
+                c0.as_ptr(),
+                name.as_ptr(),
+                0x1000,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
         assert_eq!(buf[0], 0);
         let c1 = [1u64, 2, 3, 7, 5, 6];
-        unsafe { pn_rg_format_unplaced(c1.as_ptr(), name.as_ptr(), 0, buf.as_mut_ptr(), buf.len()) };
-        let s2 = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        unsafe {
+            pn_rg_format_unplaced(c1.as_ptr(), name.as_ptr(), 0, buf.as_mut_ptr(), buf.len())
+        };
+        let s2 = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap();
         assert!(s2.contains("3 (7) storage buffers not bound"));
         assert!(s2.contains("the last: storage buffer at 0"));
     }
@@ -895,14 +967,18 @@ mod tests {
         let mut buf = [b'x' as c_char; 256];
         let _ = DFEED_PREV.lock().map(|mut p| *p = 0);
         unsafe { pn_rg_format_dfeed_stats(10, 2.0, buf.as_mut_ptr(), buf.len()) };
-        let sd = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        let sd = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap();
         assert!(sd.contains("depth feedback splits per frame: 5.0"));
         unsafe { pn_rg_format_dfeed_stats(10, 2.0, buf.as_mut_ptr(), buf.len()) };
         assert_eq!(buf[0], 0);
 
         let _ = BAR_PREV.lock().map(|mut p| *p = [0; 3]);
         unsafe { pn_rg_format_bar_stats(20, 12, 4, 4.0, buf.as_mut_ptr(), buf.len()) };
-        let sb = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        let sb = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap();
         assert!(sb.contains("5.0, 3.0 taken inside it"));
         assert!(sb.contains("1.0 of those ended it later"));
         unsafe { pn_rg_format_bar_stats(20, 12, 4, 4.0, buf.as_mut_ptr(), buf.len()) };
@@ -1118,7 +1194,9 @@ mod tests {
         let sh2 = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
             .to_str()
             .unwrap();
-        assert!(sh2.ends_with("its latest commit is the submit that failed (not handed to the queue)"));
+        assert!(
+            sh2.ends_with("its latest commit is the submit that failed (not handed to the queue)")
+        );
 
         let cl = c" c0(ser 7 16x16x1 fmt 0x25)";
         unsafe {
@@ -1175,5 +1253,43 @@ mod tests {
         );
         unsafe { pn_rg_format_tbuf_stats(tb.as_ptr(), 0.0, buf.as_mut_ptr(), buf.len()) };
         assert_eq!(buf[0], 0);
+    }
+
+    #[test]
+    fn append_rcl_clear_note_formats_with_and_without_tex() {
+        let mut buf = [0 as c_char; 128];
+        let n1 = unsafe {
+            pn_rg_append_rcl_clear_note(
+                buf.as_mut_ptr(),
+                buf.len(),
+                0,
+                c"color".as_ptr(),
+                true,
+                7,
+                16,
+                32,
+                1,
+                0x25,
+            )
+        };
+        let n2 = unsafe {
+            pn_rg_append_rcl_clear_note(
+                buf.as_mut_ptr(),
+                buf.len(),
+                n1,
+                c"depth".as_ptr(),
+                false,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        let s = unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(s, " color(ser 7 16x32x1 fmt 0x25) depth");
+        assert_eq!(n2, s.len());
     }
 }

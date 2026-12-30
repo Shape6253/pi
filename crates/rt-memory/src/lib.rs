@@ -21,6 +21,8 @@
 //!   promoting chunked big pools.
 //! - [`bss_fileback`]: sparse module `.bss` unlinked flash file-backing guard and aged alias
 //!   hole-punch sweep tracker.
+//! - [`nvn_cmd_rooms`]: rooms for command memory grants from an empty pool (`nvn_cmdmem.c`).
+//! - [`nvn_desc_pools`]: the descriptor pools' ranges in the host's texture and sampler tables (`nvn_dpool.c`).
 //! - [`gmem_radix`]: 3-level (`9+9+9`) radix page table for 39-bit `gmem_map` guest-to-BDA
 //!   translation with sink fallback.
 //! - [`gml_coalesce`]: guest-memory range coalescing with gap/size caps and single-tenant alias
@@ -29,17 +31,23 @@
 //! - [`seg_linger`]: bounded placed-segment linger cache (`refs == 0` grace period) with churn
 //!   detection and adaptive async give-back hysteresis.
 //! - [`extents`]: first-fit aligned free-extent allocator for image memory blocks (`vka_imgmem.c`).
+//! - `fd_log`: the file descriptors the process has open, for the log (`DM_FD_LOG`).
 //! - [`mapbudget`]: process memory-maps budget policy and zero-allocation `/proc/self/maps` histogram (`vka_mem.c`).
 //! - [`imgfam`]: live resolution-variant image families and shared allocation planning
 //!   (`vka_tex.c`, `vka_imgmem.c`).
 //! - [`zshare`]: zero-shared image memory bookkeeping (`vka_imgmem.c`, `vka_tex.c`).
+//! - [`app_pool`]: the application pool the map limit counts against, and the total GetInfo reports.
+//! - [`sa_align`]: 64 KB alignment of the SDK allocator's large blocks, and its counters.
 //! - [`ffi`]: the C ABI (`engine/include/pn_memory.h`), called per resource lifetime event, per
 //!   prune and once at device setup.
 
+pub mod app_pool;
 pub mod bounds;
 pub mod bss_fileback;
 pub mod extents;
 pub mod fb_set;
+#[cfg(unix)]
+pub mod fd_log;
 pub mod ffi;
 pub mod gmem_radix;
 pub mod gml_coalesce;
@@ -47,7 +55,10 @@ pub mod guest;
 pub mod imgfam;
 pub mod lifetime;
 pub mod mapbudget;
+pub mod nvn_cmd_rooms;
+pub mod nvn_desc_pools;
 pub mod pool_policy;
+pub mod sa_align;
 pub mod seg_linger;
 pub mod shadow;
 pub mod stats;
@@ -58,6 +69,10 @@ pub mod trim;
 pub mod vwin;
 pub mod zshare;
 
+pub use app_pool::{
+    PN_MEM_SWITCH_APP_POOL, PnMapLimit, PnMapLimitFrom, PnMapLimitMode, pn_mem_map_limit,
+    pn_mem_map_limit_lift,
+};
 pub use bounds::{BoundsTable, PN_MEM_BIG_POOL_MIN, PN_MEM_BOUNDS_DEFAULT_CAP, PnBoundHit};
 pub use bss_fileback::{
     HolePunchSweep, PN_MEM_BSS_DISK_RESERVE, PN_MEM_BSS_MIN_BYTES, PN_MEM_BSS_PAGE,
@@ -82,13 +97,16 @@ pub use gml_coalesce::{
     PnGmlCoalesceCfg, PnGmlRange, can_merge, coalesce_ranges, decide_alias_flush, make_range,
     strategy_supports_alias_flush_skip, total_bytes,
 };
-pub use guest::{GuestMap, PnHoles, PnMemRange};
+pub use guest::{GuestMap, PnChunksExport, PnHoles, PnMemRange};
 pub use imgfam::*;
 pub use lifetime::{Fence, Lifetimes, PnResHandle, ReleaseError};
 pub use mapbudget::*;
 pub use pool_policy::{
     HIGH_MEM_FLOOR_MB, LOW_MEM_CEIL_MB, PnPoolKind, PnPoolPlan, PnPoolPolicyCfg, PnPoolState,
     PnRamTier, effective_part_min_bytes, low_mem_join_floor_mb,
+};
+pub use sa_align::{
+    PN_MEM_SA_BIG_ALIGN, PnSaCounts, PnSaResult, pn_mem_sa_align_on, pn_mem_sa_note,
 };
 pub use seg_linger::{
     PN_MEM_LINGER_MAP_PRESSURE_CUTOFF, PN_MEM_LINGER_TRIM_CUTOFF, PnSegLingerCfg,

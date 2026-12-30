@@ -17,6 +17,11 @@
 static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int hal_default) { return live >= 0 ? live != 0 : hal_default != 0; }
 
 /**
+ * The application pool of a 4 GB Switch (3285 MiB), game.py's `app_pool` default.
+ */
+#define PN_MEM_SWITCH_APP_POOL 3444572160
+
+/**
  * Default bounded capacity for the process-global buffer bounds table.
  */
 #define PN_MEM_BOUNDS_DEFAULT_CAP 16384
@@ -244,6 +249,28 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
 #define PN_MEM_MB_NBUCKET 6
 
 /**
+ * A grant made while another room is still open takes its room in another lane, so both can give their tails back (Odyssey
+ * grants for a second display list before the first one ends, on the same thread, for about a third of its lists). With
+ * every lane's room open, the lane granted longest ago is used again: its open room is kept whole.
+ */
+#define PN_MEM_CMD_LANES 4
+
+/**
+ * Pools a table numbers.
+ */
+#define PN_MEM_DP_SLOTS 1024
+
+/**
+ * The texture IDs the registry holds (`vka_treg.h`).
+ */
+#define PN_MEM_DP_TEX_IDS (16 << 20)
+
+/**
+ * The reserved IDs at every pool's start.
+ */
+#define PN_MEM_DP_RESERVED 256
+
+/**
  * Devices below 6 GiB of total RAM use the low-memory zero-slack tier.
  */
 #define LOW_MEM_CEIL_MB (6 * 1024)
@@ -252,6 +279,11 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
  * Devices at or above 10 GiB of total RAM use the high-memory tier.
  */
 #define HIGH_MEM_FLOOR_MB (10 * 1024)
+
+/**
+ * The GPU's big page: a pool's GPU address on hardware is aligned to it, and so are blocks of this size and more.
+ */
+#define PN_MEM_SA_BIG_ALIGN 65536
 
 /**
  * Trim level at or above which lingering is disabled and all entries are evicted.
@@ -371,6 +403,55 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
  * Default upper limit (32 MiB) for depth/stencil zero-sharing and non-Turnip color images.
  */
 #define PN_MEM_ZSHARE_CAP ((32 * 1024) * 1024)
+
+/**
+ * The pool the limit counts against.
+ */
+enum PnMapLimitMode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    /**
+     * No limit.
+     */
+    PnMapLimitMode_Off = 0,
+    /**
+     * The profile's `app_pool` (the limit before 0.1.11).
+     */
+    PnMapLimitMode_Profile = 1,
+    /**
+     * The larger of the profile's `app_pool` and the Switch's.
+     */
+    PnMapLimitMode_Switch = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnMapLimitMode PnMapLimitMode;
+#else
+typedef uint8_t PnMapLimitMode;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * What decided the mode.
+ */
+enum PnMapLimitFrom
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    PnMapLimitFrom_Host = 0,
+    PnMapLimitFrom_Profile = 1,
+    PnMapLimitFrom_Env = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnMapLimitFrom PnMapLimitFrom;
+#else
+typedef uint8_t PnMapLimitFrom;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
 
 typedef enum PnLtRelease {
     PnLtRelease_Ok = 0,
@@ -549,6 +630,51 @@ typedef enum PnFlushDecision {
 } PnFlushDecision;
 
 /**
+ * Why [`pn_mem_dp_id`] gave the ID it gave.
+ */
+typedef enum PnDescIdWhy {
+    PnDescIdWhy_Placed,
+    /**
+     * A reserved ID of a small pool: skipped.
+     */
+    PnDescIdWhy_Reserved,
+    /**
+     * The pool was given up for a newer one: skipped.
+     */
+    PnDescIdWhy_GivenUp,
+    /**
+     * The pool was never placed (the table was full of large pools and nothing was given up yet): numbered from 0.
+     */
+    PnDescIdWhy_NeverPlaced,
+} PnDescIdWhy;
+
+/**
+ * How an aligned request ended.
+ */
+enum PnSaResult
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    /**
+     * Refused both ways (the SDK's own answer, null, goes back to the game).
+     */
+    PnSaResult_Refused = 0,
+    PnSaResult_Aligned = 1,
+    /**
+     * Refused aligned and taken without the alignment.
+     */
+    PnSaResult_Fallback = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnSaResult PnSaResult;
+#else
+typedef uint8_t PnSaResult;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * Opaque handle behind `PnGmemRadix *`.
  */
 typedef struct PnGmemRadix PnGmemRadix;
@@ -580,6 +706,15 @@ typedef struct PnMemIfCensus PnMemIfCensus;
  * Opaque zero-shared image memory table.
  */
 typedef struct PnMemZShare PnMemZShare;
+
+typedef struct PnMapLimit {
+    /**
+     * The pool in bytes; with the limit off the profile's, which [`pn_mem_map_limit_lift`] still uses.
+     */
+    uint64_t pool;
+    PnMapLimitMode mode;
+    PnMapLimitFrom from;
+} PnMapLimit;
 
 /**
  * Relocated `main` module geometry passed from `engine/host/hle_fpslock.c`.
@@ -780,6 +915,18 @@ typedef struct PnMemRange {
     uint64_t lo;
     uint64_t hi;
 } PnMemRange;
+
+/**
+ * Summary returned by [`GuestMap::export_chunks`] and `pn_mem_gs_export_chunks`.
+ */
+typedef struct PnChunksExport {
+    int32_t n_out;
+    int32_t n_direct;
+    int32_t n_virt;
+    int32_t n_segs;
+    uint64_t virt_bytes;
+    bool truncated;
+} PnChunksExport;
 
 /**
  * A lookup's answer (`pn_mem_gs_lookup`): the part without holes `[lo, hi)` that holds the
@@ -1222,9 +1369,154 @@ typedef struct PnMemMbHist {
     uint64_t bytes;
 } PnMemMbHist;
 
+/**
+ * One lane's chunk.
+ */
+typedef struct PnCmdLane {
+    /**
+     * `cur..end`: the chunk's free bytes. Null: no chunk yet.
+     */
+    uint8_t *cur;
+    uint8_t *end;
+    /**
+     * The open room's start. Null: none.
+     */
+    uint8_t *room;
+    /**
+     * The arena's `seq` at the lane's last grant.
+     */
+    uint64_t seq;
+} PnCmdLane;
+
+/**
+ * One thread's lanes. All zero is the empty arena.
+ */
+typedef struct PnCmdRooms {
+    struct PnCmdLane lanes[PN_MEM_CMD_LANES];
+    uint64_t seq;
+} PnCmdRooms;
+
+/**
+ * One pool, or a finalized pool's range.
+ */
+typedef struct PnDescPool {
+    /**
+     * Null: finalized.
+     */
+    const void *pool;
+    /**
+     * What the pool's IDs are added to: `lo`, or `lo - 256` for a small pool.
+     */
+    int32_t base;
+    /**
+     * The host entries the range holds: `lo..lo + cap`. `cap` 0: an alias, a pool over another one's storage that shares
+     * its range, or a captured pool ([`pn_mem_dp_put`]); never handed out as a free range.
+     */
+    int32_t lo;
+    int32_t cap;
+    bool small;
+    /**
+     * Where the descriptors live (the memory pool's memory + offset), null when not known. In NVN two pool objects
+     * initialized over the same memory see the same descriptors.
+     */
+    const void *store;
+    /**
+     * The table's `clock` at the last use.
+     */
+    uint32_t used;
+} PnDescPool;
+
+/**
+ * A host table's pools. All zero but `limit` is the empty table. The caller holds its lock.
+ */
+typedef struct PnDescPools {
+    struct PnDescPool e[PN_MEM_DP_SLOTS];
+    /**
+     * Slots made.
+     */
+    uint32_t n;
+    /**
+     * Where a new range starts.
+     */
+    int32_t next;
+    int32_t limit;
+    /**
+     * The slot looked up last.
+     */
+    uint32_t hint;
+    uint32_t clock;
+    /**
+     * Small pools given up for newer ones.
+     */
+    uint32_t evicted;
+} PnDescPools;
+
+/**
+ * A pool's ID in the host table.
+ */
+typedef struct PnDescId {
+    /**
+     * -1: skip it.
+     */
+    int32_t id;
+    enum PnDescIdWhy why;
+    /**
+     * Whether the pool is a small one.
+     */
+    bool small;
+} PnDescId;
+
+/**
+ * The aligned requests of the run (64 KB and more while on).
+ */
+typedef struct PnSaCounts {
+    uint64_t n;
+    /**
+     * Their sizes summed.
+     */
+    uint64_t bytes;
+    /**
+     * Of them, sizes that are a whole number of 4 KB pages (what a memory pool's storage must be).
+     */
+    uint64_t pool_shape;
+    uint64_t fallback;
+    uint64_t refused;
+    /**
+     * The most they can leave unused before them, in bytes: 60 KB each.
+     */
+    uint64_t unused_max;
+} PnSaCounts;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * The run's map limit. `profile_on`: the profile's `mem_map_limit`. `env`: `DM_MEM_MAP_LIMIT` (0, 1 or 2; null or
+ * anything else is not set), which wins for one run. `ios`: the platform keeps the profile's pool.
+ *
+ * # Safety
+ * `env` must be null or NUL-terminated.
+ */
+struct PnMapLimit pn_mem_map_limit(bool profile_on,
+                                   const char *env,
+                                   bool ios,
+                                   uint64_t app_pool,
+                                   uint64_t switch_pool);
+
+/**
+ * The total GetInfo reports after a memory read: `reported` so far, `used` the used memory this read reports,
+ * `app_pool` the profile's, `limit_pool` the limit's. A reported total below the profile's pool (`DM_APP_POOL_MB`) is
+ * lifted to it when used memory comes within `margin` of the total: a game that sizes its heap as total - used (Pokémon
+ * Brilliant Diamond, Fire Emblem Engage, Super Mario RPG, Chained Echoes) and SetHeapSize, which still refuses past the
+ * profile's pool, see the pool they always saw. Only used memory strictly past the profile's pool, which only the larger
+ * limit allows (Unity 2022's alias maps), lifts the total to the limit's pool.
+ */
+uint64_t pn_mem_map_limit_lift(uint64_t reported,
+                               uint64_t used,
+                               uint64_t margin,
+                               uint64_t app_pool,
+                               uint64_t limit_pool);
 
 /**
  * Allocates a new free-extent list covering `[0, units)`.
@@ -1327,6 +1619,11 @@ void pn_mem_fb_set_tick(const struct PnFbMainImage *main_img,
                         PnFbEnvGetFn env_get,
                         PnFbMemReadFn mem_read,
                         PnFbWritePrepFn write_prep);
+
+/**
+ * Starts the log, one line every `seconds`; 0 and less start nothing.
+ */
+void pn_mem_fd_log(int32_t seconds);
 
 uint32_t pn_mem_abi_version(void);
 
@@ -1848,6 +2145,27 @@ void pn_mem_gs_insert(uint64_t lo,
  * its lookups no longer answer as the table would.
  */
 bool pn_mem_gs_remove_run(uint64_t lo, uint64_t hi, uint64_t n);
+
+/**
+ * Exports sorted, disjoint direct and virtual-pool `[lo, hi) -> bda` chunks from the guest map
+ * (walking placed segments directly), writing at most `max` entries into
+ * `(out_lo, out_hi, out_bda)` and optional summary metadata into `out_info`.
+ *
+ * # Safety
+ * `holes` is null or a live [`PnHoles`] locked by the caller. When `nvr > 0`, `v_lo`, `v_hi`, and
+ * `p_lo` must each point to at least `nvr` readable `u64`s. When `max > 0`, `out_lo`, `out_hi`,
+ * and `out_bda` must each point to at least `max` writable `u64`s. `out_info` is null or valid.
+ */
+int32_t pn_mem_gs_export_chunks(const struct PnHoles *holes,
+                                const uint64_t *v_lo,
+                                const uint64_t *v_hi,
+                                const uint64_t *p_lo,
+                                int32_t nvr,
+                                uint64_t *out_lo,
+                                uint64_t *out_hi,
+                                uint64_t *out_bda,
+                                int32_t max,
+                                struct PnChunksExport *out_info);
 
 /**
  * Which segment holds guest address `addr`, holes from `holes` (the C table's, read under its lock):
@@ -2735,6 +3053,127 @@ void pn_mem_mb_hist_add(struct PnMemMbHist *h, const char *ln, size_t len);
  * writable for `k` `i32`s.
  */
 int32_t pn_mem_mb_hist_top(const struct PnMemMbHist *h, int32_t *idx, int32_t k);
+
+/**
+ * A room of `size` bytes for a grant, or null when the chunk of the lane it falls to has too little left: the caller adds
+ * one with [`pn_mem_cmd_room_in`].
+ *
+ * # Safety
+ * `rooms` must point to a zeroed or used [`PnCmdRooms`] no other thread uses meanwhile.
+ */
+uint8_t *pn_mem_cmd_room(struct PnCmdRooms *rooms,
+                         size_t size);
+
+/**
+ * The same from a new chunk `chunk..chunk + len`. What was left of the lane's old chunk is dropped.
+ *
+ * # Safety
+ * `rooms` as for [`pn_mem_cmd_room`]; `chunk` must be the start of `len` bytes that stay the arena's.
+ */
+uint8_t *pn_mem_cmd_room_in(struct PnCmdRooms *rooms,
+                            uint8_t *chunk,
+                            size_t len,
+                            size_t size);
+
+/**
+ * A recording ended at the write pointer `wp`, in the segment that ends at `seg_end`. True: that segment is a lane's open
+ * room and its tail after `wp` went back, so the caller ends the command buffer's segment at `wp`.
+ *
+ * # Safety
+ * `rooms` as for [`pn_mem_cmd_room`]. The other pointers are only compared.
+ */
+bool pn_mem_cmd_room_end(struct PnCmdRooms *rooms,
+                         uint8_t *wp,
+                         const uint8_t *seg_end);
+
+/**
+ * A new room right at `at`, for a command buffer whose room went back there and that records again without a grant. Null
+ * when something took the place meanwhile, or the chunk has too little left.
+ *
+ * # Safety
+ * `rooms` as for [`pn_mem_cmd_room`]. `at` is only compared.
+ */
+uint8_t *pn_mem_cmd_room_reopen(struct PnCmdRooms *rooms,
+                                const uint8_t *at,
+                                size_t size);
+
+/**
+ * The base of a pool of `n` entries, for its Initialize: its own if it has one; the base of a pool over the same storage;
+ * else the smallest finalized range that holds it, a new range at the table's end, or (a small pool only) the least
+ * recently used small pool's slot. -1: no slot at all; the caller numbers it from 0, sharing the first pool's IDs. A pool
+ * that takes a finalized range finds the old pool's registrations there until it registers its own, as an NVN pool's new
+ * descriptors are whatever its memory held.
+ *
+ * # Safety
+ * `pools` must point to a [`PnDescPools`] no other thread uses meanwhile. The other pointers are only compared.
+ */
+int32_t pn_mem_dp_add(struct PnDescPools *pools,
+                      const void *pool,
+                      int32_t n,
+                      const void *store);
+
+/**
+ * The host ID of a pool's ID, for a registration or a bind; marks the pool used.
+ *
+ * # Safety
+ * As for [`pn_mem_dp_add`].
+ */
+struct PnDescId pn_mem_dp_id(struct PnDescPools *pools, const void *pool, int32_t id);
+
+/**
+ * The pool's slot, or -1.
+ *
+ * # Safety
+ * As for [`pn_mem_dp_add`].
+ */
+int32_t pn_mem_dp_slot(const struct PnDescPools *pools, const void *pool);
+
+/**
+ * Live pools in the table, for the log.
+ *
+ * # Safety
+ * As for [`pn_mem_dp_add`].
+ */
+int32_t pn_mem_dp_live(const struct PnDescPools *pools);
+
+/**
+ * The pool's Finalize: its range is free for a later pool, at its place (the table does not shrink).
+ *
+ * # Safety
+ * As for [`pn_mem_dp_add`].
+ */
+void pn_mem_dp_release(struct PnDescPools *pools,
+                       const void *pool);
+
+/**
+ * Adds a pool with the base a frame capture gives it (`vka_replay.c`); nothing when every slot is taken.
+ *
+ * # Safety
+ * As for [`pn_mem_dp_add`].
+ */
+void pn_mem_dp_put(struct PnDescPools *pools,
+                   const void *pool,
+                   int32_t base);
+
+/**
+ * Whether large blocks are aligned. `env` (`DM_ALLOC_BIG_ALIGN`, 0 / 1) wins for one run, else on for every game. The
+ * profile key `alloc_big_align on` forces it as before and is now the default; it stays readable so the profiles that
+ * set it keep working. `why` receives the source for the log line.
+ *
+ * # Safety
+ * `env` must be null or NUL-terminated; `why` must be writable.
+ */
+bool pn_mem_sa_align_on(const char *env,
+                        bool profile_on,
+                        const char **why);
+
+/**
+ * Counts one aligned request. True when it is to be logged; `out` then holds the counts so far.
+ *
+ * # Safety
+ * `out` must be writable.
+ */
+bool pn_mem_sa_note(size_t size, PnSaResult result, struct PnSaCounts *out);
 
 /**
  * Updates cumulative give-back stats and formats a log line into `out` when due
