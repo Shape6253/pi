@@ -6,7 +6,8 @@ online service. The architecture supports multiple providers side by side, with 
 
 Each provider is an independent community service: it is not part of Peanuts Native or Nintendo, and its own rules and
 privacy policy apply there. In Mario Kart 8 Deluxe that is Online Play: worldwide and regional races against players on
-the same service. Mario Kart 8 Deluxe 4.0.1 has been verified on real hardware with both Rustendo and OpenPak.
+the same service. Mario Kart 8 Deluxe 4.0.1 has been verified on real hardware with both Rustendo and OpenPak, and Super
+Smash Bros. Ultimate 13.0.5 has been verified with Rustendo.
 
 Every device runs the game itself. Peanuts gives the game what a console's system gives it online: the network, the account
 and the verified TLS connections to the provider's servers. Matches themselves go between the players' devices, as on a
@@ -184,7 +185,8 @@ after the game started, the card offers **Restart online**. Progress since the l
 | Provider interface, registry, Rustendo and OpenPak clients, account store, test reports and UI | `app/src/main/java/dev/peanuts/online/` |
 | Independent cloud saves hub, backends (Rustendo, WebDAV / Nextcloud, synced folder) and ledger | `app/src/main/java/dev/peanuts/cloud/` |
 | Neutral env fallback, `OnlineProviderKind` JWT policy, JWT validation, redirect matching and SPKI pin decoder in Rust | `crates/rt-config/src/online.rs` |
-| TLS SPKI pin table, provider CA selection and redirected-certificate pin-forgiveness policy in Rust | `crates/rt-horizon/src/trust.rs` |
+| Multiplayer runtime crate (`shared/`, `online/`, `local/`) and C header `engine/include/pn_multiplayer.h` | [crates/rt-multiplayer/README.md](../../../crates/rt-multiplayer/README.md) |
+| TLS SPKI pin table, provider CA selection and redirected-certificate pin-forgiveness policy in Rust | `crates/rt-multiplayer/src/online/trust.rs` |
 | Host online layer: sockets, TLS wiring, account, direct `id_token`, friends stubs | [engine/peanuts/net/README.md](../../../engine/peanuts/net/README.md) |
 | Rooms, room codes, player list and shared player ID | [Peanuts Local](../local/README.md), `app/src/main/java/dev/peanuts/local/` |
 | Co-op module over `nn::ldn`, `nn::socket` and `nn::pctl` | [engine/peanuts/coop/README.md](../../../engine/peanuts/coop/README.md) |
@@ -195,13 +197,17 @@ online providers and non-online storage (WebDAV / Nextcloud, synced folder), see
 
 ## Verified on hardware
 
-Checked on an AYN Thor (Android 13), 2026-12-28, with Mario Kart 8 Deluxe 4.0.1:
+Checked on an AYN Thor (Android 13):
 
-- Rustendo: direct server-signed `id_token`, CA-verified auth, secure and `znc` servers, NAT check passed, online room
-  opened, and Peanuts Local ran alongside Rustendo Online in the same session with zero `[RED]` errors.
-- OpenPak (AYN Thor and a second device): Ed25519 signed redirect profile with nested `redirect.overrides` NAT responder,
-  CA-verified auth, secure and `znc` servers, NAT check passed, and a full two-device peer-to-peer race moved about 4.2 MB
-  each way with zero `[RED]` errors.
+- 2026-12-28, Mario Kart 8 Deluxe 4.0.1 on Rustendo: direct server-signed `id_token`, CA-verified auth, secure and `znc`
+  servers, NAT check passed, simultaneous Peanuts Local verified in the same session, and a 17-minute live online session
+  moved about 21.0 MB sent and 21.2 MB received at 59.3 fps average with zero online `[RED]` errors.
+- 2026-12-29, Super Smash Bros. Ultimate 13.0.5 on Rustendo: direct server-signed `id_token`, CA-verified auth and secure
+  servers, both NAT checks passed, and a 6-minute live online match moved about 1.37 MB sent and 1.26 MB received at
+  59.3 fps average with zero `[RED]` errors.
+- 2026-12-28, Mario Kart 8 Deluxe 4.0.1 on OpenPak (AYN Thor and a second device): Ed25519 signed redirect profile with
+  nested `redirect.overrides` NAT responder, CA-verified auth, secure and `znc` servers, NAT check passed, and a full
+  two-device peer-to-peer race moved about 4.2 MB each way with zero `[RED]` errors.
 
 ---
 

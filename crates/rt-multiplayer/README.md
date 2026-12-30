@@ -1,0 +1,20 @@
+# rt-multiplayer
+
+Peanuts Multiplayer runtime logic: shared helpers, Peanuts Online, and Peanuts Local.
+
+| | |
+|---|---|
+| Layer | `runtime` ([`scripts/check_crate_layers.py`](../../scripts/check_crate_layers.py)) |
+| Builds as | rlib |
+| C header | `engine/include/pn_multiplayer.h` (cbindgen, checked by `tests/header.rs`) |
+| Modules | `shared/` (UTF-8 BMP name sanitization), `online/` (`account.rs` network service account, token renewal, id_token generation, error applet; `force.rs` Android arm64 `pnforce` big-stack stubs; `friends.rs` friends list, play history, and session hooks; `presence.rs` presence state; `trust.rs` TLS SPKI pin trust policy; `jni.rs` JNI bridge), `local/` (`auth.rs` room code and HMAC link auth, `disc.rs` DNS-SD LAN discovery, `ldn.rs` LDN rules, `mpnet.rs` transport framing and rate limits, `room.rs` room state formatting, host-list parsing, and `nxhost_peanuts_local_*` entry points) |
+
+## Tests
+
+```sh
+cargo test --manifest-path crates/Cargo.toml -p rt-multiplayer --locked
+```
+
+## Credits
+
+Designed and built by @davdxpx.

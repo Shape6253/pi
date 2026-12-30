@@ -2839,15 +2839,18 @@ def raw_shaders(d, label, known=()):
     for m in re.finditer(b'\x91\x68\x86\x19', d):
         size, _, first, _ = glslc_layout(d, m.start())
         if (0 if first == 0xa8 else 0x760) < size <= len(d) - m.start(): skip.append((m.start(), m.start() + size))
-    for m in re.finditer(b'BNSH\0\0\0\0', d): skip.append((m.start(), m.start() + struct.unpack_from('<I', d, m.start() + 0x1c)[0]))
-    nx = nxsh_in(d, label, skip)   # PEANUTS(upstream-candidate): Media.Vision's NX?S containers, read by their headers (Digimon Story Time Stranger: 202 in main)
-    ctls = [c for m in re.finditer(re.escape(CTL_MAGIC), d) if not (c := m.start()) & 3 and not any(a <= c < b for a, b in skip) and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known]
-    # PEANUTS(upstream-candidate): the rest of FINAL FANTASY XII THE ZODIAC AGE's offline programs sit at offsets that are not 4-byte aligned (control 0xfca50d with its code area at 0xfca30d,
-    # control 0xfd1699 with its code area at 0xfd1599), which the aligned scan above never looks at. Such a match is collected with the same skip ranges and known filter and taken only by the
-    # neighbour rule at the end: no data record points at an unaligned control section and the game's code builds the address of none, so the table lookup and the built-address evidence stay
-    # with the aligned records. One with no valid neighbour is left out in silence, a control magic at an odd offset being very often just bytes. taken: the control sections and code areas of the
-    # programs taken, so a match inside an already taken program does not take it a second time.
-    raws = [c for m in re.finditer(re.escape(CTL_MAGIC), d) if (c := m.start()) & 3 and c + 0x708 <= len(d) and not any(a <= c < b for a, b in skip) and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known]
+    for m in re.finditer(b'BNSH\0\0\0\0', d):
+        if m.start() + 0x20 <= len(d):
+            skip.append((m.start(), m.start() + struct.unpack_from('<I', d, m.start() + 0x1c)[0]))
+    nx = nxsh_in(d, label, skip)
+    # Both lists need the lengths at +0x20 and +0x704. Keep the odd offsets
+    # separate for the neighbour rule, even when they occur first in the file.
+    ctls, raws = [], []
+    for match in re.finditer(re.escape(CTL_MAGIC), d):
+        c = match.start()
+        if c + 0x708 > len(d) or any(a <= c < b for a, b in skip): continue
+        if known and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] in known: continue
+        (raws if c & 3 else ctls).append(c)
     if not ctls and not raws: return nx   # PEANUTS(upstream-candidate): nx, was []
     rel, code_of, cset = rel_targets(d), {}, set(ctls)
     for s, c in rel.items():
@@ -3415,6 +3418,16 @@ def ue_legacy_jobs(files, parts=64, mains=(), names=None):   # PEANUTS(upstream-
     return jobs, taken
 
 _PAKS = {}
+
+# Link-248, asterwake 39fcbbdb (GPL-3.0). A cached archive can own a
+# decompressed extent. Release it before another archive or mount.
+def close_paks():
+    while _PAKS:
+        _, item = _PAKS.popitem()
+        if isinstance(item, uepak.Pak): item.f.close()
+        else:
+            for f in item[0].files.values(): f.close()
+
 def ue_packages(items, out, shown=8, oodle_inline=False):   # PEANUTS: oodle_inline (ue_legacy_shaders: v6 paks)
     """Cooked packages [(label, read() → bytes)] of one job, each scanned on its own: one that does not read costs that package, not the rest of its job (a job is about 1/64 of a pak's bytes, up to
     thousands of files), and only the first few of a job get a line, as a host that is gone fails every package after it, each with its output.
@@ -3430,7 +3443,12 @@ def ue_packages(items, out, shown=8, oodle_inline=False):   # PEANUTS: oodle_inl
 def ue_legacy_shaders(path, rel, names, out, key=None):
     """Files of an Unreal pak with inline shaders (ue_legacy_jobs), each decoded block by block (Zlib and LZ4 in uepak.py; others with the game's own decoder, DRAGON QUEST XI S: LZ5) and scanned
     for the shader records the engine keeps inline; key: the AES key of a pak whose index and entries are encrypted (ue_legacy_jobs) → ue_packages's extra"""
-    pk = _PAKS.get(path) or _PAKS.setdefault(path, uepak.Pak(path, key))
+    pk = _PAKS.get(path)
+    if pk is None:
+        pk = _PAKS[path] = uepak.Pak(path, key)
+        raw = getattr(pk.f, 'raw', None)
+        # A worker owns only part of the archive. Never expand one copy per worker.
+        pk.stage_on_rewind = LARGE_LOCK is None and isinstance(raw, nup._Zstd) and raw.stream is not None
     label = lambda name: re.sub(r"^(\.\./)+", "", posixpath.normpath(pk.mount + name))   # PEANUTS(upstream-candidate): posixpath: pak paths use '/' on every host
     return ue_packages(((f'/{rel}#{label(name)}', lambda name=name: pk.read(name, decode=oodle)) for name in names), out, oodle_inline=pk.version == 6)   # PEANUTS(upstream-candidate): UE 4.20's inline Oodle records only in v6 paks (BORDERLANDS 3)
 
@@ -4730,6 +4748,7 @@ def scan_file(args):
     A file of DIRECT (DM_SPLIT_DIRECT) is read at its recorded containers (direct_file), whole when that cannot be done"""
     # PEANUTS: on-device split support (see file header) — the DIRECT branch below
     try:
+        if _PAKS and (len(args) == 2 or args[0] not in _PAKS): close_paks()
         if DIRECT and len(args) == 2 and (t := DIRECT.get(args[1])) and (r := direct_file(args, *t)) is not None: return r   # PEANUTS
         return scan_file_in(args)
     except (Exception, SystemExit) as e:   # red() is a SystemExit
@@ -5044,7 +5063,7 @@ class InProcess:
     fork: android/ONDEVICE.md); submit computes at once, map lazily"""
     def __init__(self, initializer, initargs): initializer(*initargs)
     def __enter__(self): return self
-    def __exit__(self, *exc): pass
+    def __exit__(self, *exc): close_paks()
     def submit(self, fn, *a):
         f = cf.Future()
         try: f.set_result(fn(*a))
@@ -5521,6 +5540,7 @@ def main():
 
 def run_split():
     import ooz_split
+    close_paks()
     prof, mains = GAME.table('shader_map.tsv'), path_list(sys.argv[2])
     try:
         if not ooz_split.begin(prof, mains, os.environ.get('DM_SPLIT_RESUME')): return save(*split_once())
@@ -5535,7 +5555,7 @@ def run_split():
         ooz_split.off(why, prof, mains)
         save(*split_once())
     finally:
-        oodle_close(); ooz_split.end()
+        oodle_close(); ooz_split.end(); close_paks()
 
 def ooz_check(out, paths, mains):
     """None when the tables of a split whose Oodle streams the ooz worker decoded are the profile's (profile_differs: byte for byte, but for the keys

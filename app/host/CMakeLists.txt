@@ -75,7 +75,7 @@ if(NOT PN_RT_HOST_LIB OR NOT EXISTS "${PN_RT_HOST_LIB}")
     "pass -DPN_RT_HOST_LIB=<path to librt_host.a>")
 endif()
 # The runtime crates in librt_host.a, whose C bridges a host turns on (PN_HAS_RT_<NAME>); a crate that joins crates/rt-host joins here
-set(PN_RT_PARTS CONFIG GPU_HAL FRAMEGEN COMPANION RENDERGRAPH MEMORY SCHEDULER PSO TEXTURE VK_BACKEND NVN HORIZON)
+set(PN_RT_PARTS CONFIG GPU_HAL FRAMEGEN COMPANION RENDERGRAPH MEMORY SCHEDULER PSO TEXTURE VK_BACKEND NVN HORIZON MULTIPLAYER)
 # Links the Rust core into <tgt> and turns on its C bridges (PN_HAS_RT_*)
 function(pn_rt_link tgt)
   target_link_options(${tgt} PRIVATE -Wl,-u,pn_sdkinit_force) # swforce table
@@ -87,11 +87,13 @@ function(pn_rt_link tgt)
   target_link_options(${tgt} PRIVATE -Wl,-u,pn_npns_force) # pnforce table
   # The VM and libnxlaunch look these up by name and the present's reference is weak, so no C reference pulls them from the archive.
   # The launcher resolves nxhost_* dynamically. The applets have weak defaults in C.
-  foreach(sym pn_voice_force nxhost_main nxhost_env_get front_user_select front_controller_support front_text_input
+  foreach(sym pn_voice_force pn_friends_force pn_account_force pn_online_session pn_online_players nxhost_nextendo_token nxhost_online_id_token nxhost_main nxhost_env_get front_user_select front_controller_support front_text_input
+      nxhost_peanuts_local_room nxhost_peanuts_local_kick nxhost_peanuts_local_hosts
       Java_dev_peanuts_Bridge_frameTimes Java_dev_peanuts_Bridge_frameTimesSeq Java_dev_peanuts_Bridge_power Java_dev_peanuts_Bridge_graphRect Java_dev_peanuts_Bridge_graphPlain
       Java_dev_peanuts_Bridge_graphSolid Java_dev_peanuts_Bridge_graphBars Java_dev_peanuts_Bridge_overlayCorner
       Java_dev_peanuts_Bridge_graphColumns Java_dev_peanuts_Bridge_systemLatency
-      Java_dev_peanuts_Bridge_shaderWatch Java_dev_peanuts_Bridge_shaderWatchLearn peanuts_ovl_block peanuts_ovl_corner)
+      Java_dev_peanuts_Bridge_shaderWatch Java_dev_peanuts_Bridge_shaderWatchLearn peanuts_ovl_block peanuts_ovl_corner
+      Java_dev_peanuts_Bridge_onlineFriendsSet Java_dev_peanuts_Bridge_onlinePresence)
     target_link_options(${tgt} PRIVATE -Wl,-u,${sym})
   endforeach()
 endfunction()
@@ -105,7 +107,7 @@ if(EXISTS "${NX_COOP_VENDOR_DIR}/coop.h")
     message(FATAL_ERROR "Incomplete co-op module: missing coop_int.h in NX_COOP_VENDOR_DIR")
   endif()
   if(EXISTS "${NX_COOP_VENDOR_DIR}/coop_auth.c")
-    message(FATAL_ERROR "The co-op module in NX_COOP_VENDOR_DIR is older than rt-horizon's coop_auth.rs, whose functions differ: it cannot be linked")
+    message(FATAL_ERROR "The co-op module in NX_COOP_VENDOR_DIR is older than rt-multiplayer's local/auth.rs, whose functions differ: it cannot be linked")
   endif()
   foreach(part ldn vnet mpnet plat disc)
     if(NOT EXISTS "${NX_COOP_VENDOR_DIR}/coop_${part}.c")
@@ -125,7 +127,7 @@ list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts.c)   # the companion's reader 
 set_property(SOURCE ${HOST}/hle_fs.c APPEND PROPERTY COMPILE_DEFINITIONS PN_NUP_PROVIDER)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_services.c)   # the host's side of the companion runtime's battery, frame totals and add-on content (rt/shim/shim_services.cpp)
 list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_amiibo.c)   # amiibo placed from the app, for a game the player turned it on for (PN_AMIIBO below: engine/host/loader.c asks it first)
-list(APPEND HOST_C ${ROOT}/engine/peanuts/peanuts_local.c)   # Peanuts Local, the room up to the app and the host's kick (Bridge.localRoom / localKick; peanuts_local.h)
+# Peanuts Local room/kick/hosts live in crates/rt-multiplayer/src/local/room.rs (peanuts_local.h stays for libnxlaunch inline helpers)
 # the RomFS read straight from the player's dumps (DM_ROMFS=nsp:..., engine/peanuts/peanuts_nsp.h, DM_NSP_DIRECT below): the image over the dumps and
 # the file of the importer that reads them (keys, containers, NCA sections; engine/peanuts/import); its AES, SHA-256, LZ4 and section maps come from librt_host.a. -O2 as the
 # importer's own build

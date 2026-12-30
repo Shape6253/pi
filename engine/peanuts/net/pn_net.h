@@ -1,8 +1,5 @@
-// online play on Nextendo Network (README.md in this folder). Off unless PN_ONLINE=1 is in the host's environment (env.txt), so a normal run keeps upstream's
-// offline answers untouched.
-//
-// The online hooks live in their own table (the pnforce section, PN_FORCE below), not in upstream's swforce: the loader refuses a name twice in one table, and upstream's
-// offline hooks must stay as they are for every run with Online off. loader.c's force_lookup asks pn_force_lookup first (one hook line); a hit there wins.
+// Online play (engine/peanuts/net, README.md): off unless PN_ONLINE=1 (launcher only), keeping upstream offline.
+// Hooks live in pnforce (PN_FORCE / PN_FORCE_BIG); loader.c's force_lookup asks pn_force_lookup before swforce.
 #pragma once
 #include "../../host/hle.h"
 #include <stddef.h>
@@ -32,8 +29,8 @@ const char *pn_redirected_host(uint32_t addr);
 int pn_sock_host(int g);     // Android's descriptor behind the game's socket g, or -1 (pn_net.c)
 unsigned pn_net_connect_failed(void);   // the game's connects that failed this run (pn_net.c), for pn_online_state
 size_t pn_online_state(char *out, size_t cap);   // "tls_ok N tls_failed N connect_failed N tls_open N session 0|1" (pn_ssl.c): the quick menu's Online card (Bridge.onlineState)
-int pn_online_session(void);   // the game declared its online play open (pn_friends.c)
-size_t pn_online_players(char *out, size_t cap);   // the in-game names of the players the game met online, one a line (pn_friends.c, Bridge.onlinePlayers)
+int pn_online_session(void);   // the game declared its online play open (crates/rt-multiplayer/src/online/friends.rs)
+size_t pn_online_players(char *out, size_t cap);   // the in-game names of the players the game met online, one a line (friends.rs, Bridge.onlinePlayers)
 int pn_sock_close(int g);    // closes the game's socket g as its Close would (pn_net.c)
 int pn_sock_nonblocking(int g);   // the game's socket g is non-blocking (its O_NONBLOCK); Android's socket behind it always is (pn_net.c)
 // A blocking wait of a game's thread: poll in slices of at most 100 ms, each a native wait that releases the thread's core (hle_thread.c dm_thread_native_wait), with no
@@ -43,5 +40,8 @@ int pn_wait(struct pollfd *p, unsigned n, int64_t ms);
 int pn_wait_fd(int h, short events, int64_t ms);
 
 // pn_ssl.c
-int pn_ssl_pending(int g);                                   // decrypted bytes waiting in the ssl connections over the game's socket g (socket Poll counts them as readable)
-int pn_random(void *unused, unsigned char *out, size_t n);   // Mbed TLS's f_rng shape: the shared DRBG
+int pn_ssl_pending(int g);                                   // decrypted bytes waiting over game socket g
+int pn_random(void *unused, unsigned char *out, size_t n);   // Mbed TLS f_rng: shared DRBG
+int pn_rsa_ensure_key(void);                                 // lazily makes the local RS256 signing key
+int pn_rsa_sign_sha256(const unsigned char hash[32], unsigned char *sig, size_t sig_cap, size_t *sig_len);
+const char *pn_online_display_version(void);                 // profile display version for main's build, or NULL
