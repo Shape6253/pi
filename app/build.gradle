@@ -335,6 +335,7 @@ def optionsOf = { String game ->
         def implies = ''
         def needs = ''
         def group = ''   // option groups
+        def value = ''   // custom env value (omitted when empty or '1')
         def patches = tsvRows(game, 'option_patch').findAll { it.size() > 1 && it[1] == env }.collect { patch ->
             if (patch.size() != 6 || !(patch[2] ==~ /[0-9a-f]{32}/) || !(patch[3] ==~ /0x[0-9a-f]+/) || !(patch[4] ==~ /[0-9a-f]{8}/) || !(patch[5] ==~ /[0-9a-f]{8}/)) throw new GradleException("$game: invalid option_patch")
             [patch[2], 'm' + patch[3], patch[4], patch[5]].join(',')
@@ -345,10 +346,11 @@ def optionsOf = { String game ->
                 else if (tok.startsWith('implies=')) implies = tok.substring('implies='.length()).trim()
                 else if (tok.startsWith('needs=')) needs = tok.substring('needs='.length()).trim()
                 else if (tok.startsWith('group=')) group = tok.substring('group='.length()).trim()   // option groups
+                else if (tok.startsWith('value=')) value = tok.substring('value='.length()).trim()
             }
         }
-        // fields from the 8th on are <key>=<value> tokens, written only when set (Profile.parseOptions ignores keys it does not know): group=<name>
-        ([env, label, desc, mode, implies, needs, patches] + (group ? ['group=' + group] : [])).collect { it.replaceAll(/[\t\n\\"]/, ' ').replaceAll(/[;|]/, ',').trim() }.join('|')
+        // fields from the 8th on are <key>=<value> tokens, written only when set (Profile.parseOptions ignores keys it does not know): group=<name>, value=<val>
+        ([env, label, desc, mode, implies, needs, patches] + (group ? ['group=' + group] : []) + ((value && value != '1') ? ['value=' + value] : [])).collect { it.replaceAll(/[\t\n\\"]/, ' ').replaceAll(/[;|]/, ',').trim() }.join('|')
     }.join(';')
 }
 // option groups (game.tsv option_group rows: "<name>|<label>|<description>", ';' between them: Profile.optionGroups, column 44, after thermal_cap; local_play follows as column 45)
@@ -599,6 +601,50 @@ def nxDigest = tasks.register('nxDigestAssets', Sync) {
 android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/nxdigest/assets'))
 tasks.named('preBuild') { dependsOn nxDigest }
 
+// Read-only guard: fail fast if engine/gfx/nvn/dmsh_chain_vk.h is stale before native or Java compile.
+def nxCheckDmshChain = tasks.register('nxCheckDmshChain') {
+    def script = new File(repo, 'packer/vk_android_build.py')
+    def header = new File(repo, 'engine/gfx/nvn/dmsh_chain_vk.h')
+    doLast {
+        if (!script.isFile() || !header.isFile()) {
+            logger.info('nxCheckDmshChain: skipped (packer/vk_android_build.py or dmsh_chain_vk.h missing)')
+            return
+        }
+        def pyExe = ['python3', 'python'].find { exe ->
+            try {
+                def probe = new ProcessBuilder(exe, '-c', 'import sys; assert sys.version_info >= (3, 8)').redirectErrorStream(true).start()
+                probe.inputStream.text
+                probe.waitFor() == 0
+            } catch (IOException ignored) { false }
+        }
+        if (pyExe == null) {
+            logger.info('nxCheckDmshChain: skipped (python3 unavailable)')
+            return
+        }
+        def runFlag = { String flag ->
+            def pb = new ProcessBuilder(pyExe, script.path, flag).directory(repo).redirectErrorStream(true)
+            pb.environment().put('PYTHONDONTWRITEBYTECODE', '1')
+            def p = pb.start()
+            def out = p.inputStream.text.trim()
+            if (p.waitFor() != 0) throw new GradleException("nxCheckDmshChain: ${pyExe} packer/vk_android_build.py ${flag} failed:\n${out}")
+            out
+        }
+        def headerText = header.getText('UTF-8')
+        def stale = []
+        [['DMSH_VK_CHAIN', '--version'], ['DMSH_VK_ABI', '--abi']].each { pair ->
+            def name = pair[0], flag = pair[1]
+            def want = runFlag(flag)
+            def m = (headerText =~ /#define\s+${name}\s+"([0-9a-f]+)"/)
+            def got = m.find() ? m.group(1) : 'missing'
+            if (got != want) stale << "${name} (header=${got}, expected=${want})"
+        }
+        if (!stale.isEmpty()) {
+            throw new GradleException("engine/gfx/nvn/dmsh_chain_vk.h is stale for ${stale.join(', ')}: run python packer/vk_android_build.py --header")
+        }
+    }
+}
+tasks.named('preBuild') { dependsOn nxCheckDmshChain }
+
 def cratesDir = new File(repo, 'crates')
 def nxRustAndroid = tasks.register('nxRustAndroid') {
     inputs.dir(new File(cratesDir, 'archives/src'))
@@ -725,7 +771,7 @@ tasks.register('apk', Copy) {
 //   lib/arm64-v8a/libpython3.14.so, libnxpack.so      (jniLibs: loaded by PackNative in the :pack process only)
 //   lib/arm64-v8a/libdmsh_xlate.so, libSPIRV-Tools-shared.so   the translator and the validator, which vk_android_build.py loads through ctypes in that process
 //   lib/arm64-v8a/libzbicdec.so   the ZBIC decoder (third_party/zstd-zbic), which nso.py loads through ctypes for the segments of system 22.0.0+ modules
-//   lib/arm64-v8a/libcra.so       the unscramble of Camelot's archive (packer/cra_unscramble.c), which cra.py loads through ctypes in the shader split
+//   lib/arm64-v8a/libcra.so       the unscramble of Camelot's archive (crates/archives/src/cra/worker.rs), which cra.py loads through ctypes in the shader split
 //   lib/arm64-v8a/libdmsh_rwspin.so PEANUTS: the rewriter's spin wait search (packer/rwspin_native/rwspin.c), which patch_nso.py loads through ctypes
 //   lib/arm64-v8a/libunoodle.so   PEANUTS: the split's Oodle decoder (third_party/ooz, GPL-3.0-or-later), loaded by ctypes in a worker process (ooz_split.py)
 //   assets/pack/python.zip   the Python home (lib/python3.14 with lib-dynload, capstone, lz4), unpacked to filesDir by PackNative

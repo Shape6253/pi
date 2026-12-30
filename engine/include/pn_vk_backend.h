@@ -554,6 +554,16 @@ extern int g_vattr_clear;
 #define PN_VKB_MESH_IND_3D 3
 
 /**
+ * `VK_IMAGE_ASPECT_COLOR_BIT` for [`oq_sysmem_aspect`].
+ */
+#define PN_VKB_OQS_COLOR 1
+
+/**
+ * `VK_IMAGE_ASPECT_DEPTH_BIT` for [`oq_sysmem_aspect`].
+ */
+#define PN_VKB_OQS_DEPTH 2
+
+/**
  * `DrawTexture` was recorded (or had nothing to draw).
  */
 #define PN_VKB_TEXTURE_DRAWN 16
@@ -1049,6 +1059,29 @@ extern int g_vattr_clear;
 #define PN_VKB_TLSIG_SEMS 4
 
 /**
+ * What `DM_VK_DRIVER` names.
+ *
+ */
+typedef enum PnVkbDriverKind {
+    /**
+     * The system's driver.
+     */
+    PnVkbDriverKind_System,
+    /**
+     * A library with its path.
+     */
+    PnVkbDriverKind_Library,
+    /**
+     * A folder, whose `meta.json` names the library.
+     */
+    PnVkbDriverKind_Folder,
+    /**
+     * A library without its path, or with too long a one.
+     */
+    PnVkbDriverKind_NoPath,
+} PnVkbDriverKind;
+
+/**
  * What became of a new segment's memory.
  *
  */
@@ -1214,6 +1247,28 @@ typedef struct PnVkbVkWrite {
     const struct PnVkbVkBufInfo *p_buffer_info;
     const uint64_t *p_texel_buffer_view;
 } PnVkbVkWrite;
+
+/**
+ * Where a custom driver is.
+ */
+typedef struct PnVkbDriver {
+    /**
+     * Its folder, with the slash at the end.
+     */
+    char dir[1024];
+    /**
+     * The library's file name.
+     */
+    char name[256];
+    /**
+     * It is on shared storage, which is mounted without the right to load a library.
+     */
+    bool shared;
+    /**
+     * It is Turnip, Mesa's Adreno driver.
+     */
+    bool turnip;
+} PnVkbDriver;
 
 /**
  * A piece of the replay's scratch memory: the `VkBuffer` and where in it.
@@ -2489,7 +2544,7 @@ typedef struct PnVkbFacts {
      */
     uint32_t sampled;
     /**
-     * The aspect it announces for the occlusion query it begins, 0 = none (`vka_oqsys.h`).
+     * The aspect it announces for the occlusion query it begins, 0 = none (`pn_vkb_oq_sysmem_aspect`).
      */
     uint32_t query;
     /**
@@ -4231,6 +4286,30 @@ typedef struct PnVkbProgramShaders {
 } PnVkbProgramShaders;
 
 /**
+ * Rich startup prewarm status snapshot exposed to the launcher UI.
+ */
+typedef struct PnVkbStartStatus {
+    /**
+     * 0 = idle, 1 = Tier 1 (essential/seed), 2 = Tier 2 (optional full shader library).
+     */
+    uint32_t stage;
+    /**
+     * 0 = not yet, 1 = Tier 1 milestone reached (voluntary "Ready to play" available).
+     */
+    uint32_t ready_to_play;
+    uint32_t done;
+    uint32_t total;
+    /**
+     * Rolling rate ETA in seconds, 0 when unknown.
+     */
+    uint32_t eta_s;
+    uint32_t threads;
+    uint32_t dedup_saved;
+    uint32_t tier1_done;
+    uint32_t tier1_total;
+} PnVkbStartStatus;
+
+/**
  * What the steps ask the replay for beyond [`PnVkbTexHost`].
  */
 typedef struct PnVkbPresentHost {
@@ -5579,6 +5658,35 @@ bool pn_vkb_cube_face_rest(uint32_t every,
                            uint32_t layer);
 
 /**
+ * Takes `DM_VK_DRIVER` apart. `driver` has the folder afterwards, and for a library its name.
+ *
+ * # Safety
+ * `value` must be null or a NUL-terminated string, and `driver` a valid pointer.
+ */
+enum PnVkbDriverKind pn_vkb_driver_place(const char *value, struct PnVkbDriver *driver);
+
+/**
+ * Takes the library's name from the text of the folder's `meta.json`; false when it has none, or one that is not a file name.
+ *
+ * # Safety
+ * `meta` must be readable for `len` bytes and `driver` a valid pointer.
+ */
+bool pn_vkb_driver_library(const char *meta,
+                           size_t len,
+                           struct PnVkbDriver *driver);
+
+/**
+ * What the driver is called in a file's name, in `out` (`cap` bytes): its folder's name, else the library's, with a `_` for all but
+ * letters, digits, `-`, `_` and `.`. The launcher makes the same name (`Readiness.java`).
+ *
+ * # Safety
+ * `driver` must point to a driver and `out` be writable for `cap` bytes.
+ */
+void pn_vkb_driver_tag(const struct PnVkbDriver *driver,
+                       char *out,
+                       size_t cap);
+
+/**
  * Hands over the replay's callbacks. The first call counts; null is ignored.
  *
  * # Safety
@@ -6355,6 +6463,37 @@ const struct PnVkbEnv *pn_vkb_driver_env(const char *library,
                                          size_t cap);
 
 /**
+ * Whether Turnip needs `FD_DEV_FEATURES` on the GPU of this name (the kernel's `gpu_model`), so that the system driver's version is
+ * worth looking for.
+ *
+ * # Safety
+ * `gpu_model` must be a NUL-terminated string.
+ */
+bool pn_vkb_ubwc_hint_needed(const char *gpu_model);
+
+/**
+ * The system driver's version in a piece of its `libGLESv2_adreno.so` (863 for 512.863), 0 when it is not in there. Pieces must
+ * overlap by 8 bytes.
+ *
+ * # Safety
+ * `piece` must be readable for `len` bytes.
+ */
+int32_t pn_vkb_adreno_version(const char *piece,
+                              size_t len);
+
+/**
+ * `FD_DEV_FEATURES` for Turnip on the GPU `gpu_model` beside a system driver of this version (0: not found), null to leave it alone.
+ * `note` (`cap` bytes) gets a line about it for the log.
+ *
+ * # Safety
+ * `gpu_model` must be a NUL-terminated string and `note` writable for `cap` bytes.
+ */
+const char *pn_vkb_ubwc_hint(const char *gpu_model,
+                             int32_t system_version,
+                             char *note,
+                             size_t cap);
+
+/**
  * Takes a draw's vertex buffers and state into what the command buffer holds; what to set now, as `PN_VKB_DYN_*`.
  *
  * # Safety
@@ -6842,6 +6981,18 @@ void pn_vkb_oq_flush(void *cmd);
 bool pn_vkb_oq_system_memory(void);
 
 /**
+ * Feedback loop aspect (`PN_VKB_OQS_COLOR`, `PN_VKB_OQS_DEPTH`, or `0`) a draw adds for its
+ * pass's occlusion query (`DM_VK_OQ_SYSMEM`).
+ */
+uint32_t pn_vkb_oq_sysmem_aspect(uint32_t mode,
+                                 bool backend_on,
+                                 bool fb_loop,
+                                 bool begins,
+                                 bool done,
+                                 bool has_color,
+                                 bool has_depth);
+
+/**
  * The statistics' line over `frames`, empty where there is nothing to say.
  *
  * # Safety
@@ -6867,6 +7018,48 @@ void pn_vkb_proof_end(void *cmd, int slot);
  * The draw of rule L6 samples its own pass: what was asked last is not proven.
  */
 void pn_vkb_proof_refuse(void);
+
+/**
+ * Whether two targets records name the same targets; without targets (null) only when both are.
+ *
+ * # Safety
+ *
+ * Each is null or a [`PSetRt`] whose textures can be read or are null. `rules` is `DM_VK_RG_RULES`.
+ */
+bool pn_vkb_targets_same(const void *a, const void *b, int32_t rules);
+
+/**
+ * A submission begins: its passes may be narrowed again.
+ */
+void pn_vkb_area_reset(void);
+
+/**
+ * Whether a scissor that ends at `right` and `bottom` lies inside the render area `area` of a pass over targets of `full`,
+ * each a width and a height. `targets`: a draw's that begins a new pass when it does not, which counts it; null otherwise.
+ *
+ * # Safety
+ *
+ * `area` and `full` have two values; `targets` is as for [`pn_vkb_targets_same`].
+ */
+bool pn_vkb_area_fits(int64_t right,
+                      int64_t bottom,
+                      const uint32_t *area,
+                      const uint32_t *full,
+                      const void *targets,
+                      int32_t rules);
+
+/**
+ * Narrows the render area `area`, a width and a height, of a pass about to begin over all of its targets to where the scissor
+ * `edges` (left, top, right, bottom) ends, and says whether it did: on very large targets, when that is at most half of them.
+ *
+ * # Safety
+ *
+ * `edges` has four values and `area` two; `targets` is as for [`pn_vkb_targets_same`].
+ */
+bool pn_vkb_area_narrow(const int64_t *edges,
+                        uint32_t *area,
+                        const void *targets,
+                        int32_t rules);
 
 /**
  * Hands over what these draws need of the replay. The first call counts.
@@ -7947,6 +8140,11 @@ void pn_vkb_program_put(uint64_t serial, const struct PnVkbProgramShaders *shade
 void pn_vkb_program_release(uint64_t serial);
 
 /**
+ * Enables or disables Prewarm 2.0 features at runtime (used by legacy C parity tests).
+ */
+void pn_vkb_prewarm_v2_set(bool on);
+
+/**
  * The game's start begins (`on`), or all it waits for is done.
  */
 void pn_vkb_start_preparing(bool on);
@@ -7958,7 +8156,26 @@ void pn_vkb_start_preparing(bool on);
 int64_t pn_vkb_start_progress(void);
 
 /**
- * The player starts the game anyway: what is made ahead of the start stops where it is.
+ * Writes the rich startup prewarm status snapshot to `out` (null-safe).
+ *
+ * # Safety
+ * `out` is null or points to a writable `PnVkbStartStatus`.
+ */
+void pn_vkb_start_status(struct PnVkbStartStatus *out);
+
+/**
+ * Writes `[stage, ready_to_play, done, total, eta_s, threads, dedup_saved, tier1_done, tier1_total]`
+ * into `out` up to `count` entries (null-safe).
+ *
+ * # Safety
+ * `out` is null or points to `count` writable `int32_t` elements.
+ */
+void pn_vkb_start_status_i32(int32_t *out,
+                             int count);
+
+/**
+ * The player starts the game anyway: stops both Phase 1 and Phase 2 prewarm cleanly and purges heap.
+ * Persisted caches are flushed on the launch thread as soon as in-flight workers exit.
  */
 void pn_vkb_start_skip(void);
 

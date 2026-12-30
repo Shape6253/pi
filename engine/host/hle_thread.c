@@ -30,6 +30,7 @@
 #define R_BAD_CORE    0xE201u   // 113 InvalidCoreId
 #define R_BAD_COMBO   0xE801u   // 116 InvalidCombination
 #define PROC_CORES    7ull      // the process's cores, as GetInfo CoreMask reports them (hle_svc.c)
+#define PROC_CORES_OZ 0x3Full   // Switch 2 (Ounce): 6 cores (0..5)
 #define WAITERS_BIT   0x40000000u
 #define H_CUR_THREAD  0xFFFF8000u
 
@@ -128,7 +129,8 @@ static int g_core_preempt;   // also check already-runnable peers after every th
 static int g_core_lock = -1;
 // A thread of higher priority (a lower number) that waits for its core preempts the holder, as on Horizon: it signals the holder (SIGURG), whose handler, when the holder is
 // in guest code, gives the core up and queues for it again. In host code (an HLE function, which may hold host locks) the holder is not stopped; the waiter signals again
-static struct { pthread_mutex_t m; pthread_cond_t c; uint64_t next, serving; struct thr *owner; } g_core_lk[4] = {
+static struct { pthread_mutex_t m; pthread_cond_t c; uint64_t next, serving; struct thr *owner; } g_core_lk[6] = {
+    {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0},
     {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0},
     {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}};
 static uint64_t g_core_lock_end;   // the lock applies until then (DM_CORE_LOCK_SECS from the main thread's start, default 20; 0 = for good): Xenoblade's heap race is at boot, and the lock's waits cost 2-3 hitches of 70-100 ms in 5 min of play
@@ -687,22 +689,19 @@ void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and 
 // Switch priority → QoS class (DM_QOS_MAP=1; off by default until a phone A/B shows it saves power without dropping frames). Otherwise every guest thread runs at user-interactive
 // whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
 // above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
-static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
+static PnThreadBands g_bands;   // the rules: crates/rt-scheduler/src/thread_sched.rs
 static void qos_map_init(void) {
-    const char *e = pn_env_get("DM_QOS_MAP"), *d = pn_env_get("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
-    if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
-    if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
+    g_bands = pn_sched_thread_bands(pn_env_get("DM_QOS_MAP"), pn_env_get("DM_QOS_EDGES"));
+    if (g_bands.map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_bands.interactive, g_bands.initiated);
 }
-static plat_qos_t prio_qos(int prio) {
-    if (!g_qos_map) return PLAT_QOS_USER_INTERACTIVE;
-    return prio <= g_qos_e1 ? PLAT_QOS_USER_INTERACTIVE : prio <= g_qos_e2 ? PLAT_QOS_USER_INITIATED : PLAT_QOS_UTILITY;
-}
+_Static_assert(PN_THREAD_UTILITY == PLAT_QOS_UTILITY && PN_THREAD_INITIATED == PLAT_QOS_USER_INITIATED && PN_THREAD_INTERACTIVE == PLAT_QOS_USER_INTERACTIVE, "plat_qos_t");
+static plat_qos_t prio_qos(int prio) { return (plat_qos_t)pn_sched_thread_class(g_bands, prio); }
 static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and qos are shared with scheduler readers)
     plat_qos_t q = prio_qos(t->prio);
     if ((uint32_t)q != t->qos && !plat_qos_set_self(q)) t->qos = (uint32_t)q;
 }
 // A host helper thread (audio notify / silent sink, vsync, movie decode) created from a guest thread inherits that thread's class; under DM_QOS_MAP it sets its own instead
-void dm_host_helper_qos(plat_qos_t q) { if (g_qos_map) plat_qos_set_self(q); }
+void dm_host_helper_qos(plat_qos_t q) { if (g_bands.map) plat_qos_set_self(q); }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
 // core lock (#641): the core lock, its preemption signal installed on first use
 static pthread_once_t g_preempt_once = PTHREAD_ONCE_INIT;
@@ -711,7 +710,7 @@ static void core_lock_take(thr_t *t) {
     if (!core_lock_on() || t->clk >= 0 || t->host_owned) return;   // (a host-owned guest thread waits in host code: never)
     if (g_core_lock_end && now_ns() > g_core_lock_end) return;   // past the boot window: the threads run free
     uint64_t m = t->mask; if (!m || (m & (m - 1))) return;   // several cores: runs free
-    int c = __builtin_ctzll(m); if (c > 3) return;
+    int c = __builtin_ctzll(m); if (c > 5) return;
     pthread_once(&g_preempt_once, preempt_install);
     pthread_mutex_lock(&g_core_lk[c].m); uint64_t my = g_core_lk[c].next++;
     // Limits: a holder that blocks in host code without dm_thread_native_wait keeps this core's waiters waiting until it reaches an SVC (no known path does; documented
@@ -1549,7 +1548,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     switch (num) {
     case 0x08: {  // CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
         int core = (int)regs[5] == -2 ? 0 : (int)regs[5];
-        if (core < 0 || core > 3 || !(PROC_CORES >> core & 1)) { regs[0] = R_BAD_CORE; return 1; }   // Horizon: -1 and -3 too
+        if (core < 0 || core > (dm_sdk_ounce() ? 5 : 3) || !((dm_sdk_ounce() ? PROC_CORES_OZ : PROC_CORES) >> core & 1)) { regs[0] = R_BAD_CORE; return 1; }   // Horizon: -1 and -3 too
         thr_t *t = calloc(1, sizeof *t);
         wait_cv_init(&t->cv); pthread_cond_init(&t->pcv, NULL);   // wait_cv_init (WAIT_CLOCK)
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
@@ -1594,7 +1593,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x0C: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
         regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)t->prio : 0; pthread_mutex_unlock(&G); return 1; }
     case 0x0D: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[0], O_THREAD);   // SetThreadPriority; under DM_QOS_MAP the class follows (now on the calling thread, else at the target's next SVC)
-        if (t) { t->prio = (int)regs[1]; if (g_qos_map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
+        if (t) { t->prio = (int)regs[1]; if (g_bands.map) { if (t == cur()) qos_apply(t); else atomic_store(&t->qos_pending, 1); } }
         regs[0] = t ? 0 : R_BAD_HANDLE; pthread_mutex_unlock(&G); return 1; }
     case 0x0E: {
         pthread_mutex_lock(&G);
@@ -1614,9 +1613,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         int64_t r = 0;
         if (c == -2) { c = 0; m = 1; }
         if (!t) r = R_BAD_HANDLE;
-        else if (m & ~PROC_CORES) r = R_BAD_CORE;
+        else if (m & ~(dm_sdk_ounce() ? PROC_CORES_OZ : PROC_CORES)) r = R_BAD_CORE;
         else if (!m) r = R_BAD_COMBO;
-        else if (c > 3 || c < -3) r = R_BAD_CORE;
+        else if (c > (dm_sdk_ounce() ? 5 : 3) || c < -3) r = R_BAD_CORE;
         else if (c >= 0 && !(m >> c & 1)) r = R_BAD_COMBO;
         else { if (c >= 0) t->core = c; t->mask = m;
             // The ideal core is not in the new mask (-2/-3 keep the ideal core but pin the thread to other cores): as in Horizon, move the ideal core to the lowest core in the mask.
@@ -1688,8 +1687,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             if (ls) atomic_fetch_add(&g_ls[LS_SLEPT], 1);   // PN_LOCK_SPIN's counters
             // Under DM_QOS_MAP the owner runs at least at this thread's class until the lock is handed over (the Horizon kernel lends the waiter's priority the same way): a user-interactive
             // waiter is never held up by a utility-class owner on a slow core
-            thr_t *o = g_qos_map ? h_peek((uint32_t)regs[0], O_THREAD) : NULL;
-            void *ov = o && o->pt && !o->exited && t->qos > o->qos ? plat_qos_override_start(o->pt, (plat_qos_t)t->qos) : NULL;
+            thr_t *o = g_bands.map ? h_peek((uint32_t)regs[0], O_THREAD) : NULL;
+            void *ov = o && o->pt && !o->exited && pn_sched_thread_lends(g_bands, t->qos, o->qos) ? plat_qos_override_start(o->pt, (plat_qos_t)t->qos) : NULL;
             r = block(t, 1, -1);
             if (ov) plat_qos_override_end(ov); }
         pthread_mutex_unlock(&G);
@@ -1870,7 +1869,7 @@ uint32_t hle_new_event(uint32_t *write_end) {   // A new kernel event, as svcCre
     pthread_mutex_lock(&G); uint32_t r = h_new(O_EVENT_R, e); if (write_end) *write_end = h_new(O_EVENT_W, e); pthread_mutex_unlock(&G);
     return r;
 }
-// a host service's event (hle_new_event's write end), signaled from a host thread (the audio renderer service's 5 ms event, hle_audren_svc.c); 0 once the handle is closed
+// a host service's event (hle_new_event's write end), signaled from a host thread (the audio renderer service's 5 ms event, rt-horizon audren_service.rs); 0 once the handle is closed
 int hle_signal_event_handle(uint32_t write_end) {
     pthread_mutex_lock(&G);
     event_t *e = h_peek(write_end, O_EVENT_W);   // a closed handle is the service's normal end, not an error

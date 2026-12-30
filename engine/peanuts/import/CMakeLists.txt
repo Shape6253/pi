@@ -48,7 +48,6 @@ link_libraries(nx_importer_rs)
 set(NXIMPORT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_ncz.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/nx_verify.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_icon.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nx_direct.c
     ${CMAKE_CURRENT_SOURCE_DIR}/nximport.c
@@ -74,13 +73,13 @@ else()
   target_include_directories(comp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(comp_test PRIVATE Threads::Threads ZLIB::ZLIB)
   target_compile_options(comp_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
-  add_executable(zip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/zip_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c)   # nx_zip.rs against a synthetic fixture (tests/make_zip_fixture.py); nx_nca.c only for the C functions nx_zip.rs calls (nx_err, nx_file_size, nx_pread_all), no keys needed
+  add_executable(zip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/zip_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c)   # nx_zip.rs against a synthetic fixture (tests/make_zip_fixture.py); nx_nca.c only for the C functions the Rust object calls, no keys needed
   target_include_directories(zip_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(zip_test PRIVATE Threads::Threads ZLIB::ZLIB)   # Threads: nx_nca.c's shared cache of decoded entries has locks
   target_compile_options(zip_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
   # the AES and LZ4 routines alone: known answers, the hardware cipher against the portable one, the LZ4 decoder against the plain one it replaced
   # (tests/nx_selftest.h); no keys and no game needed: ctest, or run them by hand (once under -DCMAKE_C_FLAGS=-fsanitize=address,undefined)
-  # nx_nca.c: the importer's Rust is one object, and its nx_zip.rs calls nx_err, nx_file_size and nx_pread_all
+  # nx_nca.c: the importer's Rust is one object, and its nx_zip.rs and nx_verify.rs call functions of it (importer.rs names them)
   add_executable(crypto_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/crypto_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c)
   add_executable(lz4_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/lz4_test.c ${CMAKE_CURRENT_SOURCE_DIR}/nx_nca.c)
   foreach(t crypto_test lz4_test)
@@ -124,7 +123,7 @@ else()
     target_compile_options(ncz_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-misleading-indentation)
     target_compile_definitions(ncz_test PRIVATE NX_TEST_HOOKS)   # nx_ncz_test_unlinked_refuses (issue #829)
     add_test(NAME ncz_test COMMAND ncz_test)
-    # A plain NCA checked against its own hash layers (nx_verify.c, GitHub issue #561): the fixture's dumps with IVFC and PFS0 hash layers import, every block
+    # A plain NCA checked against its own hash layers (nx_verify.rs, GitHub issue #561): the fixture's dumps with IVFC and PFS0 hash layers import, every block
     # of the patched RomFS is checked, and damaged copies (cut short, a byte flipped in the base, the update, a hash level, an fs header) are refused; no game data
     add_executable(verify_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_test.c ${NXIMPORT_SOURCES})
     target_include_directories(verify_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -178,22 +177,23 @@ else()
     set_source_files_properties(${NSP_HOST_UNITS} PROPERTIES COMPILE_DEFINITIONS "${NSP_AS_HOST}" COMPILE_OPTIONS "-Wno-unused-function;-Wno-format")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../peanuts_nup.c PROPERTIES COMPILE_DEFINITIONS "${NSP_AS_HOST};PN_NUP_HOST_TEST" COMPILE_OPTIONS "-Wno-unused-function")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../peanuts_nsp.c PROPERTIES COMPILE_DEFINITIONS "DM_NSP_DIRECT" COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-function")
-    # how hle_fs.c reads a guest path (pn_hz_fs_*): one file of the host's Rust core that needs no other, with its own copy of Rust's core library
-    set(FS_PATHS_RS ${NSP_ROOT}/crates/rt-horizon/src/fs_paths.rs)
-    set(FS_PATHS_LIB ${CMAKE_CURRENT_BINARY_DIR}/libpn_fs_paths.a)
-    add_custom_command(OUTPUT ${FS_PATHS_LIB}
-      COMMAND ${NX_RUSTC} --edition 2024 --crate-type staticlib --crate-name pn_fs_paths -C panic=abort -O ${FS_PATHS_RS} -o ${FS_PATHS_LIB}
-      DEPENDS ${FS_PATHS_RS} VERBATIM)
-    add_custom_target(pn_fs_paths DEPENDS ${FS_PATHS_LIB})
+    # how hle_fs.c reads a guest path (pn_hz_fs_*) and nup_image.h a plaintext NSP (pn_hz_nsp_toc): files of the host's Rust core that need no other, with their own copy of
+    # Rust's core library
+    set(NUP_HOST_RS ${NSP_ROOT}/engine/host/tests/nup_host.rs)
+    set(NUP_HOST_LIB ${CMAKE_CURRENT_BINARY_DIR}/libpn_nup_host.a)
+    add_custom_command(OUTPUT ${NUP_HOST_LIB}
+      COMMAND ${NX_RUSTC} --edition 2024 --crate-type staticlib --crate-name pn_nup_host -C panic=abort -O ${NUP_HOST_RS} -o ${NUP_HOST_LIB}
+      DEPENDS ${NUP_HOST_RS} ${NSP_ROOT}/crates/rt-horizon/src/fs_paths.rs ${NSP_ROOT}/crates/rt-horizon/src/nsp_toc.rs
+              ${NSP_ROOT}/crates/rt-scheduler/src/thread_name.rs VERBATIM)
+    add_custom_target(pn_nup_host DEPENDS ${NUP_HOST_LIB})
     add_executable(nsp_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/nsp_test.c ${NSP_GEN}/game_profile.h ${CMAKE_CURRENT_SOURCE_DIR}/../peanuts_nsp.c ${CMAKE_CURRENT_SOURCE_DIR}/../peanuts_nup.c
                    ${NSP_ROOT}/engine/host/save_sync.c ${NXIMPORT_SOURCES})   # NXIMPORT_SOURCES has zstd's decoder
     target_include_directories(nsp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${NSP_ROOT}/engine/host ${NSP_GEN} ${NSP_ROOT}/games/${NSP_GAME})
     add_executable(nsp_compare ${CMAKE_CURRENT_SOURCE_DIR}/tests/nsp_compare.c ${CMAKE_CURRENT_SOURCE_DIR}/../peanuts_nsp.c ${NXIMPORT_SOURCES})
     target_include_directories(nsp_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${NSP_ROOT}/engine/host)
-    add_dependencies(nsp_test pn_fs_paths)
-    target_link_libraries(nsp_test PRIVATE ${FS_PATHS_LIB} ${CMAKE_DL_LIBS})
     foreach(t nsp_test nsp_compare)
-      target_link_libraries(${t} PRIVATE Threads::Threads ZLIB::ZLIB)
+      add_dependencies(${t} pn_nup_host)
+      target_link_libraries(${t} PRIVATE ${NUP_HOST_LIB} ${CMAKE_DL_LIBS} Threads::Threads ZLIB::ZLIB)
       target_compile_definitions(${t} PRIVATE NX_TEST_HOOKS)
       target_compile_options(${t} PRIVATE -O2 -g)
     endforeach()
