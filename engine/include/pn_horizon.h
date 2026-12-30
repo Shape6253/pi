@@ -470,6 +470,11 @@
 #define PN_UE_SLOTS 32
 
 /**
+ * A Metal buffer over one picture needs a 16 KiB page boundary.
+ */
+#define PN_VIDEO_ALIGNMENT 16384
+
+/**
  * The layout of the SDK's command headers.
  */
 enum PnAudrenHeader
@@ -1420,6 +1425,26 @@ typedef struct PnFdSets {
 } PnFdSets;
 
 /**
+ * Negative mode means no store. For a held count, write the count before
+ * changing mode, even if the mode itself has not changed.
+ */
+typedef struct PnFpsStepPlan {
+    int32_t mode;
+    int32_t count;
+    bool restore;
+} PnFpsStepPlan;
+
+/**
+ * Per-row ownership of the framework mode. A scene may replace the host's
+ * override. Remember that replacement as the next mode to restore.
+ */
+typedef struct PnFpsSteps {
+    int32_t game;
+    int32_t mine;
+    bool ours;
+} PnFpsSteps;
+
+/**
  * A memory row.
  */
 typedef struct PnFpwRow {
@@ -1968,6 +1993,16 @@ typedef struct PnAacCodec {
     bool (*get_int32)(void *format, const char *key, int32_t *value);
 } PnAacCodec;
 
+typedef struct PnAv1Policy {
+    bool hardware;
+    bool parallel;
+} PnAv1Policy;
+
+typedef struct PnAv1Workers {
+    int32_t threads;
+    int32_t delay;
+} PnAv1Workers;
+
 /**
  * A picture in a decoder's buffer. The crop is `width` x `height` from its left and top edge.
  */
@@ -2004,6 +2039,19 @@ typedef struct PnNspToc {
     uint64_t size;
     uint32_t packages;
 } PnNspToc;
+
+/**
+ * The two graphics scale queries must agree with the scale used for notifications.
+ */
+typedef struct PnOeGraphics {
+    int32_t scale;
+    uint32_t parameters;
+} PnOeGraphics;
+
+typedef struct PnOeResolution {
+    int32_t width;
+    int32_t height;
+} PnOeResolution;
 
 /**
  * Coalescing FIFO ring queue for `nn::oe` system notifications (guarded by `g_mq_lock` in C).
@@ -2235,6 +2283,14 @@ typedef struct PnNpadState {
 typedef void (*PnSaveFailedFn)(void *ctx, int err);
 
 /**
+ * Offset of the version text (including a possible variant) for the loader's diagnostic.
+ */
+typedef struct PnSdkVersion {
+    int32_t major;
+    size_t start;
+} PnSdkVersion;
+
+/**
  * Where the SDK's setters put what moves between SDK versions, as offsets in the argument; -1 for what the SDK has no setter
  * for, or one whose code is not known.
  */
@@ -2263,6 +2319,15 @@ typedef struct PnSwkbdRequest {
     char guide[772];
     char initial[3007];
 } PnSwkbdRequest;
+
+/**
+ * The enabled text check selected by the SDK layout. A null callback skips the check.
+ */
+typedef struct PnSwkbdCheck {
+    void *callback;
+    void *data;
+    bool with_data;
+} PnSwkbdCheck;
 
 /**
  * A finger on the picture: 0 to 1 from its top left corner. `dm_touch` in front.h.
@@ -2454,6 +2519,11 @@ typedef struct PnUeHost {
      */
     int gate;
 } PnUeHost;
+
+typedef struct PnVideoLayout {
+    uint64_t bytes;
+    uint32_t stride;
+} PnVideoLayout;
 
 #ifdef __cplusplus
 extern "C" {
@@ -3098,6 +3168,16 @@ int64_t pn_hz_poll_left(int32_t ms,
                         bool changed);
 
 /**
+ * Select's timeout in Poll's milliseconds. Round a partial millisecond up so a short
+ * wait cannot turn into a busy poll, and cap before narrowing to a signed int.
+ *
+ * # Safety
+ *
+ * `tv` is null for an indefinite wait or points to two i64s (seconds, microseconds).
+ */
+int32_t pn_hz_select_timeout(const int64_t *tv);
+
+/**
  * What Select waits for, as a list for Poll: how many, 0 when no descriptor is in any set, -1 when one is no eventfd, no local UDP socket and not
  * `known`, or `room` is too small.
  *
@@ -3185,6 +3265,15 @@ bool pn_hz_fps_lock_value(PnFpsKind kind,
                           int fps,
                           uint64_t now,
                           uint64_t *value);
+
+/**
+ * Decide which writes the host must perform for an effective 20/30/60 Hz cap
+ * (zero for uncapped). The caller owns the row and applies the plan immediately.
+ */
+struct PnFpsStepPlan pn_hz_fps_steps(struct PnFpsSteps *state,
+                                     int32_t current,
+                                     int32_t cap,
+                                     bool hold);
 
 /**
  * Whether the rows can hold at `fps`: a count of display refreshes needs a rate that divides 60.
@@ -3965,6 +4054,27 @@ int32_t pn_hz_aac_decode(struct PnAac *aac,
                          int32_t most);
 
 /**
+ * Hardware availability is negative before the first probe. Only zero rules out a probe.
+ *
+ * # Safety
+ * `setting` is null or a valid C string for the duration of this call.
+ */
+struct PnAv1Policy pn_hz_av1_policy(const char *setting, int32_t available);
+
+/**
+ * Software MediaCodec implementations for which the host uses dav1d instead.
+ *
+ * # Safety
+ * `name` is the terminated codec name copied by the host.
+ */
+bool pn_hz_av1_software(const char *name);
+
+/**
+ * Zero means no override. The default frame delay follows the resolved thread count.
+ */
+struct PnAv1Workers pn_hz_av1_workers(long cores, int32_t threads, int32_t delay);
+
+/**
  * The colour space the SPS NAL unit `sps` (with its header byte) declares: `matrix` 0 BT.601, 1 BT.709, 2 BT.2020, and `full`
  * 1 for the full range. False, with nothing written, when it cannot be read: the caller keeps its own default.
  *
@@ -4074,6 +4184,19 @@ size_t pn_hz_movie_ogg_page(uint8_t *out,
                             bool first);
 
 /**
+ * Convert planar Vorbis samples to interleaved signed PCM. Rust float casts
+ * truncate and saturate. A non-number becomes silence.
+ *
+ * # Safety
+ * For nonempty input, planes holds channels pointers, each to frames samples.
+ * The disjoint output holds frames times channels writable samples.
+ */
+void pn_hz_movie_vorbis_pcm(int16_t *out,
+                            const float *const *planes,
+                            size_t frames,
+                            size_t channels);
+
+/**
  * Makes the TOC of `file` in memory from `alloc`, which the caller frees. False if the file is not such an NSP or cannot be read, with
  * the reason in `why` (cut off to fit `why_size` bytes with its 0).
  *
@@ -4085,6 +4208,13 @@ bool pn_hz_nsp_toc(const struct PnNspFile *file,
                    struct PnNspToc *toc,
                    char *why,
                    size_t why_size);
+
+struct PnOeGraphics pn_hz_oe_graphics(int32_t setting, int32_t mode);
+
+/**
+ * Default display resolution follows operation mode even with an explicit graphics scale.
+ */
+struct PnOeResolution pn_hz_oe_resolution(int32_t mode);
 
 /**
  * Pushes `msg` into `q`, coalescing 15/30/31/300 at their first queued position.
@@ -4547,6 +4677,22 @@ void nxhost_save_failed_callback(PnSaveFailedFn f, void *ctx);
 bool pn_hz_save_failed(int err);
 
 /**
+ * First recognized major version, or zero if absent.
+ *
+ * # Safety
+ * `text` must be readable for `len` bytes.
+ */
+struct PnSdkVersion pn_hz_sdk_version(const uint8_t *text, size_t len);
+
+/**
+ * Whether the file system log format names the Switch 2 build spec.
+ *
+ * # Safety
+ * `text` must be readable for `len` bytes.
+ */
+bool pn_hz_sdk_ounce(const uint8_t *text, size_t len);
+
+/**
  * [`style`] for the C side: the single Joy-Con every controller is in a game that supports nothing else, or 0. Player 1 is on No1
  * in such a game, in handheld mode too.
  */
@@ -4624,6 +4770,16 @@ void pn_hz_swkbd_put(const void *string,
 void pn_hz_swkbd_dialog(const uint8_t *arg, const uint8_t *dialog, char *message, size_t cap);
 
 /**
+ * Read the optional callback slots without assuming alignment. Prefer the
+ * user-data signature even when its data pointer is null.
+ *
+ * # Safety
+ * Each nonnegative offset in the discovered layout must address the corresponding
+ * flag byte or pointer within the live ShowKeyboardArg.
+ */
+struct PnSwkbdCheck pn_hz_swkbd_check(const uint8_t *arg, struct PnSwkbdLayout layout);
+
+/**
  * The front end's fingers changed: `touches` are all that are down now. Any thread.
  *
  * # Safety
@@ -4633,7 +4789,13 @@ void pn_hz_swkbd_dialog(const uint8_t *arg, const uint8_t *dialog, char *message
 void pn_hz_touch_set(const struct PnTouch *touches, int32_t n);
 
 /**
- * Fills an nn::hid::TouchScreenState with room for `max` touch points, 1 to 16, and returns how many it has.
+ * Forget unseen taps before publishing a change between handheld and docked mode.
+ */
+void pn_hz_touch_mode_change(void);
+
+/**
+ * Fills an nn::hid::TouchScreenState with room for `max` touch points, 0 to 16, and returns how many it has.
+ * Zero advances the same sample counter while docked without taking any contacts.
  *
  * # Safety
  *
@@ -4907,6 +5069,16 @@ int dm_ue_malloc_ue4_20(void);
  */
 void dm_ue_malloc_install(const struct PnUeModule *main,
                           const struct PnUeHost *host);
+
+/**
+ * The SDK supplies 16-bit dimensions. Widen before rounding the row and multiplying by height.
+ */
+struct PnVideoLayout pn_hz_video_layout(uint16_t width, uint16_t height);
+
+/**
+ * Writes and native handle lookups must both fit the complete picture in the pool.
+ */
+bool pn_hz_video_fits(uint64_t bytes, uint32_t index, uint64_t capacity);
 
 #ifdef __cplusplus
 }  // extern "C"

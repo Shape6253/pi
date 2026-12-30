@@ -910,6 +910,11 @@ extern int g_vattr_clear;
 #define PN_VKB_DRAW_INDIRECT 67108864
 
 /**
+ * Vulkan restarts triangle lists too (`primitiveTopologyListRestart`).
+ */
+#define PN_VKB_DRAW_LIST_RESTART 134217728
+
+/**
  * `DMSH_VK_F_ALPHA_TEST`: the pixel shader has the alpha test's constant.
  */
 #define PN_VKB_ENTRY_ALPHA_TEST 2048
@@ -2595,6 +2600,10 @@ typedef struct PnVkbCall {
      * It captures transform feedback.
      */
     bool capture;
+    /**
+     * It is one record of a multi-draw whose count the CPU read.
+     */
+    bool part;
 } PnVkbCall;
 
 /**
@@ -9418,6 +9427,18 @@ void pn_vkb_swapchain_suboptimal(struct PnVkbPresent *present,
 bool pn_vkb_swapchain_refresh(struct PnVkbPresent *present,
                               struct PnVkbSwapchain *swapchain,
                               bool frame_generation);
+
+/**
+ * Writes the sample table and its index words, 32 bytes, for a pass of `samples` samples (a count that is none counts as 1).
+ * `nvn2`: a Switch 2 game's.
+ *
+ * # Safety
+ *
+ * `out` must be valid for writes of 32 bytes.
+ */
+void pn_vkb_sample_rows(uint8_t *out,
+                        uint32_t samples,
+                        bool nvn2);
 
 /**
  * Takes the counters of `frame`, all of them since the start: `work` = draws and dispatches that ran, `dev` = the

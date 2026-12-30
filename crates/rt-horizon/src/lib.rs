@@ -109,6 +109,7 @@ pub mod mii;
 mod mods;
 pub mod motion;
 pub mod movie_aac;
+pub mod movie_av1;
 /// cbindgen:ignore
 #[cfg(target_os = "android")]
 mod movie_avc;
@@ -153,6 +154,7 @@ pub mod save_notice;
 /// cbindgen:ignore
 #[cfg(unix)]
 mod save_sync;
+pub mod sdk_strings;
 /// cbindgen:ignore
 #[cfg(all(test, unix, not(target_os = "android")))]
 #[path = "host_os/sdkinit.rs"]
@@ -165,3 +167,4 @@ pub mod touch;
 pub mod udp_local;
 pub mod ue_cvar;
 pub mod ue_malloc;
+pub mod video_layout;
