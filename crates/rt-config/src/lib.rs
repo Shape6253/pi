@@ -470,7 +470,7 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<AtomicBool>(), size_of::<bool>());
         assert_eq!(align_of::<AtomicBool>(), align_of::<bool>());
 
-        // 22 * 8 (176) + 155 * 4 (620) + 110 * 1 (110) = 906 bytes of fields; 912 with 8-byte alignment.
+        // 22 * 8 (176) + 156 * 4 (624) + 110 * 1 (110) = 910 bytes of fields; 912 with 8-byte alignment.
         assert_eq!(align_of::<PnLiveControls>(), 8);
         assert_eq!(size_of::<PnLiveControls>(), 912);
 
@@ -479,7 +479,7 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<PnGpuFloorPolicy>(), size_of::<u8>());
         assert_eq!(size_of::<PnConfigStrId>(), size_of::<u32>());
         assert_eq!(size_of::<PnVulkanDevConfig>() % align_of::<PnVulkanDevConfig>(), 0);
-        assert_eq!(size_of::<PnPresentConfig>(), 24);
+        assert_eq!(size_of::<PnPresentConfig>(), 28);
         assert_eq!(align_of::<PnPresentConfig>(), 4);
         assert_eq!(size_of::<PnPresentConfig>() % align_of::<PnPresentConfig>(), 0);
         assert_eq!(size_of::<PnPsoConfig>() % align_of::<PnPsoConfig>(), 0);
@@ -719,7 +719,7 @@ thermal_cap_30fps = true
     fn present_mailbox_config_parsing_and_layout() {
         let def = PnPresentConfig::default();
         assert!(!def.mailbox);
-        assert_eq!(size_of::<PnPresentConfig>(), 24);
+        assert_eq!(size_of::<PnPresentConfig>(), 28);
         assert_eq!(align_of::<PnPresentConfig>(), 4);
 
         let parse_mailbox = |val: Option<&str>| {

@@ -9,7 +9,7 @@
 // nvn_present.c's frame statistics read (gpb_presented_time)
 #include "vka.h"
 #include "vka_hal.h"
-#include "../../include/pn_scheduler.h"   // the panel's refresh grid, the acquire and wait policy, the picture's rectangle
+#include "../../include/pn_scheduler.h"   // the panel's refresh grid, the acquire and wait policy, the picture's rectangle, DM_VK_LATENCY
 #include "../../include/pn_vk_backend.h"
 #include <stdio.h>
 #include "vk_android.h"
@@ -235,14 +235,6 @@ static int rot_ready(VkFormat fmt) {
     g_rot.state = 1; g_rot.fmt = fmt;
     return 1;
 }
-static VkFormat raw_unorm_twin(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
-    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
-    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
-    default: return f;
-    }
-}
 // The window texture's own format, for the views the present samples it through (rot_copy, fsr_copy) and the screenshot. Textures of one memory and shape share one image
 // (vka_tex.c same_shape): Fire Emblem Fortune's Weave's 3840x2160 RGBA8 sRGB window textures lie over its A2B10G10R10 target and share that image, made in VkFormat 64 with RGBA8 in its format list.
 // The game draws its frame through an RGBA8 view, so the image's own format reads RGBA8 bits as 10:10:10:2 (black as blue, the rest posterised). The present takes the
@@ -276,25 +268,15 @@ static void rot_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, 
         .b = VK_COMPONENT_SWIZZLE_R,
         .a = VK_COMPONENT_SWIZZLE_A
     };
-    VkImageView view = ok ? vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL) : VK_NULL_HANDLE;
+    VkImageView view = ok ? vka_view(im, g_pfmt ? g_pfmt : pn_tex_raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL) : VK_NULL_HANDLE;
     if (view) {
         VkDescriptorImageInfo ii = {g_rot.samp[linear && !present_nearest()], view, VK_IMAGE_LAYOUT_GENERAL};   // DM_VK_PRESENT_NEAREST: the launcher's Upscaler, nearest neighbor
         VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_rot.set[k], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
         vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
-        float W = (float)g_ext.width, H = (float)g_ext.height;   // the image; the display is H x W for a quarter turn
-        VkViewport v = {0, 0, 0, 0, 0, 1};
-        float a, b, c, d;   // display-local (ul, vl) = (a px + b py + e, c px + d py + f) for the viewport's own (px, py)
-        float e, f;
-        switch (g_pre) {
-        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:  v.x = W - (float)(dy + dh); v.y = (float)dx; v.width = (float)dh; v.height = (float)dw; a = 0; b = 1; e = 0; c = -1; d = 0; f = 1; break;
-        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: v.x = (float)dy; v.y = H - (float)(dx + dw); v.width = (float)dh; v.height = (float)dw; a = 0; b = -1; e = 1; c = 1; d = 0; f = 0; break;
-        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: v.x = W - (float)(dx + dw); v.y = H - (float)(dy + dh); v.width = (float)dw; v.height = (float)dh; a = -1; b = 0; e = 1; c = 0; d = -1; f = 1; break;
-        default:                                      v.x = (float)dx; v.y = (float)dy; v.width = (float)dw; v.height = (float)dh; a = 1; b = 0; e = 0; c = 0; d = 1; f = 0; break;
-        }
-        // texture (u, v) = (cx + ul cw, cy + vl ch) / size, vl turned over for a lower-left origin (stored bottom-up)
-        float tw = (float)im->w, th = (float)im->h, su = cw / tw, sv = ch / th, ou = cx / tw, ov = cy / th;
-        if (vka_present_origin_ll()) { sv = -sv; ov = (cy + ch) / th; }   // the window's origin
-        float pc[6] = {su * a, su * b, sv * c, sv * d, ou + su * e, ov + sv * f};
+        PnPictureTurn t = pn_sched_picture_turn(g_pre, (int)g_ext.width, (int)g_ext.height, dx, dy, dw, dh);
+        VkViewport v = {t.viewport[0], t.viewport[1], t.viewport[2], t.viewport[3], 0, 1};
+        float pc[6];
+        pn_sched_picture_uv(t.unit, cx, cy, cw, ch, (int)im->w, (int)im->h, vka_present_origin_ll(), pc);
         VkRect2D sc = {{0, 0}, g_ext};
         rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_rot.pipe);
         rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_rot.lay, 0, 1, &g_rot.set[k], 0, NULL);
@@ -431,7 +413,7 @@ static uint32_t fsr_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static void letterbox_turn(int dx, int dy, int dw, int dh, VkViewport *v, int m[6]);
 static void onepass_draw(VkCommandBuffer cb, uint32_t idx, VkPipeline pipe, VkPipelineLayout lay, VkDescriptorSet set, const void *pc, uint32_t pcsize, const VkViewport *v);
 static int fsr_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, int cx, int cy, int cw, int ch, int dx, int dy, int dw, int dh) {
-    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, NULL);
+    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : pn_tex_raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, NULL);
     if (!src) { VRED_ONCE("FSR: window texture serial %llu (format %#x) has no view to sample: blitted", (unsigned long long)im->serial, im->d.format); return 0; }
     vka_barrier(cb);   // the replay's writes to the window texture (earlier submissions, in submission order)
     VkDescriptorImageInfo ii[2] = {{g_fsr.samp, src, VK_IMAGE_LAYOUT_GENERAL}, {g_fsr.samp, g_fsr.view[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
@@ -480,13 +462,9 @@ static int fsr_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, i
 // the one-pass scaling steps (the CRT look, SGSR 1). letterbox_turn: the viewport of the letterbox [dx, dx + dw) x [dy, dy + dh) on the swapchain image turned
 // by g_pre, and m: the swapchain pixel q back to the letterbox's, q.x * m[0..1] + q.y * m[2..3] + m[4..5] (fsr_copy's RCAS pass turns the same way)
 static void letterbox_turn(int dx, int dy, int dw, int dh, VkViewport *v, int m[6]) {
-    int W = (int)g_ext.width, H = (int)g_ext.height;
-    switch (g_pre) {
-    case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:  *v = (VkViewport){(float)(W - dy - dh), (float)dx, (float)dh, (float)dw, 0, 1}; memcpy(m, (int[6]){0, -1, 1, 0, -dx, W - 1 - dy}, 6 * sizeof *m); break;
-    case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: *v = (VkViewport){(float)dy, (float)(H - dx - dw), (float)dh, (float)dw, 0, 1}; memcpy(m, (int[6]){0, 1, -1, 0, H - 1 - dx, -dy}, 6 * sizeof *m); break;
-    case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: *v = (VkViewport){(float)(W - dx - dw), (float)(H - dy - dh), (float)dw, (float)dh, 0, 1}; memcpy(m, (int[6]){-1, 0, 0, -1, W - 1 - dx, H - 1 - dy}, 6 * sizeof *m); break;
-    default:                                      *v = (VkViewport){(float)dx, (float)dy, (float)dw, (float)dh, 0, 1}; memcpy(m, (int[6]){1, 0, 0, 1, -dx, -dy}, 6 * sizeof *m); break;
-    }
+    PnPictureTurn t = pn_sched_picture_turn(g_pre, (int)g_ext.width, (int)g_ext.height, dx, dy, dw, dh);
+    *v = (VkViewport){t.viewport[0], t.viewport[1], t.viewport[2], t.viewport[3], 0, 1};
+    memcpy(m, t.pixel, sizeof t.pixel);
 }
 // One covering-triangle pass of pipe into the viewport v of swapchain image idx, the rest cleared black (the bars), the image left ready to present
 static void onepass_draw(VkCommandBuffer cb, uint32_t idx, VkPipeline pipe, VkPipelineLayout lay, VkDescriptorSet set, const void *pc, uint32_t pcsize, const VkViewport *v) {
@@ -554,7 +532,7 @@ static int crt_ready(VkFormat fmt) {
 // by g_pre as fsr_copy's RCAS pass turns it), the rest black. 0 = nothing recorded (the texture has no view to sample): the caller scales the picture as before
 static int crt_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, int cx, int cy, int cw, int ch, int dx, int dy, int dw, int dh) {
     static const VkComponentMapping swz_rb = {.r = VK_COMPONENT_SWIZZLE_B, .g = VK_COMPONENT_SWIZZLE_G, .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_A};
-    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL);
+    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : pn_tex_raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL);
     if (!src) { VRED_ONCE("CRT: window texture serial %llu (format %#x) has no view to sample: shown without it", (unsigned long long)im->serial, im->d.format); return 0; }
     vka_barrier(cb);   // the replay's writes to the window texture (earlier submissions, in submission order)
     VkDescriptorImageInfo ii = {g_crt.samp, src, VK_IMAGE_LAYOUT_GENERAL};
@@ -622,7 +600,7 @@ static int sgsr_ready(VkFormat fmt) {
 // 0 = nothing recorded (the texture has no view to sample): the caller scales the picture as before
 static int sgsr_copy(VkCommandBuffer cb, unsigned k, uint32_t idx, vka_img *im, int cx, int cy, int cw, int ch, int dx, int dy, int dw, int dh) {
     static const VkComponentMapping swz_rb = {.r = VK_COMPONENT_SWIZZLE_B, .g = VK_COMPONENT_SWIZZLE_G, .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_A};
-    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL);
+    VkImageView src = vka_view(im, g_pfmt ? g_pfmt : pn_tex_raw_unorm_twin(im->f.vk), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, vka_swap_rb() ? &swz_rb : NULL);
     if (!src) { VRED_ONCE("SGSR 1: window texture serial %llu (format %#x) has no view to sample: scaled without it", (unsigned long long)im->serial, im->d.format); return 0; }
     vka_barrier(cb);   // the replay's writes to the window texture (earlier submissions, in submission order)
     VkDescriptorImageInfo ii = {g_sgp.samp, src, VK_IMAGE_LAYOUT_GENERAL};
@@ -940,6 +918,7 @@ static void timing_poll(void) {
     VkPastPresentationTimingGOOGLE pt[16]; uint32_t n = 16;
     if (vk.vkGetPastPresentationTimingGOOGLE(V.dev, g_swap, &n, pt) < 0) return;
     for (uint32_t i = 0; i < n; i++) pres_note(pt[i].presentID, pt[i].actualPresentTime / 1e9);
+    if (PN_SCHED(pn_sched_latency_on(), 0)) for (uint32_t i = 0; i < n; i++) PN_SCHED(pn_sched_latency_shown(pt[i].presentID, pt[i].actualPresentTime), (void)0);
     // PEANUTS: raw driver feedback, correlated by present ID with the request below and SurfaceFlinger frame history. Disabled outside diagnosis.
     if (present_trace_on()) for (uint32_t i = 0; i < n; i++)
         VLOG("present trace shown id=%u desired=%llu actual=%llu earliest=%llu margin=%llu poll=%llu",
@@ -949,7 +928,8 @@ static void timing_poll(void) {
     // dropped (readings off the grid: the panel changed its mode on its own) the driver's refresh period is read again, as after a window frame rate change
     pn_sched_panel_seed(&g_panel, g_refresh_ns);
     struct timespec pause = {0, 0};   // ends a display at half its rate (pn_sched_meter_shown)
-    for (uint32_t i = 0; i < n; i++) pause.tv_nsec += (long)pn_sched_meter_shown(&g_lead, pt[i].desiredPresentTime, pt[i].actualPresentTime);
+    for (uint32_t i = 0; i < n; i++) pause.tv_nsec += (long)pn_sched_meter_shown(&g_lead, pt[i].desiredPresentTime, pt[i].actualPresentTime, pt[i].earliestPresentTime, pt[i].presentMargin);
+    if (pause.tv_nsec) VLOG("present: the display takes only every second image: the present thread pauses for %ld ms (pause %u in a row, DM_VK_FG_GRID)", pause.tv_nsec / 1000000, g_lead.pauses);
     if (pause.tv_nsec) nanosleep(&pause, NULL);
     for (uint32_t i = 0; i < n; i++) if (pn_sched_panel_sample(&g_panel, pt[i].actualPresentTime) && !g_refresh_n) g_refresh_n = 1;
     atomic_store_explicit(&g_panel_ns, g_panel.period, memory_order_relaxed); atomic_store_explicit(&g_panel_seed, g_panel.seed, memory_order_relaxed);
@@ -1020,9 +1000,9 @@ static void refresh_poll(void) {
 }
 static VkFormat present_fmt(const pq_item *it, const vka_img *im) {
     if (!im) return VK_FORMAT_UNDEFINED;
-    VkFormat own = raw_unorm_twin(im->f.vk); vka_fmt wf;
+    VkFormat own = pn_tex_raw_unorm_twin(im->f.vk); vka_fmt wf;
     if (it->src || !vka_fmt_of(it->t.d.format, &wf)) return own;
-    VkFormat w = raw_unorm_twin(wf.vk);
+    VkFormat w = pn_tex_raw_unorm_twin(wf.vk);
     if (w == own || !(pn_tex_formats_has(&im->fl, im->f.vk, w) || pn_tex_formats_has(&im->fl, im->f.vk, wf.vk))) return own;
     static int told; if (!told++) VLOG("present: window texture serial %llu (NVN format %#x, VkFormat %d) shares an image of VkFormat %d: presented through a view in its own format",
                                       (unsigned long long)it->t.serial, it->t.d.format, wf.vk, im->f.vk);
@@ -1036,13 +1016,19 @@ static VkFence acq_fence(unsigned k) {
     if (use == PN_ACQ_FENCE_RESET && vk.vkResetFences(V.dev, 1, &g_fr[k].acqf)) return VK_NULL_HANDLE;
     return use == PN_ACQ_FENCE_NONE ? VK_NULL_HANDLE : g_fr[k].acqf;
 }
+int dm_coop_active_play(void) __attribute__((weak));                // engine/host/hle_coop.c: 1 only when a room/peers or explicit co-op session are active
+struct coop_node *dm_coop_node_made(void) __attribute__((weak));   // engine/host/hle_coop.c: absent in a build without the co-op module
+static int local_play(void) {
+    if (&dm_coop_active_play) return dm_coop_active_play();
+    return &dm_coop_node_made && dm_coop_node_made();
+}
 static int present_one(const pq_item *it) {
     if (!g_surf || vka_hung()) return 0;
     { static int rw = -1; int w = rot_wanted(); if (rw >= 0 && w != rw) { VLOG("DM_VK_PRETRANSFORM=%d: new swapchain", w); g_recreate = 1; } rw = w; }
     if (!g_swap || g_recreate) { if (g_swap) { swap_destroy(0); } if (!swap_create()) return 0; }
     vka_img *im = it->src ? vka_tex_ref(it->src) : vka_tex_acquire(it->t.serial);
     if (!im && !it->src && it->pin) im = vka_tex_ref(it->pin);   // it->pin (DM_VK_PRESENT_BY_STORAGE) only when the serial has no image here either
-    g_pfmt = present_fmt(it, im); int ownfmt = im && g_pfmt != raw_unorm_twin(im->f.vk);   // a view in the window texture's format: sampled, never blitted (a blit reads the image's format)
+    g_pfmt = present_fmt(it, im); int ownfmt = im && g_pfmt != pn_tex_raw_unorm_twin(im->f.vk);   // a view in the window texture's format: sampled, never blitted (a blit reads the image's format)
     unsigned k = g_fi++ % NFRAME;
     if (!g_fr[k].cb) {
         if (!g_ppool) { VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf}; vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_ppool); }
@@ -1187,6 +1173,8 @@ static int present_one(const pq_item *it) {
     if (live) pw_env = atomic_load_explicit(&live->present_prewait, memory_order_acquire);
 #endif
     int pw = pn_sched_present_prewait(pw_env, V.tl_host, no_pw, g_fg_on);   // PEANUTS: the default is read live (frame generation can start after the first present); an explicit 0 / 1 wins
+    // DM_VK_LATENCY=2 leaves this wait out for some frames, as DM_VK_PRESENT_PREWAIT=0 does for all, where nothing else decides it
+    if (it->ticket && PN_SCHED(pn_sched_latency_on(), 0) && !PN_SCHED(pn_sched_latency_wait(it->ticket, pw && pw_env < 0 && !g_fg_on && !local_play() && it->fence && it->fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE)), 1)) pw = 0;
     if (it->fence && !vka_hung() && pw && it->fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE)) {
         uint64_t gt0 = now_ns();
         VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns); vka_tl_wait(V.tl, it->fence, vka_hang_ns());   // a timeout: the submission below waits as before, and the hang handling sees it
@@ -1286,7 +1274,7 @@ static int present_one(const pq_item *it) {
             if (want < now) want = now;
             g_last_desired = want; want -= g_refresh_ns / 2;
         } else g_last_desired = 0;
-        if (meter && grid) pn_sched_meter_queued(&g_lead, want);
+        if (meter && grid) pn_sched_meter_queued(&g_lead, want, now_ns());
         VkPresentTimeGOOGLE pt = {(uint32_t)it->ticket, want};
         VkPresentTimesInfoGOOGLE ptv = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = (V.display_timing && !g_swap_mailbox) ? &ptv : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_sdone[idx], .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
@@ -1303,6 +1291,7 @@ static int present_one(const pq_item *it) {
     pthread_mutex_unlock(&V.qmu);
     g_fr[k].held = im;
     g_fr[k].submitted = !r;   // a failed submission leaves the fence reset: nothing would ever signal it, and the wait for slot k would not end
+    if (!r && it->ticket && PN_SCHED(pn_sched_latency_on(), 0)) PN_SCHED(pn_sched_latency_queued(it->ticket, now_ns()), (void)0);
     if (!r) vka_ctl_shot_done(g_fr[k].fence);
     if (rb) vka_rb_submitted(g_fr[k].fence, !r);   // texture readback: the copies recorded above are done when this fence signals
     if (r == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) vka_device_lost(r ? "the present's submission" : "vkQueuePresentKHR");
@@ -1359,6 +1348,7 @@ static void *present_main(void *arg) {
         if (shown && peanuts_tick) peanuts_tick();   // the companion's per-frame tick (engine/peanuts)
         if (!shown || !V.display_timing || g_swap_mailbox) pres_note(it.ticket, shown ? now_ns() / 1e9 : -1);
         vka_fps_note(shown, 0);
+        if (PN_SCHED(pn_sched_latency_on(), 0)) { char line[2048]; if (PN_SCHED(pn_sched_latency_report(it.ticket, line, sizeof line), (line[0] = 0))) VLOG("%s", line); }
         pthread_mutex_lock(&g_pmu);
         if (it.ticket > g_pq_done) g_pq_done = it.ticket;
         pthread_cond_broadcast(&g_pcv);
@@ -1367,6 +1357,9 @@ static void *present_main(void *arg) {
 }
 void vka_present_init(void) {
     pthread_t th;
+#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
+    if (vka_rt_cfg()) PN_SCHED(pn_sched_latency_start(vka_rt_cfg()->present.latency, now_ns()), (void)0);
+#endif
     if (pthread_create(&th, NULL, present_main, NULL)) { VRED("cannot start the present thread"); return; }
     pthread_detach(th);
     pthread_mutex_lock(&g_pmu); g_thread_up = 1; pthread_mutex_unlock(&g_pmu);
@@ -1386,6 +1379,7 @@ uint64_t vka_present_reserve(void) {
     }
     uint64_t tk = ++g_pq_in;
     pthread_mutex_unlock(&g_pmu);
+    if (PN_SCHED(pn_sched_latency_on(), 0)) { int nxhost_fps_limit_get(void) __attribute__((weak)); uint64_t dr; gpb_stats(NULL, &dr); PN_SCHED(pn_sched_latency_present(tk, dr, &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0, now_ns()), (void)dr); }
     return tk;
 }
 void vka_present_fill(uint64_t tk, const tex_t *t, double period_s, const int crop[4], vka_img *pin) {   // pin, taken on the game's thread before it can finalize the texture
@@ -1458,12 +1452,6 @@ int gpb_link_wait_ticks(int ticks, uint64_t timeout_ns) { (void)ticks; (void)tim
 // A pacing period in whole refreshes of the panel (DM_VK_PACE_PANEL, live, default 1): the acquire pacer's slot period (hle_nvn.c), the frame limiter's (hle_fpslock.c)
 // and the vi vsync event's (hle_sdk16.c). The period as given when the switch is off, nothing is measured yet, it is no whole number of refreshes within 2 %,
 // or local play is on (pn_sched_panel_tick). Any thread
-int dm_coop_active_play(void) __attribute__((weak));                // engine/host/hle_coop.c: 1 only when a room/peers or explicit co-op session are active
-struct coop_node *dm_coop_node_made(void) __attribute__((weak));   // engine/host/hle_coop.c: absent in a build without the co-op module
-static int local_play(void) {
-    if (&dm_coop_active_play) return dm_coop_active_play();
-    return &dm_coop_node_made && dm_coop_node_made();
-}
 uint64_t vka_panel_tick(uint64_t period_ns) {
     return pn_sched_panel_tick(period_ns, atomic_load_explicit(&g_panel_ns, memory_order_relaxed), pace_panel_on(), local_play());
 }
@@ -1489,6 +1477,5 @@ void vka_panel_line(unsigned long long frame, const double *iv_ms, unsigned n, u
          atomic_exchange_explicit(&g_grid_timed, 0, memory_order_relaxed), atomic_exchange_explicit(&g_grid_presents, 0, memory_order_relaxed), atomic_exchange_explicit(&g_grid_late, 0, memory_order_relaxed),
          present_grid_on() ? "" : " (DM_VK_PRESENT_GRID=0)", acq, comp);
 }
-
 
 static void *selftest_main(void *arg) { vka_fp_host("vk-selftest"); int r = nxhost_vk_selftest(NULL, (int)(intptr_t)arg); VLOG("selftest (NXHOST_VK_SELFTEST) ended: %s", r ? "FAILED" : "passed"); return NULL; }

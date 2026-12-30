@@ -84,15 +84,11 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_mapbudget
 # the preparing step guard (vka_psoguard.h)
 	$(B)/t_android_psoguard
-# detached prewarm pause barrier during pp_prepare (vka_pwquiesce.h)
-	$(B)/t_android_pwquiesce
 # the pixel-input cover pairs (vka_ppcover.h)
 	$(B)/t_android_ppcover
 	$(B)/t_android_auto
 	$(B)/t_android_dgate
 	$(B)/t_android_presentpin   # the present's pin only on a serial miss (vka_presentpin.h)
-	$(B)/t_android_imgdecl   # the declared-format scan (vka_imgdecl.h)
-	$(B)/t_android_tbstatic   # static texel buffers (vka_tbuf.h vktb_static_step)
 	$(B)/t_android_imgfam   # image families (vka_imgfam.h)
 # A BindProgram record's own copy of the program and its keys (nvn_progsnap.h)
 	$(B)/t_nvn_progsnap
@@ -106,8 +102,6 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 # uncompressed SPARSE plain-pool tracking and 2D_ARRAY mip mirroring (profile sparse_plain_all)
 	$(B)/t_android_sparse_plain
 	$(B)/t_android_pckeep
-# cross-format compute storage aliasing
-	$(B)/t_android_csalias
 # cube views' layers, NVN cubes as Vulkan faces
 	$(B)/t_android_cubeview
 # occlusion queries out of tile memory (DM_VK_OQ_SYSMEM)
@@ -125,7 +119,6 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_fgbackend
 	$(B)/t_android_fpenv
 	$(B)/t_android_qsched
-	$(B)/t_android_prepass
 	$(B)/t_android_tlsig
 	$(B)/t_android_compwake
 	$(B)/t_android_ctlenv
@@ -142,8 +135,6 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_pend_race
 	$(B)/t_android_placediag
 	$(B)/t_android_psosync
-	$(B)/t_android_resscale
-	$(B)/t_android_tbuf
 	$(B)/t_android_tf
 	$(B)/t_android_warmnote
 	$(B)/t_android_zonly
@@ -214,15 +205,11 @@ no-host-build: $(addprefix $(B)/,$(NO_HOST_BUILD)) fs-directory audio-device res
 	$(B)/t_android_mapbudget
 # PEANUTS: the preparing step guard (vka_psoguard.h)
 	$(B)/t_android_psoguard
-# PEANUTS: detached prewarm pause barrier during pp_prepare (vka_pwquiesce.h)
-	$(B)/t_android_pwquiesce
 # PEANUTS: the pixel-input cover pairs (vka_ppcover.h)
 	$(B)/t_android_ppcover
 	$(B)/t_android_auto
 	$(B)/t_android_dgate
 	$(B)/t_android_presentpin   # PEANUTS(upstream-candidate): the present's pin only on a serial miss (vka_presentpin.h)
-	$(B)/t_android_imgdecl   # PEANUTS: the declared-format scan (vka_imgdecl.h)
-	$(B)/t_android_tbstatic   # static texel buffers (vka_tbuf.h vktb_static_step)
 	$(B)/t_android_imgfam   # image families (vka_imgfam.h)
 # A BindProgram record's own copy of the program and its keys (nvn_progsnap.h)
 	$(B)/t_nvn_progsnap
@@ -235,8 +222,6 @@ no-host-build: $(addprefix $(B)/,$(NO_HOST_BUILD)) fs-directory audio-device res
 # PEANUTS: uncompressed SPARSE plain-pool tracking and 2D_ARRAY mip mirroring (profile sparse_plain_all)
 	$(B)/t_android_sparse_plain
 	$(B)/t_android_pckeep
-# PEANUTS: cross-format compute storage aliasing
-	$(B)/t_android_csalias
 # PEANUTS(upstream-candidate): cube views' layers, NVN cubes as Vulkan faces
 	$(B)/t_android_cubeview
 # PEANUTS: occlusion queries out of tile memory (DM_VK_OQ_SYSMEM)
@@ -251,7 +236,6 @@ no-host-build: $(addprefix $(B)/,$(NO_HOST_BUILD)) fs-directory audio-device res
 	$(B)/t_android_gmem
 	$(B)/t_android_fpenv
 	$(B)/t_android_qsched
-	$(B)/t_android_prepass
 	$(B)/t_android_tlsig
 	$(B)/t_android_compwake
 	$(B)/t_android_memu
@@ -587,7 +571,7 @@ coverage:
 	@$(call cov_export,$(B)/cov)
 # t_android_texcontent joins the list below
 # The Android host's pure parts (engine/host/android): resampler, channel map, SPS size, MediaCodec picture layouts; gamepad / touch / sensor mapping
-run: $(B)/t_android_av $(B)/t_android_input $(B)/t_android_shlib $(B)/t_android_spvpatch $(B)/t_android_imgmem $(B)/t_android_zshare $(B)/t_android_mapbudget $(B)/t_android_psoguard $(B)/t_android_ppcover $(B)/t_android_wbfollow $(B)/t_android_pckeep $(B)/t_android_ovl $(B)/t_android_pace $(B)/t_android_skipwarn $(B)/t_android_gmem $(B)/t_android_fpenv $(B)/t_android_qsched $(B)/t_android_prepass $(B)/t_android_tlsig $(B)/t_android_texown $(B)/t_android_texcontent $(B)/t_android_memu $(B)/t_android_auto $(B)/t_android_dgate $(B)/t_android_presentpin $(B)/t_android_glattr $(B)/t_android_imgdecl   # PEANUTS: t_android_glattr, t_android_imgdecl $(B)/t_android_compwake
+run: $(B)/t_android_av $(B)/t_android_input $(B)/t_android_shlib $(B)/t_android_spvpatch $(B)/t_android_imgmem $(B)/t_android_zshare $(B)/t_android_mapbudget $(B)/t_android_psoguard $(B)/t_android_ppcover $(B)/t_android_wbfollow $(B)/t_android_pckeep $(B)/t_android_ovl $(B)/t_android_pace $(B)/t_android_skipwarn $(B)/t_android_gmem $(B)/t_android_fpenv $(B)/t_android_qsched $(B)/t_android_tlsig $(B)/t_android_texown $(B)/t_android_texcontent $(B)/t_android_memu $(B)/t_android_auto $(B)/t_android_dgate $(B)/t_android_presentpin $(B)/t_android_glattr   # PEANUTS: t_android_glattr $(B)/t_android_compwake
 $(B)/t_android_av: t_android_av.c ../android/av_android.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(WEAK_HOST) -o $@ t_android_av.c
 # plat/movie_avc_android.c on Linux against a stand-in MediaCodec (stub_media/): the measured H.264 reorder bound
@@ -632,10 +616,6 @@ $(B)/t_android_mapbudget: t_android_mapbudget.c ../../include/pn_memory.h $(RT_L
 # The preparing step's MemAvailable floor (rt-pso/src/pso_gate.rs; vka_pso.c pp_prepare); the programs a killed run ended in: crates/rt-pso prep_guard.rs
 $(B)/t_android_psoguard: t_android_psoguard.c ../../include/pn_pso.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_psoguard.c $(call RT_LINK,pso)
-# detached prewarm pause barrier during pp_prepare (vka_pwquiesce.h; vka_pso.c pw_main, pp_prepare)
-$(B)/t_android_pwquiesce: t_android_pwquiesce.c $(VKA)/vka_pwquiesce.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pwquiesce.c -lpthread
-run: $(B)/t_android_pwquiesce
 # the pixel-input cover pairs (crates/rt-pso/src/ppcover.rs)
 # The preparing step's pairs without the pixel-input cover pairs (rt-pso/src/ppcover.rs; vka_pso.c pcl_open)
 $(B)/t_android_ppcover: t_android_ppcover.c ../../include/pn_pso.h $(RT_LIB) | $(B)
@@ -684,9 +664,6 @@ $(B)/t_android_dgate: t_android_dgate.c ../../include/pn_engine_config.h $(RT_LI
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_dgate.c $(call RT_LINK,config)
 $(B)/t_android_presentpin: t_android_presentpin.c $(VKA)/vka_presentpin.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_presentpin.c
-# the storage image formats a module declares, by set 0 binding (vka_imgdecl.h vkid_spv_scan)
-$(B)/t_android_imgdecl: t_android_imgdecl.c $(VKA)/vka_imgdecl.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_imgdecl.c
 # the colour targets a draw that writes no colour is given on Qualcomm's driver (rt-pso/src/zonly.rs; vka_pso.c DM_VK_DEPTH_ONLY_BLEND)
 $(B)/t_android_zonly: t_android_zonly.c ../../include/pn_pso.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_zonly.c $(call RT_LINK,pso)
@@ -694,10 +671,6 @@ run: $(B)/t_android_zonly
 # The pipeline cache stamp: which file a run reads after a shader library update (rt-pso/src/stamp.rs; rt-vk-backend/src/pipeline/cache.rs)
 $(B)/t_android_pckeep: t_android_pckeep.c $(RT_LIB) ../../include/pn_pso.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pckeep.c $(call RT_LINK,pso)
-# cross-format compute storage aliasing (vka_csalias.h; vka_draw.c cs_img_alias_prep)
-run: $(B)/t_android_csalias
-$(B)/t_android_csalias: t_android_csalias.c $(VKA)/vka_csalias.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ $<
 # a cube view's layer range, NVN cubes as Vulkan faces (rt-texture; vka_tex_desc.c cube_view_layers)
 run: $(B)/t_android_cubeview
 $(B)/t_android_cubeview: t_android_cubeview.c ../../include/pn_texture.h $(RT_LIB) | $(B)
@@ -747,14 +720,6 @@ $(B)/t_android_placediag: t_android_placediag.c $(VKA)/vka_placediag.h $(VKA)/vk
 .PHONY: android-placediag
 android-placediag: $(B)/t_android_placediag
 	$(B)/t_android_placediag
-# the resolution scale's arithmetic (vka_resscale.h; vka_tex.c vka_resscale.inc, DM_RES_SCALE): the factor, image sizes, rectangles, the table of
-# shapes kept at 1x and the scan of a module for the translator's scale code. Built with run; android-resscale builds and runs it
-run: $(B)/t_android_resscale
-$(B)/t_android_resscale: t_android_resscale.c $(VKA)/vka_resscale.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_resscale.c
-.PHONY: android-resscale
-android-resscale: $(B)/t_android_resscale
-	$(B)/t_android_resscale
 # transform feedback on the Vulkan replay, the part with no Vulkan (rt-pso): the capture layout of a control section and the module rewrite,
 # validated by spirv-val when it is on the PATH; DM_VK_SPV_DIR=<.spv folder> adds those modules. Built with run; android-tf builds and runs it
 run: $(B)/t_android_tf
@@ -787,22 +752,6 @@ $(B)/t_android_fgbackend: t_android_fgbackend.c $(VKA)/vka_fg_backend.h ../../in
 .PHONY: android-fgbackend
 android-fgbackend: $(B)/t_android_fgbackend
 	$(B)/t_android_fgbackend
-# how a texel buffer is read (vka_tbuf.h; vka_draw.c tbuf_view, DM_VK_TBUF_GW): in place, the CPU's copy or a copy the GPU makes, for every combination
-# of its inputs, and which GPU writes count as pending. Built with run; android-tbuf builds and runs it
-run: $(B)/t_android_tbuf
-$(B)/t_android_tbuf: t_android_tbuf.c $(VKA)/vka_tbuf.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_tbuf.c
-.PHONY: android-tbuf
-android-tbuf: $(B)/t_android_tbuf
-	$(B)/t_android_tbuf
-# Static texel buffers (vka_tbuf.h vktb_static_step; vka_draw.c tbuf_static, DM_VK_TBUF_STATIC): which read-only texel buffers are viewed in place instead of copied,
-# over a model of the dirty tracker. Built with run; android-tbstatic builds and runs it
-run: $(B)/t_android_tbstatic
-$(B)/t_android_tbstatic: t_android_tbstatic.c $(VKA)/vka_tbuf.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_tbstatic.c
-.PHONY: android-tbstatic
-android-tbstatic: $(B)/t_android_tbstatic
-	$(B)/t_android_tbstatic
 # Image families (vka_imgfam.h; rt-vk-backend images.rs, DM_VK_IMG_FAMILY): live resolution variants share one allocation, sized by the largest live description.
 # Built with run; android-imgfam builds and runs it
 run: $(B)/t_android_imgfam
@@ -884,9 +833,6 @@ $(B)/t_android_glattr: t_android_glattr.c ../../include/pn_gpu_hal.h $(RT_LIB) |
 # GPU waits across NVN queues on the Android replay (engine/gfx/vk_android/vka_qsched.h): parks, producers, the SDK's predicates, syncs, timeline signals, safety valves
 $(B)/t_android_qsched: t_android_qsched.c $(VKA)/vka_qsched.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_qsched.c
-# mesh_prepass_cut's depth-image rule on the Android replay (engine/gfx/vk_android/vka_prepass.h): by the depth target's shape, a shadow image not cut
-$(B)/t_android_prepass: t_android_prepass.c $(VKA)/vka_prepass.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_prepass.c
 # Host-signalled timelines on the Android replay (crates/rt-vk-backend/src/tlsig.rs): queue order, the ring's bound, strictly increasing signals per timeline
 $(B)/t_android_tlsig: t_android_tlsig.c ../../include/pn_vk_backend.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_tlsig.c $(call RT_LINK,vk_backend)

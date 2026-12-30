@@ -100,6 +100,13 @@
 #define PN_TEX_RELIST_N 16
 
 /**
+ * The factor's unit: quarters.
+ */
+#define PN_TEX_RS_ONE 4
+
+#define PN_TEX_RS_DENY_MAX 256
+
+/**
  * Sampler IDs: every pool's span (Three Houses binds two pools, Dark Souls Remastered 12 of 2,304 samplers).
  */
 #define PN_TEX_SAMPLER_IDS (4096 * 8)
@@ -110,10 +117,25 @@
 #define PN_TEX_MAP_EPOCHS 256
 
 /**
+ * The scratch images kept.
+ */
+#define VKA_CSA_CACHE 8
+
+/**
  * Elements in a row of the 2D image a buffer texture is read as: the translator reads a 1D fetch it cannot tell from a
  * buffer read at (x & 0x3FFF, x >> 14).
  */
 #define PN_TEX_TBUF_ROW 16384
+
+/**
+ * The largest buffer read through a copy where it could be viewed in place.
+ */
+#define PN_TBUF_COPY_MAX (1 << 20)
+
+/**
+ * The answers a [`PnTbufMemo`] holds.
+ */
+#define PN_TBUF_MEMO_N 64
 
 /**
  * Cumulative decision counter indices matching `engine/gfx/nvn/nvn_obj.h` `NVN_TF_N`.
@@ -314,6 +336,51 @@ enum PnTexRelistState
 typedef enum PnTexRelistState PnTexRelistState;
 #else
 typedef uint8_t PnTexRelistState;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * How a texel buffer binding is read.
+ */
+typedef enum PnTbufPath {
+    /**
+     * An empty texel buffer.
+     */
+    PnTbufPath_None,
+    /**
+     * A view of guest memory.
+     */
+    PnTbufPath_Place,
+    /**
+     * A view of the CPU's copy.
+     */
+    PnTbufPath_Cpu,
+    /**
+     * A view of a copy the GPU makes.
+     */
+    PnTbufPath_Gpu,
+} PnTbufPath;
+
+/**
+ * What is known of a watched range.
+ */
+enum PnTbufState
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    PnTbufState_Watch,
+    PnTbufState_Static,
+    /**
+     * Refilled, or written after it was found static: copied for good.
+     */
+    PnTbufState_Dynamic,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnTbufState PnTbufState;
+#else
+typedef uint8_t PnTbufState;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -1193,6 +1260,25 @@ typedef struct PnTexRelist {
     uint64_t aged;
 } PnTexRelist;
 
+typedef struct PnTexRsShape {
+    uint32_t w;
+    uint32_t h;
+    uint32_t fmt;
+    uint32_t flags;
+    uint8_t why;
+} PnTexRsShape;
+
+/**
+ * Shapes that are not scaled again: a texture of this size, format and flags was scaled and then used in a way a scaled
+ * image does not take (`vka_resscale.inc` `rs_set_locked`'s reasons), so the next image of that shape is made at 1x and
+ * nothing changes scale back and forth. For the run. A full table denies nothing new (the images then keep changing when
+ * the use comes again, each change logged). All zero is empty.
+ */
+typedef struct PnTexRsDeny {
+    uint32_t n;
+    struct PnTexRsShape e[PN_TEX_RS_DENY_MAX];
+} PnTexRsDeny;
+
 /**
  * An entry. Serial 0: empty. A null image with a serial: a texture that has no image (its format was refused), or a set's
  * member.
@@ -1271,6 +1357,143 @@ typedef struct PnTexWhole {
     size_t cap;
     size_t n;
 } PnTexWhole;
+
+/**
+ * A storage image binding of a dispatch.
+ */
+typedef struct vka_csa_bind {
+    /**
+     * The underlying image's serial; 0: not a candidate.
+     */
+    uint64_t serial;
+    /**
+     * The view's VkFormat.
+     */
+    uint32_t fmt;
+    /**
+     * The numeric class the shader declares: 0 float, 1 uint, 2 sint.
+     */
+    uint8_t cls;
+    /**
+     * The shader writes or does atomics through it.
+     */
+    bool rw;
+    /**
+     * The view's mip level.
+     */
+    uint32_t lv;
+    /**
+     * The view's layers: `ly0..ly0 + nly`.
+     */
+    uint32_t ly0;
+    uint32_t nly;
+} vka_csa_bind;
+
+/**
+ * What a scratch image was made for.
+ *
+ */
+typedef struct vka_csa_key {
+    uint32_t img_f;
+    uint32_t view_f;
+    /**
+     * The view's type: a cube's does not fit a 2D array of as many layers.
+     */
+    uint32_t vt;
+    uint32_t w;
+    uint32_t h;
+    uint32_t layers;
+    /**
+     * The caller's count at its last use.
+     */
+    uint64_t use;
+    bool valid;
+} vka_csa_key;
+
+/**
+ * One answer of a [`PnTbufMemo`].
+ */
+typedef struct PnTbufAnswer {
+    int32_t tid;
+    uint8_t dim;
+    /**
+     * Read through the copy the GPU makes (rt-vk-backend `texture/buffers.rs`; `vka_draw.c` `tbuf_img_ask` chooses), else
+     * through the row image of the CPU's bytes.
+     */
+    bool gpu;
+    /**
+     * The copy was made, or found made this frame and not written over since, when the draw's images were made; only then
+     * is it bound (an older copy is another frame's bytes).
+     */
+    bool fresh;
+} PnTbufAnswer;
+
+/**
+ * The answers of one draw or dispatch, by texture ID and shape; `n` 0 empties it. A draw asks two or three times for a
+ * binding (whether its images are to be made, making them, binding them), and a store the draw's own earlier binding records
+ * changes what the tracker says in between: the first answer holds for the draw. A full memo answers the row image for what
+ * it cannot hold.
+ */
+typedef struct PnTbufMemo {
+    int32_t n;
+    struct PnTbufAnswer e[PN_TBUF_MEMO_N];
+} PnTbufMemo;
+
+/**
+ * A watched range. All zero is an empty place of the table.
+ */
+typedef struct PnTbufStatic {
+    uint64_t addr;
+    /**
+     * Bytes; 0: an empty place.
+     */
+    uint64_t n;
+    /**
+     * The dirty tracker's clock when its pages were last protected; the caller's.
+     */
+    uint64_t stamp;
+    /**
+     * The submission it was last looked at in.
+     */
+    uint64_t sub;
+    /**
+     * The GPU writes' sequence number at its last binding (`vka_tex_gw_seq`): a GPU write recorded since then over the range
+     * counts as a write; the caller's.
+     */
+    uint64_t gseq;
+    uint16_t quiet;
+    uint8_t writes;
+    PnTbufState state;
+} PnTbufStatic;
+
+/**
+ * The table of watched ranges: open addressing by address and size, linear probing, over the caller's zeroed places.
+ *
+ * A game that binds texel buffers sub-allocated from a ring (a new address every frame) would fill it for the session with
+ * ranges seen once, after which no new range was watched (copied as before for good). When it is full, the table is rebuilt
+ * (at most once a submission) without the ranges not looked at in [`STALE`] submissions, and without the refilled ones
+ * (copied in any case; one seen again is watched again, copied meanwhile). A range dropped while its pages are protected
+ * costs at most one page fault each, which unprotects them.
+ */
+typedef struct PnTbufStatics {
+    struct PnTbufStatic *e;
+    /**
+     * The places at `e`, a power of two.
+     */
+    uint32_t cap;
+    /**
+     * The most ranges held, below `cap`.
+     */
+    uint32_t max;
+    uint32_t n;
+    uint64_t rebuilt_sub;
+    /**
+     * Lookups of ranges not watched because the table was full.
+     */
+    uint64_t full;
+    uint64_t rebuilds;
+    uint64_t dropped;
+} PnTbufStatics;
 
 /**
  * Callback returning the GPU-write epoch of `owner`, or `0` if `owner` does not count.
@@ -2500,6 +2723,75 @@ void pn_tex_relist_age(struct PnTexRelist *t,
                        uint64_t now);
 
 /**
+ * `DM_RES_SCALE`'s value as quarters: one of the factors offered, else 1x (an unknown value changes nothing rather than
+ * guessing).
+ *
+ * # Safety
+ * `s` must be null or a NUL-terminated string.
+ */
+uint32_t pn_tex_rs_parse(const char *s);
+
+/**
+ * An image side of a texture side `v`: rounded down, at least 1.
+ */
+uint32_t pn_tex_rs_dim(uint32_t v, uint32_t q);
+
+/**
+ * The span `*x0..*x1` of texture pixels made image pixels: both edges rounded down, at least one pixel of a span that was
+ * not empty.
+ *
+ * # Safety
+ * `x0` and `x1` must be valid for reads and writes.
+ */
+void pn_tex_rs_span(int64_t *x0,
+                    int64_t *x1,
+                    uint32_t q);
+
+/**
+ * An offset and a size inside a texture side of `side` pixels made image pixels, cut to the texture: 1, or 0 with both as
+ * they were when nothing of it is inside.
+ *
+ * # Safety
+ * `off` and `len` must be valid for reads and writes.
+ */
+int pn_tex_rs_region(int32_t *off,
+                     int32_t *len,
+                     uint32_t side,
+                     uint32_t q);
+
+/**
+ * The bytes a scaled image takes for one that takes `bytes` at 1x (an estimate before it is made: the memory limit's
+ * question).
+ */
+uint64_t pn_tex_rs_bytes(uint64_t bytes,
+                         uint32_t q);
+
+/**
+ * Whether the shape is kept at 1x.
+ *
+ * # Safety
+ * `t` must point to a table nobody writes meanwhile.
+ */
+bool pn_tex_rs_denied(const struct PnTexRsDeny *t,
+                      uint32_t w,
+                      uint32_t h,
+                      uint32_t fmt,
+                      uint32_t flags);
+
+/**
+ * Keeps the shape at 1x: 1 = added, 0 = there already (its first reason stays), -1 = full.
+ *
+ * # Safety
+ * `t` must point to a table nobody else uses meanwhile.
+ */
+int pn_tex_rs_deny(struct PnTexRsDeny *t,
+                   uint32_t w,
+                   uint32_t h,
+                   uint32_t fmt,
+                   uint32_t flags,
+                   uint8_t why);
+
+/**
  * The entry of `serial`, or null. It holds until the map's next change.
  *
  * # Safety
@@ -2659,6 +2951,119 @@ uint32_t pn_tex_dense_floor(const PnNvnTexDesc *d,
                             const PnNvnTexLayout *l,
                             uint32_t level,
                             float cap_mib);
+
+/**
+ * Records into `out_idx` (at most `max_out`) the indices of the read-only bindings that alias a written binding on an
+ * overlapping subresource through another numeric class or view format; how many.
+ *
+ * # Safety
+ * `b` points to `n` bindings, `out_idx` to room for `max_out` indices.
+ */
+int32_t pn_tex_csa_find(const struct vka_csa_bind *b,
+                        int32_t n,
+                        int32_t *out_idx,
+                        int32_t max_out);
+
+/**
+ * The scratch image that fits `want` and is not in `used_mask` (used in this dispatch already), -1 when there is none.
+ *
+ * # Safety
+ * `slots` points to `n` keys.
+ */
+int32_t pn_tex_csa_slot_find(const struct vka_csa_key *slots,
+                             int32_t n,
+                             const struct vka_csa_key *want,
+                             uint32_t used_mask);
+
+/**
+ * The slot for a new scratch image: an empty one, or the least recently used, not in `used_mask`; -1 when every slot is.
+ *
+ * # Safety
+ * `slots` points to `n` keys.
+ */
+int32_t pn_tex_csa_slot_pick(const struct vka_csa_key *slots,
+                             int32_t n,
+                             uint32_t used_mask);
+
+/**
+ * The path of one binding. `storage`: a storage texel buffer binding; `placed`: all of it is in placed guest memory;
+ * `aligned`: its offset there is one the device can view; `copy_sw`: `DM_VK_TBUF_COPY`; `gw`: `DM_VK_TBUF_GW` is on and a
+ * storage texel buffer's write over it is pending; `in_pass`: a draw pass is open (or the writes are only being built for
+ * one).
+ */
+enum PnTbufPath pn_tex_tbuf_path(bool storage,
+                                 uint64_t bytes,
+                                 bool placed,
+                                 bool aligned,
+                                 bool copy_sw,
+                                 bool gw,
+                                 bool in_pass);
+
+/**
+ * How a buffer texture read through an image binding is read (`vka_draw.c` `tbuf_img_ask`): true: through the copy the GPU
+ * makes (rt-vk-backend `texture/buffers.rs`), false: through the row image of the CPU's bytes. The copy is taken only while a
+ * storage texel buffer's stores over the range are pending (`gw`), and only when it can be made and read: `switches`:
+ * `DM_VK_TBUF` and `DM_VK_TBUF_GW`; `shape`: 1D or 2D rows; `cls`: the format's numeric class is the binding's (the copy's
+ * view has no class twin); `fits`: an image the device takes; `placed`: all of it is in placed guest memory; `grid`: its
+ * offset there is a multiple of the texel size.
+ */
+bool pn_tex_tbuf_img_choice(bool switches,
+                            bool shape,
+                            bool cls,
+                            bool fits,
+                            bool gw,
+                            bool placed,
+                            bool grid);
+
+/**
+ * The index of the answer for `(tid, dim)`, -1 when there is none.
+ */
+int32_t pn_tex_tbuf_memo_find(const struct PnTbufMemo *m, int32_t tid, uint8_t dim);
+
+/**
+ * Keeps an answer: its index, -1 when the memo is full.
+ */
+int32_t pn_tex_tbuf_memo_put(struct PnTbufMemo *m, int32_t tid, uint8_t dim, bool gpu);
+
+/**
+ * The GPU's copy for `(tid, dim)` is current: it may be bound in this draw, if it is what the draw chose.
+ */
+void pn_tex_tbuf_memo_fresh(struct PnTbufMemo *m,
+                            int32_t tid,
+                            uint8_t dim);
+
+/**
+ * Whether the GPU's copy is bound for `(tid, dim)`: chosen, and current.
+ */
+bool pn_tex_tbuf_memo_bind_gpu(const struct PnTbufMemo *m, int32_t tid, uint8_t dim);
+
+/**
+ * The entry of `(addr, n)` bound in submission `sub`: found, or a new one watched from now on (`fresh`: the caller stamps it
+ * and protects its pages), or null: the table is full of ranges looked at lately (not watched: copied as before; counted in
+ * `full`). An entry stays where it is until the next call.
+ *
+ * # Safety
+ * `t.e` points to `t.cap` places, zeroed or written by this module, that nothing else uses during the call.
+ */
+struct PnTbufStatic *pn_tex_tbuf_static_get(struct PnTbufStatics *t,
+                                            uint64_t addr,
+                                            uint64_t n,
+                                            uint64_t sub,
+                                            bool *fresh);
+
+/**
+ * The range bound again in submission `sub`: whether to view it in place. `wrote`: the CPU wrote it since its stamp
+ * (`nvn_dirty_since`; an untracked range counts as written). Looked at once a submission: later bindings in the same
+ * submission take the same answer, unless `gpu`: a GPU write (a buffer copy, fill, inline update or store recorded since the
+ * last look, or an inline update deferred and not yet in guest memory) is over the range, which counts as a write at once:
+ * the view in place would read the bytes before it, or before it lands. `protect`: the caller stamps it again and protects
+ * its pages.
+ */
+bool pn_tex_tbuf_static_step(struct PnTbufStatic *e,
+                             uint64_t sub,
+                             bool wrote,
+                             bool gpu,
+                             bool *protect);
 
 /**
  * Clamps `DM_VK_TEX_FOLLOW` env value to `0` (off), `1` (on, keys in force), or `2` (keys ignored).

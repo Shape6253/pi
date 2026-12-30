@@ -126,8 +126,8 @@
  * waiting (`pn_rg_clear_keep`), and is itself recorded as before, so they still
  * become that pass's load ops. Without it each is made outside a pass and the pass loads the
  * image back. Anything else that flushed the queue (other targets, copies, dispatches, the
- * submission's end) still does, and a draw that reads a target cleared this way ends the
- * pass first. Off in default `-1` until measured on more GPUs.
+ * submission's end) still does, and so does a first draw that reads one of the targets; a later
+ * one ends the pass first. Off in default `-1` until measured on more GPUs.
  */
 #define PN_RG_RULE_CLEAR_KEEP (1 << 19)
 
@@ -161,6 +161,12 @@
  * memory).
  */
 #define PN_RG_USE_BUF_READS (1 << 2)
+
+/**
+ * ... the library could not tell a binding's slot (`DMSH_VK_BF_NOSLOT`), so it may write. For
+ * `mesh_prepass_cut` alone (`mesh_writes`, vka_draw.c); no rule of the graph looks at it.
+ */
+#define PN_RG_USE_NOSLOT (1 << 3)
 
 /**
  * Flags for `PnRgConfig::flags`.
@@ -398,6 +404,11 @@
 #define PN_RG_BINDPROG_COMPUTE 32
 
 /**
+ * The depth images kept per pair.
+ */
+#define PN_RG_PREPASS_SLOTS 4
+
+/**
  * Cause codes are below this (`PN_RG_END_*`); larger ones count as `other`.
  */
 #define PN_RG_CAUSES 32
@@ -464,9 +475,19 @@
 #define PN_RG_TF_WHY_RECORD 4
 
 /**
+ * A capture that writes memory or reads a target of the pass, or comes after a shader of the pass wrote memory.
+ */
+#define PN_RG_TF_WHY_WRITTEN 5
+
+/**
  * The number of reasons.
  */
-#define PN_RG_TF_WHYS 5
+#define PN_RG_TF_WHYS 6
+
+/**
+ * How far past its declared size a shader is taken to read a storage buffer that is bound without that size.
+ */
+#define PN_RG_TF_PAST (64 << 10)
 
 #define PN_RG_UB_MAX 256
 
@@ -967,6 +988,24 @@ typedef struct PnRgGbar {
     struct PnRgGbarStats stats;
 } PnRgGbar;
 
+/**
+ * A pair's state, frames counted from 1. All zero: nothing seen yet.
+ */
+typedef struct PnRgPrepassPair {
+    /**
+     * The depth images (`pn_rg_depth_shape`) its colour draws tested EQUAL against.
+     */
+    uint64_t dep[PN_RG_PREPASS_SLOTS];
+    /**
+     * The frame each was last seen.
+     */
+    uint64_t seen[PN_RG_PREPASS_SLOTS];
+    /**
+     * The frame its prepass draw was last cut.
+     */
+    uint64_t cut;
+} PnRgPrepassPair;
+
 typedef struct PnReplayStats {
     uint64_t stops[10];
     uint64_t discard[9];
@@ -1196,9 +1235,14 @@ typedef struct PnRgTfCopy {
  */
 typedef struct PnRgTfQueue {
     /**
-     * `DM_VK_TF_PASS`: 0 off, 1 on, 2 on and checked. The replay sets it while nothing waits.
+     * `DM_VK_TF_PASS`: 0 off, 1 on, 2 on and checked; set while nothing waits.
      */
     int32_t mode;
+    /**
+     * Storage buffers are bound past their declared size (`DM_VK_SB_UNBOUNDED`). The profile's
+     * `tail_declared_sizes` does not count here: it speaks of the frame's tail, not of capturing shaders.
+     */
+    bool past;
     /**
      * `copies` in use.
      */
@@ -1230,6 +1274,10 @@ typedef struct PnRgTfQueue {
      * By `PN_RG_TF_WHY_*`; the rest of `runs` ended as any pass does.
      */
     uint64_t why[PN_RG_TF_WHYS];
+    /**
+     * Storage buffers bound over a waiting copy more than [`PN_RG_TF_PAST`] behind their declared size.
+     */
+    uint64_t may_read;
     /**
      * Reads of a range whose copy still waited (mode 2): the order is broken.
      */
@@ -1861,6 +1909,40 @@ bool pn_rg_keeps_color_store(uint8_t c_load, uint8_t c_dc, uint8_t rmask, uint8_
  */
 uint32_t pn_rg_bindprog_mask(uint32_t stages, bool prog, bool known, bool has_vs, bool has_mesh);
 
+/**
+ * A depth target's identity: a hash of its shape; never 0 (0: no depth target).
+ */
+uint64_t pn_rg_depth_shape(uint32_t format,
+                           uint32_t w,
+                           uint32_t h,
+                           uint32_t depth,
+                           uint32_t samples,
+                           uint32_t layer);
+
+/**
+ * Notes a colour draw of the pair, testing EQUAL against depth image `dep` in frame `frame`. True: a prepass draw of the
+ * pair was cut in this frame or the one before (the colour draw then needs that depth: drawn by `prepass_draw`, else
+ * LEQUAL). False: none was (the prepass was drawn as the game asked, or not at all): EQUAL as asked.
+ *
+ * # Safety
+ * `p` must point to a pair only this call uses.
+ */
+bool pn_rg_prepass_colour(struct PnRgPrepassPair *p,
+                          uint64_t dep,
+                          uint64_t frame);
+
+/**
+ * Whether a depth-only draw of the pair's prepass mesh shader into depth image `dep` in frame `frame` is cut: the pair's
+ * colour draws tested EQUAL against an image of that shape within the last 4 frames. Noted as cut then. False: drawn as
+ * asked (another image: a shadow map; or no colour draw seen yet).
+ *
+ * # Safety
+ * `p` must point to a pair only this call uses.
+ */
+bool pn_rg_prepass_cut(struct PnRgPrepassPair *p,
+                       uint64_t dep,
+                       uint64_t frame);
+
 int32_t pn_rg_mesh_stop(uint32_t op);
 
 /**
@@ -2357,12 +2439,26 @@ bool pn_rg_tf_keeps(struct PnRgTfQueue *q,
                     bool capture);
 
 /**
- * `DM_VK_TF_PASS=2`: a draw binds this range. True when its copy still waits: the order is broken.
+ * A submission's recording begins, its first run or a continuation: nothing waits. (A pass end that failed with the device
+ * may have left copies.) `mode`: `DM_VK_TF_PASS` now. `past`: [`PnRgTfQueue::past`].
  *
  * # Safety
  * As [`pn_rg_tf_push`].
  */
-bool pn_rg_tf_check(struct PnRgTfQueue *q, uint64_t addr, uint64_t size);
+void pn_rg_tf_begin(struct PnRgTfQueue *q,
+                    int32_t mode,
+                    bool past);
+
+/**
+ * After [`pn_rg_tf_begin`]: a submission's continuation goes on with the mode its first run had, which it was planned with.
+ * `kept` is the submission's own.
+ *
+ * # Safety
+ * As [`pn_rg_tf_push`]; `kept` is valid.
+ */
+void pn_rg_tf_continue(struct PnRgTfQueue *q,
+                       int32_t *kept,
+                       bool continues);
 
 /**
  * The copies were made: none waits.
@@ -2371,14 +2467,6 @@ bool pn_rg_tf_check(struct PnRgTfQueue *q, uint64_t addr, uint64_t size);
  * As [`pn_rg_tf_push`].
  */
 void pn_rg_tf_reset(struct PnRgTfQueue *q);
-
-/**
- * Writes the statistics' line when one is due.
- *
- * # Safety
- * As [`pn_rg_tf_push`]; `out` holds `cap` bytes.
- */
-bool pn_rg_tf_line(struct PnRgTfQueue *q, uint64_t frame, char *out, size_t cap);
 
 /**
  * Invalidate all shadow memo slots by advancing the epoch.

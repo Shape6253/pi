@@ -125,7 +125,6 @@
     "engine/gfx/vk_android/vka_cmdhandle.h": 28,
     "engine/gfx/vk_android/vka_compwake.h": 16,
     "engine/gfx/vk_android/vka_conformance.c": 2501,
-    "engine/gfx/vk_android/vka_csalias.h": 63,
     "engine/gfx/vk_android/vka_ctl.c": 598,
     "engine/gfx/vk_android/vka_ctlenv.h": {
       "ceiling": 68,
@@ -186,7 +185,6 @@
       "exception": "pass ASTC 4x4 probe fields to rt-gpu-hal and expose vka_hal_bcn_astc"
     },
     "engine/gfx/vk_android/vka_hal.h": 259,
-    "engine/gfx/vk_android/vka_imgdecl.h": 74,
     "engine/gfx/vk_android/vka_imgmem.c": 302,
     "engine/gfx/vk_android/vka_mclear_spv.h": 44,
     "engine/gfx/vk_android/vka_mem.c": 2839,
@@ -209,15 +207,13 @@
       "ceiling": 67,
       "exception": "upstream/dev intake ba5eb6f58a"
     },
-    "engine/gfx/vk_android/vka_prepass.h": 50,
     "engine/gfx/vk_android/vka_present.c": 1494,
     "engine/gfx/vk_android/vka_present_crt.h": 399,
     "engine/gfx/vk_android/vka_present_fsr.h": 1238,
     "engine/gfx/vk_android/vka_present_rot.h": 132,
     "engine/gfx/vk_android/vka_present_sgsr.h": 844,
     "engine/gfx/vk_android/vka_presentpin.h": 9,
-    "engine/gfx/vk_android/vka_pso.c": 2138,
-    "engine/gfx/vk_android/vka_pwquiesce.h": 92,
+    "engine/gfx/vk_android/vka_pso.c": 1835,
     "engine/gfx/vk_android/vka_qsched.h": 331,
     "engine/gfx/vk_android/vka_rcgpu.c": 84,
     "engine/gfx/vk_android/vka_rcgpu.h": 57,
@@ -228,7 +224,6 @@
       "exception": "enable VK_KHR_portability_subset when offered by the driver"
     },
     "engine/gfx/vk_android/vka_replay.c": 575,
-    "engine/gfx/vk_android/vka_resscale.h": 124,
     "engine/gfx/vk_android/vka_resscale.inc": 157,
     "engine/gfx/vk_android/vka_rg_facts.c": {
       "ceiling": 181,
@@ -246,7 +241,6 @@
     "engine/gfx/vk_android/vka_skipwarn.h": 46,
     "engine/gfx/vk_android/vka_sparse.c": 337,
     "engine/gfx/vk_android/vka_sparse_plain.h": 25,
-    "engine/gfx/vk_android/vka_tbuf.h": 156,
     "engine/gfx/vk_android/vka_tex.c": 4546,
     "engine/gfx/vk_android/vka_tf.c": 313,
     "engine/gfx/vk_android/vka_tf.h": 23,
@@ -425,7 +419,6 @@
     "engine/host/tests/t_android_av.c": 343,
     "engine/host/tests/t_android_cmdhandle.c": 46,
     "engine/host/tests/t_android_compwake.c": 47,
-    "engine/host/tests/t_android_csalias.c": 157,
     "engine/host/tests/t_android_ctlenv.c": {
       "ceiling": 145,
       "exception": "upstream/dev intake ba5eb6f58a"
@@ -443,7 +436,6 @@
     "engine/host/tests/t_android_glattr.c": 43,
     "engine/host/tests/t_android_gmem.c": 73,
     "engine/host/tests/t_android_guestmap.c": 62,
-    "engine/host/tests/t_android_imgdecl.c": 81,
     "engine/host/tests/t_android_imgfam.c": 148,
     "engine/host/tests/t_android_imglife.c": {
       "ceiling": 203,
@@ -470,16 +462,13 @@
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/host/tests/t_android_ppcover.c": 42,
-    "engine/host/tests/t_android_prepass.c": 50,
     "engine/host/tests/t_android_presentpin.c": 33,
     "engine/host/tests/t_android_psoguard.c": 17,
     "engine/host/tests/t_android_psosync.c": 61,
-    "engine/host/tests/t_android_pwquiesce.c": 178,
     "engine/host/tests/t_android_qsched.c": 434,
     "engine/host/tests/t_android_raw32.c": 22,
     "engine/host/tests/t_android_rcgpu.c": 52,
     "engine/host/tests/t_android_rcgpu_vk.c": 173,
-    "engine/host/tests/t_android_resscale.c": 195,
     "engine/host/tests/t_android_retire.c": {
       "ceiling": 17,
       "exception": "upstream/dev intake ba5eb6f58a"
@@ -493,8 +482,6 @@
     "engine/host/tests/t_android_sparse_plain.c": 36,
     "engine/host/tests/t_android_spvpatch.c": 1297,
     "engine/host/tests/t_android_t2tpath.c": 40,
-    "engine/host/tests/t_android_tbstatic.c": 133,
-    "engine/host/tests/t_android_tbuf.c": 150,
     "engine/host/tests/t_android_texcontent.c": 47,
     "engine/host/tests/t_android_texfollow.c": 134,
     "engine/host/tests/t_android_texown.c": {

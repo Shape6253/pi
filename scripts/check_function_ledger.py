@@ -15,6 +15,8 @@ where the behaviour went (the Rust function and the test that keeps it) or why i
 from __future__ import annotations
 
 import argparse
+import atexit
+import functools
 import json
 import os
 import re
@@ -55,13 +57,26 @@ def is_c(path: str) -> bool:
     return Path(path).suffix.lower() in EXTS and any(path.startswith(r + "/") for r in roots())
 
 
+@functools.cache
+def objects(root: Path) -> subprocess.Popen:
+    """one git for all files at a revision: about a thousand are asked for"""
+    g = subprocess.Popen(["git", "cat-file", "--batch"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    atexit.register(g.communicate)
+    return g
+
+
 def text_at(rev: str | None, path: str) -> str | None:
     """the file at rev, or in the working tree for None; None if it is not there"""
     if rev is None:
         p = ROOT / path
         return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
-    r = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=ROOT, capture_output=True)
-    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    g = objects(ROOT)
+    g.stdin.write(f"{rev}:{path}\n".encode())
+    g.stdin.flush()
+    head = g.stdout.readline().split()
+    if head[-1] == b"missing":
+        return None
+    return g.stdout.read(int(head[-1]) + 1)[:-1].decode("utf-8", "replace")
 
 
 def c_text(rev: str | None, path: str) -> str | None:
@@ -153,6 +168,12 @@ def removals(old: dict[str, str | None], new: dict[str, str | None],
 
 def git_definers(rev: str | None) -> Callable[[str], set[str]]:
     cache: dict[str, set[str]] = {}
+    defined: dict[str, set[str]] = {}   # per source: many names are found in the same few
+
+    def defines(path: str) -> set[str]:
+        if path not in defined:
+            defined[path] = items(c_text(rev, path) or "")[0]
+        return defined[path]
 
     def find(name: str) -> set[str]:
         if name not in cache:
@@ -160,7 +181,7 @@ def git_definers(rev: str | None) -> Callable[[str], set[str]]:
             r = subprocess.run(["git", "-c", "core.quotePath=false", "grep", "-l", "-w", "-F", word, *([rev] if rev else []), "--",
                                 *roots()], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
             paths = [h.split(":", 1)[1] if rev else h for h in r.stdout.splitlines()]
-            cache[name] = {p for p in paths if is_c(p) and name in items(c_text(rev, p) or "")[0]}
+            cache[name] = {p for p in paths if is_c(p) and name in defines(p)}
         return cache[name]
     return find
 
@@ -192,6 +213,11 @@ def ident(r: dict[str, str]) -> tuple[str, str, str]:
     return r["kind"], key(r["name"]) if r["kind"] == "branch" else r["name"], r["function"]
 
 
+@functools.cache
+def without_comments(src: str) -> str:   # many rows name the same few files
+    return parse(src)[1]
+
+
 def target_ok(ref: str, kind: str) -> str | None:
     """None if `path::name` names a Rust fn under crates/ (kind fn), or a test: a #[test] Rust fn or a Python test method"""
     if "::" not in ref:
@@ -207,7 +233,7 @@ def target_ok(ref: str, kind: str) -> str | None:
     src = p.read_text(encoding="utf-8", errors="replace")
     leaf = name.split(".")[-1]
     if p.suffix == ".rs":
-        src = parse(src)[1]   # not a name in a comment
+        src = without_comments(src)   # not a name in a comment
         pat = (r"#\[(?:\w+::)*test\][^{;]*?" if kind == "test" else "") + rf"\bfn\s+{re.escape(leaf)}\b"
     else:
         pat = rf"\bdef\s+{re.escape(leaf)}\b"

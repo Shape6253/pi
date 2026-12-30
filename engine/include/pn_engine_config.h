@@ -1448,7 +1448,7 @@ typedef struct PnLiveControls {
     PN_ATOMIC(int32_t) nvn_tail_release;
     /**
      * `DM_NVN_RECORD_TWIN`: the replay reads copies of a submission's command records (`0` = off, `1` = on, `2` = on and compared with
-     * the records before the commit, `-1` = on where the CPU does not cache the GPU's memory, default `0`).
+     * the records before the commit, `-1` = on where the CPU does not cache the GPU's memory, default `-1`).
      */
     PN_ATOMIC(int32_t) nvn_record_twin;
     /**
@@ -2259,6 +2259,10 @@ typedef struct PnPresentConfig {
      * `DM_VK_MAILBOX`: opt-in `VK_PRESENT_MODE_MAILBOX_KHR` swapchain mode when supported (default `false`).
      */
     bool mailbox;
+    /**
+     * `DM_VK_LATENCY`: `1` measures input to screen times, `2` also compares the present with and without its CPU wait (default `0`: off).
+     */
+    uint32_t latency;
 } PnPresentConfig;
 
 /**

@@ -74,6 +74,11 @@
 #define PN_GPU_TS_PROFILE_SUBMISSION 2
 
 /**
+ * The on-screen controls, read with player 1's controller.
+ */
+#define PN_LATENCY_TOUCH_PAD 8
+
+/**
  * Images whose present times are waited for.
  */
 #define PN_METER_PENDING 16
@@ -496,6 +501,10 @@ typedef struct PnMeterImage {
      * The lead it was planned with.
      */
     uint64_t lead;
+    /**
+     * When it was queued.
+     */
+    uint64_t queued;
 } PnMeterImage;
 
 /**
@@ -517,7 +526,16 @@ typedef struct PnMeterLead {
     uint32_t good;
     uint32_t run;
     /**
-     * Images in a row shown two refreshes or more late.
+     * The first and the last image of the GPU's present spike, by their desired times.
+     */
+    uint64_t spike_from;
+    uint64_t spike_last;
+    /**
+     * The newest actual present time.
+     */
+    uint64_t shown;
+    /**
+     * Images in a row shown as by a display at half its rate.
      */
     uint32_t behind;
     /**
@@ -659,7 +677,30 @@ typedef struct PnPanelGrid {
      * Frame generation: images in a row that were due a refresh or more later than needed.
      */
     uint32_t ahead;
+    /**
+     * Frame generation: the chain started over at an image of this game frame.
+     */
+    bool restarted;
 } PnPanelGrid;
+
+/**
+ * The picture's rectangle on the display, turned by the swapchain's `preTransform`.
+ */
+typedef struct PnPictureTurn {
+    /**
+     * The viewport on the swapchain image: x, y, width, height.
+     */
+    float viewport[4];
+    /**
+     * The swapchain pixel q in the picture's pixels: `q.x * [0..2] + q.y * [2..4] + [4..6]`.
+     */
+    int32_t pixel[6];
+    /**
+     * The viewport's own position p (0 to 1) in the picture: u = `[0] p.x + [1] p.y + [4]`,
+     * v = `[2] p.x + [3] p.y + [5]`.
+     */
+    float unit[6];
+} PnPictureTurn;
 
 /**
  * Where one present lands and where the beat stands after it (ns, the caller's clock).
@@ -960,6 +1001,61 @@ uint64_t pn_sched_gpu_ticks_from_ns(uint64_t ns);
 uint64_t pn_sched_gpu_ticks_to_ns(uint64_t ticks);
 
 /**
+ * Whether `DM_VK_LATENCY` is on: the other calls are for then only.
+ */
+bool pn_sched_latency_on(void);
+
+/**
+ * Once, before the first present. `mode`: `DM_VK_LATENCY`; `now` also seeds the order.
+ */
+void pn_sched_latency_start(uint32_t mode, uint64_t now);
+
+/**
+ * A controller's new state. `source`: the player from 0, or `PN_LATENCY_TOUCH_PAD`.
+ */
+void pn_sched_latency_pad(uint32_t source,
+                          uint64_t buttons,
+                          int32_t lx,
+                          int32_t ly,
+                          int32_t rx,
+                          int32_t ry,
+                          uint64_t now);
+
+/**
+ * The game reads the controllers of these players (a bit each).
+ */
+void pn_sched_latency_poll(uint32_t players, uint64_t now);
+
+/**
+ * The game's present got `ticket`. `draws`: since the start; `limit`: the frame limit.
+ */
+void pn_sched_latency_present(uint64_t ticket, uint64_t draws, int32_t limit, uint64_t now);
+
+/**
+ * Whether the present thread keeps its CPU wait for this frame. `usable`: it would wait, and no
+ * other setting decides that.
+ */
+bool pn_sched_latency_wait(uint64_t ticket, bool usable);
+
+/**
+ * The frame went to the presentation engine.
+ */
+void pn_sched_latency_queued(uint64_t ticket, uint64_t now);
+
+/**
+ * The driver's display time for a present.
+ */
+void pn_sched_latency_shown(uint32_t id, uint64_t at);
+
+/**
+ * The present thread is through with `ticket`. True: `text` holds a line to log.
+ *
+ * # Safety
+ * `text` points to `size` writable bytes.
+ */
+bool pn_sched_latency_report(uint64_t ticket, char *text, size_t size);
+
+/**
  * The lead to plan the next image with: between half a refresh and `reported`, the display's own
  * figure, which it starts from. `0` (no figure, or `DM_VK_PRESENT_DEADLINE=0`) is returned as it is.
  *
@@ -971,16 +1067,18 @@ uint64_t pn_sched_meter_lead(struct PnMeterLead *l,
                              uint64_t r);
 
 /**
- * Note an image about to be queued with the desired present time `desired`.
+ * Note an image about to be queued at `now` with the desired present time `desired`.
  *
  * # Safety
  * `l` must be null or point to a valid, writable [`PnMeterLead`].
  */
-void pn_sched_meter_queued(struct PnMeterLead *l, uint64_t desired);
+void pn_sched_meter_queued(struct PnMeterLead *l, uint64_t desired, uint64_t now);
 
 /**
- * Take the actual present time of the image queued with `desired`. Present times come in the
- * order of the images, so one queued before it without a present time was dropped.
+ * Take the actual present time of the image queued with `desired`, with the driver's
+ * `earliestPresentTime` and `presentMargin` (negative as two's complement). Present times come in
+ * the order of the images, so one queued before it without a present time was dropped. An `actual`
+ * of `0` is a time Android could not tell and says nothing.
  *
  * Returns how long, in ns, the caller pauses before it queues the next image, to end a display at
  * half its rate; `0` almost always.
@@ -988,7 +1086,11 @@ void pn_sched_meter_queued(struct PnMeterLead *l, uint64_t desired);
  * # Safety
  * `l` must be null or point to a valid, writable [`PnMeterLead`].
  */
-uint64_t pn_sched_meter_shown(struct PnMeterLead *l, uint64_t desired, uint64_t actual);
+uint64_t pn_sched_meter_shown(struct PnMeterLead *l,
+                              uint64_t desired,
+                              uint64_t actual,
+                              uint64_t earliest,
+                              uint64_t margin);
 
 /**
  * Convert a present period (seconds) to a 60 Hz vsync interval (`1..=PN_PACE_MAX_ITV`),
@@ -1209,7 +1311,8 @@ uint64_t pn_sched_panel_grid_next_deadline(struct PnPanelGrid *g,
  * In no other case do two images get the same refresh.
  *
  * Sets `*late` (when non-null) to `1` if the chain missed its deadline or ran more than eight
- * holds ahead and restarted at the first refresh the compositor can still reach. Returns `0`
+ * holds ahead and restarted at the first refresh the compositor can still reach, once per game
+ * frame however many of its images did: the caller counts game frames. Returns `0`
  * and clears the chain without a measured refresh (`anchor` or `r` is `0`), without a period,
  * or when `g` is null.
  *
@@ -1239,6 +1342,36 @@ uint64_t pn_sched_panel_grid_next(struct PnPanelGrid *g,
                                   uint64_t period_ns,
                                   uint64_t now,
                                   int32_t *late);
+
+/**
+ * The turn of the picture `[dx, dx + dw) x [dy, dy + dh)` of the display on a swapchain image of
+ * `w x h` pixels with the `preTransform` `pre`. It is the turn applied to the content before
+ * presentation, so `ROTATE_90` draws the picture a quarter turn clockwise.
+ */
+struct PnPictureTurn pn_sched_picture_turn(uint32_t pre,
+                                           int32_t w,
+                                           int32_t h,
+                                           int32_t dx,
+                                           int32_t dy,
+                                           int32_t dw,
+                                           int32_t dh);
+
+/**
+ * `unit` in texture coordinates, for the crop `[cx, cx + cw) x [cy, cy + ch)` of a texture of
+ * `tw x th` pixels, in the same order. `bottom_up`: the texture is stored from its lower-left.
+ *
+ * # Safety
+ * `unit` must point to 6 readable and `out` to 6 writable `f32` elements.
+ */
+void pn_sched_picture_uv(const float *unit,
+                         int32_t cx,
+                         int32_t cy,
+                         int32_t cw,
+                         int32_t ch,
+                         int32_t tw,
+                         int32_t th,
+                         bool bottom_up,
+                         float *out);
 
 /**
  * [`present_pace`] for the C side.

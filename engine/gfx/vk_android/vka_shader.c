@@ -251,14 +251,14 @@ int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask) {
 static unsigned rs_scan(vka_shader *s, const uint32_t *w, size_t nb) {
     uint32_t bind = UINT32_MAX;
     for (uint32_t k = 0; k < s->e->bind_count; k++) if (s->b[k].kind == DMSH_VK_KIND_SUPPORT && s->b[k].set == DMSH_VK_SET_DRAW) bind = s->b[k].binding;
-    unsigned fl = vkrs_spv_scan(w, nb / 4, bind, &s->rs_fb);
+    unsigned fl = pn_pso_rs_scan(w, nb / 4, bind, &s->rs_fb);
     return fl;
 }
 static void rs_note(vka_shader *s, unsigned fl) {
-    s->rs_fetch = (fl & VKRS_SPV_TEX) != 0;
+    s->rs_fetch = (fl & PN_PSO_RS_HELPER) != 0;
     atomic_fetch_add(&vka_rs_sh[0], 1);
-    if (fl & VKRS_SPV_TEX) atomic_fetch_add(&vka_rs_sh[1], 1);
-    if ((fl & VKRS_SPV_PIXEL) && !(fl & VKRS_SPV_TEX) && atomic_fetch_add(&vka_rs_sh[2], 1) < 16)
+    if (fl & PN_PSO_RS_HELPER) atomic_fetch_add(&vka_rs_sh[1], 1);
+    if ((fl & PN_PSO_RS_PIXEL) && !(fl & PN_PSO_RS_HELPER) && atomic_fetch_add(&vka_rs_sh[2], 1) < 16)
         VLOG("res scale: %s shader %016llx fetches from or sizes an image by pixel with no scale helper (a texture array, a pool read or a shape the translator does not scale): a scaled image it reads that way is read at the texture's coordinates",
              stage_name(s->e->stage), (unsigned long long)s->key);
 }
@@ -287,10 +287,10 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         if (!why) pn_module_records(L, (const void **)&s->e, (const void **)&s->b);   // its arrays over tables of handles as their samplers, a compute shader's bindless images as one each
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
-        // PEANUTS: the formats its shader images declare (vka_imgdecl.h), when it has any. Not on Qualcomm's driver (512.676, Adreno 740): an R32_UINT / R32G32_UINT view
+        // PEANUTS: the formats its shader images declare (rt-pso/src/img_decl.rs), when it has any. Not on Qualcomm's driver (512.676, Adreno 740): an R32_UINT / R32G32_UINT view
         // puts that format in the image's format list, the driver then makes the image without UBWC, and Kirby Star Allies' G-buffer, drawn uncompressed, came out in five
         // vertical strips (DM_VK_UBWC=0 gives the same strips with no such view); the declared format's views stay off there (peanuts-docs/reference/rendering.md)
-        // A compute shader's formats are read there too: img_retype (vka_draw.c) tells a raw access from a formatted one by them (vka_imgdecl.h vkid_float_rule)
+        // A compute shader's formats are read there too: img_retype (vka_draw.c) tells a raw access from a formatted one by them (pn_pso_img_float_rule)
         int idv = SHADER_CFG_GET(img_decl, -1);
         s->idecl_views = (uint8_t)((idv >= 0 ? idv : vka_hal_defaults()->img_decl) != 0);
         int deferred = V.memu && (e->stage == DMSH_VK_STAGE_TS || e->stage == DMSH_VK_STAGE_MS);
@@ -303,7 +303,7 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         if (w && e->stage == DMSH_VK_STAGE_GS && !V.multi_vp && gs_multi_vp(w, nb)) why = "a geometry shader that writes ViewportIndex on a device without multiViewport";   // PEANUTS (gs_multi_vp)
         int rs = w && !why && !deferred && vka_rs_on();
         unsigned fl = rs ? rs_scan(s, w, nb) : 0;
-        int nd = w && !why && img ? vkid_spv_scan(w, nb / 4, &s->idecl) : 0;
+        int nd = w && !why && img ? pn_pso_img_decl_scan(w, nb / 4, &s->idecl) : 0;
         memset(s->fcomp, 0xf, sizeof s->fcomp);
         if (deferred || why) free(w);
         else {
@@ -359,7 +359,7 @@ vka_shader *vka_shader_by_key(uint64_t key) {
     return vka_shader_make(L, key);
 }
 // the keys of the library's entries of one stage (DMSH_VK_STAGE_*), at most max of them in out, in key order: how many the library has (more than max: only
-// max written), -1 = no library. For the compute warm-up (vka_pso.c cw_main)
+// max written), -1 = no library. For the compute warm-up (rt-vk-backend compute_warm.rs)
 int vka_shader_lib_stage_keys(int stage, uint64_t *out, int max) {
     const vka_shlib *L = lib_load();
     return L ? pn_shlib_stage_keys((const uint8_t *)L->ent, L->h->entry_count, stage, out, max) : -1;

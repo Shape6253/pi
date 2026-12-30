@@ -30,7 +30,6 @@
 #include "../../include/pn_pso.h"
 #include "game_profile.h"
 #include "vka_presentpin.h"   // PEANUTS(upstream-candidate): the present's pin only on a serial miss (engine/host/tests/t_android_presentpin.c)
-#include "vka_tbuf.h"   // PEANUTS: which GPU writes keep a texel buffer from being read through the CPU's copy
 #include "vka_gwrows.h"   // DM_VK_GW_ROWS (upload_gw_rows)
 #include "vka_sparse_plain.h"   // PEANUTS: profile sparse_plain_all, on by default (first_mode, mirror_mip_storage, vka_tex_mirror_mip)
 #include "../nvn/nvn_tex.h"
@@ -395,9 +394,8 @@ static uint32_t sparse_base(const void *pool, const uint8_t *mem, const nvn_texd
 // PEANUTS: DM_VK_UBWC_RAWVIEW (default 1, every game; found on Xenoblade Chronicles: Definitive Edition): raw uint views of packed 4-byte formats (class_twin) and uncompressed
 // images that hold one (images.rs). 0: both as before. Read once with the device (restart)
 static int rawview_on(void) { return TEX_CFG_BOOL(dev.ubwc_rawview, 1); }
-static uint32_t rs_side(uint32_t v) { return vkrs_dim(v, vka_rs_q); }
 static vka_img *img_create(const tex_t *t, const vka_fmt *f, uint32_t base) {   // the image of texture t from level base. Caller holds g_tmu
-    const PnVkbNewImage a = {.t = t, .f = f, .base = base, .live = &g_lv, .families = g_ifam, .scaled = g_rswant ? rs_side : NULL, .zeroed = g_zwant != 0, .may_astc = !g_astc_no_img,
+    const PnVkbNewImage a = {.t = t, .f = f, .base = base, .live = &g_lv, .families = g_ifam, .scale = g_rswant ? vka_rs_q : 0, .zeroed = g_zwant != 0, .may_astc = !g_astc_no_img,
                              .bcn_as_astc = bcn_astc_on() != 0, .no_aliasing = vka_hal_no_image_aliasing() != 0, .zeroed_big_color = vka_hal_defaults()->zshare_big_color,
                              .guest_type = V.guest_type, .cache_bytes = g_img_bytes, .cache_images = g_nlive};
     PnVkbNewImageBytes n;
@@ -3467,7 +3465,7 @@ VkFormat vka_tex_id_vkfmt(int id) {
     return fmt;
 }
 // The bytes of texture ID id's texel in the format it is viewed in (vka_tex_id_vkfmt, into *vk), 0 for a block-compressed format or none: img_retype (vka_draw.c) takes them to
-// tell a raw access the size of the texel from another (vka_imgdecl.h vkid_float_rule)
+// tell a raw access the size of the texel from another (pn_pso_img_float_rule)
 int vka_tex_id_texel(int id, VkFormat *vk) {
     pthread_mutex_lock(&g_tmu);
     int n = 0; *vk = VK_FORMAT_UNDEFINED;
@@ -3547,7 +3545,7 @@ VkImageView vka_tex_id_view_bits(int id, VkCommandBuffer cb, VkImageLayout *layo
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageView v = id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT, NULL, NULL, NULL); return checked_view(v);   // (dim 1: 2D)   // PEANUTS
 }
-// PEANUTS: a shader image declared in format decl (vka_imgdecl.h), viewed in decl when it has the texel size of the format the texture is viewed in (the shader reads the texel's bits as decl, as the console's raw loads do); unbound otherwise, as Vulkan leaves a view in another format undefined there
+// PEANUTS: a shader image declared in format decl (rt-pso/src/img_decl.rs), viewed in decl when it has the texel size of the format the texture is viewed in (the shader reads the texel's bits as decl, as the console's raw loads do); unbound otherwise, as Vulkan leaves a view in another format undefined there
 VkImageView vka_tex_id_view_decl(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_vl_run = 1; VkImageView v = id_view(id, cb, dim, storage, NULL, decl, actual, NULL, NULL); t_vl_run = 0; return checked_view(v); }
 VkImageView vka_tex_id_view_decl_remake(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_decl_remake = 1; VkImageView v = vka_tex_id_view_decl(id, cb, dim, storage, decl, actual); t_decl_remake = 0; return v; }   // PEANUTS: make_images' remake for a declared format (vka_tex_id_decl_pending), outside the pass
 // PEANUTS begin: cross-format compute storage image alias copy
@@ -3711,9 +3709,9 @@ VkImageView vka_tex_alias_copy(int id, VkCommandBuffer cb, uint8_t dim, uint32_t
     if (view_f == VK_FORMAT_UNDEFINED || !(feats(view_f) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !src_img) return VK_NULL_HANDLE;
     vka_csa_key want = {(uint32_t)img_f, (uint32_t)view_f, (uint32_t)vt, w, h, na, 0, 1};
     uint32_t used = used_slots ? *used_slots : 0;
-    int slot = vka_csa_slot_find(g_csa_k, VKA_CSA_CACHE, &want, used);
+    int slot = pn_tex_csa_slot_find(g_csa_k, VKA_CSA_CACHE, &want, used);
     if (slot < 0) {
-        slot = vka_csa_slot_pick(g_csa_k, VKA_CSA_CACHE, used);
+        slot = pn_tex_csa_slot_pick(g_csa_k, VKA_CSA_CACHE, used);
         if (slot < 0) return VK_NULL_HANDLE;
         csa_res old = g_csa_r[slot], nw = {0};
         VkFormat fls[2] = {img_f, view_f};

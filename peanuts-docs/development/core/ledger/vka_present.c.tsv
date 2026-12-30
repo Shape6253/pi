@@ -10,7 +10,7 @@ line	ref	note	disposition	proof	phase	function
 82	note	guest WSI borrows the window only while NVN does not own presentation.	open		intake	vka_guest_acquire_window
 112	note	present-thread only: swapchain acquire and game GPU-fence waits over one game frame	open		intake	
 284	note	The letterboxed picture [dx, dx + dw) x [dy, dy + dh) of the display (what the user sees, g_ext turned back by g_pre) from the texture's crop, drawn into swapchain image idx turned by g_pre: the preTransform is the turn applied to the content before presentation, so ROTATE_90 draws the picture a quarter turn clockwise, and the display's (u, v) lands on the image's (s, t) = (1 - v, u); ROTATE_180 on (1 - u, 1 - v), ROTATE_270 on (v, 1 - u). The vertex shader maps the viewport's own (0..1) position to texture coordinates with m and t	open		intake	rot_copy
-318	note	the window's origin	open		intake	rot_copy
+-	note	the window's origin	test	crates/rt-scheduler/src/picture_turn.rs::texture_coordinates_are_the_rotated_copys	intake	rot_copy
 337	PEANUTS	PEANUTS: SGSR 1's pipeline could not be made (sgsr_ready): DM_VK_PRESENT_SGSR then falls back to FSR 1, the upscale the SGSR 1 choice had before	open			
 354	PEANUTS	PEANUTS: the fallback	open			
 365	note	A covering-triangle pipeline (fsr.vert) with one fragment shader that writes its target as it is, for the layout lay (the FSR passes, the CRT look). lay and what	open		intake	fsr_pipe_lay
@@ -61,7 +61,7 @@ line	ref	note	disposition	proof	phase	function
 1395	note	vka_tex_drop(pin)	open		intake	vka_present_fill
 1398	driver	The last submission handed to the queue, not the last fence reserved: a submission another thread is still recording (its fence taken at the top of gpb_sub_commit) would be queued after this copy, which then waits for it forever (a wait-before-signal on one queue). On the Adreno 840 phone that froze the queue while the first level loaded (fence N+2 never reached at N, android-perf c1ff15fa, three runs), and the compositor waiting on the frame restarted the system server	open		intake	vka_present_fill
 1420	PEANUTS	PEANUTS(upstream-candidate): the pin	open			
-1447	PEANUTS	PEANUTS begin: the panel's measured refresh for the host's pacing clocks, and the statistics line (pn_scheduler.h) A pacing period in whole refreshes of the panel (DM_VK_PACE_PANEL, live, default 1): the acquire pacer's slot period (hle_nvn.c), the frame limiter's (hle_fpslock.c) and the vi vsync event's (hle_sdk16.c). The period as given when the switch is off, nothing is measured yet, it is no whole number of refreshes within 2 %, or local play is on (pn_sched_panel_tick). Any thread	open			
+1447	PEANUTS	PEANUTS begin: the panel's measured refresh for the host's pacing clocks, and the statistics line (pn_scheduler.h) A pacing period in whole refreshes of the panel (DM_VK_PACE_PANEL, live, default 1): the acquire pacer's slot period (hle_nvn.c), the frame limiter's (hle_fpslock.c) and the vi vsync event's (hle_sdk16.c). The period as given when the switch is off, nothing is measured yet, it is no whole number of refreshes within 2 %, or local play is on (pn_sched_panel_tick). Any thread	open			vka_panel_tick
 -	PEANUTS	PEANUTS: the CRT look	obsolete	upstream #3464 stripped PEANUTS prefix; tracked open in this ledger		
 -	PEANUTS	PEANUTS: SGSR 1 as the present's scaling step	obsolete	upstream #3464 stripped PEANUTS prefix; tracked open in this ledger		
 -	PEANUTS	PEANUTS: absent in a build without engine/peanuts	obsolete	upstream #3464 stripped PEANUTS prefix; tracked open in this ledger		

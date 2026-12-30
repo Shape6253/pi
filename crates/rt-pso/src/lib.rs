@@ -23,6 +23,7 @@ pub mod gs_link;
 pub mod guarded_log2;
 pub mod has_cap;
 pub mod heavy;
+mod img_decl;
 pub mod img_floatize;
 pub mod img_retype;
 pub mod input_remap;
@@ -47,6 +48,7 @@ pub mod quad_deriv;
 pub mod quad_shfl;
 pub mod relay_cache;
 pub mod replay;
+pub mod res_scale;
 pub mod set_layout;
 mod shader_library;
 pub mod shard_idx;
@@ -82,6 +84,11 @@ pub use gs_fill::{gs_fill, pn_pso_gs_fill_alloc};
 pub use gs_link::{gs_link, pn_pso_gs_link_alloc};
 pub use guarded_log2::guarded_log2;
 pub use has_cap::{has_cap, pn_pso_has_cap};
+pub use img_decl::{
+    PN_PSO_IMG_DECL_MAX, PN_PSO_IMG_FLOAT_CAST, PN_PSO_IMG_FLOAT_H2, PN_PSO_IMG_FLOAT_H4,
+    PN_PSO_IMG_FLOAT_NONE, PnPsoImgDecl, pn_pso_img_decl_find, pn_pso_img_decl_scan,
+    pn_pso_img_float_rule, pn_pso_img_int_bytes,
+};
 pub use img_floatize::{img_floatize, pn_pso_img_floatize_alloc};
 pub use img_retype::{img_retype, pn_pso_img_retype_alloc};
 pub use input_remap::{input_remap, pn_pso_input_remap_alloc};
@@ -105,8 +112,7 @@ pub use pso_atlas::{
 pub use pso_cache::{
     FNV1A_64_OFFSET, FNV1A_64_PRIME, PN_PSO_PREWARM_CAP_DEFAULT, PN_PSO_PREWARM_CAP_LOW_MEM,
     PN_PSO_PREWARM_MIN_AVAIL_PCT, PN_PSO_PREWARM_TIGHT_RAM_MB, blob_hash, cs_lane_wait_us,
-    pn_pso_prewarm_cap_for_ram, pn_pso_prewarm_prefetch_mode_for_ram,
-    pn_pso_prewarm_should_stop, prewarm_cap_for_ram, prewarm_prefetch_mode_for_ram,
+    pn_pso_prewarm_prefetch_mode_for_ram, prewarm_cap_for_ram, prewarm_prefetch_mode_for_ram,
     prewarm_should_stop, should_save_blob,
 };
 pub use pso_gate::{
