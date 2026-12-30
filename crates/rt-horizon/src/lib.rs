@@ -49,6 +49,7 @@
 //! - [`movie_stream`]: what is read of a movie's streams: picture sizes, AV1 sequence headers, Ogg pages (`hle_movie.c`,
 //!   `hle_movie_av1.c`).
 //! - [`nsp_toc`]: a plaintext NSP read as a NUP file (`nup_image.h`).
+//! - `nup_image`: a package of a `.nup` file or a plaintext NSP as a RomFS image, and its compressed files' cache (`nup_image.h`).
 //! - [`oe`]: operating environment coalescing notification queue, focus nesting, graphics scale transitions, and `DM_OE_SCRIPT` parser (`hle_oe.c`).
 //! - [`pack_modules`]: the modules an Android pack was made with (`main.c`).
 //! - [`pad_gyro`]: the rest offset of a controller's own gyroscope (`android/input_android.c`).
@@ -56,6 +57,7 @@
 //! - [`pad_slots`]: which physical controller holds which player (`input_android.c`).
 //! - [`pads`]: which player sits on which npad, and what a controller read adds up to (`hle_hid.c`).
 //! - [`pnk_tune`]: generic, build-ID-guarded runtime tuning gates loaded from a pack's `pnk_tune.tsv`.
+//! - `romfs_image`: a RomFS image file's index, read and checked (`romfs_image.h`).
 //! - [`save_notice`]: the player told that the game could not save (`hle_fs.c`).
 //! - [`sf`]: one request to a service the host answers itself (`hle.h`, `hle_sf.c`).
 //! - [`single_joy`]: a controller read as a single Joy-Con, for a game that supports nothing else (`hle_hid.c`).
@@ -132,6 +134,13 @@ pub mod movie_stream;
 ))]
 mod nsp;
 pub mod nsp_toc;
+/// cbindgen:ignore
+#[cfg(unix)]
+mod nup_image;
+#[cfg(all(test, unix, not(target_os = "android")))]
+/// cbindgen:ignore
+#[path = "host_os/nvdrv.rs"]
+mod nvdrv;
 pub mod oe;
 pub mod pack_modules;
 pub mod pad_gyro;
@@ -139,11 +148,18 @@ pub mod pad_join;
 pub mod pad_slots;
 pub mod pads;
 pub mod pnk_tune;
+/// cbindgen:ignore
+#[cfg(unix)]
+mod romfs_image;
 mod rows;
 pub mod save_notice;
 /// cbindgen:ignore
 #[cfg(unix)]
 mod save_sync;
+/// cbindgen:ignore
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "host_os/sdkinit.rs"]
+mod sdkinit;
 pub mod sf;
 pub mod single_joy;
 pub mod swkbd;
