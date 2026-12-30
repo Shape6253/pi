@@ -22,11 +22,11 @@ use rt_ir::{PSetRt, Segments, SubmissionView};
 
 use crate::abi::{
     PN_RG_END_CAUSE_MASK, PN_RG_END_SUBMISSION, PN_RG_FB_BAR_DEPTH, PN_RG_FB_BAR_SHADER,
-    PnRenderGraph,
+    PN_RG_RULE_L2_CLEAR, PnRenderGraph,
 };
 use crate::lower::{
-    COND_GPU, Facts, Lowered, MdiGpu, ProgramFacts, QueueState, UNCERTAIN_DROPPED, UNCERTAIN_NAMES,
-    UNCERTAIN_RENDER_COND, lower,
+    Bindings, COND_GPU, Facts, FsFacts, Lowered, MdiGpu, ProgramFacts, QueueState,
+    UNCERTAIN_DROPPED, UNCERTAIN_NAMES, UNCERTAIN_RENDER_COND, lower,
 };
 use crate::plan::{AttId, EndBarrier, RtSet, SkeletonConfig, SkeletonPlan};
 
@@ -47,7 +47,7 @@ pub(crate) const MAX_OPEN: usize = 64;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PnRgAttachment {
     pub serial: u64,
-    /// Hash of what the replay compares for a view (format, levels, layers, and which were set).
+    /// Not read: the render graph takes the view from the record itself (`view_identity`).
     pub view: u64,
     /// Extent at the view's level, layers of the view, colour format channels (bit 0 red .. 3 alpha).
     pub width: u32,
@@ -87,16 +87,28 @@ pub struct PnRgProgramFacts {
     pub bound: bool,
     /// false: the replay cannot tell the facts yet without side effects (shaders not resolved).
     pub known: bool,
+    /// ABI 1.3, the pixel shader's facts (`pn_pso_facts_get`; read only with `facts_known`): the
+    /// colour output locations it has (bit per target), whether it discards, writes the sample mask or
+    /// depth, and its unbounded reads (`PN_PSO_UNBOUNDED_*`: bit 0 buffers, bit 1 images).
+    pub fs_outputs: u8,
+    pub fs_discard: bool,
+    pub fs_sample_mask: bool,
+    pub fs_depth_write: bool,
+    pub unbounded_reads: u8,
+    pub facts_known: bool,
+    /// The output locations it stores all four components of (rule L6 needs those).
+    pub fs_full_outputs: u8,
 }
 
 /// Callbacks into the replay, used only during `pn_rg_shadow_submit`. All three are required.
-/// A callback must not call any `pn_rg_*` function.
+/// A callback must not call a `pn_rg_*` function that takes a render graph.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct PnRgShadowHooks {
     pub ctx: *mut c_void,
     /// The bytes from a command handle to the end of its segment, or null. They must stay valid
-    /// and unchanged during the call to `pn_rg_shadow_submit`.
+    /// and unchanged during the call to `pn_rg_shadow_submit`. Leaving the length 0 has the render
+    /// graph walk the segment itself to its END or JUMP, with the replay's bounds.
     pub segment: Option<unsafe extern "C" fn(*mut c_void, u64, *mut usize) -> *const u8>,
     /// Resolves an `OP_SET_RT` payload (a `p_set_rt`).
     pub targets: Option<unsafe extern "C" fn(*mut c_void, *const c_void, *mut PnRgTargets)>,
@@ -185,6 +197,9 @@ struct Pending {
     uncertain: u32,
     /// Lowered with render conditions from memory: planned at done, with the replay's outcomes.
     deferred: Option<Box<(Lowered, SkeletonConfig)>>,
+    /// Lowered with inline updates in passes: planned again at done with the replay's pass ends
+    /// (each flushed its deferred updates).
+    replan: Option<Box<(Lowered, SkeletonConfig)>>,
     outcomes: Vec<u8>,
     queue: u64,
     observed: Vec<(u32, u32)>,
@@ -213,6 +228,28 @@ pub(crate) struct ShadowState {
     barriers: EndBarrierStats,
     /// Submissions whose switches split as the HAL's policy does, and those that do not.
     policy: [u64; 2],
+    updates: UpdateStats,
+    /// Pass begins the replay asked the plan about (`pn_rg_plan_pass_at`, `pn_rg_plan_fold` under
+    /// rule L2): found, not found.
+    plan_asks: [u64; 2],
+}
+
+/// Inline updates of compared submissions (task 1.8, not part of the C ABI).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpdateStats {
+    /// Deferred inside a pass.
+    pub(crate) in_pass: u64,
+    /// Of those, hoistable before their pass.
+    pub(crate) hoistable: u64,
+    /// `ub_hazard` ends hoisting would avoid.
+    pub(crate) hazards_avoided: u64,
+    /// Task 1.9: planned passes followed by one on the same targets, by the first one's end cause
+    /// (merge candidates), and `OP_TILED_CACHE` records.
+    pub(crate) same_targets: [u64; PN_RG_CAUSES],
+    pub(crate) tiled_cache: u64,
+    /// Rule L6: passes whose first draw marks colour slots it may overwrite whole, and the slots.
+    pub(crate) l6_passes: u64,
+    pub(crate) l6_slots: u64,
 }
 
 /// The barriers at pass ends the plan and the replay both ended there: equal, or differing in
@@ -232,6 +269,8 @@ pub(crate) struct Snapshot {
     pub(crate) uncertain_why: [u64; UNCERTAIN_NAMES.len()],
     pub(crate) barriers: EndBarrierStats,
     pub(crate) policy: [u64; 2],
+    pub(crate) updates: UpdateStats,
+    pub(crate) plan_asks: [u64; 2],
 }
 
 fn att(a: &PnRgAttachment) -> Option<AttId> {
@@ -294,7 +333,16 @@ impl Facts for HookFacts<'_> {
         let mut out = PnRgTargets::default();
         // SAFETY: the hook contract: `out` is a valid PnRgTargets, the payload a p_set_rt copy.
         unsafe { (self.0.targets)(self.0.ctx, (rt as *const PSetRt).cast(), &mut out) };
-        RtSet::from(&out)
+        let mut set = RtSet::from(&out);
+        for (i, a) in set.colors.iter_mut().enumerate() {
+            if let Some(a) = a {
+                a.view = view_identity(rt.color[i], rt.has_cview[i] != 0, &rt.cview[i]);
+            }
+        }
+        if let Some(a) = set.depth.as_mut() {
+            a.view = view_identity(rt.depth, rt.has_dview != 0, &rt.dview);
+        }
+        set
     }
 
     fn bind(&mut self, prog: u64, stages: u32) -> (u32, Option<ProgramFacts>) {
@@ -306,9 +354,42 @@ impl Facts for HookFacts<'_> {
             writing_stages: out.writing_stages,
             tf_capture: out.tf_capture,
             known: out.known,
+            fs: out.facts_known.then_some(FsFacts {
+                outputs: out.fs_outputs,
+                full_outputs: out.fs_full_outputs,
+                discard: out.fs_discard,
+                sample_mask: out.fs_sample_mask,
+                depth_write: out.fs_depth_write,
+                unbounded_reads: out.unbounded_reads,
+            }),
         });
         (mask, facts)
     }
+}
+
+/// What the replay compares of a target (vka_draw.c `rt_same`, `view_same`): the texture object,
+/// whether a view is set, and the view fields its flags name. `view` is the record's `view_t`
+/// (nvn_obj.h) as 8 halfwords: flags in the low byte of 0 (bit 0 levels, 1 layers, 2 format, as
+/// AArch64 lays out bit-fields), base level and level count in 1, format in 2, first layer and
+/// layer count in 3 and 4.
+fn view_identity(tex: u64, has_view: bool, view: &[u16; 8]) -> u64 {
+    let flags = view[0] & 7;
+    let pick = |bit: u16, v: u64| if flags & bit != 0 { v } else { 0 };
+    let fields = if has_view {
+        [
+            tex,
+            1,
+            u64::from(flags),
+            pick(1, u64::from(view[1])),
+            pick(2, u64::from(view[3]) | u64::from(view[4]) << 16),
+            pick(4, u64::from(view[2])),
+        ]
+    } else {
+        [tex, 0, 0, 0, 0, 0]
+    };
+    fields.iter().fold(1469598103934665603u64, |x, &f| {
+        (x ^ f).wrapping_mul(1099511628211)
+    })
 }
 
 struct HookSegments<'h>(&'h Hooks);
@@ -319,7 +400,43 @@ impl<'h> Segments<'h> for HookSegments<'h> {
         // SAFETY: the hook contract: the bytes stay valid and unchanged during the submit call,
         // which outlives every use of this slice (nothing keeps it after `lower` returns).
         let p = unsafe { (self.0.segment)(self.0.ctx, handle, &mut len) };
-        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, len) })
+        if p.is_null() {
+            return None;
+        }
+        if len == 0 {
+            // SAFETY: the hook contract: the segment is readable to its END or JUMP.
+            len = unsafe { segment_len(p) }?;
+        }
+        // SAFETY: as above.
+        Some(unsafe { std::slice::from_raw_parts(p, len) })
+    }
+}
+
+/// A record larger than this, or a segment past this, is not one the replay walks.
+const SEG_RECORD_MAX: u32 = 64 << 20;
+const SEG_MAX: usize = 256 << 20;
+
+/// The bytes of the segment at `p` up to and with its END or JUMP, walked as the replay walks it
+/// (records of 8 bytes and up, in steps of 8, of an op it knows); `None` for a record that
+/// cannot be one.
+///
+/// # Safety
+/// `p` must be readable to the segment's END or JUMP, or to the first record that cannot be one.
+unsafe fn segment_len(p: *const u8) -> Option<usize> {
+    let mut n = 0usize;
+    loop {
+        // SAFETY: a record header lies before the segment's end (the contract).
+        let [op, size] = unsafe { std::ptr::read_unaligned(p.add(n).cast::<[u32; 2]>()) };
+        if size < 8 || size & 7 != 0 || size > SEG_RECORD_MAX || op >= rt_ir::OP_COUNT {
+            return None;
+        }
+        n += size as usize;
+        if op == rt_ir::OP_END || op == rt_ir::OP_JUMP {
+            return Some(n);
+        }
+        if n > SEG_MAX {
+            return None;
+        }
     }
 }
 
@@ -336,7 +453,10 @@ impl From<&PnRgShadowSwitches> for SkeletonConfig {
             // for a plan the replay applies
             dup_slots: false,
             absorb_clears: false,
-            overwrite_candidates: false,
+            // L6 marks candidates and moves no pass end: counted in the summary
+            overwrite_candidates: true,
+            // hoisting changes what the replay records: candidates only
+            hoist_updates: false,
         }
     }
 }
@@ -437,6 +557,11 @@ impl ShadowState {
             // A queue first seen after a reset may have state the replay kept: uncertain until
             // its next OP_SET_RT.
             stale: reset_before,
+            bufs: if reset_before {
+                Bindings::unknown()
+            } else {
+                Bindings::default()
+            },
             ..QueueState::default()
         });
         let segs = HookSegments(hooks);
@@ -445,16 +570,23 @@ impl ShadowState {
             Ok(lowered) => {
                 let ops = u32::try_from(lowered.ops.len()).unwrap_or(u32::MAX);
                 let uncertain = lowered.uncertain_why;
-                let (plan, deferred) = if lowered.conds == 0 {
-                    (lowered.plan(cfg), None)
+                let (plan, deferred, replan) = if lowered.conds == 0 {
+                    let plan = lowered.plan(cfg);
+                    let replan = (plan.ub_in_pass > 0).then(|| Box::new((lowered, cfg)));
+                    (plan, None, replan)
                 } else {
-                    (SkeletonPlan::default(), Some(Box::new((lowered, cfg))))
+                    (
+                        SkeletonPlan::default(),
+                        Some(Box::new((lowered, cfg))),
+                        None,
+                    )
                 };
                 let planned = Current::Planned(Pending {
                     plan,
                     ops,
                     uncertain,
                     deferred,
+                    replan,
                     outcomes: Vec::new(),
                     queue,
                     observed: Vec::with_capacity(64),
@@ -511,12 +643,39 @@ impl ShadowState {
                         {
                             q.cond_outcome = ok.then(|| p.outcomes[c as usize]);
                         }
+                        if ok && p.plan.ub_in_pass > 0 {
+                            p.replan = Some(Box::new((l, cfg)));
+                        }
                         ok
                     }
                     None => p.outcomes.is_empty(),
                 };
                 if !paired {
                     p.uncertain |= UNCERTAIN_RENDER_COND;
+                }
+                // a pass end the plan does not have (or has for another cause) flushed the
+                // replay's deferred inline updates where the plan may not
+                let passes = &p.plan.passes;
+                let unplanned = |&(at, bits): &(u32, u32)| {
+                    let from = passes.partition_point(|x| x.last_op < at);
+                    let cause = bits & PN_RG_END_CAUSE_MASK;
+                    at != p.ops
+                        && !passes[from..]
+                            .iter()
+                            .take_while(|x| x.last_op == at)
+                            .any(|x| x.end.code() == cause)
+                };
+                if let Some(r) = p.replan.take()
+                    && p.observed.iter().any(unplanned)
+                {
+                    let (l, cfg) = *r;
+                    let mut flushes: Vec<(u32, u32)> = p
+                        .observed
+                        .iter()
+                        .map(|&(at, b)| (at, b & PN_RG_END_CAUSE_MASK))
+                        .collect();
+                    flushes.sort_by_key(|f| f.0);
+                    p.plan = l.plan_flushed(cfg, &flushes);
                 }
                 self.stats.submissions += 1;
                 if p.uncertain != 0 {
@@ -532,6 +691,20 @@ impl ShadowState {
                         &mut self.stats,
                         &mut self.barriers,
                     );
+                    self.updates.in_pass += u64::from(p.plan.ub_in_pass);
+                    self.updates.hoistable += p.plan.hoists.len() as u64;
+                    self.updates.hazards_avoided += u64::from(p.plan.ub_hazards_hoistable);
+                    self.updates.tiled_cache += u64::from(p.plan.tiled_cache);
+                    for pass in p.plan.passes.iter().filter(|x| x.overwrite != 0) {
+                        self.updates.l6_passes += 1;
+                        self.updates.l6_slots += u64::from(pass.overwrite.count_ones());
+                    }
+                    for w in p.plan.passes.windows(2) {
+                        if w[0].targets == w[1].targets {
+                            let c = (w[0].end.code() as usize).min(PN_RG_CAUSES - 1);
+                            self.updates.same_targets[c] += 1;
+                        }
+                    }
                 }
             }
         }
@@ -547,12 +720,18 @@ impl ShadowState {
         self.queues.remove(&queue);
     }
 
+    pub(crate) fn note_plan_ask(&mut self, found: bool) {
+        self.plan_asks[usize::from(!found)] += 1;
+    }
+
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             stats: self.stats,
             uncertain_why: self.uncertain_why,
             barriers: self.barriers,
             policy: self.policy,
+            updates: self.updates,
+            plan_asks: self.plan_asks,
         }
     }
 
@@ -622,7 +801,9 @@ pub unsafe extern "C" fn pn_rg_shadow_submit(
     let r = inner.guarded(|g| {
         g.shadow.start(sub);
         match parsed {
-            Some((Some(hooks), cfg, mdi, handles)) => {
+            Some((Some(hooks), mut cfg, mdi, handles)) => {
+                // rule L2 changes only where queued clears go, never where passes end
+                cfg.absorb_clears = g.rules() & PN_RG_RULE_L2_CLEAR != 0;
                 // would the HAL's split policy split as the replay's switches do?
                 let pol = SkeletonConfig::for_policy(&g.policy());
                 let same = (pol.chunk_draws, pol.chunk_pass_draws, pol.max_parts)
@@ -836,6 +1017,8 @@ unsafe fn shadow_summary(rg: *mut PnRenderGraph, buf: *mut std::ffi::c_char, len
         uncertain_why,
         barriers,
         policy,
+        updates,
+        plan_asks,
     } = unsafe { snapshot(rg) };
     let m: u64 = s.matched.iter().sum();
     let w: u64 = s.wrong_cause.iter().sum();
@@ -891,6 +1074,36 @@ unsafe fn shadow_summary(rg: *mut PnRenderGraph, buf: *mut std::ffi::c_char, len
             barriers.matched, barriers.depth_differs, barriers.shader_differs
         );
     }
+    if updates.in_pass != 0 {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "; inline updates in passes {}, hoistable {}, ub_hazard ends hoisting avoids {}",
+            updates.in_pass, updates.hoistable, updates.hazards_avoided
+        );
+    }
+    append_cause_list(&mut text, "same-target next pass", &updates.same_targets);
+    if plan_asks != [0, 0] {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "; pass begins asked of the plan {}, planned there {}",
+            plan_asks[0] + plan_asks[1],
+            plan_asks[0]
+        );
+    }
+    if updates.l6_passes != 0 {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "; L6 candidate passes {} ({} colour slots)",
+            updates.l6_passes, updates.l6_slots
+        );
+    }
+    if updates.tiled_cache != 0 {
+        use std::fmt::Write;
+        let _ = write!(text, "; tiled cache ops {}", updates.tiled_cache);
+    }
     let bytes = text.as_bytes();
     let n = bytes.len().min(len - 1);
     // SAFETY: `buf` is valid for `len` bytes (`n < len`).
@@ -905,8 +1118,8 @@ unsafe fn shadow_summary(rg: *mut PnRenderGraph, buf: *mut std::ffi::c_char, len
 mod tests {
     use super::*;
     use crate::abi::{
-        PN_RG_END_DEPTH, PN_RG_END_TARGETS, PN_RG_END_WORK, PnRgConfig, PnRgStatsV1,
-        pn_rg_abi_version, pn_rg_create, pn_rg_destroy, pn_rg_stats,
+        PN_RG_END_DEPTH, PN_RG_END_TARGETS, PN_RG_END_UB_HAZARD, PN_RG_END_WORK, PnRgConfig,
+        PnRgStatsV1, pn_rg_abi_version, pn_rg_create, pn_rg_destroy, pn_rg_stats,
     };
     use rt_ir::{OP_DISPATCH, OP_DRAW, OP_END, OP_RENDER_COND, OP_SET_RT, PRenderCond};
 
@@ -958,6 +1171,7 @@ mod tests {
                 tf_capture: false,
                 bound: prog != 0,
                 known: true,
+                ..Default::default()
             }
         };
         stages
@@ -1229,6 +1443,121 @@ mod tests {
     }
 
     #[test]
+    fn an_update_a_later_vertex_buffer_reads_ends_the_pass_in_the_plan_too() {
+        let rg = create();
+        let mut vb: rt_ir::PBindVbuf1 = unsafe { std::mem::zeroed() };
+        vb.addr = 0x1000;
+        vb.size = 0x100;
+        // SAFETY: plain data.
+        let vb = unsafe {
+            std::slice::from_raw_parts((&vb as *const rt_ir::PBindVbuf1).cast::<u8>(), 16)
+        };
+        let mut up = vec![0u8; 32];
+        up[..8].copy_from_slice(&0x1080u64.to_le_bytes());
+        up[8..16].copy_from_slice(&16u64.to_le_bytes());
+        // 0 set_rt, 1 vbuf, 2 draw, 3 update, 4 draw; 5 records.
+        let w = world(&[
+            set_rt(1),
+            rec(rt_ir::OP_BIND_VBUF1, vb),
+            draw(),
+            rec(rt_ir::OP_UPDATE_UB, &up),
+            draw(),
+        ]);
+        assert_eq!(submit(rg, 7, &w), 0);
+        end(rg, 4, PN_RG_END_UB_HAZARD);
+        end(rg, 5, SUB);
+        done(rg);
+        let s = stats(rg);
+        assert_eq!(s.matched[PN_RG_END_UB_HAZARD as usize], 1);
+        assert_eq!(s.runtime[PN_RG_END_UB_HAZARD as usize], 0);
+        let t = summary(rg);
+        assert!(
+            t.contains(
+                "; inline updates in passes 1, hoistable 0, ub_hazard ends hoisting avoids 0"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("; same-target next pass ub_hazard=1"), "{t}");
+        unsafe { pn_rg_destroy(rg) };
+    }
+
+    #[test]
+    fn a_runtime_end_before_the_reading_draw_flushed_the_update() {
+        let rg = create();
+        let mut vb: rt_ir::PBindVbuf1 = unsafe { std::mem::zeroed() };
+        vb.addr = 0x1000;
+        vb.size = 0x100;
+        // SAFETY: plain data.
+        let vb = unsafe {
+            std::slice::from_raw_parts((&vb as *const rt_ir::PBindVbuf1).cast::<u8>(), 16)
+        };
+        let mut up = vec![0u8; 32];
+        up[..8].copy_from_slice(&0x1080u64.to_le_bytes());
+        up[8..16].copy_from_slice(&16u64.to_le_bytes());
+        let w = world(&[
+            set_rt(1),
+            rec(rt_ir::OP_BIND_VBUF1, vb),
+            draw(),
+            rec(rt_ir::OP_UPDATE_UB, &up),
+            draw(),
+        ]);
+        assert_eq!(submit(rg, 7, &w), 0);
+        // an image prepared for the reading draw ended the pass before its hazard test
+        end(rg, 4, crate::abi::PN_RG_END_IMAGE_PREP);
+        end(rg, 5, SUB);
+        done(rg);
+        let s = stats(rg);
+        assert_eq!(s.runtime[crate::abi::PN_RG_END_IMAGE_PREP as usize], 1);
+        assert_eq!(s.wrong_cause.iter().sum::<u64>(), 0);
+        assert_eq!(s.extra.iter().sum::<u64>(), 0);
+        unsafe { pn_rg_destroy(rg) };
+    }
+
+    #[test]
+    fn a_segment_is_walked_to_its_end_or_jump() {
+        let seg = [rec(OP_DRAW, &[0u8; 8]), rec(OP_END, &[])].concat();
+        assert_eq!(unsafe { segment_len(seg.as_ptr()) }, Some(seg.len()));
+        let jump = [rec(OP_DRAW, &[0u8; 8]), rec(rt_ir::OP_JUMP, &[0u8; 8])].concat();
+        assert_eq!(unsafe { segment_len(jump.as_ptr()) }, Some(jump.len()));
+        // a size that is not a step of 8, or an op the replay does not know
+        let mut bad = seg.clone();
+        bad[4] = 12;
+        assert_eq!(unsafe { segment_len(bad.as_ptr()) }, None);
+        let mut bad = seg.clone();
+        bad[0] = rt_ir::OP_COUNT as u8;
+        assert_eq!(unsafe { segment_len(bad.as_ptr()) }, None);
+    }
+
+    #[test]
+    fn a_view_is_told_by_the_fields_its_flags_name() {
+        let mut v = [0u16; 8];
+        v[1] = 2 | 3 << 8; // base level 2, 3 levels
+        v[2] = 0x55; // format
+        let none = view_identity(0x10, false, &v);
+        // flags off: the fields do not count, but a set view differs from none
+        assert_eq!(
+            view_identity(0x10, true, &v),
+            view_identity(0x10, true, &[0; 8])
+        );
+        assert_ne!(view_identity(0x10, true, &v), none);
+        v[0] = 1; // levels set
+        let levels = view_identity(0x10, true, &v);
+        v[1] = 1 | 3 << 8;
+        assert_ne!(view_identity(0x10, true, &v), levels);
+        v[0] = 1 | 4; // and the format
+        let fmt = view_identity(0x10, true, &v);
+        v[2] = 0x56;
+        assert_ne!(view_identity(0x10, true, &v), fmt);
+        // another texture
+        assert_ne!(view_identity(0x20, false, &v), none);
+        // the target and swizzle bits are not compared
+        v[0] |= 0x8 | 0x7700;
+        v[5] = 0x1234;
+        v[2] = 0x55;
+        assert_eq!(view_identity(0x10, true, &v), fmt);
+    }
+
+    #[test]
     fn a_wrong_cause_counts_once_on_each_side_of_its_own_columns() {
         let rg = create();
         let w = world(&[set_rt(1), draw(), rec(OP_DISPATCH, &[0u8; 64]), draw()]);
@@ -1491,7 +1820,7 @@ mod tests {
     fn layouts_are_stable() {
         assert_eq!(size_of::<PnRgAttachment>(), 40);
         assert_eq!(size_of::<PnRgTargets>(), 376);
-        assert_eq!(size_of::<PnRgProgramFacts>(), 16);
+        assert_eq!(size_of::<PnRgProgramFacts>(), 24);
         assert_eq!(size_of::<PnRgShadowSwitches>(), 24);
         assert_eq!(size_of::<PnRgShadowStats>(), 7 * 8 + 6 * 32 * 8);
     }

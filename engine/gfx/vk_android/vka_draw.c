@@ -657,12 +657,15 @@ int vka_rp_on(void) { return R.on; }
 // Why passes ended (PN_RG_END_*, the causes the pass planner compares against: render-graph spec "Pass end causes"): each caller of vka_rp_end_why names its
 // cause; vka_rp_end() is an end nobody has named yet (PN_RG_END_UNKNOWN). Counted only when a pass was open. Written on the recording thread, read by the
 // statistics (vka_rp_end_stats), hence relaxed atomics.
-static uint64_t g_end_n[32], g_end_fb[2]; static void rp_end(void);
-#define RP_CNT(x, v) __atomic_fetch_add(&(x), (v), __ATOMIC_RELAXED)
+static uint64_t g_end_n[32], g_end_fb[2];
+static void rp_end(void);
 void vka_rp_end_why(uint32_t why) {
     if (R.on) {
-        uint32_t c = why & PN_RG_END_CAUSE_MASK, fb = (vka_classic_rp() && !R.classic ? PN_RG_FB_CLASSIC_MISS : 0) | (R.area_cut ? PN_RG_FB_AREA_CROP : 0) | (R.df || R.sf ? PN_RG_FB_BAR_DEPTH : 0) | (R.swrite ? PN_RG_FB_BAR_SHADER : 0);   // (the barrier rp_end records)
-        RP_CNT(g_end_n[c < 32 ? c : PN_RG_END_UNKNOWN], 1); if (fb & PN_RG_FB_CLASSIC_MISS) RP_CNT(g_end_fb[0], 1); if (fb & PN_RG_FB_AREA_CROP) RP_CNT(g_end_fb[1], 1);
+        uint32_t c = why & PN_RG_END_CAUSE_MASK;
+        uint32_t fb = (vka_classic_rp() && !R.classic ? PN_RG_FB_CLASSIC_MISS : 0) | (R.area_cut ? PN_RG_FB_AREA_CROP : 0) | (R.df || R.sf ? PN_RG_FB_BAR_DEPTH : 0) | (R.swrite ? PN_RG_FB_BAR_SHADER : 0);   // (the barrier rp_end records)
+        __atomic_fetch_add(&g_end_n[c < 32 ? c : PN_RG_END_UNKNOWN], 1, __ATOMIC_RELAXED);
+        if (fb & PN_RG_FB_CLASSIC_MISS) __atomic_fetch_add(&g_end_fb[0], 1, __ATOMIC_RELAXED);
+        if (fb & PN_RG_FB_AREA_CROP) __atomic_fetch_add(&g_end_fb[1], 1, __ATOMIC_RELAXED);
         if (vka_rg_n) vka_rg_end(c | fb);   // PEANUTS: DM_VK_RG_SHADOW: this submission is compared (vka_rg_facts.c); the bits are PnRgPassEnd.fallback_bits
     }
     rp_end();
@@ -673,26 +676,53 @@ void vka_rp_end(void) { vka_rp_end_why(PN_RG_END_UNKNOWN); }
 static uint64_t g_att[3][5], g_att_b[3][2];
 static void att_count(const VkRenderingAttachmentInfo *ca, int n, const VkRenderingAttachmentInfo *dp, const VkRenderingAttachmentInfo *sp, vka_img *const *im, uint64_t px) {
     for (int i = -2; i < n; i++) {   // -2 the depth, -1 the stencil attachment (kinds 1 and 2), then the colours (kind 0)
-        const VkRenderingAttachmentInfo *a = i == -2 ? dp : i == -1 ? sp : ca[i].imageView ? &ca[i] : NULL; const vka_img *m = im[i < 0 ? 8 : i]; int k = i < 0 ? i + 3 : 0;
-        if (!a || !m) continue; int lo = a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 0 : a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 1 : 2, st = a->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+        const VkRenderingAttachmentInfo *a = i == -2 ? dp : i == -1 ? sp : ca[i].imageView ? &ca[i] : NULL;
+        const vka_img *m = im[i < 0 ? 8 : i];
+        int k = i < 0 ? i + 3 : 0;
+        if (!a || !m) continue;
+        int lo = a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 0 : a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 1 : 2;
+        int st = a->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
         uint64_t b = k == 2 && dp ? 0 : px * m->f.bpb / ((uint64_t)(m->f.bw ? m->f.bw : 1) * (m->f.bh ? m->f.bh : 1));
-        RP_CNT(g_att[k][lo], 1); RP_CNT(g_att[k][st ? 3 : 4], 1); if (!lo) RP_CNT(g_att_b[k][0], b); if (st) RP_CNT(g_att_b[k][1], b);
+        __atomic_fetch_add(&g_att[k][lo], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_att[k][st ? 3 : 4], 1, __ATOMIC_RELAXED);
+        if (!lo) __atomic_fetch_add(&g_att_b[k][0], b, __ATOMIC_RELAXED);
+        if (st) __atomic_fetch_add(&g_att_b[k][1], b, __ATOMIC_RELAXED);
     }
 }
 // The pass ends since the last call, by cause, as "targets 12, barrier 3, ..." (non-zero ones, the spec's names; "none" when no pass ended), then "; flags ..." and
 // "; attachments color load=L/MB clear=C dont_care=D store=S/MB store_dont_care=X, depth ...", for vka_perf.c's line a frame window. *ends: their sum. One caller.
-static uint64_t since(uint64_t *x, uint64_t *last) { uint64_t v = __atomic_load_n(x, __ATOMIC_RELAXED), d = v - *last; *last = v; return d; }
+static uint64_t since(uint64_t *x, uint64_t *last) {
+    uint64_t v = __atomic_load_n(x, __ATOMIC_RELAXED), d = v - *last;
+    *last = v;
+    return d;
+}
 void vka_rp_end_stats(char *b, size_t n, uint64_t *ends) {
     static const char *const names[32] = {"unknown", "targets", "barrier", "work", "clear", "ub", "split_between", "split_in_pass", "submission", 0, 0, 0, 0, 0, 0, 0,
                                            "bar_hazard", "ub_hazard", "depth", "image_prep", "color_store", "area", "res_scale", "bc_alias", "mesh", "tf", "query",
-                                           "gpu_profile", "debug", "dispatch", "title_quirk", "gate"}, *const fbn[2] = {"classic_miss", "area_crop"}, *const kn[3] = {"color", "depth", "stencil"};
-    static uint64_t last[32], last_fb[2], last_att[3][5], last_b[3][2]; size_t k = 0; uint64_t sum = 0; int nfb = 0, na = 0; b[0] = 0;
-    for (int i = 0; i < 32; i++) { uint64_t d = since(&g_end_n[i], &last[i]); sum += d; if (d && k < n) k += (size_t)snprintf(b + k, n - k, "%s%s %llu", k ? ", " : "", names[i] ? names[i] : "?", (unsigned long long)d); }
-    for (int i = 0; i < 2; i++) { uint64_t d = since(&g_end_fb[i], &last_fb[i]); if (d && k < n) k += (size_t)snprintf(b + k, n - k, "%s%s %llu", nfb++ ? ", " : "; flags ", fbn[i], (unsigned long long)d); }
+                                           "gpu_profile", "debug", "dispatch", "title_quirk", "gate"};
+    static const char *const fbn[2] = {"classic_miss", "area_crop"}, *const kn[3] = {"color", "depth", "stencil"};
+    static uint64_t last[32], last_fb[2], last_att[3][5], last_b[3][2];
+    size_t k = 0;
+    uint64_t sum = 0;
+    int nfb = 0, na = 0;
+    b[0] = 0;
+    for (int i = 0; i < 32; i++) {
+        uint64_t d = since(&g_end_n[i], &last[i]);
+        sum += d;
+        if (d && k < n) k += (size_t)snprintf(b + k, n - k, "%s%s %llu", k ? ", " : "", names[i] ? names[i] : "?", (unsigned long long)d);
+    }
+    for (int i = 0; i < 2; i++) {
+        uint64_t d = since(&g_end_fb[i], &last_fb[i]);
+        if (d && k < n) k += (size_t)snprintf(b + k, n - k, "%s%s %llu", nfb++ ? ", " : "; flags ", fbn[i], (unsigned long long)d);
+    }
     if (!k) k = (size_t)snprintf(b, n, "none");
-    for (int c = 0; c < 3; c++) { uint64_t d[5], db[2]; for (int j = 0; j < 5; j++) d[j] = since(&g_att[c][j], &last_att[c][j]); for (int j = 0; j < 2; j++) db[j] = since(&g_att_b[c][j], &last_b[c][j]);
+    for (int c = 0; c < 3; c++) {
+        uint64_t d[5], db[2];
+        for (int j = 0; j < 5; j++) d[j] = since(&g_att[c][j], &last_att[c][j]);
+        for (int j = 0; j < 2; j++) db[j] = since(&g_att_b[c][j], &last_b[c][j]);
         if (d[3] + d[4] && k < n) k += (size_t)snprintf(b + k, n - k, "%s%s load=%llu/%.1fMB clear=%llu dont_care=%llu store=%llu/%.1fMB store_dont_care=%llu", na++ ? ", " : "; attachments ", kn[c],
-                                                        (unsigned long long)d[0], (double)db[0] / 1e6, (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3], (double)db[1] / 1e6, (unsigned long long)d[4]); }
+                                                        (unsigned long long)d[0], (double)db[0] / 1e6, (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3], (double)db[1] / 1e6, (unsigned long long)d[4]);
+    }
     *ends = sum;
 }
 static void rp_end(void) {
@@ -703,13 +733,12 @@ static void rp_end(void) {
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
-    // PEANUTS begin: scope pass-end barrier to the stages that wrote in this pass
-    VkPipelineStageFlags src = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkAccessFlags acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    if (R.df || R.sf) { src |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; acc |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; }
-    if (R.swrite) { src |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT; acc |= VK_ACCESS_SHADER_WRITE_BIT; }
-    vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    // PEANUTS end
+    // PEANUTS: the pass end's barrier, scoped to what wrote in the pass (crates/rt-rendergraph pn_rg_end_barrier). With DM_VK_RG_RULES B1 and inline updates
+    // to copy next, it waits for every stage: nothing before it is left unordered, and ub_flush records no barrier before the copy
+    int ub_bar = UB.q.n && g_ub_prebar_elide > 0 && vka_bar_scoped() && !(g_ub_prebar_elide == 1 && g_ub_trk.backoff) && ub_trk_overlaps_q(&UB.q);   // ub_flush's barrier, which this one can take
+    PnRgBarrier eb = pn_rg_end_barrier(R.df || R.sf, R.swrite, ub_bar, DRAW_LIVE_I32(rg_rules, -1));
+    vka_barrier_stages(g_cb, eb.src_stage, eb.src_access, eb.dst_stage, eb.dst_access);
+    if (eb.src_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) ub_trk_reset_local();
     vka_wd_pass_done(g_cb, vka_n_rp);   // the watchdog's breadcrumb (vka_dev.c, DM_VK_WATCHDOG): the GPU finished this pass
     vka_xp_ts(g_cb, 1);
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
@@ -1084,14 +1113,14 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     // begins when the rectangle is inside the render area and the attachment has the pass's layers, else outside before it begins
     int nlate = 0; uint8_t late_c = 0; vka_pclear *late[NPC];   // PEANUTS(upstream-candidate)
     sa = da;
-    for (int k = 0; k < PC.n; k++) {
+    for (int k = 0, fm = PC.n ? vka_rg_fold(PC.c, PC.n, w, h) : -1; k < PC.n; k++) {   // PEANUTS: fm, the render graph's folds (DM_VK_RG_RULES L2, also of a clear of exactly the area of a larger attachment), -1: decided here
         vka_pclear *c = &PC.c[k]; int ci = c->ci;
         int att = ci >= 0 ? ci < n && ca[ci].imageView && R.cnl[ci] == layers && R.cnl[ci] == c->nl
                           : R.dnl == layers && R.dnl == c->nl && (!(c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) || dp) && (!(c->asp & VK_IMAGE_ASPECT_STENCIL_BIT) || sp);
         VkExtent2D e = ci >= 0 ? (ci < 8 ? R.cext[ci] : (VkExtent2D){0, 0}) : R.dext;
-        int whole = att && !c->rc.offset.x && !c->rc.offset.y && c->rc.extent.width == w && c->rc.extent.height == h && e.width == w && e.height == h;
+        int area = att && !c->rc.offset.x && !c->rc.offset.y && c->rc.extent.width == w && c->rc.extent.height == h, whole = area && e.width == w && e.height == h;
         int inarea = att && (uint32_t)c->rc.offset.x + c->rc.extent.width <= w && (uint32_t)c->rc.offset.y + c->rc.extent.height <= h;
-        if (whole && !nlate) {   // (after a late one it would come first: late too)
+        if (fm >= 0 ? fm >> k & 1 && area : whole && !nlate) {   // (after a late one it would come first: late too)
             if (ci >= 0) { ca[ci].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[ci].clearValue = c->in; R.bc_full = 1; /* PEANUTS */ }
             else { if (c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil.depth = c->in.depthStencil.depth; }
                    if (c->asp & VK_IMAGE_ASPECT_STENCIL_BIT) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil.stencil = c->in.depthStencil.stencil; } }
@@ -1159,7 +1188,8 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if ((!(sel & 1) || cur != last) && (!(sel & 2) || dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) && (!(sel & 4) || lastw >= 8192)) vka_xp_ts(g_cb, 4);
         last = cur; lastw = w;
     }
-    if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri); att_count(ca, n, dp, sp, s_im, (uint64_t)R.area.extent.width * R.area.extent.height * layers * R.samples);   // its load and store ops (vka_rp_end_stats)
+    if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri);
+    att_count(ca, n, dp, sp, s_im, (uint64_t)R.area.extent.width * R.area.extent.height * layers * R.samples);   // its load and store ops (vka_rp_end_stats)
     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
     else if (DRAW_LIVE_BOOL(ds_pass, 1)) ds_forget();   // PEANUTS(upstream-candidate): the depth / stencil state set again in each pass (ds_forget)
     g_zdir = 0;

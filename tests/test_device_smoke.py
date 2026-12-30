@@ -457,6 +457,22 @@ class Telemetry(unittest.TestCase):
             self.assertFalse((out / 'kept' / ds.KEPT_MANIFEST).exists())
             self.assertEqual(ds.cmd_restore(types.SimpleNamespace(folder=str(out), serial=None)), 0)   # nothing left to put back
 
+    def test_env_for_one_game(self):   # one job for several games, each with its own capture time
+        lines = ds._parse_env_args(['DM_VK_X=1', '010015100B514000:DM_NVN_CAPTURE=@70:1:/a.nvncap', '0100b99019412000:DM_NVN_CAPTURE=@165:1:/b.nvncap'])
+        self.assertEqual(ds.env_for(lines, '010015100B514000'), ['DM_VK_X=1', 'DM_NVN_CAPTURE=@70:1:/a.nvncap'])
+        self.assertEqual(ds.env_for(lines, '0100B99019412000'), ['DM_VK_X=1', 'DM_NVN_CAPTURE=@165:1:/b.nvncap'])
+        with self.assertRaises(ds.Stop): ds._parse_env_args(['010015100B514000:DM_SAVE=/x'])
+        rep = {'baseline': {'env': ['010015100B514000:DM_VK_DRIVER=/a']}, 'candidate': {'env': ['010015100B514000:DM_VK_DRIVER=/b']}}
+        self.assertEqual((ds.drivers_on_purpose(rep, '010015100B514000'), ds.drivers_on_purpose(rep, '0100B99019412000')), (True, False))
+
+    def test_upload_ms(self):   # --upload-ms: DM_NVN_TSV's @upload_ms rows, a frame's texture upload time, median and p95 over the route window
+        tsv = b''.join(b'%d\t@upload_ms\t%.3f\n%d\t@present_ms\t1.0\n' % (f, 9.0 if f < 3600 else 2.0 + (f % 4), f) for f in range(3500, 6100, 10))
+        ups = ds.read_uploads(tsv)
+        self.assertEqual(ups[0], (3500, 9.0))
+        j = ds.judge_run(run(ticks=ticks((60, 3600), (100, 6000)), pace=[], uploads=ups), ds.read_route(ROUTE))
+        self.assertEqual((j['upload_ms'], j['upload_ms_p95']), (3.0, 4.0))   # frames up to 3600 are before the window
+        self.assertIsNone(ds.judge_run(run(ticks=ticks((60, 3600), (100, 6000)), pace=[]), ds.read_route(ROUTE))['upload_ms'])
+
     def test_faults(self):   # a job's failure named by kind: the runner's own, adb losing the device, or the game
         rep = {'games': {'g': {'name': 'G', 'status': 'ERROR', 'reasons': ['install of c.apk failed (installed now: none, after 20 s): Success'],
                                'runs': [dict(n=1, side='baseline', exit='died', max_frame=486), dict(n=2, side='candidate', exit=None, error='adb shell did not answer in 180 s')]}},
@@ -507,6 +523,24 @@ class Telemetry(unittest.TestCase):
         self.assertEqual(status, 'REGRESSION'); self.assertTrue(why[0].startswith('screenshot at 70 s differs'), why)
         status, _, _, d = ds.judge([ok, ok], [dict(ok, shots={'70': black}), ok], route)   # one candidate run caught a fade: not every run shows it
         self.assertEqual((status, d['shots']['70']['rgb_diff']), ('PASS', 0.0)); self.assertGreater(d['shots']['70']['worst_rgb_diff'], 100)
+
+    def test_simpleperf_report(self):   # --simpleperf: the flat report's rows, each thread's share, the record command as the app
+        text = ('Cmdline: /system/bin/simpleperf record --app dev.x --duration 29 -o /data/local/tmp/device-smoke/perf.data\nArch: arm64\n'
+                'Event: cpu-cycles (type 0, config 0)\nSamples: 54321\nEvent count: 54321000000\n\n'
+                'Overhead  Command     Shared Object                                    Symbol\n'
+                '12.50%    vk-replay   /data/app/~~a/dev.x-1/lib/arm64/libnxhost.so      vka_draw\n'
+                '8.25%     vk-replay   /vendor/lib64/egl/libGLES_mali.so                 libGLES_mali.so[+3f2a10]\n'
+                '5.00%     GameThread  [anon:dm_guest]                                   [anon:dm_guest][+2010]\n'
+                '0.75%     vk-replay   /data/app/~~a/dev.x-1/lib/arm64/libnxhost.so      vka_exec_submit(int, void*)\n'
+                '0.50%     RenderThread [JIT app cache]                                  void android.view.View.draw(Canvas)\n')
+        p = ds.parse_perf(text)
+        self.assertEqual(p['samples'], 54321)
+        self.assertEqual(p['threads'], {'vk-replay': 21.5, 'GameThread': 5.0, 'RenderThread': 0.5})
+        self.assertEqual(p['top'][4], [0.5, 'RenderThread', '[JIT app cache]', 'void android.view.View.draw(Canvas)'])   # a name with spaces stays in its column
+        self.assertEqual(p['top'][0], [12.5, 'vk-replay', 'libnxhost.so', 'vka_draw'])
+        self.assertEqual(p['top'][3], [0.75, 'vk-replay', 'libnxhost.so', 'vka_exec_submit(int, void*)'])
+        self.assertIsNone(ds.parse_perf('simpleperf E cmd_record.cpp:123] failed to record\n'))
+        self.assertEqual(ds.perf_record_cmd('dev.x', 29), 'simpleperf record --app dev.x --duration 29 -o /data/local/tmp/device-smoke/perf.data')
 
     def test_gpu_counters_per_frame(self):   # tools/gpuctr's windows over the game's frame rate; `na` (a counter the GPU lacks) stays na and is not compared
         text = ('gpuctr gpu hwcpipe_id=14 cores=4 bus_width=128\ngpuctr skip name=frag_cy msg=x\n'

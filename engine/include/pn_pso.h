@@ -56,6 +56,10 @@ typedef uint32_t *(*PnPsoVinRetypeFn)(const uint32_t*,
                                       char*,
                                       size_t);
 
+typedef int (*PnPsoSubgroupRowsFn)(const uint32_t*, size_t);
+
+typedef int (*PnPsoHasCapFn)(const uint32_t*, size_t, uint32_t);
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -78,8 +82,8 @@ int32_t pn_pso_dual_src(const uint32_t *w,
                         size_t errn);
 
 /**
- * C ABI: scans the pixel shader module `w` once for shader `key` and keeps its facts (a key already kept, or words
- * that are not a module, are left alone).
+ * C ABI: scans the pixel shader module `w` for shader `key` and keeps its facts; the same words under a key already
+ * kept are not read again, other words replace them (words that are not a module are left alone).
  *
  * # Safety
  * `w` must be null or point to `nw` readable words.
@@ -107,6 +111,14 @@ bool pn_pso_facts_get(uint64_t key,
 int32_t pn_pso_fout_comps(const uint32_t *w,
                           size_t nw,
                           uint8_t *comp);
+
+/**
+ * C ABI of [`has_cap`]: 1 or 0 (also for a null `w` or a panic).
+ *
+ * # Safety
+ * `w` must be null or point to `nw` readable words.
+ */
+int32_t pn_pso_has_cap(const uint32_t *w, size_t nw, uint32_t cap);
 
 /**
  * C ABI of [`precise_depth`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when
@@ -188,6 +200,22 @@ uint32_t *pn_pso_sh_vin_retype(PnPsoVinRetypeFn c,
                                int mode);
 
 /**
+ * `vka_spv_subgroup_rows` (`c`) in `mode` 0, 1 or 2.
+ *
+ * # Safety
+ * The arguments are those of `vka_spv_subgroup_rows`; `c` must be that function.
+ */
+int pn_pso_sh_subgroup_rows(PnPsoSubgroupRowsFn c, const uint32_t *w, size_t nw, int mode);
+
+/**
+ * `vka_spv_has_cap` (`c`) in `mode` 0, 1 or 2.
+ *
+ * # Safety
+ * The arguments are those of `vka_spv_has_cap`; `c` must be that function.
+ */
+int pn_pso_sh_has_cap(PnPsoHasCapFn c, const uint32_t *w, size_t nw, uint32_t cap, int mode);
+
+/**
  * The shadow's counts as one line for the replay's pipeline summary, into `out` (`n` bytes, NUL-terminated, cut to
  * fit); an empty string when nothing was compared or made in Rust. Returns the length written.
  *
@@ -212,6 +240,14 @@ int32_t pn_pso_spec_freeze(const uint32_t *w,
                            uint32_t *out,
                            size_t out_cap,
                            size_t *out_nw);
+
+/**
+ * C ABI of [`subgroup_rows`]: 1 or 0 (also for a null `w` or a panic).
+ *
+ * # Safety
+ * `w` must be null or point to `nw` readable words.
+ */
+int32_t pn_pso_subgroup_rows(const uint32_t *w, size_t nw);
 
 /**
  * C ABI of [`vin_retype`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when

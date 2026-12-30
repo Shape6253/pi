@@ -7,6 +7,7 @@
 #                [--saves <folder>] [--route <id>=<smoke.tsv>] [--order ABBA] [--serial <adb serial>] [--out <folder>]
 #                [--soak <minutes>]   (--games takes set names too: mali-core, soak; games/route-sets.tsv)
 #                [--gpu-counters <tools/gpuctr build>]   (Mali: external memory bytes and GPU cycles per frame over the route's window, tools/gpuctr/README.md)
+#                [--simpleperf]   (the game's CPU profile over the route's window: simpleperf, per thread and symbol in each run's perf.txt, the data in perf.data)
 #        python3 scripts/device_smoke.py routes [--games <id>,...] [--route <id>=<smoke.tsv>]   (each route as a phone plays it, or what is wrong with it)
 #        python3 scripts/device_smoke.py rejudge <out folder>   (a stored run read and judged again from its saved logs)
 #        python3 scripts/device_smoke.py restore <out folder>   (the app put back from the backup a run stopped before its own restore left there)
@@ -50,6 +51,8 @@ KEPT_MANIFEST = 'kept.json'   # <out>/kept/: Kept's backup on disk while a run m
 STATE = ('peanuts-recent.json', 'peanuts-playtime.tsv', 'last-exit.txt', 'build-queue.tsv', 'library-cache.json')   # app files a start or a build changes
 TICK = 5.0   # seconds between two "stats" lines
 GPUCTR = f'{TMP}/gpuctr'   # tools/gpuctr: the Mali hardware-counter sampler (--gpu-counters)
+PERF = f'{TMP}/perf.data'   # --simpleperf: the profile (simpleperf --app records a debuggable app from the shell; run-as cannot start it)
+PERF_SECS = 120   # --simpleperf records at most this long a window (a flat profile settles in seconds; a 30-minute soak window would make hundreds of MB)
 GPUCTR_KEYS = {'ext_rd_by': ('ext_rd_mb_per_frame', 1e6), 'ext_wr_by': ('ext_wr_mb_per_frame', 1e6), 'gpu_cy': ('gpu_mcy_per_frame', 1e6),
                'frag_cy': ('frag_mcy_per_frame', 1e6), 'tiler_cy': ('tiler_mcy_per_frame', 1e6)}   # its window keys: the run's key per frame, and its unit
 TOL = {
@@ -261,6 +264,8 @@ class Device:
         self.serial, self.pkg, self.diag = serial, pkg, diag   # diag: a folder for what the device showed when a command got no answer
         self.files = f'/sdcard/Android/data/{pkg}/files'
         self.gpuctr = False   # tools/gpuctr is on the device (--gpu-counters)
+        self.perf = False   # --simpleperf: a profile is recorded over each route's window
+        self.nvn_tsv = None   # --upload-ms: the per-frame timing table the game writes (DM_NVN_TSV), its path on the device
 
     def adb(self, *a, timeout=180, data=False):
         cmd = ['adb'] + (['-s', self.serial] if self.serial else []) + [str(x) for x in a]
@@ -509,7 +514,7 @@ class Kept:
         for p, b in self.shared.items(): step(p, lambda p=p, b=b: d.sh(f'rm -f {shlex.quote(p)}') if b is None else d.put(b, p))
         if self.fan_mode is not None: step('fan_mode', lambda: d.put_setting('fan_mode', self.fan_mode))
         if self.screen_timeout is not None: step('screen_off_timeout', lambda: d.put_setting('screen_off_timeout', self.screen_timeout))
-        d.app(f'rm -rf {d.files}/saves-smoke {d.files}/smoke-shots'); d.sh(f'rm -rf {d.files}/saves-smoke {d.files}/smoke-shots {TMP}')
+        d.app(f'rm -rf {d.files}/saves-smoke {d.files}/smoke-shots {d.files}/smoke-nvn.tsv'); d.sh(f'rm -rf {d.files}/saves-smoke {d.files}/smoke-shots {d.files}/smoke-nvn.tsv {TMP}')
         for n, b in self.prefs.items():
             if d.read(f'shared_prefs/{n}', True) != b: left.append(f'shared_prefs/{n} differs after restore')
         for f, b in self.state.items():
@@ -584,12 +589,27 @@ def prepare(dev, gid, minutes, min_free_gb, build_dir, fan_mode=None):
     raise Stop(f'Prepare did not end in {minutes} min')
 
 
+TITLE_ENV = re.compile(r'([0-9A-Fa-f]{16}):(.*)')   # <title id>:KEY=VAL: a line for that game's runs only (one job, several games, each its own capture time)
+
+
+def env_for(lines, gid):
+    """The env-<id>.txt lines of one game: the lines for every game, and those named for this one without their title prefix"""
+    out = []
+    for ln in lines:
+        m = TITLE_ENV.fullmatch(ln)
+        if not m: out.append(ln)
+        elif m[1].upper() == gid.upper(): out.append(m[2])
+    return out
+
+
 def _parse_env_args(items):
     out = []
     for item in items or ():
-        if '=' not in item:
-            raise Stop(f'env override must be KEY=VAL: {item!r}')
-        k, _, _ = item.partition('=')
+        m = TITLE_ENV.fullmatch(item)
+        body = m[2] if m else item
+        if '=' not in body:
+            raise Stop(f'env override must be KEY=VAL or <title id>:KEY=VAL: {item!r}')
+        k, _, _ = body.partition('=')
         k = k.strip()
         if not k:
             raise Stop(f'env override has empty key: {item!r}')
@@ -685,12 +705,16 @@ def one_run(dev, gid, route, rd, keep_minutes):
     if route['reach']: at.add(route['reach'][1])
     if route['window']: at |= {route['window'][0], sum(route['window'])}
     shots = set(route['shots'])
-    sampler = None
+    sampler = profiler = None
     try:
         for t in sorted(x for x in at if x <= route['secs']):
             time.sleep(max(0.0, t0 + t - time.time()))
             seen = round(time.time() - t0, 1)
             if dev.game_gone(): run['exit'] = 'died'; run['died_at_s'] = seen; break
+            if dev.perf and route['window'] and t == route['window'][0]:   # the game's CPU profile over the window (every process of the app)
+                profiler_out = open(rd / 'perf-record.txt', 'wb')
+                profiler = subprocess.Popen(['adb'] + (['-s', dev.serial] if dev.serial else []) + ['shell', perf_record_cmd(dev.pkg, min(PERF_SECS, max(1, int(route['window'][1]) - 1)))],
+                                            stdin=subprocess.DEVNULL, stdout=profiler_out, stderr=subprocess.STDOUT)
             if dev.gpuctr and route['window'] and t == route['window'][0]:   # the counters over the route's window, one line a second (one fewer: it starts late, and must end before Stop)
                 sampler_out = open(rd / 'gpuctr.txt', 'wb')   # a file, not a pipe: nobody reads it before the end, and a soak writes for 30 minutes
                 sampler = subprocess.Popen(['adb'] + (['-s', dev.serial] if dev.serial else []) + ['shell', f'{GPUCTR} 1000 {max(1, int(route["window"][1]) - 1)}'],
@@ -712,13 +736,33 @@ def one_run(dev, gid, route, rd, keep_minutes):
             else: run['exit'], run['died_at_s'] = 'died', route['secs']
     finally:   # a Stop inside the route (adb) leaves no sampler running
         if sampler and sampler.poll() is None and run.get('exit') is None: sampler.kill(); sampler.wait(); sampler_out.close()
+        if profiler and profiler.poll() is None and run.get('exit') in (None, 'died'):   # simpleperf ends its file on SIGINT; the app's other processes would keep it going
+            try: dev.sh('pkill -INT -x simpleperf', timeout=30)
+            except Stop: pass
     if sampler:
         try: sampler.wait(timeout=30)
         except subprocess.TimeoutExpired: sampler.kill(); sampler.wait()
         if not sampler_out.closed: sampler_out.close()
         run['gpuctr'] = parse_gpuctr((rd / 'gpuctr.txt').read_bytes().decode('utf-8', 'replace').replace('\r\n', '\n'))
+    if profiler:
+        try: profiler.wait(timeout=60)
+        except subprocess.TimeoutExpired: profiler.kill(); profiler.wait()
+        profiler_out.close()
+        try:   # the profile never costs the run: its report or pull failing leaves perf None and the reason
+            text = dev.sh(f'simpleperf report -i {PERF} --sort comm,dso,symbol --percent-limit 0.2 2>&1', timeout=300)
+            (rd / 'perf.txt').write_text(text + '\n', encoding='utf-8')
+            run['perf'] = parse_perf(text)
+            dev.adb('pull', PERF, rd / 'perf.data', timeout=300)   # for a report with the unstripped libraries on a PC (simpleperf report --symfs)
+        except Stop as e: run['perf'] = None; run['perf_error'] = str(e)
+        finally: dev.sh(f'rm -f {PERF}')
+        if not run.get('perf'): print(f'  {rd.name}: no CPU profile (perf.txt, perf-record.txt: a build that is not debuggable?)', flush=True)
     shots = {f.stem[5:]: h for f in sorted(rd.glob('shot-*.png')) for h in [shot_hashes(f.read_bytes())] if h}
     if shots: run['shots'] = shots
+    if dev.nvn_tsv:   # the game's per-frame timing rows (hle_nvn.c trow: frame, @metric, value); upload time a frame over the window in judge_run
+        grep = f"grep -F '@upload_ms' {dev.nvn_tsv} 2>/dev/null"   # only these rows leave the device: the file holds ~40 rows a frame (50-100 MB in a soak)
+        t = (dev.sh(grep, timeout=300) or dev.app(grep, timeout=300) or '').encode()
+        if t: (rd / 'nvn-upload.tsv').write_bytes(t); run['uploads'] = read_uploads(t)
+        dev.sh(f'rm -f {dev.nvn_tsv}'); dev.app(f'rm -f {dev.nvn_tsv}')
     b = dev.read_ext(log) or b''
     (rd / 'game.log').write_bytes(b)
     le = dev.read('files/last-exit.txt', True)
@@ -858,6 +902,30 @@ def shot_distance(a, b):   # as regress.py: differing dHash bits, mean absolute 
     return bin(int(a['dhash'], 16) ^ int(b['dhash'], 16)).count('1'), round(sum(abs(p - q) for p, q in zip(x, y)) / len(x), 2)
 
 
+def perf_record_cmd(pkg, secs):
+    """The shell command that records the CPU profile of every process of the app (self time per thread and symbol) for secs seconds into PERF"""
+    return f"simpleperf record --app {pkg} --duration {secs} -o {PERF}"
+
+
+def parse_perf(text):
+    """simpleperf's flat report (comm, dso, symbol; self time): each thread's share of the rows it printed (those over --percent-limit) and the 40
+    largest rows, None without a row. The columns are cut where the header puts them (simpleperf pads each to its width; a name may hold spaces)"""
+    lines = text.splitlines()
+    hdr = next((i for i, ln in enumerate(lines) if ln.startswith('Overhead') and 'Command' in ln and 'Shared Object' in ln and 'Symbol' in ln), None)
+    if hdr is None: return None
+    c, d, y = (lines[hdr].index(k) for k in ('Command', 'Shared Object', 'Symbol'))
+    rows = []
+    for ln in lines[hdr + 1:]:
+        m = re.match(r'\s*([0-9.]+)%', ln)
+        if m and len(ln) > y: rows.append((float(m.group(1)), ln[c:d].strip(), ln[d:y].strip().rsplit('/', 1)[-1], ln[y:].strip()))
+    if not rows: return None
+    threads = {}
+    for pct, comm, _, _ in rows: threads[comm] = round(threads.get(comm, 0.0) + pct, 2)
+    samples = re.search(r'^Samples: (\d+)', text, re.M)
+    return {'samples': int(samples.group(1)) if samples else None, 'threads': dict(sorted(threads.items(), key=lambda kv: -kv[1])),
+            'top': [[pct, comm, dso, sym] for pct, comm, dso, sym in rows[:40]]}
+
+
 def parse_gpuctr(text):
     """tools/gpuctr's window lines: each counter's sum over the windows and the windows' milliseconds (None without a window line). A counter
     that any window gives as `na` (this GPU lacks it) stays 'na'."""
@@ -878,9 +946,9 @@ def driver_id(run):
     return (run.get('driver'), run.get('driver_name'), run.get('driver_version')) if run.get('driver_name') else None
 
 
-def drivers_on_purpose(rep):
-    """--baseline-env / --candidate-env pick different DM_VK_DRIVER lines: the run compares two drivers on purpose"""
-    pick = lambda side: [x for x in (rep.get(side) or {}).get('env') or () if x.startswith('DM_VK_DRIVER=')][-1:]
+def drivers_on_purpose(rep, gid=''):
+    """--baseline-env / --candidate-env pick different DM_VK_DRIVER lines (for every game, or for this one): the run compares two drivers on purpose"""
+    pick = lambda side: [x for x in env_for((rep.get(side) or {}).get('env') or (), gid) if x.startswith('DM_VK_DRIVER=')][-1:]
     return pick('baseline') != pick('candidate')
 
 
@@ -917,6 +985,10 @@ def read_log(text):
     }
 
 
+def read_uploads(tsv):   # DM_NVN_TSV's @upload_ms rows (hle_nvn.c trow: frame <TAB> @metric <TAB> value) as (frame, ms)
+    return [(int(m[1]), float(m[2])) for m in re.finditer(rb'^(\d+)\t@upload_ms\t([-\d.]+)\r?$', tsv, re.M)]
+
+
 def judge_run(run, route):
     """reach, hang and the window's numbers from the ticks: (second, frame) pairs the "stats" answers gave"""
     tk = [t for t in run['ticks'] if t['frame'] is not None]
@@ -929,7 +1001,7 @@ def judge_run(run, route):
         'throttled_ticks': None, 'throttled_at_s': None,
         'submits_per_frame': None, 'passes_per_frame': None, 'barriers_per_frame': None,
         'replay_ms': None, 'gpu_busy_p50_ms': None, 'shadow_mb_per_frame': None, 'shadow_cpu_ms': None,
-        'pass_ends_per_frame': None, 'pass_end_causes': None, 'pass_ends_unknown': None, 'attachments': None, 'att_load_mb_per_frame': None, 'att_store_mb_per_frame': None, 'cb_switches': None,
+        'pass_ends_per_frame': None, 'pass_end_causes': None, 'pass_ends_unknown': None, 'attachments': None, 'att_load_mb_per_frame': None, 'att_store_mb_per_frame': None, 'cb_switches': None, 'upload_ms': None, 'upload_ms_p95': None,
         **{k: None for k, _ in GPUCTR_KEYS.values()},
     }
     if route['reach']:
@@ -970,6 +1042,8 @@ def judge_run(run, route):
             sws = [r[3] for r in rs if len(r) > 3 and r[3]]
             if sws: out['cb_switches'] = dict(zip(('chunk', 'gate', 'flush_wait'), (round(statistics.median(x[i] for x in sws), 2) for i in range(3))))   # a frame
             if gpus: out['gpu_busy_p50_ms'] = round(statistics.median(gpus), 2)
+            up = [v for f, v in run.get('uploads') or [] if ta['frame'] < f <= tb['frame']]   # --upload-ms: texture upload time of each frame in the window
+            if up: out['upload_ms'], out['upload_ms_p95'] = round(statistics.median(up), 3), round(sorted(up)[int(0.95 * (len(up) - 1))], 3)
             pe = [r for r in run.get('pass_ends') or [] if ta['frame'] < r[0] <= tb['frame']]   # the window's own lines only: their sums are counts
             nfr = sum(r[1] for r in pe)
             if nfr:
@@ -1221,6 +1295,7 @@ def write_report(rep, out):
             if r.get('att_load_mb_per_frame') is not None:
                 tel.append(f'attachments loaded/stored {r["att_load_mb_per_frame"]}/{r["att_store_mb_per_frame"]} MB a frame ('
                            + ', '.join(f'{k} load/clear/dont_care {v[0]:g}/{v[1]:g}/{v[2]:g}, store/dont_care {v[3]:g}/{v[4]:g}' for k, v in r['attachments'].items()) + ')')
+            if r.get('upload_ms') is not None: tel.append(f'texture uploads {r["upload_ms"]} ms a frame (p95 {r["upload_ms_p95"]})')
             if r.get('cb_switches'): tel.append('command buffer switches ' + ', '.join(f'{k.replace("_", " ")} {v:g}' for k, v in r['cb_switches'].items()) + ' a frame')
             if r.get('shadow_mb_per_frame') is not None: tel.append(f'shadow copies {r["shadow_mb_per_frame"]} MB / {r.get("shadow_cpu_ms")} ms a frame')
             if r.get('ext_rd_mb_per_frame') is not None:
@@ -1272,7 +1347,9 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
                 if a.run_fan_mode is not None: dev.put_setting('fan_mode', a.run_fan_mode)
         base_env = _parse_env_args(getattr(a, 'baseline_env', []))
         cand_env = _parse_env_args(getattr(a, 'candidate_env', []))
-        extra_env = cand_env if side == 'candidate' else base_env
+        extra_env = env_for(cand_env if side == 'candidate' else base_env, gid)
+        if dev.nvn_tsv:   # the timing rows only (DM_NVN_TSV_CALLS=0: the call rows are about 2/3 of the file), from an empty file
+            dev.sh(f'rm -f {dev.nvn_tsv}'); dev.app(f'rm -f {dev.nvn_tsv}'); extra_env = extra_env + [f'DM_NVN_TSV={dev.nvn_tsv}', 'DM_NVN_TSV_CALLS=0']
         copy, nfiles = put_save(dev, kept, gid, route, a.saves, extra_env=extra_env)
         dev.launcher()
         if a.run_fan_mode is not None:
@@ -1296,7 +1373,7 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
             if b is not None and f.startswith('./'): (rd / 'save' / f[2:]).parent.mkdir(parents=True, exist_ok=True); (rd / 'save' / f[2:]).write_bytes(b)
         r.update(n=n, side=side, prepared_s=prepared, save_files=nfiles, battery_start_c=start_battery_c, battery_c=dev.battery_c())
         r.pop('timing', None); r.pop('interval', None); r.pop('pace', None)
-        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None); r.pop('pass_ends', None)
+        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None); r.pop('pass_ends', None); r.pop('uploads', None)
         g['runs'].append(r)
         tel_msg = []
         if r.get('power_w') is not None: tel_msg.append(f'{r["power_w"]} W ({r.get("mw_per_frame")} mW/f)')
@@ -1306,7 +1383,7 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
         dev.app(f'rm -rf {dev.files}/saves-smoke')
         dev.sh(f'rm -rf {dev.files}/saves-smoke')
     base = [r for r in g['runs'] if r['side'] == 'baseline']; cand = [r for r in g['runs'] if r['side'] == 'candidate']
-    g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep))
+    g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep, gid))
 
 
 def cmd_run(a):
@@ -1336,6 +1413,8 @@ def cmd_run(a):
         print('warning: auto-brightness is enabled (screen_brightness_mode=1)', file=sys.stderr)
     base_env = _parse_env_args(getattr(a, 'baseline_env', []))
     cand_env = _parse_env_args(getattr(a, 'candidate_env', []))
+    stray = sorted({m[1].upper() for ln in base_env + cand_env for m in [TITLE_ENV.fullmatch(ln)] if m} - {g.upper() for g in games})
+    if stray: raise Stop(f'env lines for games this run does not play: {", ".join(stray)} (--games {a.games})')
     rep = {'schema': 'peanuts-device-smoke/1', 'started': datetime.datetime.now().isoformat(timespec='seconds'), 'order': a.order, 'package': a.package,
            'device': {'model': name if name.lower().startswith(maker.lower()) else f'{maker} {name}'.strip(), 'chip': dev.sh('getprop ro.soc.model'),
                       'ram_gib': round(int(mem[1]) / 2 ** 20) if mem else None, 'android': dev.sh('getprop ro.build.version.release'), 'env': env},
@@ -1351,6 +1430,13 @@ def cmd_run(a):
             probe = dev.sh(f'{GPUCTR} 100 1', timeout=60)
             if not re.search(r'^gpuctr t_ms=', probe, re.M): raise Stop(f'--gpu-counters: the sampler gives no counters here: {probe[-300:]}')
             rep['device']['gpuctr'] = next((ln for ln in probe.splitlines() if ln.startswith('gpuctr gpu ')), None)
+        if a.simpleperf:   # the device's simpleperf, before any run: a device without one stops here
+            ver = dev.sh('simpleperf --version 2>&1')
+            if 'version' not in ver.lower(): raise Stop(f'--simpleperf: no simpleperf on the device: {ver[-200:]}')
+            dev.sh(f'mkdir -p -m 755 {TMP}')
+            dev.perf = True
+            rep['device']['simpleperf'] = ver.splitlines()[0] if ver else None
+        if a.upload_ms: dev.nvn_tsv = f'{dev.files}/smoke-nvn.tsv'
         if a.run_fan_mode is not None:
             dev.put_setting('fan_mode', a.run_fan_mode)
             rep['device']['env'] = dev.env_snapshot()
@@ -1364,6 +1450,7 @@ def cmd_run(a):
         rep['restore'] = kept.restore()
         if not rep['restore']: kept.forget()   # (anything left: the backup stays for device_smoke.py restore)
         if dev.gpuctr: dev.sh(f'rm -f {GPUCTR} {TMP}/put')   # after the restore: an adb failure here cannot skip it
+        if dev.perf: dev.sh(f'pkill -INT -x simpleperf; rm -f {PERF}')
         runs = [r for g in rep['games'].values() for r in g.get('runs', [])]
         for side in ('baseline', 'candidate'):
             rep[side]['commit'] = next((r['commit'] for r in runs if r['side'] == side and r.get('commit')), None)
@@ -1408,13 +1495,15 @@ def cmd_rejudge(a):
         for r in g.get('runs', []):
             log = out / gid / f'{r["n"]:02d}-{r["side"]}' / 'game.log'
             if not log.is_file(): continue
-            r.update(read_log(log.read_text(encoding='utf-8', errors='replace'))); r.update(judge_run(r, route))
+            r.update(read_log(log.read_text(encoding='utf-8', errors='replace')))
+            if (log.parent / 'nvn-upload.tsv').is_file(): r['uploads'] = read_uploads((log.parent / 'nvn-upload.tsv').read_bytes())
+            r.update(judge_run(r, route))
             shots = {f.stem[5:]: h for f in sorted(log.parent.glob('shot-*.png')) for h in [shot_hashes(f.read_bytes())] if h}
             if shots: r['shots'] = shots
             r.pop('timing', None); r.pop('interval', None); r.pop('pace', None)
-        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None); r.pop('pass_ends', None)
+            r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None); r.pop('pass_ends', None); r.pop('uploads', None)
         base = [r for r in g.get('runs', []) if r['side'] == 'baseline']; cand = [r for r in g.get('runs', []) if r['side'] == 'candidate']
-        if base and cand: g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep))
+        if base and cand: g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep, gid))
     write_report(rep, out)
     print((out / 'report.md').read_text(encoding='utf-8'))
     return 1 if {g['status'] for g in rep['games'].values()} & {'NEW-FAIL', 'REGRESSION'} else 0
@@ -1445,10 +1534,12 @@ def main(argv):
     r.add_argument('--require-discharging', action='store_true'); r.add_argument('--require-uncapped', action='store_true')
     r.add_argument('--prepare-fan-mode', help='Settings.System fan_mode value during Prepare and inter-run cooldown (e.g. 5 for Sport on Odin 3)')
     r.add_argument('--run-fan-mode', help='Settings.System fan_mode value during timed game runs (e.g. 0 for Off)')
-    r.add_argument('--baseline-env', action='append', default=[], metavar='KEY=VAL', help='Extra env-<id>.txt line(s) for baseline runs')
-    r.add_argument('--candidate-env', action='append', default=[], metavar='KEY=VAL', help='Extra env-<id>.txt line(s) for candidate runs')
+    r.add_argument('--baseline-env', action='append', default=[], metavar='KEY=VAL', help='Extra env-<id>.txt line(s) for baseline runs; <title id>:KEY=VAL for one game only')
+    r.add_argument('--candidate-env', action='append', default=[], metavar='KEY=VAL', help='Extra env-<id>.txt line(s) for candidate runs; <title id>:KEY=VAL for one game only')
     r.add_argument('--soak', type=int, metavar='MINUTES', help='each route stretched to this many minutes, measured from its window to the end (the soak set: --games soak)')
     r.add_argument('--gpu-counters', metavar='GPUCTR', help='tools/gpuctr build (Mali): external memory bytes and GPU cycles per frame over the route window')
+    r.add_argument('--upload-ms', action='store_true', help="texture upload time a frame over the route window (the game's DM_NVN_TSV timing rows, @upload_ms): each run's nvn-upload.tsv")
+    r.add_argument('--simpleperf', action='store_true', help="the game's CPU profile over the route window (simpleperf as the app): each run's perf.txt, per thread and symbol")
     a = p.parse_args(argv)
     sys.stdout.reconfigure(errors='replace')   # a console in a code page without the report's arrows
     try: return {'run': cmd_run, 'routes': cmd_routes, 'rejudge': cmd_rejudge, 'restore': cmd_restore}[a.cmd](a)

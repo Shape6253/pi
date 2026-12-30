@@ -368,6 +368,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_FOUT_COMPS",
         "DM_VK_GS_CLAIM",
         "DM_VK_SPV_RT",
+        "DM_VK_ADAPT",
     ];
     for &k in &startup_only {
         keys.insert(k);
@@ -385,6 +386,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_EAGER_TEX",
         "DM_VK_UPLOAD_MT",
         "DM_VK_UPLOAD_MT_MIN",
+        "DM_VK_UPLOAD_MT_BCN",
         "DM_VK_TEX_LINGER",
         "DM_VK_TEX_LINGER_FRESH",
         "DM_VK_IMG_DEAD",
@@ -583,6 +585,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert!(cfg.shader.fout_comps);
     assert!(cfg.shader.gs_claim);
     assert_eq!(cfg.shader.spv_rt, 0);
+    assert_eq!(cfg.pso.adapt, 0);
 }
 
 #[test]
@@ -721,6 +724,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_FOUT_COMPS".into(), "0".into());
     env.insert("DM_VK_GS_CLAIM".into(), "0".into());
     env.insert("DM_VK_SPV_RT".into(), "7".into());
+    env.insert("DM_VK_ADAPT".into(), "5".into());
     env.insert("DM_VK_GS_FILL".into(), "1".into());
     env.insert("DM_VK_QUAD_SHFL".into(), "0".into());
     env.insert("DM_VK_IMG_DECL".into(), "1".into());
@@ -914,6 +918,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert!(!cfg.shader.fout_comps);
     assert!(!cfg.shader.gs_claim);
     assert_eq!(cfg.shader.spv_rt, 2, "clamped to 0..=2");
+    assert_eq!(cfg.pso.adapt, 1, "clamped to 0..=1");
     assert_eq!(cfg.shader.gs_fill, 1);
     assert_eq!(cfg.shader.quad_shfl, 0);
     assert_eq!(cfg.shader.img_decl, 1);
@@ -1077,7 +1082,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.debug_flags.load(Ordering::Acquire), 0);
     assert!(live.overlay_visible.load(Ordering::Acquire));
 
-    let overrides: [(&str, &str); 227] = [
+    let overrides: [(&str, &str); 229] = [
         ("DM_FPS_LIMIT", "45"),
         ("DM_FPS_TARGET", "60"),
         ("DM_FPS_HOLD", "0"),
@@ -1303,6 +1308,8 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_RG_SHADOW", "1"),
         ("DM_VK_MEM_SHADOW", "1"),
         ("DM_VK_MEM_LIFETIME", "1"),
+        ("DM_VK_UPLOAD_MT_BCN", "1"),
+        ("DM_VK_RG_RULES", "2"),
         ("DM_VK_READBACK_LOG", "1"),
         ("DM_VK_DEPTH_OFF_OP", "0"),
     ];
@@ -1447,7 +1454,9 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert!(live.rg_shadow.load(Ordering::Acquire));
     assert!(live.mem_shadow.load(Ordering::Acquire));
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), 1);
+    assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), 1);
     assert_eq!(live.depth_off_op.load(Ordering::Acquire), 0);
+    assert_eq!(live.rg_rules.load(Ordering::Acquire), 2);
     assert_eq!(live.readback_log.load(Ordering::Acquire), 1);
 
     // Unknown keys return false
@@ -1485,7 +1494,9 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert!(!live.rg_shadow.load(Ordering::Acquire));
     assert!(!live.mem_shadow.load(Ordering::Acquire));
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), -1);
+    assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), -1);
     assert_eq!(live.depth_off_op.load(Ordering::Acquire), -1);
+    assert_eq!(live.rg_rules.load(Ordering::Acquire), -1);
     assert_eq!(live.readback_log.load(Ordering::Acquire), 0);
 
     // Verify FFI live control helpers and generation increments

@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 
 use crate::graph::{HazardTracker, PnRgBarrier, PnRgRangeUse, PnRgResKey, PnRgStats, PnRgWatch};
-use crate::plan::{Load, Store};
+use crate::plan::{Load, PENDING_CLEAR_CAP, PlannedPass, Store};
+use crate::shadow::PnRgProgramFacts;
 use crate::vk_bits::*;
 
 pub const PN_RG_ABI_MAJOR: u32 = 1;
-pub const PN_RG_ABI_MINOR: u32 = 2;
+pub const PN_RG_ABI_MINOR: u32 = 3;
 
 /// Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code (`pn_rg_plan_*`, ABI
 /// 1.2); with any other bit, and with no bit set, every load and store stays conservative.
@@ -26,6 +27,9 @@ pub const PN_RG_RULE_L4_TRANSIENT: u32 = 1 << 3;
 pub const PN_RG_RULE_L5_IMAGE_ONLY: u32 = 1 << 4;
 pub const PN_RG_RULE_L6_OVERWRITE: u32 = 1 << 5;
 pub const PN_RG_RULE_C1_DUP_SLOTS: u32 = 1 << 6;
+/// The pass end's barrier also orders the inline update copy that follows it, which then needs
+/// no barrier of its own before it (`pn_rg_end_barrier`).
+pub const PN_RG_RULE_B1_UB_BARRIER: u32 = 1 << 7;
 
 /// Flags for `PnRgConfig::flags`.
 pub const PN_RG_FLAG_POISON: u32 = 1 << 0;
@@ -191,6 +195,10 @@ pub struct PnRgPlanPass {
     pub end_cause: u32,
     pub load: [u8; PN_RG_LOAD_SLOTS],
     pub store: [u8; PN_RG_LOAD_SLOTS],
+    /// ABI 1.3: the queued clears folded into the load ops (bit k: the k-th clear queued for the
+    /// pass, in order), 0 without rule L2; and how many were queued when the pass began.
+    pub clear_fold: u16,
+    pub clears_queued: u8,
 }
 
 /// The answer for a pass begin.
@@ -320,6 +328,10 @@ impl Inner {
     /// The backend's split policy, as the replay's side filled it from the HAL.
     pub(crate) fn policy(&self) -> PnSubmitPolicy {
         self.config.policy
+    }
+    /// The rules the replay applies (`PN_RG_RULE_*`).
+    pub(crate) fn rules(&self) -> u32 {
+        self.config.rule_mask
     }
 }
 
@@ -862,6 +874,56 @@ pub unsafe extern "C" fn pn_rg_plan_pass_count(rg: *mut PnRenderGraph, sub: u64)
         .unwrap_or(0)
 }
 
+/// A planned pass with its rule-gated load and store ops and clear folds.
+fn plan_pass(rule_mask: u32, pass: &PlannedPass) -> PnRgPlanPass {
+    let mut load = [PN_RG_LOAD_LOAD; PN_RG_LOAD_SLOTS];
+    let mut store = [PN_RG_STORE_STORE; PN_RG_LOAD_SLOTS];
+    let l2 = rule_mask & PN_RG_RULE_L2_CLEAR != 0;
+    if l2 {
+        for (dst, &src) in load.iter_mut().zip(pass.load.iter()) {
+            if src == Load::Clear {
+                *dst = PN_RG_LOAD_CLEAR;
+            }
+        }
+    }
+    if (rule_mask & PN_RG_RULE_L1_DISCARD) != 0 {
+        for (dst, &src) in store.iter_mut().zip(pass.store.iter()) {
+            if src == Store::DontCare {
+                *dst = PN_RG_STORE_DONT_CARE;
+            }
+        }
+    }
+    PnRgPlanPass {
+        first_op: pass.first_op,
+        last_op: pass.last_op,
+        draws: pass.draws,
+        late_clears: pass.late_clears,
+        end_cause: pass.end.code(),
+        load,
+        store,
+        clear_fold: if l2 { pass.clear_fold } else { 0 },
+        clears_queued: pass.clears_queued,
+    }
+}
+
+/// Writes `info` to `out` as the caller's header lays it out: a caller built with ABI 1.2 has
+/// no room for the 1.3 fields.
+///
+/// # Safety
+/// `out` non-null, aligned and writable for the caller's `PnRgPlanPass`.
+unsafe fn write_plan_pass(out: *mut PnRgPlanPass, info: &PnRgPlanPass, abi_version: u32) {
+    if abi_version & 0xffff >= 3 {
+        // SAFETY: as this function's contract.
+        unsafe { *out = *info };
+    } else {
+        let n = std::mem::offset_of!(PnRgPlanPass, clear_fold);
+        // SAFETY: a 1.2 caller's struct is the first `n` bytes of this one.
+        unsafe {
+            std::ptr::copy_nonoverlapping((info as *const PnRgPlanPass).cast::<u8>(), out.cast(), n)
+        };
+    }
+}
+
 /// Writes rule-gated info for planned pass `pass_idx` of `sub` into `out`.
 /// Returns 0 on success, or -1 on bad arguments or missing plan/pass.
 ///
@@ -889,34 +951,217 @@ pub unsafe extern "C" fn pn_rg_plan_pass_info(
             else {
                 return -1;
             };
-            let mut load = [PN_RG_LOAD_LOAD; PN_RG_LOAD_SLOTS];
-            let mut store = [PN_RG_STORE_STORE; PN_RG_LOAD_SLOTS];
-            if (g.config.rule_mask & PN_RG_RULE_L2_CLEAR) != 0 {
-                for (dst, &src) in load.iter_mut().zip(pass.load.iter()) {
-                    if src == Load::Clear {
-                        *dst = PN_RG_LOAD_CLEAR;
-                    }
-                }
-            }
-            if (g.config.rule_mask & PN_RG_RULE_L1_DISCARD) != 0 {
-                for (dst, &src) in store.iter_mut().zip(pass.store.iter()) {
-                    if src == Store::DontCare {
-                        *dst = PN_RG_STORE_DONT_CARE;
-                    }
-                }
-            }
-            let info = PnRgPlanPass {
-                first_op: pass.first_op,
-                last_op: pass.last_op,
-                draws: pass.draws,
-                late_clears: pass.late_clears,
-                end_cause: pass.end.code(),
-                load,
-                store,
-            };
             // SAFETY: `out` checked non-null and aligned.
-            unsafe { *out = info };
+            unsafe {
+                write_plan_pass(
+                    out,
+                    &plan_pass(g.config.rule_mask, pass),
+                    g.config.abi_version,
+                )
+            };
             0
+        })
+        .unwrap_or(-1)
+}
+
+/// ABI 1.3: the barrier at a pass's end (the replay's `rp_end`), from the colour output always,
+/// the depth/stencil tests when the pass has a depth or stencil attachment, and every graphics
+/// stage's shader writes when a draw of it stored, to every later command. `copy_next`: the
+/// inline updates deferred in the pass are copied right after it (`ub_flush`); with rule B1 in
+/// `rules` (`DM_VK_RG_RULES`, -1 the profile's rules: none) the barrier then waits for every
+/// stage and orders every access, which is what the copy's own barrier before it would add, so
+/// the replay records one barrier instead of two. The source stage `ALL_COMMANDS` says so.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_rg_end_barrier(
+    depth: bool,
+    shader_writes: bool,
+    copy_next: bool,
+    rules: i32,
+) -> PnRgBarrier {
+    let mut src = PN_RG_STAGE_COLOR_ATT_OUTPUT;
+    let mut acc = PN_RG_ACC_COLOR_WRITE;
+    if depth {
+        src |= PN_RG_STAGE_EARLY_FRAG_TESTS | PN_RG_STAGE_LATE_FRAG_TESTS;
+        acc |= PN_RG_ACC_DS_WRITE;
+    }
+    if shader_writes {
+        src |= PN_RG_STAGE_ALL_GRAPHICS;
+        acc |= PN_RG_ACC_SHADER_WRITE;
+    }
+    if copy_next && rules > 0 && rules as u32 & PN_RG_RULE_B1_UB_BARRIER != 0 {
+        src = PN_RG_STAGE_ALL_COMMANDS;
+        acc |= PN_RG_ACC_MEM_READ | PN_RG_ACC_MEM_WRITE;
+    }
+    PnRgBarrier {
+        src_stage: src,
+        src_access: acc,
+        dst_stage: PN_RG_STAGE_ALL_COMMANDS,
+        dst_access: PN_RG_ACC_MEM_READ | PN_RG_ACC_MEM_WRITE,
+        emit: true,
+    }
+}
+
+/// A clear queued for a pass begin (`pn_rg_plan_fold`): the image it writes (the replay's
+/// identity) and its rectangle.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PnRgQueuedClear {
+    pub image: u64,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// ABI 1.3, rule L2 applied: of the `n` clears queued for the pass beginning at record `op_seq`
+/// (render area `w` x `h`), those to fold into its load ops (bit k: `clears[k]`), or -1 when the
+/// replay decides itself: L2 is not among the rules, the plan has no pass beginning there, or
+/// another number of clears waits for it. A clear folds only when the plan folds it, it covers
+/// exactly the render area, and every queued clear of its image folds too, so one image's clears
+/// keep their order even where the replay's queue and the plan's differ.
+///
+/// # Safety
+/// `rg` from `pn_rg_create` or null; `clears` valid for `n` entries (or null with `n` 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_rg_plan_fold(
+    rg: *mut PnRenderGraph,
+    sub: u64,
+    op_seq: u32,
+    clears: *const PnRgQueuedClear,
+    n: u32,
+    w: u32,
+    h: u32,
+) -> i32 {
+    if n as usize > PENDING_CLEAR_CAP || (n > 0 && (clears.is_null() || !clears.is_aligned())) {
+        return -1;
+    }
+    let Some(inner) = (unsafe { rg.as_ref() }).and_then(|h| unsafe { h.enter() }) else {
+        return -1;
+    };
+    let c: &[PnRgQueuedClear] = if n == 0 {
+        &[]
+    } else {
+        // SAFETY: valid for `n` entries per this function's contract.
+        unsafe { std::slice::from_raw_parts(clears, n as usize) }
+    };
+    inner
+        .guarded(|g| {
+            if g.config.rule_mask & PN_RG_RULE_L2_CLEAR == 0 {
+                return -1;
+            }
+            let pass = planned_at(g, sub, op_seq);
+            g.shadow.note_plan_ask(pass.is_some());
+            match pass {
+                Some((queued, fold)) if usize::from(queued) == c.len() => {
+                    i32::from(fold_mask(fold, c, w, h))
+                }
+                _ => -1,
+            }
+        })
+        .unwrap_or(-1)
+}
+
+/// The plan's queued clear count and folds of the pass of `sub` beginning at record `op_seq`.
+fn planned_at(g: &Inner, sub: u64, op_seq: u32) -> Option<(u8, u16)> {
+    let p = g.shadow.plan_of(sub)?;
+    let i = p.passes.partition_point(|x| x.first_op < op_seq);
+    let pass = p.passes.get(i).filter(|x| x.first_op == op_seq)?;
+    Some((pass.clears_queued, pass.clear_fold))
+}
+
+/// `pn_rg_plan_fold`'s rule: the plan's folds of clears covering exactly the render area, where
+/// every clear of the image folds.
+fn fold_mask(plan: u16, c: &[PnRgQueuedClear], w: u32, h: u32) -> u16 {
+    let exact = |q: &PnRgQueuedClear| q.x == 0 && q.y == 0 && q.w == w && q.h == h;
+    let m = c
+        .iter()
+        .enumerate()
+        .filter(|&(k, q)| plan >> k & 1 != 0 && exact(q))
+        .fold(0u16, |m, (k, _)| m | 1 << k);
+    c.iter()
+        .enumerate()
+        .filter(|&(k, q)| {
+            m >> k & 1 != 0
+                && c.iter()
+                    .enumerate()
+                    .all(|(j, o)| o.image != q.image || m >> j & 1 != 0)
+        })
+        .fold(0u16, |r, (k, _)| r | 1 << k)
+}
+
+/// ABI 1.3: fills the pixel shader's facts of a program bind (`PnRgProgramFacts`), as the
+/// replay's side read them from crates/rt-pso (`pn_pso_facts_get`) and its shader entry
+/// (`fout_mask`, the colour output locations: a blended target is written whatever components
+/// the shader stores; `fcomp`, 8 bytes: the components it stores at each location, 0xf for all).
+///
+/// # Safety
+/// `out` null or a writable `PnRgProgramFacts`; `fcomp` null or readable for 8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_rg_fs_facts(
+    out: *mut PnRgProgramFacts,
+    discard: bool,
+    sample_mask: bool,
+    depth_write: bool,
+    unbounded_reads: u8,
+    fout_mask: u8,
+    fcomp: *const u8,
+) {
+    // SAFETY: null or readable for 8 bytes per this function's contract.
+    let comps: [u8; 8] = if fcomp.is_null() {
+        [0; 8]
+    } else {
+        unsafe { std::ptr::read_unaligned(fcomp.cast()) }
+    };
+    // SAFETY: null or writable per this function's contract.
+    if let Some(o) = unsafe { out.as_mut() } {
+        o.fs_full_outputs = (0..8)
+            .filter(|&i| fout_mask >> i & 1 != 0 && comps[i] & 0xf == 0xf)
+            .fold(0, |m, i| m | 1 << i);
+        o.facts_known = true;
+        o.fs_discard = discard;
+        o.fs_sample_mask = sample_mask;
+        o.fs_depth_write = depth_write;
+        o.unbounded_reads = unbounded_reads;
+        o.fs_outputs = fout_mask;
+    }
+}
+
+/// ABI 1.3: as `pn_rg_plan_pass_info` for the planned pass of `sub` that begins at record
+/// `op_seq` (the record a pass begin happens at, counted as `pn_rg_shadow_end` counts). Returns
+/// -1 when the plan has no pass beginning there (the replay's passes went another way, or no
+/// certain plan): the replay then decides itself.
+///
+/// # Safety
+/// `rg` from `pn_rg_create` or null; `out` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_rg_plan_pass_at(
+    rg: *mut PnRenderGraph,
+    sub: u64,
+    op_seq: u32,
+    out: *mut PnRgPlanPass,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return -1;
+    }
+    let Some(inner) = (unsafe { rg.as_ref() }).and_then(|h| unsafe { h.enter() }) else {
+        return -1;
+    };
+    inner
+        .guarded(|g| {
+            let found = g.shadow.plan_of(sub).and_then(|p| {
+                let i = p.passes.partition_point(|x| x.first_op < op_seq);
+                p.passes.get(i).filter(|x| x.first_op == op_seq)
+            });
+            let info = found.map(|pass| plan_pass(g.config.rule_mask, pass));
+            g.shadow.note_plan_ask(info.is_some());
+            match info {
+                Some(info) => {
+                    // SAFETY: `out` checked non-null and aligned.
+                    unsafe { write_plan_pass(out, &info, g.config.abi_version) };
+                    0
+                }
+                None => -1,
+            }
         })
         .unwrap_or(-1)
 }
@@ -1569,6 +1814,7 @@ mod tests {
                     tf_capture: false,
                     bound: p != 0,
                     known: true,
+                    ..Default::default()
                 }
             };
             s
@@ -1638,6 +1884,20 @@ mod tests {
         assert_eq!(unsafe { pn_rg_pass_begin(rg0, &d0, &mut b0) }, 0);
         assert_eq!(b0.load[0], PN_RG_LOAD_LOAD);
         assert_eq!(b0.store[0], PN_RG_STORE_STORE);
+        let one = [PnRgQueuedClear {
+            w: 1280,
+            h: 720,
+            ..Default::default()
+        }];
+        assert_eq!(
+            unsafe { pn_rg_plan_fold(rg0, 42, 0, one.as_ptr(), 1, 1280, 720) },
+            -1,
+            "L2 is not among the rules"
+        );
+        // without L2 nothing folds, though the plan saw the clear queued
+        let mut i0 = PnRgPlanPass::default();
+        assert_eq!(unsafe { pn_rg_plan_pass_info(rg0, 42, 0, &mut i0) }, 0);
+        assert_eq!((i0.clear_fold, i0.clears_queued), (0, 1));
         unsafe { pn_rg_plan_leave(rg0) };
         unsafe { pn_rg_shadow_done(rg0, 42) };
         unsafe { pn_rg_destroy(rg0) };
@@ -1663,9 +1923,168 @@ mod tests {
         assert_eq!(info.load[0], PN_RG_LOAD_CLEAR);
         assert_eq!(info.store[0], PN_RG_STORE_DONT_CARE);
         assert!(!unsafe { pn_rg_plan_is_split(rg1, 42, 0) });
-        assert_eq!(size_of::<PnRgPlanPass>(), 40);
+        // the queued clear folds into the load op; asked by the record the pass begins at
+        assert_eq!((info.clear_fold, info.clears_queued), (1, 1));
+        let mut at = PnRgPlanPass::default();
+        assert_eq!(
+            unsafe { pn_rg_plan_pass_at(rg1, 42, info.first_op, &mut at) },
+            0
+        );
+        assert_eq!(at, info);
+        assert_eq!(
+            unsafe { pn_rg_plan_pass_at(rg1, 42, info.first_op + 1, &mut at) },
+            -1
+        );
+        assert_eq!(
+            unsafe { pn_rg_plan_pass_at(rg1, 43, info.first_op, &mut at) },
+            -1
+        );
+        assert_eq!(
+            unsafe { pn_rg_plan_pass_at(rg1, 42, info.first_op, std::ptr::null_mut()) },
+            -1
+        );
+        // the replay asks with its queued clears: one, of exactly the render area
+        let whole = PnRgQueuedClear {
+            image: 7,
+            w: 1280,
+            h: 720,
+            ..Default::default()
+        };
+        let fold = |c: &[PnRgQueuedClear], op| unsafe {
+            pn_rg_plan_fold(rg1, 42, op, c.as_ptr(), c.len() as u32, 1280, 720)
+        };
+        assert_eq!(fold(&[whole], info.first_op), 1);
+        assert_eq!(
+            fold(&[whole, whole], info.first_op),
+            -1,
+            "another queue length"
+        );
+        assert_eq!(
+            fold(&[whole], info.first_op + 1),
+            -1,
+            "no pass begins there"
+        );
+        let part = PnRgQueuedClear { w: 640, ..whole };
+        assert_eq!(fold(&[part], info.first_op), 0, "not the render area");
+        assert_eq!(size_of::<PnRgPlanPass>(), 44);
+        assert_eq!(size_of::<PnRgQueuedClear>(), 24);
         unsafe { pn_rg_plan_leave(rg1) };
         unsafe { pn_rg_shadow_done(rg1, 42) };
         unsafe { pn_rg_destroy(rg1) };
+
+        // 3. A caller built with ABI 1.2 gets its 40 bytes, nothing past them.
+        let c12_old = PnRgConfig {
+            abi_version: (PN_RG_ABI_MAJOR << 16) | 2,
+            ..c12
+        };
+        let rg2 = unsafe { pn_rg_create(&c12_old) };
+        assert_eq!(
+            unsafe { pn_rg_shadow_submit(rg2, 1, 42, handles.as_ptr(), 1, &h, &sw) },
+            0
+        );
+        let mut old = PnRgPlanPass {
+            clear_fold: 0xbeef,
+            clears_queued: 0x77,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { pn_rg_plan_pass_info(rg2, 42, 0, &mut old) }, 0);
+        assert_eq!((old.draws, old.load[0]), (1, PN_RG_LOAD_CLEAR));
+        assert_eq!((old.clear_fold, old.clears_queued), (0xbeef, 0x77));
+        unsafe { pn_rg_shadow_done(rg2, 42) };
+        unsafe { pn_rg_destroy(rg2) };
+    }
+
+    #[test]
+    fn a_clear_folds_only_with_every_clear_of_its_image() {
+        let c = |image, w| PnRgQueuedClear {
+            image,
+            w,
+            h: 10,
+            ..Default::default()
+        };
+        // image 1: a partial clear the plan leaves late, then a whole one it folds
+        assert_eq!(fold_mask(0b10, &[c(1, 5), c(1, 10)], 10, 10), 0);
+        // image 2 alone folds; image 1's whole clear waits for its partial one
+        assert_eq!(
+            fold_mask(0b110, &[c(1, 5), c(1, 10), c(2, 10)], 10, 10),
+            0b100
+        );
+        // two whole clears of one image fold together
+        assert_eq!(fold_mask(0b11, &[c(1, 10), c(1, 10)], 10, 10), 0b11);
+        // the plan's fold of a clear not of the area is not taken, nor its image's others
+        assert_eq!(fold_mask(0b11, &[c(1, 9), c(1, 10)], 10, 10), 0);
+    }
+
+    #[test]
+    fn the_fs_facts_fill_their_fields() {
+        let mut f = PnRgProgramFacts {
+            key: 5,
+            known: true,
+            ..Default::default()
+        };
+        let comps = [0xf, 0, 0x7, 0, 0, 0, 0, 0];
+        unsafe { pn_rg_fs_facts(&mut f, true, false, true, 2, 0b101, comps.as_ptr()) };
+        assert!(f.facts_known && f.fs_discard && !f.fs_sample_mask && f.fs_depth_write);
+        assert_eq!((f.unbounded_reads, f.fs_outputs, f.key), (2, 0b101, 5));
+        // location 2 stores rgb only: not written whole
+        assert_eq!(f.fs_full_outputs, 0b1);
+        unsafe { pn_rg_fs_facts(&mut f, false, false, false, 0, 0b1, std::ptr::null()) };
+        assert_eq!(f.fs_full_outputs, 0);
+        unsafe {
+            pn_rg_fs_facts(
+                std::ptr::null_mut(),
+                true,
+                true,
+                true,
+                3,
+                0xff,
+                comps.as_ptr(),
+            )
+        };
+    }
+
+    #[test]
+    fn the_pass_end_barrier_takes_the_copy_after_it_only_with_rule_b1() {
+        let all_rw = PN_RG_ACC_MEM_READ | PN_RG_ACC_MEM_WRITE;
+        let b = pn_rg_end_barrier(false, false, false, -1);
+        assert_eq!(
+            (b.src_stage, b.src_access, b.dst_stage, b.dst_access, b.emit),
+            (
+                PN_RG_STAGE_COLOR_ATT_OUTPUT,
+                PN_RG_ACC_COLOR_WRITE,
+                PN_RG_STAGE_ALL_COMMANDS,
+                all_rw,
+                true
+            )
+        );
+        // the depth/stencil tests when attached, every graphics stage when a draw stored
+        let b = pn_rg_end_barrier(true, true, false, 0);
+        assert_eq!(
+            b.src_stage,
+            PN_RG_STAGE_COLOR_ATT_OUTPUT
+                | PN_RG_STAGE_EARLY_FRAG_TESTS
+                | PN_RG_STAGE_LATE_FRAG_TESTS
+                | PN_RG_STAGE_ALL_GRAPHICS
+        );
+        assert_eq!(
+            b.src_access,
+            PN_RG_ACC_COLOR_WRITE | PN_RG_ACC_DS_WRITE | PN_RG_ACC_SHADER_WRITE
+        );
+        // a copy next: only with B1 does the barrier take it on
+        for rules in [-1, 0, PN_RG_RULE_L2_CLEAR as i32] {
+            assert_eq!(
+                pn_rg_end_barrier(true, false, true, rules).src_stage & PN_RG_STAGE_ALL_COMMANDS,
+                0
+            );
+        }
+        let b = pn_rg_end_barrier(true, false, true, PN_RG_RULE_B1_UB_BARRIER as i32);
+        assert_eq!(b.src_stage, PN_RG_STAGE_ALL_COMMANDS);
+        assert_eq!(
+            b.src_access,
+            PN_RG_ACC_COLOR_WRITE | PN_RG_ACC_DS_WRITE | all_rw
+        );
+        // B1 alone, no copy next: unchanged
+        let b = pn_rg_end_barrier(false, false, false, PN_RG_RULE_B1_UB_BARRIER as i32);
+        assert_eq!(b.src_stage, PN_RG_STAGE_COLOR_ATT_OUTPUT);
     }
 }

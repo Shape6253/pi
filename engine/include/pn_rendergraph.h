@@ -9,7 +9,7 @@
 
 #define PN_RG_ABI_MAJOR 1
 
-#define PN_RG_ABI_MINOR 2
+#define PN_RG_ABI_MINOR 3
 
 /**
  * Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code (`pn_rg_plan_*`, ABI
@@ -28,6 +28,12 @@
 #define PN_RG_RULE_L6_OVERWRITE (1 << 5)
 
 #define PN_RG_RULE_C1_DUP_SLOTS (1 << 6)
+
+/**
+ * The pass end's barrier also orders the inline update copy that follows it, which then needs
+ * no barrier of its own before it (`pn_rg_end_barrier`).
+ */
+#define PN_RG_RULE_B1_UB_BARRIER (1 << 7)
 
 /**
  * Flags for `PnRgConfig::flags`.
@@ -498,7 +504,66 @@ typedef struct PnRgPlanPass {
     uint32_t end_cause;
     uint8_t load[PN_RG_LOAD_SLOTS];
     uint8_t store[PN_RG_LOAD_SLOTS];
+    /**
+     * ABI 1.3: the queued clears folded into the load ops (bit k: the k-th clear queued for the
+     * pass, in order), 0 without rule L2; and how many were queued when the pass began.
+     */
+    uint16_t clear_fold;
+    uint8_t clears_queued;
 } PnRgPlanPass;
+
+/**
+ * A clear queued for a pass begin (`pn_rg_plan_fold`): the image it writes (the replay's
+ * identity) and its rectangle.
+ */
+typedef struct PnRgQueuedClear {
+    uint64_t image;
+    int32_t x;
+    int32_t y;
+    uint32_t w;
+    uint32_t h;
+} PnRgQueuedClear;
+
+/**
+ * A program bound for draws, as the replay knows it.
+ */
+typedef struct PnRgProgramFacts {
+    /**
+     * The replay's own copy of the program together with its serial.
+     */
+    uint64_t key;
+    /**
+     * NVN stage bits whose shader writes memory (the replay's `draw_writes`).
+     */
+    uint32_t writing_stages;
+    /**
+     * The vertex shader captures transform feedback.
+     */
+    bool tf_capture;
+    /**
+     * false: the bind unbinds those stages.
+     */
+    bool bound;
+    /**
+     * false: the replay cannot tell the facts yet without side effects (shaders not resolved).
+     */
+    bool known;
+    /**
+     * ABI 1.3, the pixel shader's facts (`pn_pso_facts_get`; read only with `facts_known`): the
+     * colour output locations it has (bit per target), whether it discards, writes the sample mask or
+     * depth, and its unbounded reads (`PN_PSO_UNBOUNDED_*`: bit 0 buffers, bit 1 images).
+     */
+    uint8_t fs_outputs;
+    bool fs_discard;
+    bool fs_sample_mask;
+    bool fs_depth_write;
+    uint8_t unbounded_reads;
+    bool facts_known;
+    /**
+     * The output locations it stores all four components of (rule L6 needs those).
+     */
+    uint8_t fs_full_outputs;
+} PnRgProgramFacts;
 
 /**
  * One attachment as the replay resolves it (`present` false: no attachment in this slot).
@@ -506,7 +571,7 @@ typedef struct PnRgPlanPass {
 typedef struct PnRgAttachment {
     uint64_t serial;
     /**
-     * Hash of what the replay compares for a view (format, levels, layers, and which were set).
+     * Not read: the render graph takes the view from the record itself (`view_identity`).
      */
     uint64_t view;
     /**
@@ -540,40 +605,15 @@ typedef struct PnRgTargets {
 } PnRgTargets;
 
 /**
- * A program bound for draws, as the replay knows it.
- */
-typedef struct PnRgProgramFacts {
-    /**
-     * The replay's own copy of the program together with its serial.
-     */
-    uint64_t key;
-    /**
-     * NVN stage bits whose shader writes memory (the replay's `draw_writes`).
-     */
-    uint32_t writing_stages;
-    /**
-     * The vertex shader captures transform feedback.
-     */
-    bool tf_capture;
-    /**
-     * false: the bind unbinds those stages.
-     */
-    bool bound;
-    /**
-     * false: the replay cannot tell the facts yet without side effects (shaders not resolved).
-     */
-    bool known;
-} PnRgProgramFacts;
-
-/**
  * Callbacks into the replay, used only during `pn_rg_shadow_submit`. All three are required.
- * A callback must not call any `pn_rg_*` function.
+ * A callback must not call a `pn_rg_*` function that takes a render graph.
  */
 typedef struct PnRgShadowHooks {
     void *ctx;
     /**
      * The bytes from a command handle to the end of its segment, or null. They must stay valid
-     * and unchanged during the call to `pn_rg_shadow_submit`.
+     * and unchanged during the call to `pn_rg_shadow_submit`. Leaving the length 0 has the render
+     * graph walk the segment itself to its END or JUMP, with the replay's bounds.
      */
     const uint8_t *(*segment)(void*, uint64_t, size_t*);
     /**
@@ -811,6 +851,67 @@ int32_t pn_rg_plan_pass_info(struct PnRenderGraph *rg,
                              uint64_t sub,
                              uint32_t pass_idx,
                              struct PnRgPlanPass *out);
+
+/**
+ * ABI 1.3: the barrier at a pass's end (the replay's `rp_end`), from the colour output always,
+ * the depth/stencil tests when the pass has a depth or stencil attachment, and every graphics
+ * stage's shader writes when a draw of it stored, to every later command. `copy_next`: the
+ * inline updates deferred in the pass are copied right after it (`ub_flush`); with rule B1 in
+ * `rules` (`DM_VK_RG_RULES`, -1 the profile's rules: none) the barrier then waits for every
+ * stage and orders every access, which is what the copy's own barrier before it would add, so
+ * the replay records one barrier instead of two. The source stage `ALL_COMMANDS` says so.
+ */
+struct PnRgBarrier pn_rg_end_barrier(bool depth, bool shader_writes, bool copy_next, int32_t rules);
+
+/**
+ * ABI 1.3, rule L2 applied: of the `n` clears queued for the pass beginning at record `op_seq`
+ * (render area `w` x `h`), those to fold into its load ops (bit k: `clears[k]`), or -1 when the
+ * replay decides itself: L2 is not among the rules, the plan has no pass beginning there, or
+ * another number of clears waits for it. A clear folds only when the plan folds it, it covers
+ * exactly the render area, and every queued clear of its image folds too, so one image's clears
+ * keep their order even where the replay's queue and the plan's differ.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null; `clears` valid for `n` entries (or null with `n` 0).
+ */
+int32_t pn_rg_plan_fold(struct PnRenderGraph *rg,
+                        uint64_t sub,
+                        uint32_t op_seq,
+                        const struct PnRgQueuedClear *clears,
+                        uint32_t n,
+                        uint32_t w,
+                        uint32_t h);
+
+/**
+ * ABI 1.3: fills the pixel shader's facts of a program bind (`PnRgProgramFacts`), as the
+ * replay's side read them from crates/rt-pso (`pn_pso_facts_get`) and its shader entry
+ * (`fout_mask`, the colour output locations: a blended target is written whatever components
+ * the shader stores; `fcomp`, 8 bytes: the components it stores at each location, 0xf for all).
+ *
+ * # Safety
+ * `out` null or a writable `PnRgProgramFacts`; `fcomp` null or readable for 8 bytes.
+ */
+void pn_rg_fs_facts(struct PnRgProgramFacts *out,
+                    bool discard,
+                    bool sample_mask,
+                    bool depth_write,
+                    uint8_t unbounded_reads,
+                    uint8_t fout_mask,
+                    const uint8_t *fcomp);
+
+/**
+ * ABI 1.3: as `pn_rg_plan_pass_info` for the planned pass of `sub` that begins at record
+ * `op_seq` (the record a pass begin happens at, counted as `pn_rg_shadow_end` counts). Returns
+ * -1 when the plan has no pass beginning there (the replay's passes went another way, or no
+ * certain plan): the replay then decides itself.
+ *
+ * # Safety
+ * `rg` from `pn_rg_create` or null; `out` null or writable.
+ */
+int32_t pn_rg_plan_pass_at(struct PnRenderGraph *rg,
+                           uint64_t sub,
+                           uint32_t op_seq,
+                           struct PnRgPlanPass *out);
 
 /**
  * Returns `true` if the plan for `sub` schedules a command buffer part split before `op_seq`.

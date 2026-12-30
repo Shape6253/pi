@@ -52,7 +52,7 @@ Centralizing classification and policy evaluation in `crates/rt-gpu-hal` guarant
 |---|---|---|---|---|
 | `TurnipAdreno` (`0`) | `VK_DRIVER_ID_MESA_TURNIP` (`18`) | `PlacedMap` | probed capability quirks only | `75%` flow, async compute on |
 | `QualcommStock` (`1`) | `VK_DRIVER_ID_QUALCOMM_PROPRIETARY` (`8`) or vendor `0x5143` | `ExportedAlias` or `PlacedMap` | conditional `SCALED_VERTEX_CVT`, plus probed capability quirks | `65%` flow, async compute off |
-| `MaliStock` (`2`) | `VK_DRIVER_ID_ARM_PROPRIETARY` (`9`) or vendor `0x13b5` | `ExportedAlias` over AHardwareBuffers (`ahb_alias`) when the startup probe passes, else `ShadowBufferPool`; `crates/rt-memory`'s lifetime table decides with the texture cache (`mem_lifetime`, `DM_VK_MEM_LIFETIME`) | `NO_IMAGE_ALIASING`, `NO_MIDPASS_SPLIT`, plus probed capability quirks | `50%` flow, async compute off |
+| `MaliStock` (`2`) | `VK_DRIVER_ID_ARM_PROPRIETARY` (`9`) or vendor `0x13b5` | `ExportedAlias` over AHardwareBuffers (`ahb_alias`) when the startup probe passes, else `ShadowBufferPool`; `crates/rt-memory`'s lifetime table decides with the texture cache (`mem_lifetime`, `DM_VK_MEM_LIFETIME`); the upload's helper threads decode big BCn textures too (`upload_mt_bcn`, `DM_VK_UPLOAD_MT_BCN`) | `NO_IMAGE_ALIASING`, `NO_MIDPASS_SPLIT`, plus probed capability quirks | `50%` flow, async compute off |
 | `MaliPanVk` (`3`) | `VK_DRIVER_ID_MESA_PANVK` (`20`) | `PlacedMap` or `ShadowBufferPool` | `NO_MIDPASS_SPLIT`, plus probed capability quirks | `50%` flow, async compute on |
 | `XclipseRadv` (`4`) | `VK_DRIVER_ID_SAMSUNG_PROPRIETARY` (`21`) or `VK_DRIVER_ID_MESA_RADV` (`3`) with vendor `0x144d`/`0x1002` | `PlacedMap` (RADV) / `ShadowBufferPool` (SPAL) | probed capability quirks only | `65%` flow, async compute on |
 | `GenericFallback` (`5`) | PowerVR and unrecognized Vulkan 1.2+ GPUs | `ShadowBufferPool` | probed quirks only (PowerVR: `NO_IMAGE_ALIASING`, `NO_MIDPASS_SPLIT`) | `50%` flow, async compute off |
@@ -334,6 +334,28 @@ A freeze in which video and input stop while audio runs on left no `[RED]` line:
 - **Breadcrumbs.** With the switch on, `vka_wd_pass_done` (called at each pass end, `vka_rp_end`) writes `{frame, pass serial}` into a 16-byte host-coherent buffer (an execution barrier, then `vkCmdUpdateBuffer`, through the command encoder like every other call). A lost device's report (`hang_declare`) prints the last record the GPU wrote: the last pass it finished, also on drivers without `VK_EXT_device_fault`. The op range inside the pass comes with the command IR.
 - **Test.** The conformance scenario `hal.watchdog` lowers the threshold to 300 ms and the check period to 50 ms (`vka_wd_test_config`), puts a one-shot stall into the next call of each kind it can reach (`vka_wd_test_stall`), and checks the dump names that call within the threshold plus two periods, then draws one pass and checks the breadcrumb names it. With the defaults (5 s, checked every second) a stall is named after 5 to 6 s. The `devlost` injection build (`testlab.py run --inject devlost`) then declares a real device loss (the host kept running): the log's breadcrumb line names the scenario's pass.
 - **Limits.** The checker wakes every 50 ms while on and every 500 ms while off. The present path's own pipeline table (`vka_present.c` `rk`) copies `vkCreateGraphicsPipelines` once when it is first set up, with or without the wrapper as the switch stood then. The first 64 threads that make a blocking call get a slot (a log line says when they run out). A long pipeline compile is a stamped call too: a threshold below the compile time names it. On RG406V (`perf.soak`, three runs each) the switch on cost 0.39 ms of CPU frame time (12.20 against 11.81 ms, ranges overlapping).
+
+## Learning what a driver cannot take (`guard.rs`, `prep_guard.rs`, `budget.rs`)
+
+A table of driver versions only knows the drivers someone has tested. These modules let the engine notice what a driver
+cannot take on the device it runs on, and step around it, per GPU and driver build, with no driver named in the code:
+
+- **`guard.rs` (`DM_VK_ADAPT`, default off until measured):** the startup pipeline prewarm is marked in
+  `adapt-<vendor>-<device>-<driver version>[-<own driver>].txt` in the game's DM_TEMP folder while it runs. A start that
+  finds the mark left behind runs the prewarm a step lower (the HAL's threads, one, off) and says so in a red log line;
+  three clean runs (with it off, three starts) take it a step back up, and a step that failed twice on a driver build is
+  not tried again. The mark is lifted while the app is in the background, so the system ending a backgrounded app is no
+  death. An explicit `DM_VK_PREWARM` wins.
+- **`prep_guard.rs` (`DM_VK_PSO_PREP_GUARD`, default on):** the preparing step writes the program each thread compiles to
+  `<parts cache>.inflight`; programs a killed run was inside go to `<parts cache>.skip` and are left out next time.
+  It moved here from `vka_pso.c` and `vka_psoguard.h` with the same file layout.
+- **`budget.rs`:** draws are noted with their pass serial and pixel shader; when the device is lost, the GPU breadcrumb's
+  last finished pass names the pass that hung, and its pixel shaders are kept in the guard's file with a tile count
+  (4, then 16, 64, 256, 1024 on each further hang) that `pn_budget_tiles` gives the draw path. Cutting the draw is the
+  render graph's part.
+
+Log lines come back through `pn_guard_line()` (per thread), so each C call site stays one statement. Wrong pixels are
+out of reach of all of this: the engine sees deaths, hangs and time on the device, not a wrong image.
 
 ## Multi-SoC hardware verification and gameplay proof
 

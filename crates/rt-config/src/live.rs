@@ -558,6 +558,10 @@ pub struct PnLiveControls {
     pub mem_lifetime: AtomicI32,
     /// `DM_VK_DEPTH_OFF_OP`: the depth compare op a draw with depth testing off gets: `-1` the default (`ALWAYS`), `0` the game's own op (as before 0.1.5), `1` `ALWAYS`.
     pub depth_off_op: AtomicI32,
+    /// `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, and B1, the inline update copy's barrier taken by the pass end's): `-1` = the GPU profile's default (none yet), `0` = none.
+    pub rg_rules: AtomicI32,
+    /// `DM_VK_UPLOAD_MT_BCN`: the upload helper threads (`DM_VK_UPLOAD_MT`) also take big BCn textures that the GPU cannot sample, each deswizzling and decoding its rows on the CPU: `-1` = HAL default (`upload_mt_bcn`), `0` = off (the replay thread decodes them alone), `1` = on.
+    pub upload_mt_bcn: AtomicI32,
 }
 
 impl PnLiveControls {
@@ -832,6 +836,8 @@ impl PnLiveControls {
             mem_shadow: AtomicBool::new(false),
             mem_lifetime: AtomicI32::new(-1),
             depth_off_op: AtomicI32::new(-1),
+            rg_rules: AtomicI32::new(-1),
+            upload_mt_bcn: AtomicI32::new(-1),
         }
     }
 
@@ -1512,8 +1518,14 @@ impl PnLiveControls {
             "DM_VK_MEM_SHADOW" => {
                 self.mem_shadow.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
             }
+            "DM_VK_UPLOAD_MT_BCN" => {
+                self.upload_mt_bcn.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
             "DM_VK_MEM_LIFETIME" => {
                 self.mem_lifetime.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
+            "DM_VK_RG_RULES" => {
+                self.rg_rules.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
             "DM_VK_MEMLOG" => {
                 let secs = v.and_then(|s| parse_opt_f32(s, "img")).unwrap_or(0.0);
@@ -2068,6 +2080,8 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_RG_SHADOW",
     "DM_VK_MEM_SHADOW",
     "DM_VK_MEM_LIFETIME",
+    "DM_VK_UPLOAD_MT_BCN",
+    "DM_VK_RG_RULES",
     "DM_VK_READBACK_LOG",
     "DM_VK_DEPTH_OFF_OP",
 ];

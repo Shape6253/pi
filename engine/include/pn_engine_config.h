@@ -1848,6 +1848,14 @@ typedef struct PnLiveControls {
      * `DM_VK_DEPTH_OFF_OP`: the depth compare op a draw with depth testing off gets: `-1` the default (`ALWAYS`), `0` the game's own op (as before 0.1.5), `1` `ALWAYS`.
      */
     PN_ATOMIC(int32_t) depth_off_op;
+    /**
+     * `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, and B1, the inline update copy's barrier taken by the pass end's): `-1` = the GPU profile's default (none yet), `0` = none.
+     */
+    PN_ATOMIC(int32_t) rg_rules;
+    /**
+     * `DM_VK_UPLOAD_MT_BCN`: the upload helper threads (`DM_VK_UPLOAD_MT`) also take big BCn textures that the GPU cannot sample, each deswizzling and decoding its rows on the CPU: `-1` = HAL default (`upload_mt_bcn`), `0` = off (the replay thread decodes them alone), `1` = on.
+     */
+    PN_ATOMIC(int32_t) upload_mt_bcn;
 } PnLiveControls;
 
 /**
@@ -2278,6 +2286,11 @@ typedef struct PnPsoConfig {
      * `DM_GLSLC_CAPTURE`: non-empty runtime GLSLC capture directory set (disables prewarm/pcache).
      */
     bool glslc_capture;
+    /**
+     * `DM_VK_ADAPT`: the engine adapts to what the driver does on this device (`crates/rt-gpu-hal` `guard`: a start that
+     * follows a death inside the startup prewarm runs it a step lower): `0` = off (default), `1` = on.
+     */
+    int32_t adapt;
 } PnPsoConfig;
 
 /**

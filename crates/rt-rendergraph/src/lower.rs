@@ -16,13 +16,15 @@ use rt_ir::{
     OP_PUSH_CONST, OP_RAST_DISCARD, OP_RENDER_COND, OP_REPORT_COUNTER, OP_RESET_COUNTER,
     OP_SCISSOR, OP_SET_RT, OP_SET_SAMP_POOL, OP_SET_TEX_POOL, OP_SIGNAL_EVENT, OP_STENCIL,
     OP_TF_BIND, OP_TF_STATE, OP_TILED_CACHE, OP_UPDATE_UB, OP_VIEWPORTS, OP_VP_SWIZZLE,
-    OP_WAIT_EVENT, OP_WAIT_SYNC, PBindProgram, PBindState, PClearColor, PClearDs, PDiscard, PDraw,
-    PDrawIdx, PRastDiscard, PRenderCond, PScissor, PSetRt, PTfState, PUpdateUb, Record,
+    OP_WAIT_EVENT, OP_WAIT_SYNC, PBindBuf, PBindProgram, PBindState, PBindUboSmall, PBindVbuf,
+    PBindVbuf1, PClearColor, PClearDs, PDiscard, PDraw, PDrawIdx, PRastDiscard, PRenderCond,
+    PScissor, PSetRt, PTfState, PUpdateUb, PViewports, Record,
 };
 
 use crate::plan::{
-    AttId, COLORS_UNKNOWN, ClearTarget, DiscardTarget, PlanOp, Rect, RtSet, SkeletonConfig,
-    SkeletonPlan, plan_skeleton,
+    AttId, BufRead, ByteRange, COLORS_UNKNOWN, ClearTarget, DiscardTarget, DrawReads, PlanOp,
+    READ_ARGS_CPU, READ_COUNT, READ_INDEX, READ_INDEX_GPU, READ_INDIRECT, READ_SSBO, READ_UBO,
+    READ_VBUF, Rect, RtSet, SkeletonConfig, SkeletonPlan, plan_flushed, plan_with_reads,
 };
 
 /// Stages a program has, by NVN stage bit (vertex 0, fragment 1, geometry 2, tess control 3,
@@ -51,6 +53,24 @@ pub struct ProgramFacts {
     /// The replay could tell the facts without side effects (its shaders were resolved before);
     /// a draw with an unknown program makes the comparison uncertain.
     pub known: bool,
+    /// The pixel shader's facts, when its module was scanned.
+    pub fs: Option<FsFacts>,
+}
+
+/// What a program's pixel shader does that the stream does not show (crates/rt-pso's scan).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsFacts {
+    /// Colour output locations it has, bit per target (a superset: an output of another number
+    /// class than its target is dropped at the draw).
+    pub outputs: u8,
+    /// Output locations whose four components it stores.
+    pub full_outputs: u8,
+    pub discard: bool,
+    pub sample_mask: bool,
+    pub depth_write: bool,
+    /// `PN_PSO_UNBOUNDED_*`: bit 0 buffers of no fixed size or by address, bit 1 images through
+    /// a descriptor array.
+    pub unbounded_reads: u8,
 }
 
 /// The facts only the replay can supply, asked once per record that carries an object reference
@@ -105,6 +125,48 @@ pub enum RenderCond {
     Unknown,
 }
 
+/// Buffer bindings the replay keeps per queue, by `BufRead::slot` (vertex streams, UBOs, SSBOs).
+/// shortcut: like the write mask, the replay starts an evicted queue (past its 8, `NQS`) with no
+/// bindings while these stay; mirror its eviction before hoisting is applied.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Bindings {
+    pub r: [ByteRange; READ_INDEX as usize],
+    /// Slots bound since a draw last took them (`Lowered::draw_reads`).
+    dirty: [u64; (READ_INDEX as usize).div_ceil(64)],
+    /// Vertex streams the replay may have bound unseen (a malformed walk, a queue first seen
+    /// after a reset); a bind of the stream makes it known again.
+    pub unsure_vbuf: u16,
+    /// A UBO or SSBO may have been bound unseen (no hoisting on the queue from then on).
+    pub unsure_other: bool,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Self {
+            r: [ByteRange::default(); READ_INDEX as usize],
+            dirty: [0; (READ_INDEX as usize).div_ceil(64)],
+            unsure_vbuf: 0,
+            unsure_other: false,
+        }
+    }
+}
+
+impl Bindings {
+    /// Bindings of a queue whose replay state is not known.
+    pub fn unknown() -> Self {
+        Self {
+            unsure_vbuf: 0xffff,
+            unsure_other: true,
+            ..Self::default()
+        }
+    }
+
+    fn bind(&mut self, slot: usize, range: ByteRange) {
+        self.r[slot] = range;
+        self.dirty[slot / 64] |= 1 << (slot % 64);
+    }
+}
+
 /// The replay's per-queue state that outlives a submission.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct QueueState {
@@ -128,7 +190,32 @@ pub struct QueueState {
     /// How the replay decided the render condition in force, when the submission that set it
     /// reported it (`COND_*` bits).
     pub cond_outcome: Option<u8>,
+    pub bufs: Bindings,
+    /// The fixed-function state rule L6 reads (`OP_BIND_STATE` kinds 1, 3, 4, 5 as raw words, the
+    /// first viewport), `None` until bound and after a malformed walk.
+    pub raster: Raster,
 }
+
+/// The raw `OP_BIND_STATE` words and the first viewport (nvn_obj.h `color_st`, `ms_st`,
+/// `poly_st`, `ds_st`; bit-fields laid out from the low bit, as on AArch64).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Raster {
+    pub color: Option<u32>,
+    pub ms: Option<[u8; 10]>,
+    pub poly: Option<u32>,
+    pub ds: Option<u64>,
+    /// Viewport 0: x, y, width, height.
+    pub viewport: Option<[f32; 4]>,
+}
+
+const BIND_STATE_COLOR: i32 = 1;
+const BIND_STATE_MS: i32 = 3;
+const BIND_STATE_POLY: i32 = 4;
+const BIND_STATE_DS: i32 = 5;
+/// `NVN_LOGIC_OP_COPY`, `NVN_ALPHA_FUNC_ALWAYS`, `NVN_POLYGON_MODE_FILL`.
+const LOGIC_OP_COPY: u32 = 3;
+const ALPHA_FUNC_ALWAYS: u32 = 8;
+const POLYGON_MODE_FILL: u32 = 2;
 
 impl QueueState {
     /// The replay drops a finalized program from every queue's bindings (`vka_rp_prog_forget`);
@@ -141,27 +228,105 @@ impl QueueState {
         }
     }
 
-    /// The colour slots a draw may write: those its write mask enables, none with rasterizer
-    /// discard. A superset: the fragment outputs (program facts, task 1.6) would narrow it.
+    /// The colour slots a draw may write: those its write mask enables and its pixel shader has an
+    /// output for (when its facts are known), none with rasterizer discard.
     /// shortcut: the replay keeps the state of 8 queues (`NQS`) and starts an evicted queue over
     /// (mask all on, discard off) while this keeps 256; mirror its eviction before C1 is on.
     fn colors(&self) -> u8 {
         if self.rast_discard && !self.discard_unsure {
             return 0;
         }
+        let outputs = self.programs[STAGE_FRAGMENT as usize]
+            .and_then(|p| p.fs)
+            .map_or(COLORS_UNKNOWN, |f| f.outputs);
         let Some(m) = self.chmask else {
-            return COLORS_UNKNOWN;
+            return outputs;
         };
         (0..8)
             .filter(|i| m >> (4 * i) & 0xf != 0)
             .fold(0, |c, i| c | 1 << i)
+            & outputs
+    }
+
+    /// Rule L6 candidates: the colour slots a draw writes whole wherever it covers, with nothing
+    /// of the target read or kept: full write mask, no blend, logic op copy, no alpha test,
+    /// alpha to coverage or coverage to colour, depth and stencil tests off, polygons filled,
+    /// viewport 0 and the scissor over the render area, and a pixel shader with an output for the
+    /// slot that stores all four components there and neither discards nor writes the sample mask,
+    /// a target of one layer, and one primitive from the draw itself: a triangle of 3 vertices or
+    /// a strip, fan or quad of 4, one instance, no indirect or multi-draw count (an exact sample
+    /// count of the occlusion proof, `overwrite::OverwriteProofs`, then means every pixel once).
+    /// No candidate under a render condition (the caller).
+    /// shortcut: a pixel shader reading its own target (the replay's feedback loop), an output of
+    /// another number class than its target (the replay leaves that slot unwritten) and render
+    /// targets at another scale (DM_RES_SCALE) are not seen here; the replay refuses L6 for those
+    /// before it applies it.
+    fn overwrites(&self, d: Option<&PDraw>, di: Option<&PDrawIdx>) -> u8 {
+        let one_primitive = match (d, di) {
+            (Some(d), _) => {
+                d.ind == 0 && d.mdi_cnt == 0 && d.instances <= 1 && prim_one(d.prim, d.count)
+            }
+            (_, Some(d)) => {
+                d.ind == 0 && d.mdi_cnt == 0 && d.instances <= 1 && prim_one(d.prim, d.count)
+            }
+            _ => false,
+        };
+        if !one_primitive {
+            return 0;
+        }
+        let r = &self.raster;
+        let (Some(color), Some(ms), Some(poly), Some(ds), Some(vp), Some(rt), Some(m)) = (
+            r.color,
+            r.ms,
+            r.poly,
+            r.ds,
+            r.viewport,
+            self.targets,
+            self.chmask,
+        ) else {
+            return 0;
+        };
+        let Some(fs) = self.programs[STAGE_FRAGMENT as usize].and_then(|p| p.fs) else {
+            return 0;
+        };
+        let (logic, alpha) = (color >> 8 & 0xf, color >> 12 & 0xf);
+        let fixed = !self.rast_discard
+            && !self.discard_unsure
+            && !fs.discard
+            && !fs.sample_mask
+            && logic == LOGIC_OP_COPY
+            && (alpha == 0 || alpha == ALPHA_FUNC_ALWAYS)
+            && ms[2] == 0 // alpha to coverage
+            && ms[6] == 0 // coverage to colour
+            && poly >> 3 & 3 == POLYGON_MODE_FILL
+            && ds & 1 == 0 // depth test
+            && ds >> 6 & 1 == 0; // stencil test
+        let (w, h) = (rt.width as f32, rt.height as f32);
+        let [x, y, vw, vh] = vp;
+        let viewport = x <= 0.0 && y <= 0.0 && x + vw >= w && y + vh >= h;
+        let scissor = self.scissor.is_none_or(|[sx, sy, sw, sh]| {
+            sx <= 0
+                && sy <= 0
+                && i64::from(sx) + i64::from(sw) >= i64::from(rt.width)
+                && i64::from(sy) + i64::from(sh) >= i64::from(rt.height)
+        });
+        if !(fixed && viewport && scissor) || rt.layers != 1 {
+            return 0;
+        }
+        let full = (0..8)
+            .filter(|i| m >> (4 * i) & 0xf == 0xf)
+            .fold(0u8, |c, i| c | 1 << i);
+        full & !(color as u8) & fs.full_outputs
     }
 
     /// After a malformed walk the replay may have applied records this walk did not see: the
     /// write mask and the discard state are no longer known.
     fn forget_draw_state(&mut self) {
         self.chmask = None;
+        self.raster = Raster::default();
         self.discard_unsure = true;
+        self.bufs.unsure_vbuf = 0xffff;
+        self.bufs.unsure_other = true;
     }
 
     fn draw_writes(&self) -> bool {
@@ -193,6 +358,10 @@ pub struct Lowered {
     pub cond_ops: Vec<(u32, u32, bool)>,
     /// The condition in force, when this submission set it.
     cur_cond: Option<u32>,
+    /// What the draws read (`PlanOp::Draw::reads`).
+    pub reads: Vec<BufRead>,
+    /// A draw that runs for sure took every binding (later draws take the changes only).
+    told_all: bool,
 }
 
 /// `OP_BIND_STATE` kind of the colour write mask (vka_draw.c `vka_state_op` case 2).
@@ -266,8 +435,140 @@ impl Lowered {
 
     /// The pass skeleton of this submission.
     pub fn plan(&self, cfg: SkeletonConfig) -> SkeletonPlan {
-        plan_skeleton(&self.ops, &self.targets, self.initial, cfg)
+        plan_with_reads(&self.ops, &self.targets, &self.reads, self.initial, cfg)
     }
+
+    /// The pass skeleton, knowing where the replay ended passes (`plan_flushed`).
+    pub fn plan_flushed(&self, cfg: SkeletonConfig, flushes: &[(u32, u32)]) -> SkeletonPlan {
+        plan_flushed(
+            &self.ops,
+            &self.targets,
+            &self.reads,
+            self.initial,
+            flushes,
+            cfg,
+        )
+    }
+
+    /// A draw's reads: the bindings changed since the draw before (every binding at the first
+    /// draw), then its own ranges. `maybe`: a draw a render condition may skip (`resolve` drops
+    /// it), so the draw after it takes its changes again.
+    fn draw_reads(
+        &mut self,
+        q: &mut QueueState,
+        own: [(u16, ByteRange); 5],
+        mesh: bool,
+        maybe: bool,
+    ) -> DrawReads {
+        let first = u32::try_from(self.reads.len()).unwrap_or(u32::MAX);
+        let all = !self.told_all;
+        for (w, bits) in q.bufs.dirty.iter_mut().enumerate() {
+            let mut b = if all { u64::MAX } else { *bits };
+            while b != 0 {
+                let slot = w * 64 + b.trailing_zeros() as usize;
+                b &= b - 1;
+                let Some(&range) = q.bufs.r.get(slot) else {
+                    break;
+                };
+                if !all || !range.is_empty() {
+                    self.reads.push(BufRead {
+                        slot: slot as u16,
+                        range,
+                    });
+                }
+            }
+            if !maybe {
+                *bits = 0;
+            }
+        }
+        self.told_all |= !maybe;
+        for (slot, range) in own {
+            if !range.is_empty() {
+                self.reads.push(BufRead { slot, range });
+            }
+        }
+        DrawReads {
+            first,
+            n: u16::try_from(self.reads.len() - first as usize).unwrap_or(u16::MAX),
+            vbuf_known: if mesh { 0 } else { !q.bufs.unsure_vbuf },
+            complete: q.bufs.unsure_vbuf == 0 && !q.bufs.unsure_other,
+        }
+    }
+}
+
+/// `NVN_PRIM_MESH`: a mesh draw (`OP_DRAW` only); the replay reads no vertex input for it.
+const PRIM_MESH: i32 = 0x100;
+
+/// One primitive of `count` vertices: NVN triangles (4) of 3, a triangle strip (5), fan (6) or
+/// quads (7) of 4.
+fn prim_one(prim: i32, count: i32) -> bool {
+    matches!((prim, count), (4, 3) | (5..=7, 3 | 4))
+}
+
+/// The ranges a draw reads by itself (index bytes, indirect arguments, the multi-draw count) and
+/// whether it is a mesh draw. `gpu_mdi`: the replay issues its multi-draw whole (`vka_mdi_gpu`).
+/// shortcut: a mesh draw through compute (`DM_VK_MEMU`) is tested by the replay like a vertex
+/// draw; the plan takes it as a mesh draw (an end it misses, never one it adds).
+fn own_reads(
+    d: Option<&PDraw>,
+    di: Option<&PDrawIdx>,
+    gpu_mdi: bool,
+) -> ([(u16, ByteRange); 5], bool) {
+    let none = ByteRange::default();
+    let mesh = d.is_some_and(|d| d.prim == PRIM_MESH);
+    let (prim, ind, cnt, n, stride) = match (d, di) {
+        (Some(d), _) => (d.prim, d.ind, d.mdi_cnt, d.mdi_n, d.mdi_stride),
+        (None, Some(d)) => (d.prim, d.ind, d.mdi_cnt, d.mdi_n, d.mdi_stride),
+        _ => (0, 0, 0, 0, 0),
+    };
+    let rec: u64 = if di.is_some() {
+        20
+    } else if mesh {
+        12
+    } else {
+        16
+    };
+    // vkdi_arg_span; without a GPU multi-draw the replay reads one record
+    let (n, stride) = if cnt != 0 && gpu_mdi {
+        (u64::from(n), u64::from(stride))
+    } else {
+        (0, 0)
+    };
+    let args = if ind == 0 {
+        none
+    } else if n != 0 {
+        ByteRange::at(ind, (n - 1) * stride + rec)
+    } else {
+        ByteRange::at(ind, rec)
+    };
+    // quads and line loops are expanded from arguments the replay reads on the CPU
+    // (`MdiGpu::issues`); its `ub_hazard` then sees no indirect address
+    let cpu_args = !mesh && (!(0..=0xe).contains(&prim) || prim == 2 || prim == 7);
+    let mut index = none;
+    let mut index_gpu = none;
+    if let Some(di) = di.filter(|di| di.ibuf != 0) {
+        if di.ind != 0 {
+            index_gpu = ByteRange::at(di.ibuf, u64::MAX);
+        } else if di.count > 0 {
+            let width: u64 = match di.itype {
+                0 => 1,
+                1 => 2,
+                _ => 4,
+            };
+            index = ByteRange::at(di.ibuf, width * di.count as u64);
+        }
+    }
+    let own = [
+        (READ_INDEX, index),
+        (READ_INDIRECT, if cpu_args { none } else { args }),
+        (
+            READ_COUNT,
+            if n != 0 { ByteRange::at(cnt, 4) } else { none },
+        ),
+        (READ_INDEX_GPU, index_gpu),
+        (READ_ARGS_CPU, if cpu_args { args } else { none }),
+    ];
+    (own, mesh)
 }
 
 /// The replay's `scissored()`: the scissor (if any) clamped to the attachment's level.
@@ -445,6 +746,56 @@ fn lower_one(
             }
             PlanOp::State
         }
+        OP_BIND_VBUF | OP_BIND_VBUF1 => {
+            let (first, n, ranges) = if r.op == OP_BIND_VBUF1 {
+                let b = r.read::<PBindVbuf1>();
+                let mut one = [[0u64; 2]; 16];
+                one[0] = [b.addr, u64::from(b.size)];
+                (b.index as i32, 1, one)
+            } else {
+                let b = r.read::<PBindVbuf>();
+                (b.first, b.n, b.r)
+            };
+            // the replay's bounds: first <= 16 and n <= 16 - first, as unsigned
+            if let (Ok(first), Ok(n)) = (usize::try_from(first), usize::try_from(n))
+                && first <= 16
+                && n <= 16 - first
+            {
+                for (k, [addr, size]) in ranges.iter().take(n).enumerate() {
+                    let slot = usize::from(READ_VBUF) + first + k;
+                    q.bufs.bind(slot, ByteRange::at(*addr, *size));
+                    q.bufs.unsure_vbuf &= !(1 << (first + k));
+                }
+            }
+            PlanOp::State
+        }
+        OP_BIND_UBO | OP_BIND_UBO_SMALL | OP_BIND_SSBO => {
+            let (stage, index, addr, size) = if r.op == OP_BIND_UBO_SMALL {
+                let b = r.read::<PBindUboSmall>();
+                (
+                    i32::from(b.stage),
+                    i32::from(b.index),
+                    b.addr,
+                    u64::from(b.size),
+                )
+            } else {
+                let b = r.read::<PBindBuf>();
+                (b.stage, b.index, b.addr, b.size)
+            };
+            if (0..STAGES as i32).contains(&stage) && (0..16).contains(&index) {
+                // what the replay reads of a binding without a size: up to 64 KiB of a UBO (its
+                // `ub_range` caps that further), the device's storage range of an SSBO (any)
+                let (base, size) = match (r.op, size) {
+                    (OP_BIND_SSBO, 0) => (READ_SSBO, u64::MAX),
+                    (OP_BIND_SSBO, s) => (READ_SSBO, s),
+                    (_, 0) => (READ_UBO, 65536),
+                    (_, s) => (READ_UBO, s),
+                };
+                let slot = usize::from(base) + stage as usize * 16 + index as usize;
+                q.bufs.bind(slot, ByteRange::at(addr, size));
+            }
+            PlanOp::State
+        }
         OP_RAST_DISCARD => {
             q.rast_discard = r.read::<PRastDiscard>().on != 0;
             q.discard_unsure = false;
@@ -452,10 +803,23 @@ fn lower_one(
         }
         OP_BIND_STATE => {
             let b = r.read::<PBindState>();
-            if b.kind == BIND_STATE_CHMASK {
-                q.chmask = Some(u32::from_le_bytes([
-                    b.bytes[0], b.bytes[1], b.bytes[2], b.bytes[3],
-                ]));
+            let word = u32::from_le_bytes([b.bytes[0], b.bytes[1], b.bytes[2], b.bytes[3]]);
+            match b.kind {
+                BIND_STATE_CHMASK => q.chmask = Some(word),
+                BIND_STATE_COLOR => q.raster.color = Some(word),
+                BIND_STATE_MS => q.raster.ms = b.bytes[..10].try_into().ok(),
+                BIND_STATE_POLY => q.raster.poly = Some(word),
+                BIND_STATE_DS => q.raster.ds = b.bytes[..8].try_into().ok().map(u64::from_le_bytes),
+                _ => {}
+            }
+            PlanOp::State
+        }
+        OP_VIEWPORTS => {
+            let v = r.read::<PViewports>();
+            // viewport 0 (a record from another first leaves it)
+            if v.first == 0 && v.n > 0 {
+                let [x, y, w, h, ..] = v.v[0];
+                q.raster.viewport = Some([x, y, w, h]);
             }
             PlanOp::State
         }
@@ -529,21 +893,48 @@ fn lower_one(
                         if q.tf_active && vertex.is_some_and(|p| p.tf_capture) {
                             q.tf_captured = true;
                         }
+                        let (d, di) = if r.op == OP_DRAW {
+                            (Some(r.read::<PDraw>()), None)
+                        } else {
+                            (None, Some(r.read::<PDrawIdx>()))
+                        };
+                        let gpu_mdi = match (d, di) {
+                            (Some(d), _) if d.mdi_cnt != 0 => {
+                                facts.mdi_gpu(false, d.prim, d.mdi_n.into(), d.mdi_stride.into())
+                            }
+                            (_, Some(d)) if d.mdi_cnt != 0 => {
+                                facts.mdi_gpu(true, d.prim, d.mdi_n.into(), d.mdi_stride.into())
+                            }
+                            _ => false,
+                        };
+                        let (own, mesh) = own_reads(d.as_ref(), di.as_ref(), gpu_mdi);
+                        // a draw the render condition may skip was just listed
+                        let maybe = out
+                            .cond_ops
+                            .last()
+                            .is_some_and(|c| c.0 as usize == out.ops.len());
                         PlanOp::Draw {
                             storage_writes: q.draw_writes(),
                             colors: q.colors(),
-                            // shortcut: L6 candidates need blend, depth/stencil, scissor/viewport
-                            // and the program's discard / sample mask (program facts, task 1.6)
-                            overwrites: 0,
+                            overwrites: if maybe || q.render_cond != RenderCond::Draw {
+                                0
+                            } else {
+                                q.overwrites(d.as_ref(), di.as_ref())
+                            },
+                            reads: out.draw_reads(q, own, mesh, maybe),
                         }
                     }
                 }
             }
         },
         OP_BARRIER => PlanOp::Barrier,
-        OP_UPDATE_UB => PlanOp::UpdateUb {
-            len: u32::try_from(r.read::<PUpdateUb>().size).unwrap_or(u32::MAX),
-        },
+        OP_UPDATE_UB => {
+            let u = r.read::<PUpdateUb>();
+            PlanOp::UpdateUb {
+                dst: u.dst,
+                len: u32::try_from(u.size).unwrap_or(u32::MAX),
+            }
+        }
         OP_DISCARD => {
             let d = r.read::<PDiscard>();
             let target = if d.kind == DISCARD_DS {
@@ -615,6 +1006,8 @@ mod tests {
     const FS_STORE_PROG: u64 = 0x6000;
     const TF_PROG: u64 = 0x7000;
     const UNKNOWN_PROG: u64 = 0x8000;
+    const ONE_OUTPUT_PROG: u64 = 0x9000;
+    const DISCARD_PROG: u64 = 0xa000;
 
     struct Mock;
 
@@ -665,6 +1058,12 @@ mod tests {
                 writing_stages,
                 tf_capture: prog == TF_PROG,
                 known: prog != UNKNOWN_PROG,
+                fs: (prog == ONE_OUTPUT_PROG || prog == DISCARD_PROG).then_some(FsFacts {
+                    outputs: 0b1,
+                    full_outputs: 0b1,
+                    discard: prog == DISCARD_PROG,
+                    ..FsFacts::default()
+                }),
             };
             (stages, (prog != 0).then_some(facts))
         }
@@ -1205,5 +1604,391 @@ mod tests {
             lower_capped(view.ops(), &mut Mock, &mut q, 3),
             Err(LowerError::TooLong)
         );
+    }
+
+    fn vbuf1(index: u32, addr: u64, size: u32) -> Vec<u8> {
+        let mut b: PBindVbuf1 = zeroed();
+        b.index = index;
+        b.addr = addr;
+        b.size = size;
+        rec(OP_BIND_VBUF1, &bytes(&b))
+    }
+
+    fn ubo(stage: i32, index: i32, addr: u64, size: u64) -> Vec<u8> {
+        let mut b: PBindBuf = zeroed();
+        b.stage = stage;
+        b.index = index;
+        b.addr = addr;
+        b.size = size;
+        rec(OP_BIND_UBO, &bytes(&b))
+    }
+
+    fn update_ub(dst: u64, len: u64) -> Vec<u8> {
+        let mut u: PUpdateUb = zeroed();
+        u.dst = dst;
+        u.size = len;
+        let mut p = bytes(&u);
+        p.resize(16 + len as usize, 0);
+        rec(OP_UPDATE_UB, &p)
+    }
+
+    fn draw_idx(ibuf: u64, itype: i32, count: i32, ind: u64) -> Vec<u8> {
+        let mut d: PDrawIdx = zeroed();
+        d.ibuf = ibuf;
+        d.itype = itype;
+        d.count = count;
+        d.ind = ind;
+        rec(OP_DRAW_IDX, &bytes(&d))
+    }
+
+    #[test]
+    fn draws_carry_the_buffers_they_read_and_an_update_they_read_ends_the_pass() {
+        let mut q = QueueState::default();
+        let l = lower_seg(
+            &[
+                set_rt(7, 0),
+                vbuf1(0, 0x1000, 0x100),
+                ubo(1, 2, 0x2000, 0),
+                draw(),
+                update_ub(0x2000, 16), // the UBO: the replay binds a shadow, no end
+                draw(),
+                update_ub(0x1080, 16),
+                draw(), // its vertex buffer overlaps: the replay's ub_hazard
+                draw_idx(0x8000, 1, 6, 0),
+            ],
+            &mut q,
+        )
+        .unwrap();
+        let PlanOp::Draw { reads, .. } = l.ops[3] else {
+            panic!("{:?}", l.ops[3]);
+        };
+        assert_eq!(reads.first, 0);
+        assert_eq!((reads.vbuf_known, reads.complete), (0xffff, true));
+        assert_eq!(
+            l.reads[..2],
+            [
+                BufRead {
+                    slot: READ_VBUF,
+                    range: ByteRange::at(0x1000, 0x100)
+                },
+                BufRead {
+                    slot: READ_UBO + 16 + 2,
+                    range: ByteRange::at(0x2000, 65536)
+                },
+            ]
+        );
+        // the draws after bind nothing new
+        assert!(matches!(l.ops[5], PlanOp::Draw { reads, .. } if reads.n == 0));
+        // the indexed draw reads 6 two-byte indices
+        assert!(matches!(l.ops[8], PlanOp::Draw { reads, .. } if reads.n == 1));
+        assert_eq!(
+            l.reads.last(),
+            Some(&BufRead {
+                slot: READ_INDEX,
+                range: ByteRange::at(0x8000, 12)
+            })
+        );
+        let p = l.plan(turnip());
+        assert_eq!(p.passes.len(), 2);
+        assert_eq!(p.passes[0].end, EndCause::UbHazard);
+        assert_eq!(p.passes[0].last_op, 7);
+        assert_eq!(p.ub_in_pass, 2);
+        // the queue keeps the bindings: the next submission's first draw names them again
+        let l = lower_seg(&[draw_idx(0x8000, 0, 4, 0x9000)], &mut q).unwrap();
+        let slots: Vec<u16> = l.reads.iter().map(|r| r.slot).collect();
+        assert_eq!(
+            slots,
+            [READ_VBUF, READ_UBO + 18, READ_INDIRECT, READ_INDEX_GPU]
+        );
+    }
+
+    #[test]
+    fn after_a_malformed_walk_the_vertex_inputs_are_not_known() {
+        let mut q = QueueState::default();
+        q.forget_draw_state();
+        let l = lower_seg(&[set_rt(7, 0), draw()], &mut q).unwrap();
+        assert!(
+            matches!(l.ops[1], PlanOp::Draw { reads, .. } if reads.vbuf_known == 0 && !reads.complete)
+        );
+        // a bind of a stream makes it known again; the UBOs stay unknown
+        let l = lower_seg(&[vbuf1(3, 0x1000, 16), draw()], &mut q).unwrap();
+        assert!(
+            matches!(l.ops[1], PlanOp::Draw { reads, .. } if reads.vbuf_known == 1 << 3 && !reads.complete)
+        );
+    }
+
+    #[test]
+    fn a_draw_a_condition_skips_hands_its_bindings_to_the_next() {
+        let mut q = QueueState::default();
+        let mut l = lower_seg(
+            &[
+                set_rt(7, 0),
+                draw(), // opens the pass
+                render_cond(0),
+                vbuf1(0, 0x1000, 0x100),
+                draw(), // skipped by the replay
+                render_cond(2),
+                update_ub(0x1080, 16),
+                draw(), // reads the update through the vertex buffer the skipped draw saw bound
+            ],
+            &mut q,
+        )
+        .unwrap();
+        assert!(l.resolve(&[0]));
+        assert_eq!(l.ops[4], PlanOp::State);
+        let p = l.plan(turnip());
+        assert_eq!(p.passes[0].end, EndCause::UbHazard);
+        assert_eq!(p.passes[0].last_op, 7);
+    }
+
+    #[test]
+    fn binds_follow_the_replays_bounds_and_sizes() {
+        let mut q = QueueState::default();
+        let mut vb: PBindVbuf = zeroed();
+        vb.first = 14;
+        vb.n = 2;
+        vb.r[0] = [0x1000, 16];
+        vb.r[1] = [0x2000, 32];
+        let mut bad: PBindVbuf = zeroed();
+        bad.first = 15;
+        bad.n = 2; // past 16 streams: the replay drops the whole record
+        bad.r[0] = [0x3000, 16];
+        let mut ssbo: PBindBuf = zeroed();
+        ssbo.stage = 1;
+        ssbo.index = 15;
+        ssbo.addr = 0x4000;
+        let mut small: PBindUboSmall = zeroed();
+        small.stage = 7;
+        small.index = 0;
+        small.addr = 0x5000;
+        small.size = 256;
+        let mut out_of_range: PBindBuf = zeroed();
+        out_of_range.stage = 8;
+        out_of_range.addr = 0x6000;
+        lower_seg(
+            &[
+                rec(OP_BIND_VBUF, &bytes(&vb)),
+                rec(OP_BIND_VBUF, &bytes(&bad)),
+                rec(OP_BIND_SSBO, &bytes(&ssbo)),
+                rec(OP_BIND_UBO_SMALL, &bytes(&small)),
+                rec(OP_BIND_UBO, &bytes(&out_of_range)),
+            ],
+            &mut q,
+        )
+        .unwrap();
+        let r = &q.bufs.r;
+        assert_eq!(r[14], ByteRange::at(0x1000, 16));
+        assert_eq!(r[15], ByteRange::at(0x2000, 32));
+        assert_eq!(
+            r[usize::from(READ_SSBO) + 16 + 15],
+            ByteRange::at(0x4000, u64::MAX)
+        );
+        assert_eq!(
+            r[usize::from(READ_UBO) + 7 * 16],
+            ByteRange::at(0x5000, 256)
+        );
+        assert_eq!(r.iter().filter(|x| !x.is_empty()).count(), 4);
+    }
+
+    #[test]
+    fn a_draws_own_ranges_follow_the_replays_ub_hazard() {
+        let mut d: PDraw = zeroed();
+        d.prim = 4; // triangles
+        d.ind = 0x9000;
+        d.mdi_cnt = 0xa000;
+        d.mdi_n = 8;
+        d.mdi_stride = 32;
+        let get = |own: [(u16, ByteRange); 5], slot: u16| {
+            own.iter().find(|o| o.0 == slot).map(|o| o.1).unwrap()
+        };
+        // a GPU multi-draw: every record's arguments and the count
+        let (own, mesh) = own_reads(Some(&d), None, true);
+        assert!(!mesh);
+        assert_eq!(get(own, READ_INDIRECT), ByteRange::at(0x9000, 7 * 32 + 16));
+        assert_eq!(get(own, READ_COUNT), ByteRange::at(0xa000, 4));
+        // read on the CPU one record at a time: its own record, no count
+        let (own, _) = own_reads(Some(&d), None, false);
+        assert_eq!(get(own, READ_INDIRECT), ByteRange::at(0x9000, 16));
+        assert!(get(own, READ_COUNT).is_empty());
+        // quads: arguments read on the CPU, for hoisting only
+        d.prim = 7;
+        let (own, _) = own_reads(Some(&d), None, false);
+        assert!(get(own, READ_INDIRECT).is_empty());
+        assert_eq!(get(own, READ_ARGS_CPU), ByteRange::at(0x9000, 16));
+        // a mesh draw's record is 12 bytes
+        d.prim = PRIM_MESH;
+        let (own, mesh) = own_reads(Some(&d), None, false);
+        assert!(mesh);
+        assert_eq!(get(own, READ_INDIRECT), ByteRange::at(0x9000, 12));
+        // an indexed draw: its index bytes, none for a count the replay does not draw
+        let mut di: PDrawIdx = zeroed();
+        di.prim = 4;
+        di.ibuf = 0x8000;
+        di.itype = 2;
+        di.count = 3;
+        let (own, _) = own_reads(None, Some(&di), false);
+        assert_eq!(get(own, READ_INDEX), ByteRange::at(0x8000, 12));
+        di.count = -1;
+        let (own, _) = own_reads(None, Some(&di), false);
+        assert!(get(own, READ_INDEX).is_empty());
+        // indirect: from the index buffer on, for hoisting only
+        di.ind = 0x9000;
+        let (own, _) = own_reads(None, Some(&di), false);
+        assert!(get(own, READ_INDEX).is_empty());
+        assert_eq!(get(own, READ_INDEX_GPU), ByteRange::at(0x8000, u64::MAX));
+        assert_eq!(get(own, READ_INDIRECT), ByteRange::at(0x9000, 20));
+    }
+
+    #[test]
+    fn a_pixel_shaders_outputs_narrow_the_slots_a_draw_writes() {
+        let mut q = QueueState::default();
+        let l = lower_seg(
+            &[set_rt(7, 0), draw(), bind(ONE_OUTPUT_PROG, 0x3), draw()],
+            &mut q,
+        )
+        .unwrap();
+        assert!(matches!(l.ops[1], PlanOp::Draw { colors, .. } if colors == COLORS_UNKNOWN));
+        assert!(matches!(l.ops[3], PlanOp::Draw { colors, .. } if colors == 0b1));
+    }
+
+    fn bind_state(kind: i32, raw: &[u8]) -> Vec<u8> {
+        let mut b: PBindState = zeroed();
+        b.kind = kind;
+        b.bytes[..raw.len()].copy_from_slice(raw);
+        rec(OP_BIND_STATE, &bytes(&b))
+    }
+
+    fn viewport(x: f32, y: f32, w: f32, h: f32) -> Vec<u8> {
+        let mut v: PViewports = zeroed();
+        v.n = 1;
+        v.v[0] = [x, y, w, h, 0.0, 1.0];
+        rec(OP_VIEWPORTS, &bytes(&v))
+    }
+
+    fn quad(instances: i32) -> Vec<u8> {
+        let mut d: PDraw = zeroed();
+        d.prim = 7;
+        d.count = 4;
+        d.instances = instances;
+        rec(OP_DRAW, &bytes(&d))
+    }
+
+    /// A quad that overwrites target 0 whole as far as its state shows, after `change`.
+    fn l6_draw(change: Vec<u8>) -> u8 {
+        l6_draw_with(change, quad(1))
+    }
+
+    fn l6_draw_with(change: Vec<u8>, draw: Vec<u8>) -> u8 {
+        let mut q = QueueState::default();
+        let copy = (LOGIC_OP_COPY << 8 | ALPHA_FUNC_ALWAYS << 12).to_le_bytes();
+        let l = lower_seg(
+            &[
+                set_rt(7, 0),
+                bind_state(BIND_STATE_CHMASK, &u32::MAX.to_le_bytes()),
+                bind_state(BIND_STATE_COLOR, &copy),
+                bind_state(BIND_STATE_MS, &[0; 10]),
+                bind_state(BIND_STATE_POLY, &(POLYGON_MODE_FILL << 3).to_le_bytes()),
+                bind_state(BIND_STATE_DS, &[0; 8]),
+                viewport(0.0, 0.0, W as f32, H as f32),
+                bind(ONE_OUTPUT_PROG, 0x3),
+                change,
+                draw,
+            ],
+            &mut q,
+        )
+        .unwrap();
+        match l.ops[9] {
+            PlanOp::Draw { overwrites, .. } => overwrites,
+            ref op => panic!("{op:?}"),
+        }
+    }
+
+    #[test]
+    fn a_draw_is_an_l6_candidate_only_where_its_state_reads_and_keeps_nothing() {
+        let nothing = simple(OP_BLEND_COLOR);
+        assert_eq!(l6_draw(nothing), 0b1);
+        let blend = (1u32 | LOGIC_OP_COPY << 8).to_le_bytes();
+        assert_eq!(l6_draw(bind_state(BIND_STATE_COLOR, &blend)), 0, "blend");
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_DS, &[1, 0, 0, 0, 0, 0, 0, 0])),
+            0,
+            "depth test"
+        );
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_DS, &[1 << 6, 0, 0, 0, 0, 0, 0, 0])),
+            0,
+            "stencil test"
+        );
+        assert_eq!(l6_draw(viewport(0.0, 0.0, 640.0, H as f32)), 0, "viewport");
+        assert_eq!(l6_draw(scissor(0, 0, 640, H as i32)), 0, "scissor");
+        let mask = 0xffff_fff7u32.to_le_bytes(); // target 0 without alpha
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_CHMASK, &mask)),
+            0,
+            "write mask"
+        );
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_MS, &[0, 0, 1, 0, 0, 0, 0, 0, 0, 0])),
+            0,
+            "alpha to coverage"
+        );
+        assert_eq!(
+            l6_draw(bind(TF_PROG, 0x3)),
+            0,
+            "pixel shader facts not known"
+        );
+        assert_eq!(l6_draw(bind(DISCARD_PROG, 0x3)), 0, "discard");
+        let xor = (6u32 << 8).to_le_bytes();
+        assert_eq!(l6_draw(bind_state(BIND_STATE_COLOR, &xor)), 0, "logic op");
+        let less = (LOGIC_OP_COPY << 8 | 2 << 12).to_le_bytes();
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_COLOR, &less)),
+            0,
+            "alpha test"
+        );
+        let unset = (LOGIC_OP_COPY << 8).to_le_bytes();
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_COLOR, &unset)),
+            0b1,
+            "no alpha test set"
+        );
+        assert_eq!(
+            l6_draw(bind_state(BIND_STATE_POLY, &(1u32 << 3).to_le_bytes())),
+            0,
+            "lines"
+        );
+        let discard = rec(OP_RAST_DISCARD, &bytes(&PRastDiscard { on: 1 }));
+        assert_eq!(l6_draw(discard), 0, "rasterizer discard");
+        assert_eq!(l6_draw(render_cond(0)), 0, "a render condition from memory");
+        // the primitive: one, from the draw itself
+        let none = simple(OP_BLEND_COLOR);
+        assert_eq!(l6_draw_with(none.clone(), quad(2)), 0, "two instances");
+        assert_eq!(l6_draw_with(none.clone(), draw()), 0, "points");
+        let mut tri: PDraw = zeroed();
+        tri.prim = 4;
+        tri.count = 3;
+        assert_eq!(
+            l6_draw_with(none.clone(), rec(OP_DRAW, &bytes(&tri))),
+            0b1,
+            "a triangle"
+        );
+        tri.count = 6;
+        assert_eq!(
+            l6_draw_with(none.clone(), rec(OP_DRAW, &bytes(&tri))),
+            0,
+            "two triangles"
+        );
+        tri.count = 3;
+        tri.ind = 0x9000;
+        assert_eq!(
+            l6_draw_with(none, rec(OP_DRAW, &bytes(&tri))),
+            0,
+            "indirect"
+        );
+        // viewport 0 untouched by a record from viewport 1
+        let mut v: PViewports = zeroed();
+        v.first = 1;
+        v.n = 1;
+        assert_eq!(l6_draw(rec(OP_VIEWPORTS, &bytes(&v))), 0b1);
     }
 }
