@@ -521,7 +521,10 @@ int vka_tex_id_storage_pending(int id);            // texture ID id's image exis
 int vka_tex_id_decl_pending(int id, VkFormat decl, int mark);   // texture ID id's image has storage use but its format list lacks decl, the format a shader image declares: remade with it outside the pass (a draw ends its pass first; once per image and format)
 int vka_tex_id_tbuf(int id, int want, int storage, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel);   // a buffer texture's elements as a texel buffer: guest address, bytes, view format (vka_tex.c)
 int vka_tex_id_tbuf_rec(int id, int want, int storage, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel);   // recording-thread memo for vka_tex_id_tbuf (vka_tex.c)
-int vka_tex_id_class(int id);                       // the numeric class of texture ID id's view format: 1 uint, 2 sint, 0 other
+int vka_tex_id_class(int id);                       // the numeric class of texture ID id's view format: 1 uint, 2 sint, 0 other; | VKA_CLASS_ONE
+#define VKA_CLASS_ONE 4   // a 2x texture whose image has one sample (DM_VK_MSAA_DOWN): a multisampled binding of it takes a module that declares it single-sampled
+// The samples the game made an image's texture with, which its storage is laid out by: im->samples but for a 2x texture whose image has one
+#define IM_GAME_SAMPLES(im) ((im)->d.samples > 1 ? (uint32_t)(im)->d.samples : (im)->samples)
 int vka_tex_id_class_rec(int id);                   // the same, memoized for the recording thread (by the ID's registration version)
 static inline VkSampler vka_samp_id_rec(int id, VkFormat view_fmt) { return (VkSampler)(uintptr_t)pn_vkb_samp_for_view(id, view_fmt, NULL); }   // direct combined sampler for this view; UNDEFINED = separate sampler; NULL = not registered
 static inline VkSampler vka_samp_default(void) { return (VkSampler)(uintptr_t)pn_vkb_samp_default(); }   // the sampler an unbound sampler slot reads with (nearest, clamp to edge)
@@ -662,6 +665,7 @@ uint32_t vka_fmt_chan_mask(VkFormat v);           // vka_exec.c: the channels a 
 int vka_pass_keep(void);                             // DM_VK_PASS_KEEP=0: a SET_RT ends the pass, as before
 void vka_rp_set_rt(const p_set_rt *rt);              // OP_SET_RT while a pass stays open: notes a continuation of the same targets
 int vka_rp_ub_defer(uint64_t dst, uint64_t n, const void *data);   // OP_UPDATE_UB while a pass is open (PEANUTS: or outside with DM_VK_UB_DEFER_OUTSIDE): 1 = kept for the pass's UBOs and flushed at vka_rp_end / vka_ub_flush
+void vka_ub_forget(void);   // the copies made of uniform ranges are not bound again nor built upon: a wait, before which the game may have written them (the deferred updates stay)
 void vka_ub_flush(void);   // PEANUTS: flush deferred inline uniform updates when no pass is open
 void vka_ub_flush_before(uint32_t op, const void *a);   // the same before GPU work outside a pass (record op, payload a), but rule B2 keeps them for a draw
 int vka_rp_open_for(const p_set_rt *rt, int has_rt);   // a pass is open over these targets

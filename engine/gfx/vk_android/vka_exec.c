@@ -52,7 +52,6 @@ static inline uint64_t exec_log_from(void) {
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
 // a render condition the GPU decides (DM_VK_RC_GPU, Render conditions below): flags (VKA_RCF_*), the memory sides' device addresses a / b, the known sides' values
 // ka / kb; its predicate word off, made in submission sub (0: not yet)
 typedef struct { int on; uint32_t flags, off; uint64_t a, b, ka, kb, sub; } rcg_q;
@@ -207,7 +206,6 @@ static void post(pop o) {
     g_post[g_npost++] = o;
     if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_effect(&o);
 }
-
 // Samples-passed queries cannot span passes. Close before clears, reports, resets and pass ends.
 // post_run accumulates segments and recycles the ring in fence order. Missing results and skipped
 // draws count as visible, conditionally suppressed draws do not. See rendering.md, Samples-passed reports.
@@ -371,7 +369,6 @@ static void oq_stats(char *b, size_t n, double frames) {
     pn_rg_format_oq_stats(c, g_oq, OQ.precise != 0, g_oqs_fly, OQ_N, frames, b, n);
     g_oqs_fly = 0;
 }
-uint64_t guest_ns(void);
 // Segment timestamps work back from fence completion by the GPU interval to the last report.
 // With gpu_timestamps off every report in the submission gets the completion time.
 enum { SEGQ = 128 };   // queries per submission slot
@@ -609,9 +606,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
         for (int i = 0; i < NSLOT; i++) g_slot[i].cb = cbs[i];
     }
     unsigned k = g_slot_i++ % NSLOT;
-    // A slot whose last commit went without a timeline signal (handed over while a lower fence was parked at a GPU wait, vka_qsched.h) waits for its own fence: its
-    // timeline value comes only with a later commit, which this thread makes (waiting for it would wait forever), and is reached only once all work up to that later
-    // commit is done (waiting for that tied the recording to the GPU: on the Honor Ocarina of Time's submission start took 20 ms a frame instead of 1.5, 2026-11-09)
+    // A slot whose last commit went without a timeline signal (handed over while a lower fence was parked at a GPU wait, vka_qsched.h) waits for its own fence: its timeline value comes only with a later commit, which this thread makes (waiting
+    // for it would wait forever), and is reached only once all work up to that later commit is done (waiting for that tied the recording to the GPU: on the Honor Ocarina of Time's submission start took 20 ms a frame instead of 1.5, 2026-11-09)
     uint64_t ts0 = now_ns();
     if (g_slot[k].vf_on) {
         if (vk.vkWaitForFences(V.dev, 1, &g_slot[k].vf, VK_TRUE, vka_hang_ns())) VRED_ONCE("a command buffer slot's fence was not reached in the hang time: reused anyway");
@@ -720,6 +716,7 @@ static void chunk(void) {
     uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1;
     part_arg pe = {g_cb, ts ? k * QPS + 2 * (part - 1) + 1 : UINT32_MAX, gate_take(), 0}, pb = {next, ts ? k * QPS + 2 * part : UINT32_MAX, 0, 0};
     if (ts) g_slot_parts[k] = part + 1;
+    if (PN_SCHED(pn_sched_latency_on(), 0)) PN_SCHED(pn_sched_latency_draw(g_stat_draws, now_ns()), (void)0);
     if (EXEC_DBG(PN_DBG_PARTLOG) && EXEC_LIVE_BOOL(partlog, 0)) { char zb[400]; vka_rp_zstats(zb, sizeof zb);
         VLOG("part %u of the submission of frame %llu ended at %.3f s: %llu draws%s", part, (unsigned long long)g_frame, now_ns() / 1e9, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_gbar_settle(g_cb);   // a game barrier left pending (vka_gbar.c), in this part: it covers the parts after it
@@ -914,6 +911,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     g_t_cm_sub += now_ns() - tc1;
     g_hrec[fence % NHREC].sub_ns = now_ns();
     if (g_diag & PN_VKB_DIAG_OVERLAP) pn_vkb_overlap_queued(fence);
+    if (PN_SCHED(pn_sched_latency_on(), 0)) PN_SCHED(pn_sched_latency_draw(g_stat_draws, now_ns()), (void)0);
     g_slot[(g_slot_i - 1) % NSLOT].fence = fence;
     if (vka_nan_on() || vka_texstats_on()) vka_nan_commit(fence);
     vka_scratch_retire(fence);
@@ -965,7 +963,6 @@ int gpb_wait(uint64_t fence, uint64_t timeout_ns) {
 }
 int gpb_wait_acq(uint64_t fence, uint64_t timeout_ns) { return sync_wait(fence, timeout_ns, vka_wait_done); }
 void gpb_finish(void) { vka_wait_done(vka_fence_last(), UINT64_MAX); }
-void gpb_present_flush(void);
 void vka_pso_pause(int on);
 void gpb_drain(void) { vka_pso_pause(1); vka_pso_save(1); gpb_present_flush(); gpb_finish(); if (vka_ok()) vka_queue_idle(); }
 
@@ -1013,21 +1010,23 @@ static VkClearColorValue color_value(const vka_fmt *f, const float rgba[4]) {
     return v;
 }
 static void level_size(const vka_img *im, uint32_t lv, uint32_t *w, uint32_t *h) { *w = im->w >> lv ? im->w >> lv : 1; *h = im->h >> lv ? im->h >> lv : 1; }
-// A clear of part of a level: one dynamic-rendering pass over the attachment, vkCmdClearAttachments in the rectangle
-static int clear_rect(vka_img *im, VkFormat fmt, VkImageAspectFlags asp, uint32_t lv, uint32_t l0, uint32_t nl, VkRect2D rc, const VkClearValue *val) {
+// A clear of part of a level: one dynamic-rendering pass over the attachment, vkCmdClearAttachments in the rectangle; by_load (a whole depth / stencil level): by the pass's load ops
+static int clear_rect(vka_img *im, VkFormat fmt, VkImageAspectFlags asp, uint32_t lv, uint32_t l0, uint32_t nl, VkRect2D rc, const VkClearValue *val, int by_load) {
     int color = asp == VK_IMAGE_ASPECT_COLOR_BIT;
     if (!(im->usage & (color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
         VRED_ONCE("partial clear of a texture that cannot be an attachment (serial %llu format %#x)", (unsigned long long)im->serial, im->d.format); return 0; }
     VkImageView view = vka_view(im, fmt, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, im->aspect, lv, 1, l0, nl, NULL);
     if (!view) return 0;
     uint32_t w, h; level_size(im, lv, &w, &h);
-    VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = *val}, da = a, sa = a;
+    pn_rg_clear_load_ops(by_load != 0, asp, &da.loadOp, &sa.loadOp);
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = nl, .colorAttachmentCount = color, .pColorAttachments = color ? &a : NULL,
-                          .pDepthAttachment = im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? &a : NULL, .pStencilAttachment = im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? &a : NULL};
+                          .pDepthAttachment = im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? &da : NULL, .pStencilAttachment = im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? &sa : NULL};
     vka_gbar_try_clear_only(g_cb, im);
     vk.vkCmdBeginRendering(g_cb, &ri);
     VkClearAttachment ca = {asp, 0, *val}; VkClearRect cr = {rc, 0, nl};
-    vk.vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
+    if (!by_load)
+        vk.vkCmdClearAttachments(g_cb, 1, &ca, 1, &cr);
     vk.vkCmdEndRendering(g_cb);
     return 1;
 }
@@ -1053,12 +1052,11 @@ static int clear_in_pass(const vka_pclear *c) {
 void vka_clear_outside(const vka_pclear *c) {
     vka_img *im = c->im; VkClearValue val = c->out;
     // a whole depth / stencil clear: an image clear, or in a pass of its own (Turnip: its image clear can leave another value than asked for, rendering.md)
-    int ds_pass = EXEC_LIVE_I32(ds_clear_pass, -1);
-    int ds_image = c->whole && !(ds_pass < 0 ? vka_hal_defaults()->ds_clear_pass : ds_pass), did_pass = 0;
+    int ds_pass = c->whole ? pn_hal_set_or(EXEC_LIVE_I32(ds_clear_pass, -1), vka_hal_defaults()->ds_clear_pass) : 1, ds_image = !ds_pass, did_pass = 0;   // 2: by the pass's load op (Qualcomm: its image clear leaves the low-resolution depth of the pass before, rendering.md)
     // a colour clear through a colour view of a D16 or D32F texture is a depth clear to the red value
     if (c->ci >= 0 && im->f.kind == 3 && (im->f.vk == VK_FORMAT_D16_UNORM || im->f.vk == VK_FORMAT_D32_SFLOAT)) {
         float d = c->out.color.float32[0]; VkClearValue z; memset(&z, 0, sizeof z); z.depthStencil.depth = d > 0 ? (d < 1 ? d : 1) : 0;
-        if (!ds_image) did_pass = clear_rect(im, im->f.vk, VK_IMAGE_ASPECT_DEPTH_BIT, c->lv, c->l0, c->nl, c->rc, &z);
+        if (!ds_image) did_pass = clear_rect(im, im->f.vk, VK_IMAGE_ASPECT_DEPTH_BIT, c->lv, c->l0, c->nl, c->rc, &z, ds_pass == 2);
         if (ds_image || (!did_pass && c->whole)) {
             VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_DEPTH_BIT, c->lv, 1, c->l0, c->nl}; vk.vkCmdClearDepthStencilImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z.depthStencil, 1, &rg);
             vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -1074,14 +1072,15 @@ void vka_clear_outside(const vka_pclear *c) {
         if (c->whole && c->fmt == im->f.vk && !some) {
             VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, c->lv, 1, is3d ? 0 : c->l0, is3d ? 1 : c->nl};
             vk.vkCmdClearColorImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &val.color, 1, &rg);
-        } else did_pass = clear_rect(im, c->fmt, VK_IMAGE_ASPECT_COLOR_BIT, c->lv, c->l0, c->nl, c->rc, &val);
+        } else did_pass = clear_rect(im, c->fmt, VK_IMAGE_ASPECT_COLOR_BIT, c->lv, c->l0, c->nl, c->rc, &val, 0);
     } else {
-        if (!ds_image) did_pass = clear_rect(im, im->f.vk, c->asp, c->lv, c->l0, c->nl, c->rc, &val);
+        if (!ds_image) did_pass = clear_rect(im, im->f.vk, c->asp, c->lv, c->l0, c->nl, c->rc, &val, ds_pass == 2);
         if (ds_image || (!did_pass && c->whole)) { VkImageSubresourceRange rg = {c->asp, c->lv, 1, c->l0, c->nl}; vk.vkCmdClearDepthStencilImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &val.depthStencil, 1, &rg); }
+        static _Atomic int nd; if (c->whole && atomic_fetch_add(&nd, 1) < 4) VLOG("whole depth / stencil clear outside a pass: serial %llu VkFormat %d %ux%u depth %g stencil %u, DM_VK_DS_CLEAR_PASS %d",
+            (unsigned long long)im->serial, im->f.vk, im->w, im->h, val.depthStencil.depth, val.depthStencil.stencil, ds_pass);
     }
-    // scope clear-outside barrier to transfer or attachment writes
     int whole = c->ci >= 0 ? (c->whole && c->fmt == im->f.vk && !(im->d.target == NVN_TEXTURE_TARGET_3D && (c->l0 || c->nl < vka_img_slices(im, c->lv)))) : (!did_pass && c->whole);
-    if (whole) vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+    if (whole) vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,   // scope clear-outside barrier to transfer or attachment writes
                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     else if (did_pass)
         vka_gbar_clear_end(g_cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -1300,7 +1299,7 @@ static void clear_tex(const p_clear_tex *c) {
 
     if (c->r.xoffset == 0 && c->r.yoffset == 0 && (uint32_t)c->r.width >= w && (uint32_t)c->r.height >= h && f.vk == im->f.vk && (!is3d || (!l0 && nl == all))) {
         VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, is3d ? 0 : l0, is3d ? 1 : nl}; vk.vkCmdClearColorImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &val.color, 1, &rg);
-    } else clear_rect(im, f.vk, VK_IMAGE_ASPECT_COLOR_BIT, lv, l0, nl, (VkRect2D){{c->r.xoffset, c->r.yoffset}, {(uint32_t)c->r.width, (uint32_t)c->r.height}}, &val);
+    } else clear_rect(im, f.vk, VK_IMAGE_ASPECT_COLOR_BIT, lv, l0, nl, (VkRect2D){{c->r.xoffset, c->r.yoffset}, {(uint32_t)c->r.width, (uint32_t)c->r.height}}, &val, 0);
     if (g_rcl > 0 && is3d) { g_rcl--; VLOG("rc 3d cleartexture: frame %llu serial %llu %ux%ux%u fmt %#x level %u slices %u+%u of %u, rect %d,%d %dx%d, %s, value %08x %08x %08x %08x", (unsigned long long)g_frame, (unsigned long long)im->serial,
         im->w, im->h, vka_img_slices(im, 0), c->tex->d.format, lv, l0, nl, all, c->r.xoffset, c->r.yoffset, c->r.width, c->r.height, f.vk == im->f.vk ? "own format" : "view format", val.color.uint32[0], val.color.uint32[1], val.color.uint32[2], val.color.uint32[3]); }   // DM_VK_RC_LOG
     vka_img_written(im); g_stat_ops++;
@@ -1431,7 +1430,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     // DM_RES_SCALE: the buffer's texels are the texture's size, so a scaled image is made 1x first (and its shape stays 1x: vka_resscale.inc)
     if (im->rsc && !vka_tex_rs_down(im, g_cb, to_tex ? RS_WHY_B2T : RS_WHY_T2B)) { vka_rs_st.skip++; VRED_ONCE("res scale: a buffer copy with scaled texture serial %llu was left out (it could not be made 1x then)", (unsigned long long)im->serial); return; }
     VkImageAspectFlags asp = copy_aspect(im, to_tex ? "buffer → texture copy" : "texture → buffer copy"); if (!asp) return;
-    if (im->samples > 1) { VRED_ONCE("buffer copy of a multisampled texture"); return; }
+    if (IM_GAME_SAMPLES(im) > 1) { VRED_ONCE("buffer copy of a multisampled texture"); return; }
     const vka_fmt *f = &im->f;
     unsigned lv = c->has_view && c->view.set_levels ? c->view.base_level : 0, l0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     vka_tex_soft_copy(im, to_tex ? (int)lv : -1, g_cb);   // (a soft texture copied from, or into at level 0: made whole first)
@@ -1844,7 +1843,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     p_copy_t2t c_rs;
     if (vka_rs_on() && (s->rsc || d->rsc)) {
         NVNcopyRegion sr = c->sr, dr = c->dr; int same = sr.width == dr.width && sr.height == dr.height, lin = 0;
-        int resolve = (c->flags & DM_COPY_RESOLVE) && s->samples > 1 && d->samples == 1;
+        int resolve = (c->flags & DM_COPY_RESOLVE) && IM_GAME_SAMPLES(s) > 1 && d->samples == 1;
         if (s->rsc != d->rsc) {
             vka_img *lo = s->rsc ? d : s, *hi = s->rsc ? s : d;
             if (resolve || vka_tex_rs_up(lo, g_cb) <= 0) {
@@ -1879,7 +1878,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     int s3 = s->depth > 1, d3 = d->depth > 1, nz = c->sr.depth > 0 ? c->sr.depth : 1;
     VkImageSubresourceLayers ss = {sa, sl, s3 ? 0 : sz0 + (uint32_t)c->sr.zoffset, s3 ? 1 : (uint32_t)nz}, ds = {sa, dl, d3 ? 0 : dz0 + (uint32_t)c->dr.zoffset, d3 ? 1 : (uint32_t)nz};
     if (ss.baseArrayLayer + ss.layerCount > s->layers || ds.baseArrayLayer + ds.layerCount > d->layers) { VRED_ONCE("texture copy layers out of range"); return; }
-    if (c->flags & DM_COPY_RESOLVE && s->samples > 1 && d->samples == 1) {
+    if (c->flags & DM_COPY_RESOLVE && IM_GAME_SAMPLES(s) > 1 && d->samples == 1) {   // (a 2x source whose image has one sample, DM_VK_MSAA_DOWN: the same region, copied)
         // Downsample resolves the part both textures have: the extent is the smaller of the two rectangles, kept inside both images' levels. The recording names each whole texture (rec_downsample), and a game may resolve a larger multisample target into a smaller texture: Digimon Story Time Stranger keeps its 4x 1920x1080 scene target in handheld mode, draws a 1280x720 viewport into it and downsamples into 1280x720 textures. Resolved with the source's 1920x1080 extent, the region ran past the destination (invalid in Vulkan), and Adreno wrote the overflow into the image's own tiles: the left half of the picture in 16-pixel tiles (issue #552)
         uint32_t sw, sh, dw, dh, rw, rh; level_size(s, sl, &sw, &sh); level_size(d, dl, &dw, &dh);
         int mw = c->sr.width < c->dr.width ? c->sr.width : c->dr.width, mh = c->sr.height < c->dr.height ? c->sr.height : c->dr.height;
@@ -1888,7 +1887,11 @@ static void copy_t2t(const p_copy_t2t *c) {
             VLOG("multisample resolve of %dx%d (serial %llu, %u samples) into %dx%d (serial %llu): the %ux%u both have", c->sr.width, c->sr.height, (unsigned long long)s->serial, s->samples,
                  c->dr.width, c->dr.height, (unsigned long long)d->serial, rw, rh); }
         VkImageResolve r = {ss, {c->sr.xoffset, c->sr.yoffset, 0}, ds, {c->dr.xoffset, c->dr.yoffset, 0}, {rw, rh, 1}};
-        if (sa == VK_IMAGE_ASPECT_COLOR_BIT) vk.vkCmdResolveImage(g_cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        int same = s->f.vk == d->f.vk || (sa == VK_IMAGE_ASPECT_COLOR_BIT && s->f.bpb == d->f.bpb);   // (colour texels of one size: copied bit for bit)
+        VkImageCopy one = {r.srcSubresource, r.srcOffset, r.dstSubresource, r.dstOffset, r.extent};
+        if (s->samples == 1 && same) vk.vkCmdCopyImage(g_cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &one);
+        else if (s->samples == 1 && sa == VK_IMAGE_ASPECT_COLOR_BIT) { VRED_ONCE("resolve of a 2x texture made 1x into a format of another texel size (%#x to %#x): not done", c->src->d.format, c->dst->d.format); return; }
+        else if (sa == VK_IMAGE_ASPECT_COLOR_BIT) vk.vkCmdResolveImage(g_cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         // depth resolve via sampler2DMS draw (works on drivers that skip empty-pass dynamic rendering resolves, e.g. Adreno 512.676)
         else if (sa & VK_IMAGE_ASPECT_DEPTH_BIT) {
             if (!t2t_depth_draw(s, d, ss, ds, c->sr.xoffset, c->sr.yoffset, c->sr.xoffset + (int)rw, c->sr.yoffset + (int)rh,
@@ -1896,7 +1899,6 @@ static void copy_t2t(const p_copy_t2t *c) {
         } else {
             VRED_ONCE("stencil-only resolve is not on Vulkan yet"); return;
         }
-
     } else if (c->sr.width == c->dr.width && c->sr.height == c->dr.height && !(c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT))
                && s->samples == d->samples && tsf.bpb == tdf.bpb && tsf.bw == tdf.bw && tsf.bh == tdf.bh
                && ((tsf.vk == tdf.vk && tsf.srgb == tdf.srgb) || sa != VK_IMAGE_ASPECT_COLOR_BIT || (tsf.kind && tsf.kind < 3 && tdf.kind && tdf.kind < 3))) {   // srgb (see above); tsf / tdf: the textures' formats (above)
@@ -2402,6 +2404,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_SIGNAL_EVENT: { uint64_t val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4); post((pop){1, m, v, 0, val});
             vka_event_replayed((volatile uint32_t *)(uintptr_t)val, m, v); break; }
         case OP_WAIT_EVENT: case OP_WAIT_SYNC:
+            vka_ub_forget();   // (the game may have written its memory before it signalled)
             if (g_pk && !vka_wait_pass(h.op, a, p)) {
                 if (g_nxret > QS_NRET) { VRED_ONCE("a wait inside command lists nested deeper than %d: passed", QS_NRET); break; }
                 g_pk->p = p + h.size; g_pk->nret = g_nxret; memcpy(g_pk->ret, g_xret, sizeof(g_xret[0]) * (size_t)g_nxret);

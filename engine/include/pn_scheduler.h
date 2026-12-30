@@ -93,6 +93,12 @@
  */
 #define PN_PACE_N 1024
 
+#define QUEUE_LIMIT 1
+
+#define EARLY 2
+
+#define PREDICT 4
+
 /**
  * Minimum believable refresh period in nanoseconds (5 ms, 200 Hz).
  */
@@ -803,6 +809,12 @@ uint32_t pn_sched_audio_depth_window(struct PnAudioDepth *d,
 
 uint32_t pn_sched_audio_depth_in_effect(bool switch_on, uint32_t rule_blocks);
 
+uint32_t pn_sched_audio_feed_target(int32_t switch_,
+                                    bool host_out,
+                                    bool low_latency,
+                                    int32_t burst,
+                                    int32_t rate);
+
 /**
  * # Safety
  * Each pointer is null or points to a valid, initialized value of its type (for a buffer: as many samples as the call names).
@@ -1001,14 +1013,15 @@ uint64_t pn_sched_gpu_ticks_from_ns(uint64_t ns);
 uint64_t pn_sched_gpu_ticks_to_ns(uint64_t ticks);
 
 /**
- * Whether `DM_VK_LATENCY` is on: the other calls are for then only.
+ * Whether any of it is on: the other calls are for then only.
  */
 bool pn_sched_latency_on(void);
 
 /**
- * Once, before the first present. `mode`: `DM_VK_LATENCY`; `now` also seeds the order.
+ * Once, before the first present. `mode`: `DM_VK_LATENCY`; `options`: the pacing options that
+ * are on; `now` also seeds the order.
  */
-void pn_sched_latency_start(uint32_t mode, uint64_t now);
+void pn_sched_latency_start(uint32_t mode, uint32_t options, uint64_t now);
 
 /**
  * A controller's new state. `source`: the player from 0, or `PN_LATENCY_TOUCH_PAD`.
@@ -1022,14 +1035,57 @@ void pn_sched_latency_pad(uint32_t source,
                           uint64_t now);
 
 /**
- * The game reads the controllers of these players (a bit each).
+ * The game reads the controllers of these players (a bit each), or other input (0).
  */
 void pn_sched_latency_poll(uint32_t players, uint64_t now);
+
+/**
+ * The game asks for the image of its next frame. `apart`: local play or frame generation, which
+ * pace themselves. True: hold it until the present thread took the last present.
+ */
+bool pn_sched_latency_hold(bool apart);
+
+/**
+ * The game's next frame begins, after a sleep here if input prediction asks for one. `period`:
+ * the present period in ns; `frame`: the frame count, for `gpu_ms` (below 0: not known);
+ * `held`: the queue limit made it wait.
+ */
+void pn_sched_latency_acquired(uint64_t now,
+                               uint64_t period,
+                               uint64_t frame,
+                               double (*gpu_ms)(uint64_t),
+                               bool held);
+
+/**
+ * The frame limiter would wait from `now` until `wake` (0: not at all), its next deadline is
+ * `next`. Returns until when to wait before the present; `pn_sched_latency_handed` has the rest.
+ */
+uint64_t pn_sched_latency_limit(uint64_t now, uint64_t next, uint64_t period, uint64_t wake);
+
+/**
+ * The game's present was handed over: until when its thread still waits, 0 = not at all.
+ */
+uint64_t pn_sched_latency_handed(void);
 
 /**
  * The game's present got `ticket`. `draws`: since the start; `limit`: the frame limit.
  */
 void pn_sched_latency_present(uint64_t ticket, uint64_t draws, int32_t limit, uint64_t now);
+
+/**
+ * The replay handed work to the queue. `draws`: since the start.
+ */
+void pn_sched_latency_draw(uint64_t draws, uint64_t now);
+
+/**
+ * The replay handed over all of the frame of `ticket`, `fence` last.
+ */
+void pn_sched_latency_recorded(uint64_t ticket, uint64_t fence);
+
+/**
+ * The GPU reached `fence`.
+ */
+void pn_sched_latency_done(uint64_t fence, uint64_t now);
 
 /**
  * Whether the present thread keeps its CPU wait for this frame. `usable`: it would wait, and no
@@ -1038,9 +1094,9 @@ void pn_sched_latency_present(uint64_t ticket, uint64_t draws, int32_t limit, ui
 bool pn_sched_latency_wait(uint64_t ticket, bool usable);
 
 /**
- * The frame went to the presentation engine.
+ * The copy of the frame was submitted, and `now` its present returned.
  */
-void pn_sched_latency_queued(uint64_t ticket, uint64_t now);
+void pn_sched_latency_queued(uint64_t ticket, uint64_t submitted, uint64_t now);
 
 /**
  * The driver's display time for a present.
@@ -1436,6 +1492,20 @@ void pn_sched_acq_wait_note(uint64_t waited_ns, bool unfinished);
  * `b` must be null or point to `n` writable bytes.
  */
 void pn_sched_acq_wait_text(char *b, size_t n);
+
+/**
+ * Note one present: whether it `waited` for a gate to open and how long, whether it `left` one
+ * pending, and whether that wait is `on`. True: `b[..n]` holds a line to log, NUL-terminated.
+ *
+ * # Safety
+ * `b` must be null or point to `n` writable bytes.
+ */
+bool pn_sched_gate_wait_note(uint64_t waited_ns,
+                             bool waited,
+                             bool left,
+                             bool on,
+                             char *b,
+                             size_t n);
 
 /**
  * Whether the present thread waits on the CPU for the frame's timeline value before it takes the

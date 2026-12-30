@@ -406,10 +406,15 @@ pub fn groups(pass: &Pass, group: [u32; 3]) -> [u32; 2] {
 }
 
 /// Which part of the time between two game frames the GPU may spend on the generated ones.
-const SHARE: f64 = 1.0 / 3.0;
-/// Over its share, or the game slower, by this much before a step is taken back: times waver.
+const SHARE: f64 = 0.2;
+/// Over its share by this much before a step is taken back: times waver.
 const TOLERANCE: f64 = 1.15;
-const FLOWS: [u32; 4] = [25, 50, 75, 100];
+/// A game slower by this much after a step up pays for it itself (its GPU was full), whatever the share.
+const SLOWER: f64 = 1.05;
+const FLOWS: [u32; 5] = [25, 35, 50, 75, 100];
+/// The part of a pair's cost that does not grow with the area, as area: of the whole picture's, measured on an Adreno 740
+/// at 1280x720 and 1920x1080 (0.06 to 0.1).
+const FIXED: f64 = 0.06;
 /// Game frames that one [`Measured`] is made of.
 pub const MEASURED_FRAMES: usize = 64;
 /// Milliseconds until a step that took too long is tried again, twice as long after each failure, up to four minutes.
@@ -424,23 +429,31 @@ pub struct Measured {
     pub generated: f64,
 }
 
-/// The motion's resolution chosen by what it costs on this device, in this game: the highest that fits its share.
+/// The motion's resolution chosen by what it costs on this device, in this game: the highest that fits its share and does
+/// not slow the game down.
 #[derive(Clone, Copy, Debug)]
 pub struct AutoFlow {
     step: usize,
+    /// The game's frame time before the last step up, until the first measurement after it. 0: there is none to judge.
+    before_ms: f64,
     /// The lowest step that was found to take too long, the milliseconds since, and how long that counts.
     too_much: usize,
     since_ms: f64,
     forget_ms: f64,
+    /// Whether [`Self::over`] has said it.
+    told: bool,
 }
 
 impl Default for AutoFlow {
     fn default() -> Self {
         Self {
-            step: 1,
+            // the lowest: only a step up is judged by the game's own pace, so a game that fills the GPU starts with the least
+            step: 0,
+            before_ms: 0.0,
             too_much: FLOWS.len(),
             since_ms: 0.0,
             forget_ms: FORGET_MS,
+            told: false,
         }
     }
 }
@@ -453,15 +466,22 @@ impl AutoFlow {
     /// The pictures have another size: what was too much may fit now.
     pub fn resized(&mut self) {
         (self.too_much, self.forget_ms) = (FLOWS.len(), FORGET_MS);
+        (self.before_ms, self.told) = (0.0, false);
     }
 
-    /// Takes a measurement made at [`Self::percent`]. `own_ms`: between two game frames without generated ones, `now_ms`:
-    /// with them. Whether the choice changed.
-    pub fn measured(&mut self, m: Measured, own_ms: f64, now_ms: f64) -> bool {
+    /// The milliseconds there are for it, when a measurement made at the lowest step is over them: said once.
+    pub fn over(&mut self, m: Measured, now_ms: f64) -> Option<f64> {
+        let share = now_ms * SHARE;
+        let over = self.step == 0 && m.pair_ms + m.each_ms * m.generated > share * TOLERANCE;
+        (over && !std::mem::replace(&mut self.told, true)).then_some(share)
+    }
+
+    /// Takes a measurement made at [`Self::percent`] while the game took `now_ms` for a frame. Whether the choice changed.
+    pub fn measured(&mut self, m: Measured, now_ms: f64) -> bool {
         let generated = m.each_ms * m.generated;
-        let share = own_ms * SHARE;
-        // a game that fills the GPU by itself pays for every millisecond, whatever the share
-        let slowed = now_ms > own_ms * TOLERANCE;
+        let share = now_ms * SHARE;
+        let before = std::mem::take(&mut self.before_ms);
+        let slowed = before > 0.0 && now_ms > before * SLOWER;
         if slowed || m.pair_ms + generated > share * TOLERANCE {
             if self.step > 0 {
                 // the same step again: it is not worth a try so soon
@@ -479,11 +499,10 @@ impl AutoFlow {
         if next == FLOWS.len() || forbidden {
             return false;
         }
-        // a pair costs a fixed part and one that grows with the area: all of it with the area is too high a guess
-        let wider = f64::from(FLOWS[next]) / f64::from(FLOWS[self.step]);
-        let fits = m.pair_ms * wider * wider + generated <= share;
+        let cost = |step: usize| (f64::from(FLOWS[step]) / 100.0).powi(2) + FIXED;
+        let fits = m.pair_ms * cost(next) / cost(self.step) + generated <= share;
         if fits {
-            self.step = next;
+            (self.step, self.before_ms) = (next, now_ms);
         }
         fits
     }

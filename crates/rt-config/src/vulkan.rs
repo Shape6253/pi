@@ -323,8 +323,10 @@ pub struct PnPresentConfig {
     pub tl_no_prewait: bool,
     /// `DM_VK_MAILBOX`: opt-in `VK_PRESENT_MODE_MAILBOX_KHR` swapchain mode when supported (default `false`).
     pub mailbox: bool,
-    /// `DM_VK_LATENCY`: `1` measures input to screen times, `2` also compares the present with and without its CPU wait (default `0`: off).
+    /// `DM_VK_LATENCY`: `1` measures input to screen times, `2` to `6` also compare a way to less of it (default `0`: off).
     pub latency: u32,
+    /// The options of rt-scheduler's `pacing`, a bit each: `DM_VK_PRESENT_QUEUE_LIMIT` 1, `DM_VK_PRESENT_EARLY` 2, `DM_VK_INPUT_PREDICT` 4 (default `0`: off).
+    pub pacing: u32,
 }
 
 impl Default for PnPresentConfig {
@@ -338,6 +340,7 @@ impl Default for PnPresentConfig {
             tl_no_prewait: false,
             mailbox: false,
             latency: 0,
+            pacing: 0,
         }
     }
 }
@@ -746,6 +749,9 @@ pub struct PnShaderConfig {
     pub quad_shfl: i32,
     /// `DM_VK_GUARDED_LOG2`: `-1` = HAL default (`guarded_log2`: Arm's driver), `0` = off, `1` = on.
     pub guarded_log2: i32,
+    /// `DM_VK_MSAA_DOWN`: 2x textures made and read as 1x: `0` = off, `1` = where the device has no 2x targets, `2` =
+    /// everywhere.
+    pub msaa_down: i32,
     /// `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
     /// where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through
     /// fine derivatives.
@@ -797,6 +803,7 @@ impl Default for PnShaderConfig {
             gs_fill: -1,
             quad_shfl: -1,
             guarded_log2: -1,
+            msaa_down: 0,
             quad_deriv: true,
             img_decl: -1,
             one_lane_base: true,

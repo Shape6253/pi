@@ -142,12 +142,12 @@ typedef struct PnBackendDefaults PnBackendDefaults;   // pn_gpu_hal.h
 #define PN_MODULE_LINKED 6
 
 /**
- * Compute images retyped: `u`, `s`, `f`, `h4`, `h2`.
+ * Compute images retyped: `u`, `s` (both: single-sampled), `f`, `h4`, `h2`.
  */
 #define PN_MODULE_IMAGES 7
 
 /**
- * Textures retyped (`u`, `s`) over `variant`, the vertex inputs, the pixel outputs and `gl`.
+ * Textures retyped (`u`, `s`; both: single-sampled) over `variant`, the vertex inputs, the pixel outputs and `gl`.
  */
 #define PN_MODULE_TEXTURES 8
 
@@ -603,6 +603,19 @@ typedef struct PnModuleMade {
     bool refused;
     char why[256];
 } PnModuleMade;
+
+/**
+ * The two masks a stage's bindings are retyped by, `u` and `s`, as the pipeline key and the lists of made pipelines keep them:
+ * - a binding in one of them is a float one bound to an integer texture, and is declared unsigned (`u`) or signed (`s`);
+ * - a binding in both is bound to a 2x texture whose image has one sample, and is declared single-sampled;
+ * - with `SINGLE_INTS` in both, the multisampled bindings in one of them are declared single-sampled too.
+ *
+ * Without 2x textures made 1x no binding is in both, so the key has its old layout and old lists their meaning.
+ */
+typedef struct PnClassMasks {
+    uint64_t u;
+    uint64_t s;
+} PnClassMasks;
 
 /**
  * Where the libraries are and what they must be made with (engine/gfx/nvn/dmsh_chain.h, dmsh_chain_vk.h,
@@ -1271,6 +1284,28 @@ uint32_t *pn_module_words(const struct PnModuleShader *shader,
                           const uint32_t *raw,
                           size_t raw_words,
                           struct PnModuleMade *out);
+
+/**
+ * The masks from what a stage's bindings have bound: textures of an unsigned (`u`), a signed (`s`) or another class (`f`, which
+ * array bindings are in too); of the multisampled bindings, those with a 2x texture whose image has one sample (`one`), and the
+ * others and array bindings (`many`). A binding of more than one class keeps its declaration.
+ *
+ * A stage that reads both a 2x and another multisampled integer texture through float bindings has the 2x one read as float:
+ * the masks cannot tell them apart.
+ */
+struct PnClassMasks pn_pso_class_masks(uint64_t u,
+                                       uint64_t s,
+                                       uint64_t f,
+                                       uint64_t one,
+                                       uint64_t many);
+
+/**
+ * What a resource record's view shape `dim` is once its module is made by the masks: `n` is its binding in them, in one at least.
+ */
+uint8_t pn_pso_retyped_dim(uint8_t dim,
+                           uint64_t u,
+                           uint64_t s,
+                           uint32_t n);
 
 /**
  * Chooses and opens the libraries at the first call; false: there is none to play, for the whole run (said in the log).

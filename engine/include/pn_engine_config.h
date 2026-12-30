@@ -1083,7 +1083,7 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) mesh_prepass_skip;
     /**
-     * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass, `-1` = auto (`Turnip`), `0` = image clear, `1` = in a pass of its own.
+     * `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass, `-1` = auto (`1` on Turnip, `2` on Qualcomm's driver, else `0`), `0` = image clear, `1` = in a pass of its own, `2` = by that pass's load op.
      */
     PN_ATOMIC(int32_t) ds_clear_pass;
     /**
@@ -2265,9 +2265,13 @@ typedef struct PnPresentConfig {
      */
     bool mailbox;
     /**
-     * `DM_VK_LATENCY`: `1` measures input to screen times, `2` also compares the present with and without its CPU wait (default `0`: off).
+     * `DM_VK_LATENCY`: `1` measures input to screen times, `2` to `6` also compare a way to less of it (default `0`: off).
      */
     uint32_t latency;
+    /**
+     * The options of rt-scheduler's `pacing`, a bit each: `DM_VK_PRESENT_QUEUE_LIMIT` 1, `DM_VK_PRESENT_EARLY` 2, `DM_VK_INPUT_PREDICT` 4 (default `0`: off).
+     */
+    uint32_t pacing;
 } PnPresentConfig;
 
 /**
@@ -2718,6 +2722,11 @@ typedef struct PnShaderConfig {
      * `DM_VK_GUARDED_LOG2`: `-1` = HAL default (`guarded_log2`: Arm's driver), `0` = off, `1` = on.
      */
     int32_t guarded_log2;
+    /**
+     * `DM_VK_MSAA_DOWN`: 2x textures made and read as 1x: `0` = off, `1` = where the device has no 2x targets, `2` =
+     * everywhere.
+     */
+    int32_t msaa_down;
     /**
      * `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
      * where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through

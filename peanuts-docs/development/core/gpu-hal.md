@@ -175,7 +175,8 @@ Switches whose unset value depends on the driver read a typed field of `PnBacken
 |---|---|---|
 | `subgroup_pin`, `img_decl` | `DM_VK_SUBGROUP_PIN`, `DM_VK_IMG_DECL` | on, off on `QualcommStock` |
 | `subgroup_gs` | `DM_VK_SUBGROUP_GS` | on, off on `TurnipAdreno` |
-| `shuffle_lds`, `quad_shfl`, `cs_warm`, `oq_sysmem`, `ds_clear_pass`, `fsr3_wave`, `zshare_big_color` | `DM_VK_SHUFFLE_LDS`, `DM_VK_QUAD_SHFL`, `DM_VK_CS_WARM`, `DM_VK_OQ_SYSMEM=1`, `DM_VK_DS_CLEAR_PASS`, `DM_VK_FSR3_WAVE`, `DM_VK_ZSHARE_MAX_MB` (no colour cap) | on `TurnipAdreno` only |
+| `shuffle_lds`, `quad_shfl`, `cs_warm`, `oq_sysmem`, `fsr3_wave`, `zshare_big_color` | `DM_VK_SHUFFLE_LDS`, `DM_VK_QUAD_SHFL`, `DM_VK_CS_WARM`, `DM_VK_OQ_SYSMEM=1`, `DM_VK_FSR3_WAVE`, `DM_VK_ZSHARE_MAX_MB` (no colour cap) | on `TurnipAdreno` only |
+| `ds_clear_pass` | `DM_VK_DS_CLEAR_PASS` | `1` (a pass with `vkCmdClearAttachments`) on `TurnipAdreno`, `2` (a pass whose load op clears) on `QualcommStock` from driver 512.800 on (an older one may skip a pass without a command), `0` (an image clear) elsewhere |
 | `d16_depth_split`, `turnip_debug_env` | (a depth-only `D16` pass ends after the profile's `depth_split_after` pixel shader, `games/README.md`; `TU_DEBUG` / `IR3_SHADER_DEBUG` logged) | on `TurnipAdreno` only |
 | `present_queue` | `DM_VK_PRESENT_QUEUE` (`present_queue.rs`: which queue, and the device made without it when the driver refuses) | on `TurnipAdreno`, off elsewhere |
 | `present_gate_wait_ms` | `DM_VK_PRESENT_GATE_WAIT` | 30 on `TurnipAdreno`, 0 elsewhere |
@@ -219,6 +220,35 @@ Legacy driver checks forced `PN_QUIRK_SCALED_VERTEX_CVT` unconditionally on `Qua
 6. `VK_FORMAT_R16G16B16A16_USCALED`
 
 It passes `scaled_vertex_probed = true` and `scaled_vertex_missing = count` into `PnHalProbeInput`. In `hal.rs`, `QualcommStock` only sets `PN_QUIRK_SCALED_VERTEX_CVT` when `!input.scaled_vertex_probed` or `input.scaled_vertex_missing > 0`. On Infinix Note 60 Pro (Adreno 810), `scaled_vertex_missing_count=0` clears bit `6` automatically (`quirks=0x2a`: `SLOW_DYNAMIC_PIPELINE | PREFER_AFBC_READONLY | NO_PLACED_MEMORY`), whereas drivers reporting missing scaled formats retain shader conversion automatically (`DM_VK_VIN_SCALED_CVT` remains available as an explicit override).
+
+### Variables for a custom PanVK driver
+
+`DM_VK_PANVK_HINTS=1` (off by default) sets these before a custom driver named `panfrost` or `panvk` is opened (`panvk_hints.rs`, which `vka_driver.c` gets through rt-vk-backend's `pn_vkb_driver_env`). One the environment has already stays as it is, so each can be changed or cleared alone.
+
+They belong to one third-party build, "PanVK faux123 universal" v2.0.0 (driver info `Mesa 26.3.0-devel (git-30dedff8e1)`, made on Mesa `5a07217f`). Its source is not published: what each does was read from the disassembled library (for the command-stream ones, its v10 code), and none was measured by itself. "All builds" below is v1.1.9 and v2.0.0 of that driver; whether Mesa's own releases read any of them was not established.
+
+| Variable | Read by | Default there | What the value set does |
+| --- | --- | --- | --- |
+| `PANVK_MEMTRACK=0` | all builds | on (v2.0.0) | no table of live GPU buffers by call stack (a leak finder) |
+| `PANVK_B10G11R11_AFBC=1` | v2.0.0 | 0 | B10G11R11 images may be compressed on v9 and later, where the driver refuses it |
+| `PANVK_BC_AFRC=1` | all builds | on (v2.0.0), 0 (v1.1.9) | the RGBA8 copies BC textures are decoded to are not stored in AFRC, a lossy fixed-rate format (as with `0`: only 16, 24 and 32 are sizes of it), and 2D BC4, BC5 and BC6H textures are decoded in a render pass (v10 and later; read in v2.0.0) |
+| `PANVK_PUSH_SKIP=7` | v2.0.0 | 0 | pushed uniform words: an identical copy is skipped (1), adjacent words are copied at once (2), also across render passes (4); a barrier ends it (v10 and later) |
+| `PANVK_SKIP_HEAP_SET=1` | v2.0.0 | 0 | no `HEAP_SET` command for a queue that has the same tiler heap already (v10 and later) |
+| `PANVK_TILE_HORIZ=1` | v2.0.0 | unset | the tile order field of fragment jobs is 1, not 0; any value turns it on, `0` too (v10 and later) |
+
+The build reads nine more that are not set:
+
+| Variable | Why not |
+| --- | --- |
+| `PANVK_BARRIER_NOACCESS` | drops the waits of barriers without access flags, which are valid execution dependencies |
+| `PANVK_BARRIER_OPT` | drops cache maintenance of barriers; two of its four bits can leave stale data |
+| `PANVK_WAIT_NARROW` | a semaphore wait covers only the queues with work in that submission, not what is submitted later |
+| `PANVK_NO_SMC` | draws as if no shader changed its coverage, those with a discard included (v9 only) |
+| `PANVK_UBO_PUSH` | `1` is less than the default on v10 and later (`3`), and is the default on v9 |
+| `PANVK_SSBO_PUSH`, `PANVK_TXSPUSH`, `PANVK_PRESHADER` | read by the Bifrost v7 code only, and on by default |
+| `PANVK_TILER_SPLIT` | what it turns off was not followed to the end |
+
+None of the six changes compiled shaders. `PANVK_UBO_PUSH` does, and is part of the driver's pipeline cache UUID.
 
 ## Guest memory aliasing and `ShadowBufferPool`
 

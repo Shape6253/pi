@@ -378,26 +378,33 @@ unsafe extern "C" fn build(
     }
 }
 
-/// The motion's resolution in percent when the player leaves it open: the highest whose measured time fits a third of the
-/// game's own frame and does not slow the game down. Seconds between two game frames without generated ones and with them
-/// (0: not known yet). Asked once per game frame.
+/// The motion's resolution in percent when the player leaves it open: the highest whose measured time fits a fifth of
+/// the time between two game frames and does not slow the game down. `now_s`: seconds between two game frames.
 #[unsafe(no_mangle)]
-pub extern "C" fn pn_vkb_fg_auto_flow(own_s: f64, now_s: f64) -> u32 {
+pub extern "C" fn pn_vkb_fg_auto_flow(now_s: f64) -> u32 {
     let mut own = lock(&LSFG4);
     let measured = own.chain.as_mut().and_then(Chain::measured);
     let (auto, _) = own.auto.get_or_insert_default();
-    let (Some(m), true) = (measured, own_s > 0.0 && now_s > 0.0) else {
+    let (Some(m), true) = (measured, now_s > 0.0) else {
         return auto.percent();
     };
-    let changed = auto.measured(m, own_s * 1e3, now_s * 1e3);
+    let over = auto.over(m, now_s * 1e3);
+    let changed = auto.measured(m, now_s * 1e3);
     let flow = auto.percent();
     if changed && let Some((gpu, _)) = own.loaded {
         gpu.log(format!(
             "frame generation: motion estimation now at {flow} % ({:.1} ms of the GPU's time so far, {:.1} ms between \
-             two game frames, {:.1} ms without generated ones)",
+             two game frames)",
             m.pair_ms + m.each_ms * m.generated,
-            now_s * 1e3,
-            own_s * 1e3
+            now_s * 1e3
+        ));
+    }
+    if let (Some(share), Some((gpu, _))) = (over, own.loaded) {
+        gpu.log(format!(
+            "frame generation: LSFG 4 takes the GPU {:.1} ms even at {flow} %, more than the {share:.1} ms meant for it of \
+             the {:.1} ms between two game frames: the game may run slower with it",
+            m.pair_ms + m.each_ms * m.generated,
+            now_s * 1e3
         ));
     }
     flow

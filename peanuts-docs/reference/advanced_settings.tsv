@@ -387,7 +387,7 @@ DM_VK_DRAW_TEXTURE	developer	Graphics			text			both						Opt-in until Vulkan dev
 DM_VK_DRIVER	advanced	Graphics	GPU driver		toggle			game		Settings > GPU driver				
 DM_VK_DRV_MEMO	developer	Memory			text			both						
 DM_VK_DRV_STAMP	developer	Graphics			text			both						
-DM_VK_DS_CLEAR_PASS	developer	Graphics			text		1 on Turnip, 0 on other drivers	both						
+DM_VK_DS_CLEAR_PASS	developer	Graphics			text		1 on Turnip, 2 on Qualcomm's driver from 512.800 on, 0 on other drivers	both						
 DM_VK_DS_PASS	developer	Diagnostics			text			both						
 DM_VK_DYN_FILTER	developer	Diagnostics			text		On; 0 (off) with Qualcomm's driver before 512.800	both						
 DM_VK_EAGER_TEX	developer	Diagnostics			text			both						
@@ -469,6 +469,7 @@ DM_VK_IMG_RESERVE_MB	developer	Memory			text			both
 DM_VK_IMG_RETYPE	developer	Memory			text			both						
 DM_VK_IMG_SPV	internal	Diagnostics			text			both						test harness
 DM_VK_IMG_UPGRADE	developer	Memory			text			both						
+DM_VK_INPUT_PREDICT	advanced	Performance	Input prediction	controls feel late in a game that runs at full speed (it reads input later in the frame)	toggle	Off=0;On=1	Off	both	Not measured on every game: it can cause late frames. Restart the game after a change.				input lag;latency	
 DM_VK_IR3_NOPREAMBLE	developer	Graphics			text			both						
 DM_VK_LATENCY	developer	Diagnostics			text			both						
 DM_VK_LC_GLOBAL	developer	Graphics			text			both						
@@ -494,6 +495,7 @@ DM_VK_MESH_PREPASS_DEPTH	developer	Graphics			text			both
 DM_VK_MESH_PREPASS_SIDE	developer	Graphics			text			both						
 DM_VK_MESH_PREPASS_SKIP	friendly	Graphics	Mesh prepass workaround	the picture shows spikes or flicker on models (it is a workaround for Qualcomm's driver)	toggle	Off=0;On=1	On with Qualcomm's driver when its mesh shaders are on, else off	both						
 DM_VK_MESH_SCAN_ALWAYS	developer	Performance			text			both						
+DM_VK_MSAA_DOWN	developer	Graphics			text			both						
 DM_VK_NANSCAN	developer	Diagnostics			text			both						
 DM_VK_NANSCAN_DRAWS	developer	Diagnostics			text			both						
 DM_VK_NANSCAN_DUMP	developer	Diagnostics			text			both						
@@ -514,6 +516,7 @@ DM_VK_OVERLAY	developer	Graphics			text			both
 DM_VK_PACE_LOG	developer	Diagnostics			text			both						
 DM_VK_PACE_PANEL	developer	Performance			text			both						
 DM_VK_PACE_PROF	developer	Diagnostics			text			both						
+DM_VK_PANVK_HINTS	developer	Graphics			text			both						
 DM_VK_PARTLOG	developer	Diagnostics			text			both						
 DM_VK_PASS_CLEARS	developer	Graphics			text			both						
 DM_VK_PASS_KEEP	developer	Graphics			text			both						
@@ -535,11 +538,13 @@ DM_VK_POS_INVARIANT	developer	Graphics			text			both
 DM_VK_PREFAULT	developer	Diagnostics			text			both						
 DM_VK_PRESENT_BY_STORAGE	developer	Graphics			text			both						
 DM_VK_PRESENT_DEADLINE	developer	Performance			text			both						
+DM_VK_PRESENT_EARLY	advanced	Performance	Early frame handoff	controls feel late with a frame rate cap (a finished frame does not wait for the cap)	toggle	Off=0;On=1	Off	both	Not measured on every game: a very uneven one can show a few more late frames. Restart the game after a change.				input lag;latency	
 DM_VK_PRESENT_GATE_WAIT	developer	Performance			text		30 ms with Turnip, 0 (off) with other drivers	both						
 DM_VK_PRESENT_GRID	developer	Performance			text			both						
 DM_VK_PRESENT_NEAREST	developer	Performance			text			both						
-DM_VK_PRESENT_PREWAIT	developer	Diagnostics			text			both						
+DM_VK_PRESENT_PREWAIT	advanced	Performance	GPU-side wait	controls feel late (On: the GPU instead of a CPU thread waits before a frame goes to the screen)	toggle	On=0;Off=1	Off, or what the game's profile says	both	Not measured on every game. With frame generation it can show black bands on some devices: leave it Off there.				input lag;latency	
 DM_VK_PRESENT_QUEUE	developer	Performance			text		1 (on) with Turnip, 0 (off) with other drivers	both						
+DM_VK_PRESENT_QUEUE_LIMIT	advanced	Performance	Limit queued frames	controls feel late in a heavy game (fewer finished frames wait between input and screen)	toggle	Off=0;On=1	Off	both	Not measured on every game: some get slightly slower. Restart the game after a change.				input lag;latency	
 DM_VK_PRESENT_SGSR	developer	Graphics			text			both						
 DM_VK_PRESENT_TL_NO_PREWAIT	developer	Performance			text			both						
 DM_VK_PRESENT_TRACE	developer	Diagnostics			text			both						

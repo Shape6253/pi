@@ -61,6 +61,8 @@ pub struct PnVkbNewImage {
     /// BCn blocks may be encoded as ASTC for it, and are for this device (`DM_VK_BCN_ASTC`).
     pub may_astc: bool,
     pub bcn_as_astc: bool,
+    /// A 2x texture's image is made with one sample (`pn_tex_msaa_down`).
+    pub msaa_down: bool,
     /// Images must not alias memory on this device; colour images above 64 MB may share zeroed memory.
     pub no_aliasing: bool,
     pub zeroed_big_color: bool,
@@ -369,6 +371,9 @@ impl Tex {
         // SAFETY: as `pn_vkb_tex_image_new` documents.
         let (t, own_format) = unsafe { (&*a.t, &*a.f) };
         let mut im = self.describe(t, own_format, base).ok_or(None)?;
+        if a.msaa_down {
+            self.make_single(t, &mut im);
+        }
         let buffer = t.d.target == target::BUFFER;
         let astc_asked = !residency && !buffer && self.choose_astc(a, t, own_format, &mut im);
         let mut plan = self.plan_image(t, &mut im, buffer);
@@ -1272,6 +1277,21 @@ impl Tex {
             ));
         }
         (true, grew)
+    }
+
+    /// A 2x texture's image made with one sample (`DM_VK_MSAA_DOWN`): the first few are named in the log.
+    fn make_single(&self, t: &PnNvnTexture, im: &mut PnTexImg) {
+        static SAID: AtomicI32 = AtomicI32::new(0);
+        im.samples = 1;
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            self.log(format!(
+                "2x multisampled texture serial {} {}x{} format {}: its image has one sample (DM_VK_MSAA_DOWN)",
+                t.serial,
+                im.w,
+                im.h,
+                Hex(u64::from(t.d.format as u32))
+            ));
+        }
     }
 
     /// Large images, for memory walls (`DM_VK_BIGIMG_MB`).

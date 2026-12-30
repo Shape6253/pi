@@ -11,7 +11,7 @@ use crate::hal::{
 };
 
 /// Layout version of `PnBackendDefaults` and `PnBackendDefaultsInput`; bump on any field change.
-pub const PN_BACKEND_DEFAULTS_VERSION: u32 = 11;
+pub const PN_BACKEND_DEFAULTS_VERSION: u32 = 12;
 
 /// `DM_VK_CHUNK_PASS` on Qualcomm's own driver when unset (`chunk_pass_default`): an open pass is split and submitted
 /// after this many draws. None on the Adreno 810.
@@ -113,8 +113,10 @@ pub struct PnBackendDefaults {
     /// `DM_VK_FSR3_WAVE`.
     pub fsr3_wave: bool,
     /// `DM_VK_DS_CLEAR_PASS`: a whole depth / stencil clear outside a pass is made in a pass of
-    /// its own (Turnip's image clear can leave another value than the one asked for).
-    pub ds_clear_pass: bool,
+    /// its own: `1` with `vkCmdClearAttachments` (Turnip's image clear can leave another value than the one asked for),
+    /// `2` with the pass's load op (Qualcomm's image clear leaves the low-resolution depth of the pass before); `0` =
+    /// an image clear.
+    pub ds_clear_pass: u8,
     /// `DM_VK_GUARDED_LOG2`: a pixel shader's `log2` that only a condition's `exp2` reads takes no negative
     /// operand (Arm's driver lets the NaN the guest drops through).
     pub guarded_log2: bool,
@@ -267,7 +269,8 @@ pub fn backend_defaults(input: &PnBackendDefaultsInput) -> PnBackendDefaults {
         present_gate_wait_ms: if turnip { 30 } else { 0 },
         zshare_big_color: turnip,
         fsr3_wave: turnip,
-        ds_clear_pass: turnip,
+        // Adreno 512.676 may skip a pass without a command in it: its clear would be lost
+        ds_clear_pass: if turnip { 1 } else { 2 * u8::from(qcom && !old) },
         guarded_log2: input.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY,
         pso_miss_frame_budget_ms,
         classic_rp: false,

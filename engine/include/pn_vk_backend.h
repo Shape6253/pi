@@ -1069,6 +1069,14 @@ typedef struct PnVkbWatchCopy {
 } PnVkbWatchCopy;
 
 /**
+ * A variable to set where the environment has none of that name. A null `key` ends a list.
+ */
+typedef struct PnVkbEnv {
+    const char *key;
+    const char *value;
+} PnVkbEnv;
+
+/**
  * `VkRect2D`.
  */
 typedef struct PnVkbRect {
@@ -2547,6 +2555,10 @@ typedef struct PnVkbNewImage {
     bool may_astc;
     bool bcn_as_astc;
     /**
+     * A 2x texture's image is made with one sample (`pn_tex_msaa_down`).
+     */
+    bool msaa_down;
+    /**
      * Images must not alias memory on this device; colour images above 64 MB may share zeroed memory.
      */
     bool no_aliasing;
@@ -3058,6 +3070,18 @@ bool pn_vkb_diag_watch_commit(uint64_t fence);
 void pn_vkb_diag_watch_done(uint64_t fence);
 
 /**
+ * The variables for the driver `library` (its file name), as a list; empty unless it is PanVK and `hints`
+ * (`DM_VK_PANVK_HINTS`) is on. `note` (`cap` bytes) then gets a line about them for the log.
+ *
+ * # Safety
+ * `library` must be a NUL-terminated string and `note` writable for `cap` bytes.
+ */
+const struct PnVkbEnv *pn_vkb_driver_env(const char *library,
+                                         bool hints,
+                                         char *note,
+                                         size_t cap);
+
+/**
  * Takes a draw's vertex buffers and state into what the command buffer holds; what to set now, as `PN_VKB_DYN_*`.
  *
  * # Safety
@@ -3171,12 +3195,10 @@ bool pn_vkb_rc_find(uint64_t addr, struct PnVkbRcEntry *out);
 void pn_vkb_fg_device(const struct PnVkbFgDevice *device);
 
 /**
- * The motion's resolution in percent when the player leaves it open: the highest whose measured time fits a third of the
- * game's own frame and does not slow the game down. Seconds between two game frames without generated ones and with them
- * (0: not known yet). Asked once per game frame.
+ * The motion's resolution in percent when the player leaves it open: the highest whose measured time fits a fifth of
+ * the time between two game frames and does not slow the game down. `now_s`: seconds between two game frames.
  */
-uint32_t pn_vkb_fg_auto_flow(double own_s,
-                             double now_s);
+uint32_t pn_vkb_fg_auto_flow(double now_s);
 
 /**
  * Starts to load LSFG 3.1 from the DLL [`super::pn_vkb_fg_device`] named. 0: there is none, `why` says so.

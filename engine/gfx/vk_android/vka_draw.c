@@ -321,6 +321,7 @@ static struct {
     vka_span m_span[PN_RG_UBM_N];   // PEANUTS: the scratch shadow of each memo slot of q.m (rt-rendergraph ub_defer.rs)
     PnRgUbQueue q;   // PEANUTS: coalesced inline uniform buffer updates (rt-rendergraph ub_defer.rs)
 } UB;
+void vka_ub_forget(void) { pn_rg_ub_memo_clear(&UB.q); }
 static int tail_holds(void) { return (g_diag & PN_VKB_DIAG_TAIL) && pn_vkb_tail_holds(); }   // DM_NVN_TAIL_RELEASE: the updates stay in UB, for the frame's tail is recorded or begins next (rt-vk-backend tail.rs)
 static int ub_overlaps(uint64_t addr, uint64_t size) { return pn_rg_ub_overlaps(&UB.q, addr, size); }   // PEANUTS
 static void ub_apply(uint64_t addr, void *out, size_t size) { pn_rg_ub_apply(&UB.q, addr, (uint8_t *)out, size); }   // PEANUTS
@@ -1389,9 +1390,8 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         pn_vkb_ub_shadow(&g_ubs, sz);   // PEANUTS: DM_VK_UB_STATS
         ovl_read(PN_VKB_READ_UNIFORM_COPY, addr, sz);
         vka_span s; if (!vka_scratch(sz, V.ub_align, &s)) return 0;
-        // PEANUTS: DM_VK_UB_INC (live, default 1): from the newest clean shadow of the same range in this pass, with the queue's updates over it (vka_ub_memo_prev), instead of
-        // guest memory with every pending write over it applied in order (vka_tex_gw_read walks the whole pending list: Batman: Arkham Asylum, 2,500 shadows a frame over
-        // a list of 130-300 entries, about a third of the replay's frame on the Retroid, 2026-12-03)
+        // PEANUTS: DM_VK_UB_INC (live, default 1): from the newest clean shadow of the same range in this pass, with the queue's updates over it (vka_ub_memo_prev), instead of guest memory with every pending write over it applied
+        // in order (vka_tex_gw_read walks the whole pending list: Batman: Arkham Asylum, 2,500 shadows a frame over a list of 130-300 entries, about a third of the replay's frame on the Retroid, 2026-12-03)
         int pi = ub_inc_on() ? pn_rg_ub_memo_prev(&UB.q, addr, sz, oth) : -1, clean;
         if (pi >= 0) { memcpy(s.ptr, UB.m_span[pi].ptr, (size_t)sz); ub_apply(addr, s.ptr, (size_t)sz); clean = 1; g_ubs.from_previous++; }
         else {
@@ -1627,7 +1627,7 @@ static void class_note(const vka_shader *sh, int st, const vka_res *r, int tid, 
     uint32_t s = (uint32_t)(h * 0x9e3779b97f4a7c15ull >> 52);
     for (uint32_t n = 0; n < 4096; n++, s = (s + 1) & 4095) { if (seen[s] == h) return; if (!seen[s]) break; }
     seen[s] = h;
-    int have = vka_tex_id_class_rec(tid);
+    int have = vka_tex_id_class_rec(tid) & ~VKA_CLASS_ONE;
     if (have == want) return;
     g_class_nlog++;
     static const char *cn[3] = {"float", "uint", "sint"}; char why[320]; vka_tex_id_desc(tid, why, sizeof why);
@@ -2155,23 +2155,25 @@ static void tex_masks(vka_shader *const sh[VKA_NSTAGE], uint64_t tu[5], uint64_t
     for (size_t j = 0; j < sizeof st_of / sizeof *st_of; j++) {
         int st = st_of[j]; vka_shader *s = sh[st]; if (!s) continue;
         int rg = vka_shader_tex_range(s); if (rg < 0 || rg >= 5) continue;
-        vka_res *r = g_wk.r[st]; uint64_t um = 0, sm = 0, fm = 0, lo = (uint64_t)rg * DMSH_VK_STAGE_BINDINGS;
+        vka_res *r = g_wk.r[st]; uint64_t um = 0, sm = 0, fm = 0, one = 0, many = 0, lo = (uint64_t)rg * DMSH_VK_STAGE_BINDINGS;
         for (int i = 0; i < g_wk.n[st]; i++) {
-            if ((r[i].what != VKA_R_TEX && r[i].what != VKA_R_IMG && r[i].what != VKA_R_TBUF) || !r[i].tid || (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;   // PEANUTS: texel buffers too (tbuf_view reads them in the class the module declares)
+            if ((r[i].what != VKA_R_TEX && r[i].what != VKA_R_IMG && r[i].what != VKA_R_TBUF) || !r[i].tid) continue;   // PEANUTS: texel buffers too (tbuf_view reads them in the class the module declares)
             if (r[i].desc != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                 && r[i].desc != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) continue;
             if (r[i].binding < lo || r[i].binding >= lo + 64) continue;
-            int c = vka_tex_id_class_rec(r[i].tid); uint64_t bit = 1ull << (r[i].binding - lo);
+            int k = vka_tex_id_class_rec(r[i].tid), c = k & ~VKA_CLASS_ONE; uint64_t bit = 1ull << (r[i].binding - lo);
+            if (r[i].dim & DMSH_VK_DIM_MS) *(k != c && !r[i].elem ? &one : &many) |= bit;   // (DM_VK_MSAA_DOWN)
+            if (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT)) continue;
             if (r[i].elem) fm |= bit;   // (an array binding keeps its float type)
             if (c == 1) um |= bit; else if (c == 2) sm |= bit; else fm |= bit;
         }
-        uint64_t mixed = (um & sm) | ((um | sm) & fm); um &= ~mixed; sm &= ~mixed;
+        PnClassMasks cm = pn_pso_class_masks(um, sm, fm, one, many); um = cm.u; sm = cm.s;   // (what they say: rt-pso msaa_to_1x.rs)
         if (!(um | sm)) continue;
         vka_texmod_key tk = {DMSH_VK_MOD_BASE, 0, 0, 0, 0, -1, um, sm};   // (the rewrite's check on the base module; the pipeline's own module is made in rt-vk-backend pipeline/describe.rs)
         if (!vka_shader_tex_module(s, &tk)) continue;
         tu[rg] |= um; ts[rg] |= sm;
         for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG || r[i].what == VKA_R_TBUF) && r[i].binding >= lo && r[i].binding < lo + 64 && ((um | sm) >> (r[i].binding - lo) & 1))   // PEANUTS: + texel buffers
-            r[i].dim |= um >> (r[i].binding - lo) & 1 ? DMSH_VK_DIM_UINT : DMSH_VK_DIM_SINT;
+            r[i].dim = pn_pso_retyped_dim(r[i].dim, um, sm, r[i].binding - (uint32_t)lo);
     }
 }
 // Writes set 0 from the walk (walk_all, just before) and binds it (and set 1 for shaders that read the pools). c0: where the compute stage's c0 went (an indirect dispatch copies its counts there)
@@ -3492,16 +3494,18 @@ int vka_is_ndve_key(uint64_t k) {
 // From the walk (walk_all, just before); the base pipeline p when nothing is retyped or the module cannot be made. DM_VK_IMG_RETYPE=0: never (the class twin views, as before)
 static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p) {
     if (!DRAW_LIVE_BOOL(img_retype, 1)) return p;
-    vka_res *r = g_wk.r[5]; uint64_t um = 0, sm = 0, fm = 0;
+    vka_res *r = g_wk.r[5]; uint64_t um = 0, sm = 0, fm = 0, one = 0, many = 0;
     for (int i = 0; i < g_wk.n[5]; i++) {
         int img = r[i].what == VKA_R_IMG && (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);   // PEANUTS: + texel buffers (tbuf_view)
         int tex = (r[i].what == VKA_R_TEX && (r[i].desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || r[i].desc == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)) || (r[i].what == VKA_R_TBUF && r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);   // (a texture: its fetches and samples)
-        if (!(img || tex) || r[i].binding >= 64 || (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;
-        int c = r[i].tid ? vka_tex_id_class_rec(r[i].tid) : 0; uint64_t bit = 1ull << r[i].binding;
+        if (!(img || tex) || r[i].binding >= 64) continue;
+        int k = r[i].tid ? vka_tex_id_class_rec(r[i].tid) : 0, c = k & ~VKA_CLASS_ONE; uint64_t bit = 1ull << r[i].binding;
+        if (r[i].dim & DMSH_VK_DIM_MS) *(k != c && !r[i].elem ? &one : &many) |= bit;   // (DM_VK_MSAA_DOWN)
+        if (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT)) continue;
         if (r[i].elem) c = 0;   // (an array binding keeps its float type)
         if (c == 1) um |= bit; else if (c == 2) sm |= bit; else fm |= bit;
     }
-    uint64_t mixed = (um & sm) | ((um | sm) & fm); um &= ~mixed; sm &= ~mixed;   // (an array binding with elements of more than one class keeps its float type)
+    PnClassMasks cm = pn_pso_class_masks(um, sm, fm, one, many); um = cm.u; sm = cm.s;   // (as tex_masks; an array binding with elements of more than one class keeps its float type)
     // The other direction (vka_spvpatch.c vka_spv_img_floatize): integer storage images the translator declared for a raw or unformatted surface access, bound to float
     // textures, read and write as float images in the texture's own format, the bits handed over as the Switch does (FINAL FANTASY RESONANCE's translucency lighting volume,
     // #489). DM_VK_IMG_FLOAT: 2 (the default, every game) by the per-access rule of pn_pso_img_float_rule (rt-pso), on the declared format and the texel: a formatted read; a
@@ -3511,7 +3515,7 @@ static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p
     if (imf)
         for (int i = 0; i < g_wk.n[5]; i++) {
             if (r[i].what != VKA_R_IMG || r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || r[i].binding >= 64 || r[i].elem || !r[i].tid || !(r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;
-            if (vka_tex_id_class_rec(r[i].tid) != 0) continue;   // (an integer texture: the declared class is its own)
+            if (vka_tex_id_class_rec(r[i].tid) & ~VKA_CLASS_ONE) continue;   // (an integer texture: the declared class is its own)
             VkFormat tf; int tb = vka_tex_id_texel(r[i].tid, &tf); uint64_t bit = 1ull << r[i].binding;
             int k = imf == 1 ? (tf == VK_FORMAT_R16G16B16A16_SFLOAT ? PN_PSO_IMG_FLOAT_H4 : tf == VK_FORMAT_R16G16_SFLOAT ? PN_PSO_IMG_FLOAT_H2 : PN_PSO_IMG_FLOAT_CAST)
                              : pn_pso_img_float_rule(pn_pso_img_decl_find(&cs->idecl, r[i].binding), (uint32_t)tf, tb, cs->idecl_views);
@@ -3529,7 +3533,7 @@ static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p
     }
     if (!q) return p;
     for (int i = 0; i < g_wk.n[5]; i++) if (r[i].what == VKA_R_IMG && r[i].binding < 64 && (flm >> r[i].binding & 1)) r[i].dim &= ~(DMSH_VK_DIM_UINT | DMSH_VK_DIM_SINT);   // (a view in the texture's format)
-    for (int i = 0; i < g_wk.n[5]; i++) if ((r[i].what == VKA_R_IMG || r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].binding < 64 && ((um | sm) >> r[i].binding & 1)) r[i].dim |= um >> r[i].binding & 1 ? DMSH_VK_DIM_UINT : DMSH_VK_DIM_SINT;   // PEANUTS: + texel buffers
+    for (int i = 0; i < g_wk.n[5]; i++) if ((r[i].what == VKA_R_IMG || r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].binding < 64 && ((um | sm) >> r[i].binding & 1)) r[i].dim = pn_pso_retyped_dim(r[i].dim, um, sm, r[i].binding);   // PEANUTS: + texel buffers
     return q;
 }
 // ---------- FSR 1 in place of a game's neural upscaler (DM_VK_NDSR) ----------
