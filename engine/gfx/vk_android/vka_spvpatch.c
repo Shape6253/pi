@@ -1399,7 +1399,7 @@ int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]) {
         if (op != OpVariable && op != OpDecorate && op != OpName && op != OpEntryPoint && op != OpLoad && op != OpConstant && op > 17) {   // (not the literals of debug, mode and constant instructions)
             int chain = (op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 5;
             for (uint32_t k = 1; k < len; k++) {
-                uint32_t id = w[i + k]; if (id >= bound || !var[id]) continue;
+                uint32_t id = w[i + k]; if (id >= bound || !var[id] || loc[id] >= 8) continue;   // (a Location decorated after the variable: not counted)
                 uint32_t l = loc[id], all = (1u << ncomp_of[l]) - 1;
                 if (chain && k == 3) { uint32_t x = w[i + 4]; comp[l] |= (uint8_t)(x < bound && isc[x] && cval[x] < ncomp_of[l] ? 1u << cval[x] : all); }
                 else comp[l] |= (uint8_t)all;
@@ -2116,7 +2116,7 @@ uint32_t *vka_spv_cs_img_ubo(const uint32_t *w, size_t nw,
                              uint64_t used_bind_mask,
                              vka_csimg_site *sites, int max_sites, int *nsites,
                              size_t *out_nw, char *err, size_t errn) {
-    enum { CI_OpConstant = 43, CI_OpImageTexelPointer = 98, CI_OpImageWrite = 99, CI_OpIAdd = 128, CI_OpISub = 130,
+    enum { CI_OpConstant = 43, CI_OpImageTexelPointer = 60, CI_OpImageWrite = 99, CI_OpIAdd = 128, CI_OpISub = 130,
            CI_OpShiftRightLogical = 194, CI_OpBitwiseAnd = 199,
            CI_DecBinding = 33, CI_DecDescriptorSet = 34, CI_DecNonUniform = 5300,
            CI_SCUniformConstant = 0, CI_GLSL_UMin = 38, CI_GLSL_SMin = 39 };

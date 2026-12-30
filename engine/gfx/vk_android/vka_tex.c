@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include "vka_zshare.h"
 #include "vka_gml.h"
+#include "../../include/pn_texture.h"   // the format plan (pn_tex_*, crates/rt-texture format.rs)
 #include "../../include/pn_memory.h"   // the cache's limit and eviction rules (pn_mem_tl_*, crates/rt-memory texlimit.rs) and DM_VK_MEM_SHADOW (MEM_SH)
 #include "vka_linger.h"   // PEANUTS
 #include "vka_spvpatch.h"
@@ -55,68 +56,6 @@ __attribute__((weak)) int dm_movie_playing(void) { return 0; }
 uint64_t vka_frame(void);
 
 // ---------- Formats ----------
-typedef struct { VkFormat vk; uint8_t kind, srgb; } fmt_ent;
-static fmt_ent fmt_ent_of(int f) {
-#define C(v) (fmt_ent){VK_FORMAT_##v, 0, 0}
-#define U(v) (fmt_ent){VK_FORMAT_##v, 1, 0}
-#define S(v) (fmt_ent){VK_FORMAT_##v, 2, 0}
-#define SRGB(v) (fmt_ent){VK_FORMAT_##v, 0, 1}
-    if (f >= 0x79 && f <= 0x86) return (fmt_ent){(VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * (f - 0x79)), 0, 0};   // the 14 ASTC block sizes are in the same order in both enums
-    if (f >= 0x87 && f <= 0x94) return (fmt_ent){(VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * (f - 0x87)), 0, 1};
-    switch (f) {
-    case 0x01: case 0x51: case 0x52: return f == 0x01 ? C(R8_UNORM) : f == 0x51 ? U(R8_UINT) : S(R8_SINT);
-    case 0x02: return C(R8_SNORM); case 0x03: return U(R8_UINT); case 0x04: return S(R8_SINT);
-    case 0x05: return C(R16_SFLOAT); case 0x06: return C(R16_UNORM); case 0x07: return C(R16_SNORM); case 0x08: case 0x53: return U(R16_UINT); case 0x09: case 0x54: return S(R16_SINT);
-    case 0x0A: return C(R32_SFLOAT); case 0x0B: case 0x55: return U(R32_UINT); case 0x0C: case 0x56: return S(R32_SINT);
-    case 0x0D: return C(R8G8_UNORM); case 0x0E: return C(R8G8_SNORM); case 0x0F: case 0x57: return U(R8G8_UINT); case 0x10: case 0x58: return S(R8G8_SINT);
-    case 0x11: return C(R16G16_SFLOAT); case 0x12: return C(R16G16_UNORM); case 0x13: return C(R16G16_SNORM); case 0x14: case 0x59: return U(R16G16_UINT); case 0x15: case 0x5A: return S(R16G16_SINT);
-    case 0x16: return C(R32G32_SFLOAT); case 0x17: case 0x5B: return U(R32G32_UINT); case 0x18: case 0x5C: return S(R32G32_SINT);
-    case 0x22: return C(R32G32B32_SFLOAT); case 0x23: case 0x61: return U(R32G32B32_UINT); case 0x24: case 0x62: return S(R32G32B32_SINT);
-    case 0x25: case 0x6D: return C(R8G8B8A8_UNORM); case 0x26: case 0x6E: return C(R8G8B8A8_SNORM); case 0x27: case 0x6F: case 0x63: return U(R8G8B8A8_UINT); case 0x28: case 0x70: case 0x64: return S(R8G8B8A8_SINT);
-    case 0x29: case 0x71: return C(R16G16B16A16_SFLOAT); case 0x2A: case 0x72: return C(R16G16B16A16_UNORM); case 0x2B: case 0x73: return C(R16G16B16A16_SNORM);
-    case 0x2C: case 0x74: case 0x65: return U(R16G16B16A16_UINT); case 0x2D: case 0x75: case 0x66: return S(R16G16B16A16_SINT);
-    case 0x2E: case 0x76: return C(R32G32B32A32_SFLOAT); case 0x2F: case 0x77: case 0x67: return U(R32G32B32A32_UINT); case 0x30: case 0x78: case 0x68: return S(R32G32B32A32_SINT);
-    case 0x31: return (fmt_ent){VK_FORMAT_S8_UINT, 4, 0};
-    case 0x32: return (fmt_ent){VK_FORMAT_D16_UNORM, 3, 0};
-    case 0x33: return (fmt_ent){VK_FORMAT_X8_D24_UNORM_PACK32, 3, 0};
-    case 0x34: return (fmt_ent){VK_FORMAT_D32_SFLOAT, 3, 0};
-    case 0x35: return (fmt_ent){VK_FORMAT_D24_UNORM_S8_UINT, 5, 0};
-    case 0x36: return (fmt_ent){VK_FORMAT_D32_SFLOAT_S8_UINT, 5, 0};
-    case 0x37: case 0x38: return SRGB(R8G8B8A8_UNORM);
-    case 0x39: return C(A4B4G4R4_UNORM_PACK16);   // Maxwell's packed formats start with R in the low bits
-    case 0x3A: case 0x3B: return C(A1B5G5R5_UNORM_PACK16);
-    case 0x3C: return C(B5G6R5_UNORM_PACK16); case 0x95: return C(R5G6B5_UNORM_PACK16);
-    case 0x97: return C(A1R5G5B5_UNORM_PACK16);   // PEANUTS: BGR5A1, blue in the low bits and alpha in the top one (Naruto x Boruto Ultimate Ninja Storm Connections)
-    case 0x3D: return C(A2B10G10R10_UNORM_PACK32); case 0x3E: case 0x6B: return U(A2B10G10R10_UINT_PACK32); case 0x69: return C(A2B10G10R10_SNORM_PACK32); case 0x6A: case 0x6C: return S(A2B10G10R10_SINT_PACK32);
-    case 0x3F: return C(B10G11R11_UFLOAT_PACK32); case 0x40: return C(E5B9G9R9_UFLOAT_PACK32);
-    case 0x41: return C(BC1_RGB_UNORM_BLOCK); case 0x42: return C(BC1_RGBA_UNORM_BLOCK); case 0x43: return C(BC2_UNORM_BLOCK); case 0x44: return C(BC3_UNORM_BLOCK);
-    case 0x45: return SRGB(BC1_RGB_UNORM_BLOCK); case 0x46: return SRGB(BC1_RGBA_UNORM_BLOCK); case 0x47: return SRGB(BC2_UNORM_BLOCK); case 0x48: return SRGB(BC3_UNORM_BLOCK);
-    case 0x49: return C(BC4_UNORM_BLOCK); case 0x4A: return C(BC4_SNORM_BLOCK); case 0x4B: return C(BC5_UNORM_BLOCK); case 0x4C: return C(BC5_SNORM_BLOCK);
-    case 0x4D: return C(BC7_UNORM_BLOCK); case 0x4E: return SRGB(BC7_UNORM_BLOCK); case 0x4F: return C(BC6H_SFLOAT_BLOCK); case 0x50: return C(BC6H_UFLOAT_BLOCK);
-    case 0x99: case 0x9A: return C(B8G8R8A8_UNORM); case 0x9B: case 0x9C: return SRGB(B8G8R8A8_UNORM);
-    }
-#undef C
-#undef U
-#undef S
-#undef SRGB
-    return (fmt_ent){VK_FORMAT_UNDEFINED, 0, 0};
-}
-static VkFormat srgb_twin(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB; case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
-    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: return VK_FORMAT_BC1_RGB_SRGB_BLOCK; case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
-    case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK; case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK; case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
-    default: return f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK ? (VkFormat)(f + 1) : f;
-    }
-}
-static VkFormat raw_unorm_twin(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
-    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
-    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
-    default: return f;
-    }
-}
 static VkFormatFeatureFlags feats(VkFormat f) {
     static struct { VkFormat f; VkFormatFeatureFlags ff; } cache[128]; static int n; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
@@ -176,7 +115,7 @@ static inline const char *tex_temp_dir_or(const char *fallback) { return fallbac
 #define TEX_DBG_ON(bit) (0)
 #define TEX_DBG_LIVE_BOOL(bit, field, def) (def)
 #endif
-#define MEM_SH(...) PN_MEM_SH_IF(TEX_LIVE_BOOL(mem_shadow, 0) || TEX_LIVE_BOOL(mem_lifetime, 0), __VA_ARGS__)   // DM_VK_MEM_SHADOW, or _LIFETIME (rt-memory decides with the cache): nothing without librt_memory.a
+#define MEM_SH(...) PN_MEM_SH_IF(TEX_LIVE_BOOL(mem_shadow, 0) || pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime), __VA_ARGS__)   // DM_VK_MEM_SHADOW, or _LIFETIME (rt-memory decides with the cache): nothing without librt_memory.a
 static inline int tex_sparse_plain_all_on(void) {
     int32_t v = TEX_CFG_I32(tex.sparse_plain_all, -1);
     return v >= 0 ? (v != 0) : sparse_plain_all_default(DM_GAME_SPARSE_PLAIN_ALL);
@@ -209,25 +148,16 @@ int vka_fmt_of(int nf, vka_fmt *o) {
     }
     return fmt_of_slow(nf, o);
 }
+static uint32_t fmt_feats(void *ctx, int32_t f) { (void)ctx; return (uint32_t)feats((VkFormat)f); }
 static int fmt_of_slow(int nf, vka_fmt *o) {
-    fmt_ent e = fmt_ent_of(nf); int bw, bh, bpb = nvn_fmt_bpb(nf, &bw, &bh);
-    if (e.vk == VK_FORMAT_D24_UNORM_S8_UINT && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT_S8_UINT;
-    if (e.vk == VK_FORMAT_X8_D24_UNORM_PACK32 && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT;
-    const VkFormatFeatureFlags bcn_req = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     int bcn_fb_need = vka_hal_bcn_needs_fallback(nf) || ((vka_hal_quirks() & PN_QUIRK_NO_NATIVE_BCN) && !vka_hal_bcn_native());
-    if (vka_bcn_is_nvn(nf) && (bcn_fb_need || e.vk == VK_FORMAT_UNDEFINED || (feats(e.vk) & bcn_req) != bcn_req)) {
-        VkFormat fvk = VK_FORMAT_UNDEFINED, fview = VK_FORMAT_UNDEFINED; uint8_t fsrgb = 0, fbpb = 0;
-        if (vka_bcn_fallback_vkfmt(nf, &fvk, &fview, &fsrgb, &fbpb) && (feats(fvk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
-            *o = (vka_fmt){fvk, fview, e.kind, fsrgb, fbpb, 1, 1};
-            return 1;
-        }
-    }
-    if (e.vk == VK_FORMAT_UNDEFINED || !bpb || !(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
+    PnFormatPlan p;
+    if (!pn_tex_format_plan(nf, bcn_fb_need, fmt_feats, NULL, &p)) {
         static uint64_t logged[4]; unsigned b = (unsigned)nf & 255;
-        if (!(__atomic_fetch_or(&logged[b >> 6], 1ull << (b & 63), __ATOMIC_RELAXED) >> (b & 63) & 1)) VRED("NVN format %#x has no Vulkan format on this device (VkFormat %d)", nf, e.vk);
+        if (!(__atomic_fetch_or(&logged[b >> 6], 1ull << (b & 63), __ATOMIC_RELAXED) >> (b & 63) & 1)) VRED("NVN format %#x has no Vulkan format on this device (VkFormat %d)", nf, p.vk);
         return 0;
     }
-    *o = (vka_fmt){e.vk, e.srgb ? srgb_twin(e.vk) : e.vk, e.kind, e.srgb, (uint8_t)bpb, (uint8_t)bw, (uint8_t)bh};
+    *o = (vka_fmt){(VkFormat)p.vk, (VkFormat)p.view, p.kind, p.srgb, p.bpb, p.bw, p.bh};
     return 1;
 }
 static VkImageAspectFlags aspect_of(int kind) { return kind == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT : kind == 4 ? VK_IMAGE_ASPECT_STENCIL_BIT : kind == 5 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
@@ -413,7 +343,7 @@ static void unref_locked(vka_img *im) {
     if (im->linger) { for (int i = 0; i < g_nlinger; i++) if (g_linger[i] == im) { g_linger[i] = g_linger[--g_nlinger]; break; } im->linger = 0; }   // PEANUTS: (an evicted lingering image)
     map_del_im(im);
     relist_forget_locked(im);   // (its pending remakes: vka_relist.h)
-    uint64_t f = vto_retire_fence(im->last_fence, g_recorded_fence); MEM_SH(uint64_t rf = pn_mem_sh_release((uint64_t)(uintptr_t)im, g_recorded_fence, f); if (TEX_LIVE_BOOL(mem_lifetime, 0) && rf > f) f = rf);   // PEANUTS: cover recorded uses not represented by the image's last draw
+    uint64_t f = vto_retire_fence(im->last_fence, g_recorded_fence); MEM_SH(uint64_t rf = pn_mem_sh_release((uint64_t)(uintptr_t)im, g_recorded_fence, f); if (pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime) && rf > f) f = rf);   // PEANUTS: cover recorded uses not represented by the image's last draw
     if (im->tf_in) { vka_gwr_drop(&g_tfgw, im); im->tf_in = 0; }   // (texture follow: no longer GPU content over its storage)
     if (im->par) {   // a level child: destroyed after its last use, then its reference on the parent let go (the parent's image outlives the child's views' use)
         vka_img *p = im->par;   // PEANUTS: image retirement covers the recording submission
@@ -501,14 +431,7 @@ typedef struct { VkFormat a, b; uint32_t w, h; uint8_t run; } vlearn;   // PEANU
 enum { NVL = 64 };
 static vlearn g_vl[NVL]; static int g_nvl, g_vl_loaded; static char g_vl_path[1024]; static pthread_mutex_t g_vlmu = PTHREAD_MUTEX_INITIALIZER;
 enum { VL_PER_IMAGE = VKFL_MAX };   // learned formats one image takes at most (vka_img.fl.x)   // under g_vlmu
-static int vl_bytes(VkFormat v) {   // bytes per texel of an uncompressed colour (kind 0..2) format of the textures (an image's own format or its sRGB view format), else 0
-    for (int nf = 1; nf < 0x100; nf++) {
-        fmt_ent e = fmt_ent_of(nf); int bw = 0, bh = 0, bpb;
-        if (e.vk == VK_FORMAT_UNDEFINED || !(e.vk == v || (e.srgb && srgb_twin(e.vk) == v) || raw_unorm_twin(e.vk) == v)) continue;
-        return e.kind <= 2 && (bpb = nvn_fmt_bpb(nf, &bw, &bh)) && bw == 1 && bh == 1 ? bpb : 0;
-    }
-    return 0;
-}
+static int vl_bytes(VkFormat v) { return pn_tex_texel_bytes(v); }   // bytes per texel of an uncompressed colour (kind 0..2) format of the textures (an image's own format or its sRGB view format), else 0
 static int vl_pair_ok(VkFormat a, VkFormat b) { int n = vl_bytes(a); return n && a != b && n == vl_bytes(b); }
 static void vl_save(void) {   // caller holds g_vlmu
     if (!g_vl_path[0]) return;
@@ -739,8 +662,8 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // takes views of its own format only
     // DM_VK_UBWC=0: every colour image MUTABLE_FORMAT without a list, as before (any view format; no UBWC on Adreno)
     int ubwc = TEX_LIVE_BOOL(ubwc, 1);   // live: images made from now on
-    VkFormat alt = f->kind == 0 && srgb_twin(f->vk) != f->vk ? srgb_twin(f->vk) :
-                   f->kind == 0 && raw_unorm_twin(f->vk) != f->vk ? raw_unorm_twin(f->vk) : VK_FORMAT_UNDEFINED;
+    VkFormat alt = f->kind == 0 && pn_tex_srgb_twin(f->vk) != f->vk ? pn_tex_srgb_twin(f->vk) :
+                   f->kind == 0 && pn_tex_raw_unorm_twin(f->vk) != f->vk ? pn_tex_raw_unorm_twin(f->vk) : VK_FORMAT_UNDEFINED;
     im->fl = (vkfl){0};
     if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
     if (ubwc) im->fl.alt = (uint32_t)alt; else im->fl.any = f->kind <= 2;
@@ -754,7 +677,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // reinterpretations were meant to go without UBWC (DM_VK_VIEW_LEARN). On for every game; DM_VK_UBWC_RAWVIEW=0: compressed as the driver decides, as before
     int rawv = 0;
     if (nfl > 1 && f->kind <= 2 && rawview_on())
-        for (int k = 0; k < nfl; k++) { VkFormat x = (VkFormat)fls[k]; if (x != f->vk && x != srgb_twin(f->vk) && x != raw_unorm_twin(f->vk) && srgb_twin(x) != f->vk) rawv = 1; }
+        for (int k = 0; k < nfl; k++) { VkFormat x = (VkFormat)fls[k]; if (x != f->vk && x != pn_tex_srgb_twin(f->vk) && x != pn_tex_raw_unorm_twin(f->vk) && pn_tex_srgb_twin(x) != f->vk) rawv = 1; }
     if (rawv && V.comp_ctl) {   // (the GPU cost to compare with DM_VK_UBWC_RAWVIEW=0: how many images go without UBWC, the first ones and then at each power of two)
         static _Atomic unsigned n_unc; unsigned c = atomic_fetch_add(&n_unc, 1) + 1;
         if (c <= 8 || !(c & (c - 1))) VLOG("UBWC_RAWVIEW: a %ux%u image of format %d made uncompressed (its view list holds another texel layout); %u so far", im->w, im->h, (int)f->vk, c);
@@ -2553,7 +2476,7 @@ static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
     int was = g_psi.pressed, pressed = env <= 0 ? pn_mem_tl_psi_update(&g_psi.pressed, &cfg, in.psi_some10, in.mem_total, in.mem_avail) : 0;
     if (env <= 0) in.hal_cap_bytes = vka_hal_tex_cache_cap_bytes(in.mem_avail, pressed);
     uint64_t lim = env > 0 ? (uint64_t)env << 20 : pn_mem_tl_limit(&in, &cfg, pressed), old = g_img_lim;
-    PN_MEM_SH_IF(1, if (pn_mem_sh_tick(TEX_LIVE_BOOL(mem_shadow, 0) || TEX_LIVE_BOOL(mem_lifetime, 0))) { char b[1024]; if (pn_mem_sh_line(b, sizeof b)) VRED("%s", b); else VLOG("%s", b); });   // (the shadow's counts every 30 updates, 1,800 frames, 450 under pressure; off: forgotten)
+    PN_MEM_SH_IF(1, if (pn_mem_sh_tick(TEX_LIVE_BOOL(mem_shadow, 0) || pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime))) { char b[1024]; if (pn_mem_sh_line(b, sizeof b)) VRED("%s", b); else VLOG("%s", b); });   // (the shadow's counts every 30 updates, 1,800 frames, 450 under pressure; off: forgotten)
     // The state texlimit::pressure_limit gives RAM back in, and the one pn_mem_tl_evictable may take a GPU-written image in: the policy's own shrink mark; none with the pressure term off
     g_psi_shrink = env <= 0 && cfg.psi == 1 && pressed && in.psi_some10 >= cfg.shrink;
     atomic_store_explicit(&g_psi_pub, pressed, memory_order_relaxed);
@@ -2576,7 +2499,6 @@ static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
     img_diag(&in, lim, imgs, &cfg, pressed);
 }
 typedef struct { vka_img *im; uint64_t last; int gpu; } prune_ent;
-static int prune_cmp(const void *a, const void *b) { const prune_ent *x = a, *y = b; return pn_mem_tl_order(x->gpu, x->last, y->gpu, y->last); }
 static void img_dead_sweep_locked(uint64_t cur_frame);   // PEANUTS: dead GPU-written images (below mtl_tex_release)
 static void vka_tex_prune_locked(void) {
     uint64_t cur_frame = vka_frame();
@@ -2599,8 +2521,8 @@ static void vka_tex_prune_locked(void) {
         if (prune_ns >= budget_ns) return;
         t_prune = now_ns();
     }
-    static prune_ent *c; static int ccap; int nc = 0;
-    if (ccap < g_nlive) { ccap = g_nlive + 256; c = realloc(c, (size_t)ccap * sizeof *c); }
+    static prune_ent *c; static PnEvictCand *ec; static uint32_t *eo; static int ccap; int nc = 0;   // ec, eo: the plan's input and order (pn_mem_tl_prune_plan)
+    if (ccap < g_nlive) { int nc_ = g_nlive + 256; prune_ent *c_ = realloc(c, (size_t)nc_ * sizeof *c_); if (c_) c = c_; PnEvictCand *e_ = c_ ? realloc(ec, (size_t)nc_ * sizeof *e_) : NULL; if (e_) ec = e_; uint32_t *o_ = e_ ? realloc(eo, (size_t)nc_ * sizeof *o_) : NULL; if (!o_) return; eo = o_; ccap = nc_; }
     uint64_t done_fence = vka_done(); int video = dm_movie_playing();
     // A texture a shader reads only through the pool (a bindless handle from a record in a storage buffer: Ocarina of Time's lightmaps) is never bound by a draw,
     // so its last_frame does not move: evicting it rewrote its slot (redirty_ids), write_tex made it again at the next submission, and the cache evicted and
@@ -2614,33 +2536,26 @@ static void vka_tex_prune_locked(void) {
             smap_ent *se = map_get(te->t.serial);
             if (se && se->im && se->im->pool_frame != cur_frame) { se->im->pool_frame = cur_frame; npool++; }
         }
-    uint64_t gpu_kept = 0, once_b = 0; int ngpu_kept = 0, once_n = 0, guard = gpu_once_guard();
+    int guard = gpu_once_guard();
     // The shipped pressure policy (DM_VK_IMG_PSI=1) also keeps the working set out of the candidates: the target is never under it, but the array order is the LRU order and
     // a GPU-only image is protected for 120 frames, so the oldest candidate can be one the scene used 3 frames ago (and g_img_ws is up to 60 frames stale). With the pressure
     // term off (DM_VK_IMG_PSI=0) there is none of that: the cache is the build before this rule. A pinned limit replaces the rule, and this guard with it
     int pinned = g_img_pinned > 0;
-    for (int i = 0; i < g_nlive; i++) {
+    for (int i = 0; i < g_nlive; i++) {   // the plan's input: every live image (the plan leaves out pool-slot ones, level parents and the working set)
         vka_img *im = g_live[i];
-        if (pool_keep && im->pool_frame == cur_frame) continue;
-        if (im->nkids) continue;   // (a level child's parent: its children see its image)
-        if (pn_mem_tl_skip_ws(&cfg, pinned, cur_frame, im->last_frame)) continue;
         // PEANUTS(upstream-candidate): + rw_pend + cpu_dirty: a texture the game only writes (WriteTexels, no draw for two frames) has region writes or a whole redo upload queued
         // that hold/need the image; evicted, it was freed at once and the next prepare copied into, and released, whatever had taken its memory since (vka.h rw_pend; found after DM_RES_SCALE's first device run)
         // PEANUTS: a GPU-written image goes through the pressure door only if the game redraws it (gpu_allow); one the door would take but drawn once is counted
-        int hold = im->holds + (int)im->rw_pend + im->cpu_dirty, vid = im->is_video && video, fen = im->last_fence && done_fence < im->last_fence;
-        if (pn_mem_tl_evictable(cur_frame, im->last_frame, hold, im->gpu_owned, vid, fen, im->gpu_owned && gpu_allow(im, guard)))
-            c[nc++] = (prune_ent){im, im->last_frame, im->gpu_owned != 0};
-        else if (im->gpu_owned) {
-            gpu_kept += im->bytes; ngpu_kept++;
-            if (g_psi_shrink && pn_mem_tl_evictable(cur_frame, im->last_frame, hold, 1, vid, fen, 1)) { once_b += im->bytes; once_n++; }
-        }
+        ec[i] = (PnEvictCand){.last_frame = im->last_frame, .last_fence = im->last_fence, .bytes = im->bytes, .holds = (im->holds + (int)im->rw_pend + im->cpu_dirty) != 0, .gpu_owned = im->gpu_owned != 0, .video = im->is_video && video, .has_kids = im->nkids != 0, .pool_keep = pool_keep && im->pool_frame == cur_frame, .gpu_allow = im->gpu_owned && gpu_allow(im, guard)};
     }
+    PnPruneKept kept; size_t np = pn_mem_tl_prune_plan(ec, (size_t)g_nlive, cur_frame, done_fence, &cfg, pinned, g_psi_shrink, eo, (size_t)ccap, &kept);
+    for (size_t k = 0; k < np; k++) { vka_img *im = g_live[eo[k]]; c[nc++] = (prune_ent){im, im->last_frame, im->gpu_owned != 0}; }
+    uint64_t gpu_kept = kept.gpu_kept_bytes, once_b = kept.once_bytes; int ngpu_kept = (int)kept.gpu_kept_n, once_n = (int)kept.once_n;
     if (g_psi_shrink) {   // PEANUTS: what the guard kept at this pressed prune (the ctl stats and DM_VK_MEMLOG img lines)
         g_gpu_once_n = once_n; g_gpu_once_b = once_b;
         static _Atomic int nk;
         if (once_n && atomic_fetch_add(&nk, 1) < 8) VLOG("image cache: under memory pressure, %d GPU-written images the game drew once (%.1f MiB) kept: made again they would come back empty (DM_VK_IMG_GPU_ONCE)", once_n, once_b / 1048576.0);
     }
-    qsort(c, (size_t)nc, sizeof *c, prune_cmp);
     uint64_t target = pn_mem_tl_target(limit_bytes, g_img_ws, &cfg, pressed), bytes_freed = 0; int pruned = 0;
     // An eviction is whole images, so one of them can cross what the target respects: refused when what would be left is under what the policy keeps. A zero-shared image
     // (im->bytes 0, its bytes the shared allocation's, counted once in total_bytes and released with the last image of its create info) is not predicted here: it is never
@@ -2994,7 +2909,7 @@ void vka_tex_drop_pool(const void *pool) {
 static VkImageView image_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAspectFlags asp, uint32_t level, uint32_t nlevels, uint32_t layer, uint32_t nlayers, const VkComponentMapping *swz, int strict, VkFormat *actual) {
     VkComponentMapping id = {0}; if (!swz) swz = &id;
     pthread_mutex_lock(&g_tmu);
-    int listed = img_lists(im, fmt) || fmt == raw_unorm_twin(im->f.vk);
+    int listed = img_lists(im, fmt) || fmt == pn_tex_raw_unorm_twin(im->f.vk);
     if (!listed) {   // a format outside the image's format list (img_create): its own format instead; the pair is learned for the images made from now on (Learned view formats)
         int learned = 0;   // (only uncompressed colour formats of one texel size: vl_learn checks the pair)
         if (im->f.kind <= 2 && !compressed(&im->f)) { pthread_mutex_lock(&g_vlmu); learned = vl_learn(im->f.vk, fmt, im->rsc ? (uint32_t)im->d.width : im->w, im->rsc ? (uint32_t)im->d.height : im->h); /* PEANUTS: by the texture's size for a scaled image (DM_RES_SCALE) */ pthread_mutex_unlock(&g_vlmu); }
@@ -4682,7 +4597,7 @@ void vka_tex_slot_counts(uint64_t *writes, uint64_t *changes) { pthread_mutex_lo
 // Slot id of binding b will hold v: 1 = write it (another view than it holds, or not known yet), 0 = it holds v already. why: 1 a binding, 2 a submission's start
 static int slot_put_locked(int b, int id, VkImageView v, uint64_t serial, int why) {
     if (b < 0 || b > 2 || id <= 0 || !v) return v != VK_NULL_HANDLE;
-    const void *old = NULL; MEM_SH(if (v != g_null_view && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0) && g_null_view) v = g_null_view);   // (a released image's view: the null view)
+    const void *old = NULL; MEM_SH(if (v != g_null_view && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime) && g_null_view) v = g_null_view);   // (a released image's view: the null view)
     if (!vkps_put(&g_sv[b], (uint32_t)id, (const void *)v, serial, &old)) return 0;
     if (old) vka_qtrace(QT_SLOT, (uint64_t)why, 0, (uint64_t)(uintptr_t)old, (uint32_t)b, (uint32_t)id, 0, 0, (const volatile void *)v);
     return 1;
@@ -4702,7 +4617,7 @@ static int dim_view_type(uint8_t dim) {
 static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force, VkFormat *actual, vksm_stamp *stamp);   // PEANUTS
 VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout) {
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
-    VkImageView v = id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, NULL, NULL); MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0)) v = VK_NULL_HANDLE); return v;   // PEANUTS
+    VkImageView v = id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, NULL, NULL); MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) v = VK_NULL_HANDLE); return v;   // PEANUTS
 }
 static int in_fb(const vka_img *im) { for (int i = 0; i < g_nfb; i++) if (g_fb_im[i] == im) return 1; return 0; }   // (a view of a pass's own target is cut to its other levels: view_of)
 // Texture ID id stands for an image the open pass draws into (any level): 1 = colour attachment, 2 = depth / stencil attachment, 0 = neither. A draw sampling it after a
@@ -4734,9 +4649,9 @@ int vka_tex_id_in_pass_rec(int id, uint8_t dim) {
 }
 // vka_tex_id_view for the recording thread (one thread at a time: the replay worker, or the submitting thread inline), with the memo; storage images take the full path
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat *actual) {   // PEANUTS: these views are always in GENERAL
-    if (storage || id <= 0 || id >= (1 << 20) || !TEX_LIVE_BOOL(tex_memo, 1)) { VkImageView v0 = id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, actual, NULL); MEM_SH(if (v0 && !pn_mem_sh_use((uint64_t)(uintptr_t)v0, vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0)) v0 = VK_NULL_HANDLE); return v0; }   // PEANUTS(upstream-candidate)
+    if (storage || id <= 0 || id >= (1 << 20) || !TEX_LIVE_BOOL(tex_memo, 1)) { VkImageView v0 = id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, actual, NULL); MEM_SH(if (v0 && !pn_mem_sh_use((uint64_t)(uintptr_t)v0, vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) v0 = VK_NULL_HANDLE); return v0; }   // PEANUTS(upstream-candidate)
     vmemo *m = vm_slot(id, dim);
-    if (vm_hit(m, id, dim)) { MEM_SH(if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0)) { m->id = 0; return vka_tex_id_view_rec(id, cb, dim, storage, actual); });   // (a view of a released image: looked up again)
+    if (vm_hit(m, id, dim)) { MEM_SH(if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) { m->id = 0; return vka_tex_id_view_rec(id, cb, dim, storage, actual); });   // (a view of a released image: looked up again)
         if (m->im) { m->im->last_frame = vka_frame(); m->im->last_fence = vka_fence_last(); }
         if (actual) *actual = m->fmt;   // PEANUTS
         return m->v;
@@ -4746,7 +4661,7 @@ VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int sto
     if (im) { im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); }
     if (v && im && g_tver && !in_fb(im) && !relist_im_pending(im)) *m = (vmemo){id, dim, ver, gen, im, v, fmt, stamp};   // PEANUTS (not while its image waits to be remade: relist_im_pending)
     if (actual) *actual = fmt;   // PEANUTS
-    MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, im ? im->last_fence : vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0)) { m->id = 0; v = VK_NULL_HANDLE; }); return v;
+    MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, im ? im->last_fence : vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) { m->id = 0; v = VK_NULL_HANDLE; }); return v;
 }
 // PEANUTS(upstream-candidate): the same read through sampler ID sid (0: not known), whose pinned level a view of the open pass's own target follows (fb_view_levels).
 // Such a view is never memoized (above), so the memo needs no sampler
@@ -4914,11 +4829,11 @@ int vka_tex_id_class_rec(int id) {
 // view); the bindless table is not written. VK_NULL_HANDLE when the format is not of 4-byte texels or the view cannot be made
 VkImageView vka_tex_id_view_bits(int id, VkCommandBuffer cb, VkImageLayout *layout) {
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
-    VkImageView v = id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT, NULL, NULL); MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0)) v = VK_NULL_HANDLE); return v;   // (dim 1: 2D)   // PEANUTS
+    VkImageView v = id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT, NULL, NULL); MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) v = VK_NULL_HANDLE); return v;   // (dim 1: 2D)   // PEANUTS
 }
 // PEANUTS: a shader image declared in format decl (vka_imgdecl.h), viewed in decl when it has the texel size of the format the texture is viewed in (the shader reads the
 // texel's bits as decl, as the console's raw loads do); unbound otherwise, as Vulkan leaves a view in another format undefined there
-VkImageView vka_tex_id_view_decl(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_vl_run = 1; VkImageView v = id_view(id, cb, dim, storage, NULL, decl, actual, NULL); t_vl_run = 0; MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && TEX_LIVE_BOOL(mem_lifetime, 0)) v = VK_NULL_HANDLE); return v; }
+VkImageView vka_tex_id_view_decl(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_vl_run = 1; VkImageView v = id_view(id, cb, dim, storage, NULL, decl, actual, NULL); t_vl_run = 0; MEM_SH(if (v && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_fence_last()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) v = VK_NULL_HANDLE); return v; }
 VkImageView vka_tex_id_view_decl_remake(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkFormat decl, VkFormat *actual) { t_decl_remake = 1; VkImageView v = vka_tex_id_view_decl(id, cb, dim, storage, decl, actual); t_decl_remake = 0; return v; }   // PEANUTS: make_images' remake for a declared format (vka_tex_id_decl_pending), outside the pass
 // PEANUTS begin: cross-format compute storage image alias copy
 // Resolves the view format override (class_twin) when a shader binding's numeric class differs from vf.
@@ -5211,7 +5126,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     int strict = ovr != VK_FORMAT_UNDEFINED || (storage && vf.vk != im->f.vk);
     {   // a sampled view in a format the image's list lacks: the image remade with it first (img_relist); the lock only when such a view is asked or a remake waits
         VkFormat rv = storage ? VK_FORMAT_UNDEFINED : ovr ? ovr : e.img ? vf.vk : vf.view;
-        if (rv == im->f.vk || rv == raw_unorm_twin(im->f.vk)) rv = VK_FORMAT_UNDEFINED;
+        if (rv == im->f.vk || rv == pn_tex_raw_unorm_twin(im->f.vk)) rv = VK_FORMAT_UNDEFINED;
         if ((rv != VK_FORMAT_UNDEFINED || atomic_load_explicit(&g_rl_npend, memory_order_relaxed)) && relist_on()) { pthread_mutex_lock(&g_tmu); relist_step(im, cb, rv); pthread_mutex_unlock(&g_tmu); }
     }
     VkImageView vw = view_of(&e, im, vt, storage, ovr, strict, actual);   // PEANUTS
@@ -5413,7 +5328,7 @@ int vka_tex_img_samp_rec(int tid, int sid, VkCommandBuffer cb, uint8_t dim, uint
     uint32_t tver = use_memo ? atomic_load_explicit(&g_tver[tid], memory_order_acquire) : 0;
     uint32_t sver = (use_memo && sid) ? atomic_load_explicit(&g_sver[sid], memory_order_acquire) : 0;
     if (use_memo && m->tid == tid && m->sid == sid && m->dim == dim && m->tver == tver && m->sver == sver && m->gen == gen &&
-        vksm_stamp_valid(g_tmap_gen, m->stamp) && !in_fb(m->im)) { MEM_SH(if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, fence) && TEX_LIVE_BOOL(mem_lifetime, 0)) { m->tid = 0; return 0; });   // PEANUTS(upstream-candidate)
+        vksm_stamp_valid(g_tmap_gen, m->stamp) && !in_fb(m->im)) { MEM_SH(if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, fence) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) { m->tid = 0; return 0; });   // PEANUTS(upstream-candidate)
         if (m->im->last_frame != frame) m->im->last_frame = frame;
         if (m->im->last_fence != fence) m->im->last_fence = fence;
         *out_v = m->v; *out_s = m->s;

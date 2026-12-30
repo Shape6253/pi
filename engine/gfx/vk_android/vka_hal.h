@@ -103,7 +103,7 @@ typedef struct {
     int shadow_cached;
     int dirty_chunk;
     int gw_rows;
-    int ahb_alias;
+    int ahb_alias, mem_lifetime;   // (mem_lifetime: DM_VK_MEM_LIFETIME's default, rt-memory's lifetime table deciding with the texture cache)
 } vka_hal_info_t;
 
 typedef struct {
@@ -232,10 +232,6 @@ static inline int vka_bcn_decode_class(int nvn_format) {
     else if (f == 0x4E) f = 0x4D;
     return f == 0x41 ? 0x42 : f;
 }
-
-#if defined(__ANDROID__)
-int vka_bcn_fallback_vkfmt(int nvn_format, VkFormat *vk_out, VkFormat *view_out, uint8_t *srgb_out, uint8_t *bpb_out);
-#endif
 
 #if defined(__ANDROID__) || defined(VKA_SHADOW_HOST_TEST)
 // ShadowBufferPool (vka_shadow.c): zero overhead when vka_hal_mem_strategy() != VKA_MEM_SHADOW.

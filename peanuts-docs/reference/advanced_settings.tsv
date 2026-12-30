@@ -28,6 +28,7 @@ DM_APP_VERSION	developer	Diagnostics			text			both
 DM_ASPECT_PLAN	developer	Graphics			text			both						
 DM_AUDIO	internal	Audio			text			both						Mac or iOS only
 DM_AUDIO_CLOCK	developer	Audio			text		Per profile: own when the game profile sets audio_clock own, frames otherwise	both						
+DM_AUDIO_CONCEAL	developer	Audio			text			both						
 DM_AUDIO_DUMP	developer	Diagnostics			text			both						
 DM_AUDIO_FEED	developer	Audio			text			both						
 DM_AUDIO_MUTE	internal	Audio			text			both						Mac or iOS only
@@ -361,6 +362,7 @@ DM_VK_CS_WARM	developer	Performance			text		1 on Turnip, 0 elsewhere; DM_VK_CS_W
 DM_VK_CUBE_VIEW_FIX	developer	Diagnostics			text			both						
 DM_VK_DEFER_FREE	developer	Graphics			text			both						
 DM_VK_DEPTH_FEEDBACK_SPLIT	developer	Diagnostics			text			both						
+DM_VK_DEPTH_OFF_OP	developer	Diagnostics			text			both						
 DM_VK_DEPTH_ONLY_BLEND	developer	Graphics			text		On with Qualcomm's driver before 512.800, off elsewhere	both						
 DM_VK_DESC_LOCK	developer	Diagnostics			text		On with Qualcomm's driver before 512.800, off elsewhere	both						
 DM_VK_DEVICE_FAULT	developer	Graphics			text			both						
@@ -466,7 +468,7 @@ DM_VK_MDI_GPU	developer	Graphics			text			both
 DM_VK_MEMLOG	developer	Diagnostics			text			both						
 DM_VK_MEMU_LIB	internal	Diagnostics			text			both						test harness
 DM_VK_MEMU_OUT	internal	Diagnostics			text			both						test harness
-DM_VK_MEM_LIFETIME	developer	Memory			text			both						
+DM_VK_MEM_LIFETIME	developer	Memory			text		1 with Mali's system driver, 0 with others	both						
 DM_VK_MEM_SHADOW	developer	Diagnostics			text			both						
 DM_VK_MESH	developer	Graphics			text		On; off with Qualcomm's driver, where mesh draws go through compute	both						
 DM_VK_MESH_EMU	developer	Graphics			text			both						
@@ -595,6 +597,7 @@ DM_VK_SPARSE_PLAIN_TRACK	developer	Graphics			text			both
 DM_VK_SPARSE_RES	developer	Graphics			text			both						
 DM_VK_SPV_DIR	internal	Diagnostics			text			both						test harness
 DM_VK_SPV_OVERRIDE	developer	Diagnostics			text			both						
+DM_VK_SPV_RT	developer	Graphics			text			both						
 DM_VK_STATS	developer	Diagnostics			text			both						
 DM_VK_STRETCH	developer	Graphics			text			both						
 DM_VK_SUBGROUP_GS	developer	Graphics			text		0 (one-lane geometry subgroups) with Turnip, 1 with other drivers	both						

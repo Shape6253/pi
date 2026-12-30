@@ -6,6 +6,15 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+/* The texture cache's calls into the lifetime table (DM_VK_MEM_SHADOW, DM_VK_MEM_LIFETIME): PN_MEM_SH_IF(on, statements...) runs them when on is
+ * true, and is nothing in a build without librt_memory.a (PN_HAS_RT_MEMORY unset). */
+#if defined(PN_HAS_RT_MEMORY) && PN_HAS_RT_MEMORY
+#define PN_MEM_SH_IF(on, ...) do { if (on) { __VA_ARGS__; } } while (0)
+#else
+#define PN_MEM_SH_IF(on, ...) do { } while (0)
+#endif
+/* DM_VK_MEM_LIFETIME's value: the live switch (-1, 0, 1) when set, else the GPU profile's default (mem_lifetime). */
+static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int hal_default) { return live >= 0 ? live != 0 : hal_default != 0; }
 
 #define PN_MEM_ABI_VERSION 1
 
@@ -135,6 +144,23 @@ typedef struct PnEvictCand {
 } PnEvictCand;
 
 /**
+ * What the prune keeps of the GPU-written images it looked at (the ctl stats and the memory log).
+ */
+typedef struct PnPruneKept {
+    /**
+     * GPU-written images that are no candidate (kept whatever the limit), and their bytes.
+     */
+    uint64_t gpu_kept_n;
+    uint64_t gpu_kept_bytes;
+    /**
+     * Of those, the ones the pressure door would take but the drawn-once guard keeps
+     * (`DM_VK_IMG_GPU_ONCE`); counted only while the policy is pressed past its shrink mark.
+     */
+    uint64_t once_n;
+    uint64_t once_bytes;
+} PnPruneKept;
+
+/**
  * A resource's slot and generation. Generation 0 is the null handle.
  */
 typedef struct PnResHandle {
@@ -257,22 +283,24 @@ bool pn_mem_tl_psi_update(bool *pressed,
                           uint64_t mem_avail);
 
 /**
- * The candidates the prune may take now, in the order it takes them (`texlimit::evict_order`):
- * at most `out_cap` indices into `cands` go to `out`; returns how many. Pass `out_cap >= n`: a
- * shorter `out` cuts the list without saying so. 0 on a null pointer or a panic (nothing evicted).
+ * The prune's plan (`texlimit::prune_plan`): at most `out_cap` candidate indices into
+ * `cands[..n]`, in the order to take them, to `out`; returns how many (pass `out_cap >= n`). What it
+ * keeps of the GPU-written images goes to `*kept`. 0 and nothing kept on a null pointer or a panic.
  *
  * # Safety
- * `cands` points to `n` candidates, `out` to `out_cap` slots, `cfg` is valid; any may be null
- * only with its count 0 (`cfg` never).
+ * `cands` holds `n` candidates, `out` `out_cap` slots (either may be null with its count 0);
+ * `cfg` and `kept` are null or valid.
  */
-size_t pn_mem_tl_evict_order(const struct PnEvictCand *cands,
-                             size_t n,
-                             uint64_t cur_frame,
-                             uint64_t done_fence,
-                             const struct PnTexLimitCfg *cfg,
-                             bool pinned,
-                             uint32_t *out,
-                             size_t out_cap);
+size_t pn_mem_tl_prune_plan(const struct PnEvictCand *cands,
+                            size_t n,
+                            uint64_t cur_frame,
+                            uint64_t done_fence,
+                            const struct PnTexLimitCfg *cfg,
+                            bool pinned,
+                            bool shrink,
+                            uint32_t *out,
+                            size_t out_cap,
+                            struct PnPruneKept *kept);
 
 /**
  * `texlimit::reserve`; a null `cfg` takes the defaults.
@@ -341,11 +369,6 @@ bool pn_mem_tl_gpu_allow(bool shrink,
                          uint64_t last_frame,
                          uint64_t wr_last,
                          uint32_t wr_run);
-
-/**
- * Eviction order for `qsort`: < 0 when image a goes first (`texlimit::order`).
- */
-int32_t pn_mem_tl_order(bool gpu_a, uint64_t last_a, bool gpu_b, uint64_t last_b);
 
 /**
  * `/proc/pressure/memory`'s avg10 for `key` (`texlimit::psi_field`), -1 when not known or on a
@@ -525,11 +548,3 @@ void pn_mem_sh_reset(void);
 #endif  // __cplusplus
 
 #endif  /* PN_MEMORY_H */
-
-/* The texture cache's calls into the lifetime table (DM_VK_MEM_SHADOW, DM_VK_MEM_LIFETIME): PN_MEM_SH_IF(on, statements...) runs them when on is
- * true, and is nothing in a build without librt_memory.a (PN_HAS_RT_MEMORY unset). */
-#if defined(PN_HAS_RT_MEMORY) && PN_HAS_RT_MEMORY
-#define PN_MEM_SH_IF(on, ...) do { if (on) { __VA_ARGS__; } } while (0)
-#else
-#define PN_MEM_SH_IF(on, ...) do { } while (0)
-#endif
