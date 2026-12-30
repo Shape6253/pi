@@ -1,8 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// DM_NVN_CAPTURE before (old_capture.h) and after (vka_capture.c with src/diag/capture): tests/test_capture_old_c.py builds this file once with each as CAPTURE, runs both and
+// DM_NVN_CAPTURE before (old_capture.h, with OLD defined) and after (src/diag/capture and src/texture/whole.rs): tests/test_capture_old_c.py builds this file once for each, runs both and
 // compares every file they leave: the captures, the pictures and the log. The game is made up: pools, textures, images, programs and segments of every record from a fixed seed.
 // Each configuration has a process and a folder of its own. Usage: <program> <the configurations>, in an empty folder.
-#include CAPTURE
+#ifdef OLD
+#include "old_capture.h"
+#else
+#include "vka.h"
+#include "vka_hal.h"
+#include "../nvn/nvn_capture.h"
+#include "../nvn/nvn_gpu.h"
+#include "../nvn/dmsh_chain.h"
+#include "../nvn/dmsh_chain_vk.h"
+#include "../../host/plat/plat.h"
+#include "../../include/pn_engine_config.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <zlib.h>
+#endif
 #include "../nvn/nvn_obj.h"
 #include "../../include/pn_nvn.h"
 #ifndef PROG_MAGIC
@@ -13,6 +29,11 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// The capture's own types and kinds are the file's (nvn_capture.h)
+_Static_assert(sizeof(cap_tsub) == sizeof(PnVkbCapSub) && offsetof(cap_tsub, bytes) == offsetof(PnVkbCapSub, bytes), "PnVkbCapSub is cap_tsub");
+_Static_assert(PN_VKB_CAP_TEXTURE == CAP_K_TEX && PN_VKB_CAP_TEXTURE_IN_RECORD == CAP_K_TEXIN && PN_VKB_CAP_PROGRAM == CAP_K_PROG && PN_VKB_CAP_DESC_POOL == CAP_K_DPOOL, "the kinds of PnNvnCapKind");
+_Static_assert(PN_VKB_CAP_SYNC == CAP_K_SYNC && PN_VKB_CAP_SEGMENT == CAP_K_SEG && PN_VKB_CAP_MEMORY_POOL == CAP_K_POOL && CAP_K_N == 8, "the kinds of PnNvnCapKind");
 static uint64_t rs;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs >> 7; }
 #define R(n) (rnd() % (uint64_t)(n))
@@ -45,10 +66,10 @@ int dm_guest_stop_all(uint64_t ns) { fprintf(stderr, "stop %d\n", (int)(ns / 100
 void dm_guest_resume_all(void) { fprintf(stderr, "resume\n"); }
 int nvn_dpool_base(const void *pool, int tex) { return (int)((const dpool_t *)pool - O->dpool) * 100 + tex; }
 int nvn_host_readable(uint64_t a, uint64_t n) { return a >= (uint64_t)AT && a + n <= (uint64_t)AT + ALL && (a >> 12) % 11; }
-void plat_sha256(const void *p, size_t n, uint8_t md[32]) { uint64_t h = n; for (size_t i = 0; i < n; i++) h = mix(h ^ ((const uint8_t *)p)[i]); for (int i = 0; i < 4; i++) { memcpy(md + 8 * i, &h, 8); h = mix(h); } }
 void plat_sha256_init(plat_sha256_t *c) { memset(c, 0, sizeof *c); }
 void plat_sha256_update(plat_sha256_t *c, const void *p, size_t n) { uint64_t h; memcpy(&h, c, 8); for (size_t i = 0; i < n; i++) h = mix(h ^ ((const uint8_t *)p)[i]); memcpy(c, &h, 8); }
 void plat_sha256_final(uint8_t md[32], plat_sha256_t *c) { memset(md, 0, 32); memcpy(md, c, 8); }
+void plat_sha256(const void *p, size_t n, uint8_t md[32]) { plat_sha256_t c; plat_sha256_init(&c); plat_sha256_update(&c, p, n); plat_sha256_final(md, &c); }
 uLong compressBound(uLong n) { return n; }
 int compress2(Bytef *d, uLongf *dn, const Bytef *s, uLong n, int level) { (void)level; memcpy(d, s, n); *dn = n; return Z_OK; }
 uLong crc32(uLong c, const Bytef *p, uInt n) { for (uInt i = 0; i < n; i++) c = mix(c ^ p[i]) & 0xffffffff; return c; }
@@ -121,7 +142,7 @@ int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
 }
 
 // ---------- Vulkan: one buffer, filled with what the copy asks for ----------
-static struct { size_t n; uint8_t *p; } g_buf;
+static struct { size_t n; uint8_t *p; uint64_t made; } g_buf;
 static VkResult create_pool(VkDevice d, const VkCommandPoolCreateInfo *i, const VkAllocationCallbacks *a, VkCommandPool *o) { (void)d; (void)i; (void)a; *o = (VkCommandPool)(uintptr_t)1; return g_cfg % 23 == 5 ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }
 static VkResult alloc_cb(VkDevice d, const VkCommandBufferAllocateInfo *i, VkCommandBuffer *o) { (void)d; (void)i; *o = (VkCommandBuffer)(uintptr_t)1; return VK_SUCCESS; }
 static VkResult reset_cb(VkCommandBuffer c, VkCommandBufferResetFlags f) { (void)c; (void)f; return VK_SUCCESS; }
@@ -136,7 +157,7 @@ static VkResult submit(VkQueue q, uint32_t n, const VkSubmitInfo *i, VkFence f) 
 static VkResult wait_fences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t t) { (void)d; (void)n; (void)f; (void)all; (void)t; g_now += 7000000; return g_wait_fails ? VK_TIMEOUT : VK_SUCCESS; }
 static VkResult create_buffer(VkDevice d, const VkBufferCreateInfo *i, const VkAllocationCallbacks *a, VkBuffer *o) { (void)d; (void)a; g_buf.n = i->size; *o = (VkBuffer)(uintptr_t)1; return VK_SUCCESS; }
 static void requirements(VkDevice d, VkBuffer b, VkMemoryRequirements *r) { (void)d; (void)b; *r = (VkMemoryRequirements){g_buf.n, 16, 1}; }
-static VkResult alloc_memory(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *o) { (void)d; (void)a; *o = VK_NULL_HANDLE; if (mix(i->allocationSize) % 61 == 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY; g_buf.p = calloc(1, g_buf.n); *o = (VkDeviceMemory)(uintptr_t)1; return VK_SUCCESS; }
+static VkResult alloc_memory(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *o) { (void)d; (void)a; *o = VK_NULL_HANDLE; (void)i; if (mix(++g_buf.made) % 61 == 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY; g_buf.p = calloc(1, g_buf.n); *o = (VkDeviceMemory)(uintptr_t)1; return VK_SUCCESS; }
 static VkResult bind_buffer(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) { (void)d; (void)b; (void)m; (void)o; return VK_SUCCESS; }
 static VkResult map_memory(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize n, VkMemoryMapFlags f, void **p) { (void)d; (void)m; (void)o; (void)n; (void)f; *p = g_buf.p; return VK_SUCCESS; }
 static void destroy_buffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
@@ -151,8 +172,88 @@ static void image_to_buffer(VkCommandBuffer c, VkImage img, VkImageLayout l, VkB
         for (size_t at = r[i].bufferOffset; at < end; at++) g_buf.p[at] = (uint8_t)(v = v * 6364136223846793005ull + 1442695040888963407ull, v >> 56);
         h = mix(h ^ r[i].bufferOffset ^ (uint64_t)r[i].imageExtent.width << 20 ^ (uint64_t)r[i].imageExtent.height << 40 ^ r[i].imageExtent.depth);
     }
-    fprintf(stderr, "read image %d: %u copies, %zu bytes, %llx\n", (int)(uintptr_t)img, n, g_buf.n, (unsigned long long)h);
+    fprintf(stderr, "read image %d: %u copies, %llx\n", (int)(uintptr_t)img, n, (unsigned long long)h);
 }
+
+static void buffer_to_image(VkCommandBuffer c, VkBuffer b, VkImage img, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r) {
+    (void)c; (void)l; (void)b;
+    uint64_t h = 0;
+    for (uint32_t i = 0; i < n; i++) {   // the first bytes of each: how many there are, the subresources say
+        for (size_t at = r[i].bufferOffset; at < r[i].bufferOffset + 16 && at < g_buf.n; at++) h = mix(h ^ g_buf.p[at]);
+        h = mix(h ^ r[i].bufferOffset ^ (uint64_t)r[i].imageExtent.width << 20 ^ (uint64_t)r[i].imageExtent.height << 40 ^ r[i].imageExtent.depth ^ (uint64_t)r[i].imageSubresource.mipLevel << 32
+                ^ (uint64_t)r[i].imageSubresource.baseArrayLayer << 36 ^ (uint64_t)r[i].imageSubresource.aspectMask << 52);
+    }
+    fprintf(stderr, "write image %d: %u copies, %llx\n", (int)(uintptr_t)img, n, (unsigned long long)h);
+}
+
+// ---------- What the replayer uses: an image filled from a capture's bytes, and pictures of level 0 ----------
+static void refill(vka_img *im) {
+    uint64_t total = 0;
+    const char *wrong = NULL;
+    size_t n = 0;
+#ifdef OLD
+    cap_tsub *subs;
+    uint32_t ns = vcap_subs(im, &subs, &total);
+    uint8_t *px = malloc(total + 1);
+    for (size_t i = 0; i < total; i++) px[i] = (uint8_t)mix(i);
+    VkCommandBuffer cb = vcap_cb_begin();
+    if (cb) {
+        vcap_hbuf hb;
+        if (!vcap_hbuf_make(&hb, vcap_sub_off(subs, ns) + 16)) { vcap_cb_run(cb); wrong = "no staging buffer"; }
+        else {
+            const uint8_t *from = px;
+            for (uint32_t i = 0; i < ns; i++) { memcpy(hb.p + vcap_sub_off(subs, i), from, subs[i].bytes); from += subs[i].bytes; }
+            vcap_img_copy(cb, im, subs, ns, hb.b, 1);
+            if (!vcap_cb_run(cb)) wrong = "the upload did not finish";
+            vcap_hbuf_free(&hb);
+        }
+    }
+    uint8_t *level = vcap_img_level0(im, &n);
+    int shown = level && vcap_png("level.png", level, im->w, im->h, im->f.vk, g_cfg & 1);
+#else
+    uint32_t ns = pn_vkb_cap_subs(im, NULL, 0, &total);
+    PnVkbCapSub *subs = calloc(ns + 1, sizeof *subs);
+    pn_vkb_cap_subs(im, subs, ns, &total);
+    uint8_t *px = malloc(total + 1);
+    for (size_t i = 0; i < total; i++) px[i] = (uint8_t)mix(i);
+    VkCommandBuffer cb = pn_vkb_cap_begin();
+    if (cb) wrong = pn_vkb_cap_fill(cb, im, subs, ns, px, total);
+    uint8_t *level = pn_vkb_cap_level0(im, &n);
+    int shown = level && pn_vkb_cap_png("level.png", level, n, im->w, im->h, im->f.vk, g_cfg & 1);
+#endif
+    uint64_t h = 0;
+    for (size_t i = 0; level && i < n; i++) h = mix(h ^ level[i]);
+    fprintf(stderr, "filled: %u of %llu bytes, %s; level 0: %zu bytes, %llx, picture %d\n", ns, (unsigned long long)total, !cb ? "no command buffer" : wrong ? wrong : "done", n, (unsigned long long)h, shown);
+    free(level); free(px); free(subs);
+}
+#ifndef OLD
+void vka_cap_names(PnVkbCapNames *out) {
+    *out = (PnVkbCapNames){DMSH_CHAIN, DMSH_VK_CHAIN, DMSH_VK_DIR_PREFIX DMSH_VK_CHAIN "/" DMSH_VK_LIB_FILE, VKA_PCACHE_GEN, DM_GAME_ID, dm_main_build(), V.props.deviceName};
+}
+static void never(void) { fprintf(stderr, "a function the capture has no use for\n"); abort(); }
+static void say(const char *line) { LOG("%s", line); }
+static void barrier_at(void *cb, const char *file, int line) { vka_barrier_at(cb, file, line); }
+static int submit_and_wait(void *cb, uint64_t fence) { (void)cb; (void)fence; return wait_fences(NULL, 1, NULL, 1, 0) == VK_SUCCESS; }
+static VkResult reset_fences(VkDevice d, uint32_t n, const VkFence *f) { (void)d; (void)n; (void)f; return VK_SUCCESS; }
+static void device(void) {
+    PnVkbTexHost host;
+    PnVkbTexDevice dev = {.device = (void *)1};
+    void (*nothing)(void) = never;
+    for (size_t i = 0; i + 8 <= sizeof host; i += 8) memcpy((uint8_t *)&host + i, &nothing, 8);
+    for (size_t i = 0; i + 8 <= sizeof dev.fns; i += 8) memcpy((uint8_t *)&dev.fns + i, &nothing, 8);
+    host.log = say;
+    host.barrier = barrier_at;
+    host.memory_type = vka_mem_type;
+    host.submit_and_wait = submit_and_wait;
+#define F(name, f) dev.fns.name = (void (*)(void))f
+    F(create_command_pool, create_pool); F(allocate_command_buffers, alloc_cb); F(reset_command_buffer, reset_cb); F(begin_command_buffer, begin_cb); F(end_command_buffer, end_cb);
+    F(cmd_pipeline_barrier, barrier); F(create_fence, create_fence); F(reset_fences, reset_fences); F(create_buffer, create_buffer); F(buffer_requirements, requirements);
+    F(allocate_memory, alloc_memory); F(bind_buffer_memory, bind_buffer); F(map_memory, map_memory); F(destroy_buffer, destroy_buffer); F(free_memory, free_memory);
+    F(cmd_copy_image_to_buffer, image_to_buffer); F(cmd_copy_buffer_to_image, buffer_to_image);
+#undef F
+    if (!pn_vkb_tex_init(&host, &dev)) abort();
+}
+#endif
 
 // ---------- The made-up game ----------
 static uint8_t *address(void) {
@@ -308,8 +409,11 @@ static void run(void) {
     g_wait_fails = !R(20);
     vk = (vka_fns){.vkCreateCommandPool = create_pool, .vkAllocateCommandBuffers = alloc_cb, .vkResetCommandBuffer = reset_cb, .vkBeginCommandBuffer = begin_cb, .vkEndCommandBuffer = end_cb, .vkCmdPipelineBarrier = barrier,
         .vkCreateFence = create_fence, .vkDestroyFence = destroy_fence, .vkQueueSubmit = submit, .vkWaitForFences = wait_fences, .vkCreateBuffer = create_buffer, .vkGetBufferMemoryRequirements = requirements,
-        .vkAllocateMemory = alloc_memory, .vkBindBufferMemory = bind_buffer, .vkMapMemory = map_memory, .vkDestroyBuffer = destroy_buffer, .vkFreeMemory = free_memory, .vkCmdCopyImageToBuffer = image_to_buffer};
+        .vkAllocateMemory = alloc_memory, .vkBindBufferMemory = bind_buffer, .vkMapMemory = map_memory, .vkDestroyBuffer = destroy_buffer, .vkFreeMemory = free_memory, .vkCmdCopyImageToBuffer = image_to_buffer, .vkCmdCopyBufferToImage = buffer_to_image};
     pthread_mutex_init(&V.qmu, NULL);
+#ifndef OLD
+    device();
+#endif
     for (int frame = 0; frame < 7; frame++) {
         for (int n = R(12) ? 1 + (int)R(3) : 0; n; n--) {
             uint64_t handles[4];
@@ -327,6 +431,7 @@ static void run(void) {
         nvn_cap_present(R(12) ? &O->tex[R(NTEX)] : NULL, R(2) ? crop : NULL);
         g_now += 9000000;
     }
+    for (int i = 0; i < 6; i++) refill(&g_im[R(NIMG)]);
     int refs = 0;
     for (int i = 0; i < NIMG; i++) refs += g_im[i].refs;
     fprintf(stderr, "%d images still held\n", refs);
@@ -340,6 +445,7 @@ int main(int argc, char **argv) {
             char dir[16];
             snprintf(dir, sizeof dir, "%d", g_cfg);
             if (mkdir(dir, 0777) || chdir(dir) || !freopen("log", "w", stderr)) _exit(2);
+            setvbuf(stderr, NULL, _IONBF, 0);   // in turn with the lines of the library
             run();
             fflush(NULL);
             _exit(0);

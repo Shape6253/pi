@@ -1,4 +1,4 @@
-// NVN frame capture and replay (DM_NVN_CAPTURE): the file format and the record relocation shared by the host's capture (engine/gfx/vk_android/vka_capture.c) and the
+// NVN frame capture and replay (DM_NVN_CAPTURE): the file format and the record relocation shared by the host's capture (crates/rt-vk-backend/src/diag/capture) and the
 // replayer (vka_replay.c). The walk over the records and the file's writer: crates/rt-nvn/src/capture.rs
 //
 // A capture is one file: an 16-byte file header, then chunks {tag, codec, raw length, stored length, submit, bytes}. Submit 0 is the state at the first submit of the frame
@@ -91,7 +91,7 @@ typedef PnNvnCapBuf cap_buf;
 #define cap_buf_put pn_nvn_cap_buf_put
 #define cap_buf_free pn_nvn_cap_buf_free
 
-// Host hooks (vka_capture.c): rt-nvn host/submit.rs and present.rs call them at each submit (under the submit lock, before the replay) and each present (before it is queued)
+// Host hooks (rt-vk-backend diag/capture): rt-nvn host/submit.rs and present.rs call them at each submit (under the submit lock, before the replay) and each present (before it is queued)
 void nvn_cap_submit(int n, const uint64_t *handles);
 void nvn_cap_submit_end(void);
 void nvn_cap_present(const tex_t *t, const int crop[4]);

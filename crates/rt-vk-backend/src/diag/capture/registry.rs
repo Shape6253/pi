@@ -52,14 +52,12 @@ fn same(a: &PnVkbCapTexture, b: &PnVkbCapTexture) -> bool {
 
 impl Capture {
     pub(super) fn write_registries(&mut self) {
-        // SAFETY: plain queries.
-        let (textures, samplers) = unsafe { ((self.h.textures)(), (self.h.samplers)()) };
+        let (textures, samplers) = ((self.h.textures)(), (self.h.samplers)());
         let mut rows = Vec::new();
         for i in 0..textures {
             // SAFETY: integers and pointers, valid with all bytes 0.
             let mut e: PnVkbCapTexture = unsafe { MaybeUninit::zeroed().assume_init() };
-            // SAFETY: a place for the entry.
-            let ok = unsafe { (self.h.texture)(i, &mut e) };
+            let ok = (self.h.texture)(i, &mut e);
             let had = entry(&mut self.registry.textures, i);
             let unchanged = match had {
                 Some(had) => ok && same(had, &e),
@@ -97,8 +95,7 @@ impl Capture {
         let mut rows = Vec::new();
         for id in 0..samplers {
             let mut sampler = PnTexSampler::default();
-            // SAFETY: a place for the entry.
-            if !unsafe { (self.h.sampler)(id, &mut sampler) } {
+            if !(self.h.sampler)(id, &mut sampler) {
                 continue;
             }
             let row = SamplerRow {

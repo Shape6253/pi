@@ -1,4 +1,4 @@
-// The frame replayer on the phone: replays a frame captured with DM_NVN_CAPTURE on Android (vka_capture.c) against this build's Vulkan replay, without the game, and compares the
+// The frame replayer on the phone: replays a frame captured with DM_NVN_CAPTURE on Android (rt-vk-backend diag/capture) against this build's Vulkan replay, without the game, and compares the
 // presented frame with the live one. It walks the capture as the removed Apple replayer did: the same chunk walk and record relocation (rt-nvn capture.rs), the replay's own
 // gpb_* entry points (vka_*.c) and the NVN layer's side tables (rt-nvn host/pools.rs, rt-nvn host/desc_pools.rs) through two setters. It lives in libnxhost.so (nxhost_replay); app/host/nxreplay.c is the executable that runs it
 // from adb shell (peanuts-docs/development/android/TESTING.md "Frame capture and replay"):
@@ -8,18 +8,21 @@
 // --list: the textures the frame's records name, with their images; --dump: PNGs of those serials' level 0; --dump-rt: of every colour image the GPU wrote among them;
 // --dump-gpu: of every colour image the GPU wrote, named by the records or not (intermediate targets: a scene before its upscaler).
 // Exit status: 0 the frame equals the live one (within --max-pixels), 1 it differs, 2 the capture cannot be replayed by this build ([RED] line)
-#include "vka_capture.h"
+#include "vka.h"
+#include "../../host/plat/plat.h"
+#include "../nvn/nvn_capture.h"
+#include "../nvn/dmsh_chain_vk.h"
 #include "vka_hal.h"   // vka_shadow_on, vka_shadow_sync_pre (the warm restore on the shadow pool)
 #include "../nvn/nvn_gpu.h"
 #include "../nvn/nvn_dirty.h"
 #include "../nvn/nvn_hmap.h"
+void nvn_dpool_base_set(const void *pool, int tex_base, int samp_base);
 void nvn_pool_note(const void *pool);   // rt-nvn host/pools.rs: the replay reads pools only through the live pool table
 #include "../nvn/dmsh_chain.h"
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -31,6 +34,17 @@ void nvn_pool_note(const void *pool);   // rt-nvn host/pools.rs: the replay read
 #endif
 void crash_install(void);
 #define RFAIL(...) do { fprintf(stdout, "[RED] nxreplay: " __VA_ARGS__); fputc('\n', stdout); fflush(stdout); _exit(2); } while (0)
+
+// For the capture (rt-vk-backend diag/capture/host.rs), whose crate cannot see these
+void vka_cap_names(PnVkbCapNames *out) {
+    out->chain = DMSH_CHAIN;
+    out->vk_chain = DMSH_VK_CHAIN;
+    out->library = DMSH_VK_DIR_PREFIX DMSH_VK_CHAIN "/" DMSH_VK_LIB_FILE;
+    out->generation = VKA_PCACHE_GEN;
+    out->title = DM_GAME_ID;
+    out->build = dm_main_build();
+    out->device = V.props.deviceName;
+}
 
 typedef struct { cap_chunk c; uint8_t *d; } chunk;
 static chunk *rp_ch; static size_t rp_nch;
@@ -146,40 +160,32 @@ static void add_pools(const uint8_t *d, size_t n) {   // the replay's pool list,
     }
 }
 // A TPIX chunk: the image made as the replay makes it (vka_tex_get), then its levels and slices copied in from the captured bytes
-static uint64_t g_fill_n, g_fill_bytes;
+static uint64_t g_fill_n;
 static void fill_tex(const uint8_t *d, size_t n) {
     cap_tpix h; if (n < sizeof h) RFAIL("short texture chunk");
     memcpy(&h, d, sizeof h); cap_tex_fields(&h.t, &rp_dec, NULL);
+    if ((n - sizeof h) / sizeof(cap_tsub) < h.nsub) RFAIL("short texture chunk");
     const uint8_t *cs = d + sizeof h, *px = cs + (size_t)h.nsub * sizeof(cap_tsub);
-    VkCommandBuffer cb = vcap_cb_begin(); if (!cb) RFAIL("no command buffer");
+    VkCommandBuffer cb = pn_vkb_cap_begin(); if (!cb) RFAIL("no command buffer");
     vka_img *im = vka_tex_get(&h.t, cb);
-    if (!im) { vcap_cb_run(cb); RFAIL("texture ser=%llu %ux%u: the replay made no image for it", (unsigned long long)h.t.serial, h.width, h.height); }
-    cap_tsub *subs; uint64_t total; uint32_t ns = vcap_subs(im, &subs, &total);
-    // Another format of the same texel size: live, the texture shared an image another texture of that memory made first (vka_tex.c same_shape, learned view formats);
-    // here the captured textures are made in another order. The bytes are the same texels (each subresource's size is checked below), so they fill its own image
+    if (!im) { pn_vkb_cap_run(); RFAIL("texture ser=%llu %ux%u: the replay made no image for it", (unsigned long long)h.t.serial, h.width, h.height); }
+    uint32_t ns = pn_vkb_cap_subs(im, NULL, 0, NULL);
+    // Another format of the same texel size: live, the texture shared an image another texture of that memory made first (vka_tex.c same_shape, learned view formats); here the captured textures are made in another order. The bytes are the same texels (each subresource's size is checked below), so they fill its own image
     if ((uint32_t)im->f.vk != h.pixfmt) { static int n; if (n++ < 4) VLOG("nxreplay: texture ser=%llu captured as VkFormat %u, made as VkFormat %d: filled with the same bytes", (unsigned long long)h.t.serial, h.pixfmt, im->f.vk); }
     if (im->w != h.width || im->h != h.height || im->levels != h.levels || im->layers != h.slices || ns != h.nsub) {
-        vcap_cb_run(cb);
+        pn_vkb_cap_run();
         RFAIL("texture ser=%llu: captured as %ux%u VkFormat %u, %u levels, %u layers; this build makes it %ux%u VkFormat %d, %u levels, %u layers (the replay's image creation changed)",
               (unsigned long long)h.t.serial, h.width, h.height, h.pixfmt, h.levels, h.slices, im->w, im->h, im->f.vk, im->levels, im->layers);
     }
-    vcap_hbuf hb; if (!vcap_hbuf_make(&hb, pn_vkb_cap_staging_bytes((const PnVkbCapSub *)subs, ns) + 16)) { vcap_cb_run(cb); RFAIL("no staging buffer for texture ser=%llu", (unsigned long long)h.t.serial); }
-    VkDeviceSize off = 0; const uint8_t *src = px;
-    for (uint32_t i = 0; i < ns; i++) {
-        cap_tsub c; memcpy(&c, cs + (size_t)i * sizeof c, sizeof c);
-        if (c.bytes != subs[i].bytes || src + c.bytes > d + n) { vcap_cb_run(cb); RFAIL("texture ser=%llu: subresource %u differs from the capture's", (unsigned long long)h.t.serial, i); }
-        memcpy(hb.p + off, src, (size_t)c.bytes); src += c.bytes; off += (c.bytes + 15) & ~15ull;
-    }
-    vcap_img_copy(cb, im, subs, ns, hb.b, 1);
-    if (!vcap_cb_run(cb)) RFAIL("texture ser=%llu: the upload did not finish", (unsigned long long)h.t.serial);
+    const char *wrong = pn_vkb_cap_fill(cb, im, (const PnVkbCapSub *)cs, h.nsub, px, (size_t)(d + n - px));
+    if (wrong) RFAIL("texture ser=%llu: %s", (unsigned long long)h.t.serial, wrong);
     im->track = 0; im->gpu_owned = 1;   // the captured pixels stay, CPU-written or not: no upload from the pools over them, and no eviction (made again it would hold the pools' bytes)
-    vcap_hbuf_free(&hb); free(subs);
-    g_fill_n++; g_fill_bytes += total;
+    g_fill_n++;
 }
 static void check_programs(const char *cap_chain) {
     int missing = 0;
     for (uint32_t i = 0; i < rp_npr; i++) {
-        uint64_t now[6]; vcap_iface(&rp_pr[i], now);
+        uint64_t now[6]; pn_vkb_cap_iface(&rp_pr[i], &now);
         for (int st = 0; st < 6; st++) {
             if (now[st] == rp_prc[i].iface[st]) continue;
             if (!now[st] || !rp_prc[i].iface[st]) { missing++; printf("[RED] nxreplay: program #%u stage %d: %s in this build's library than at capture\n", i, st, now[st] ? "a shader now, none" : "no shader now, one"); continue; }
@@ -322,7 +328,7 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
     if (strcmp(backend, "vulkan")) RFAIL("the capture is of the %s replay: this replayer replays Android captures (DM_NVN_CAPTURE on the phone)", backend);
     if (strcmp(title, DM_GAME_ID)) RFAIL("the capture is of %s, this replayer is built for %s", title, DM_GAME_ID);
     if (ln != strlen(cap_layout()) || memcmp(lay, cap_layout(), ln)) RFAIL("the capture's record layout differs from this build's (nvn_obj.h or ir/ops.toml changed since the capture): capture again");
-    if (!head_get(head, hn, "iface", v, sizeof v) || atoi(v) != VCAP_IFACE) RFAIL("the capture's shader interface hashes are of another kind: capture again");
+    if (!head_get(head, hn, "iface", v, sizeof v) || atoi(v) != PN_VKB_CAP_IFACE) RFAIL("the capture's shader interface hashes are of another kind: capture again");
     // the IR schema the records follow (ir/ops.toml); a capture without the line predates it and has schema 1's records, as the layout check above holds
     if (head_get(head, hn, "ir_schema", v, sizeof v) && strtoul(v, NULL, 10) != IR_SCHEMA_VERSION) RFAIL("the capture's command IR is schema %s, this build reads schema %u: capture again", v, IR_SCHEMA_VERSION);
     printf("capture %s: %s frame %s, build %s, host %s, chain %s (this build: chain %s)\n", path, title, frame, build, commit, chain, DMSH_CHAIN);
@@ -474,18 +480,20 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
         gpb_set_frame(fno + 1); gpb_sub_begin(); gpb_sub_commit(); gpb_finish();   // collects the frame's GPU timestamps
         double gpu = gpb_gpu_ms(fno), cpu = exec_ns / 1e6;
         tex_t pt; uint64_t pv = pres->tex; if (!dec_obj(NULL, CAP_K_TEX, &pv, NULL, 0)) RFAIL("the presented texture is not in the capture"); pt = *(const tex_t *)(uintptr_t)pv;
-        uint8_t md[32]; uint64_t bytes; uint32_t w, h, pf; char out[65], pngp[1200]; cap_buf mine = {0};
+        PnVkbCapPresent now = {0}; char out[65], pngp[1200]; size_t npix = 0;
         if (png) snprintf(pngp, sizeof pngp, "%s", png); else if (nopng) pngp[0] = 0; else snprintf(pngp, sizeof pngp, "%s/%s.replay%d.png", outdir, cname, index + rep);
-        if (!vcap_digest(&pt, md, &bytes, &w, &h, &pf, pngp, flip, &mine)) RFAIL("the presented texture cannot be read back");
-        for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", md[i]);
-        int same = !memcmp(md, pres->sha256, 32); same_all &= same;
-        uint64_t npx = 0; uint32_t big = 0, x0 = UINT32_MAX, x1 = 0, y0 = UINT32_MAX, y1 = 0; int have_px = !same && lpix && lpixn == mine.n && w == pres->width && h == pres->height && pf == pres->pixfmt && w && h;
-        if (have_px) { size_t bpp = (size_t)(mine.n / ((uint64_t)w * h));
-            for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) { const uint8_t *a = lpix + ((size_t)y * w + x) * bpp, *b = mine.p + ((size_t)y * w + x) * bpp; uint32_t dv = 0;
+        uint8_t *pix = pn_vkb_cap_digest(&pt, pngp, flip, &now, &npix);
+        if (!pix) RFAIL("the presented texture cannot be read back");
+        uint32_t w = now.width, h = now.height, pf = now.pixfmt;
+        for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", now.sha256[i]);
+        int same = !memcmp(now.sha256, pres->sha256, 32); same_all &= same;
+        uint64_t npx = 0; uint32_t big = 0, x0 = UINT32_MAX, x1 = 0, y0 = UINT32_MAX, y1 = 0; int have_px = !same && lpix && lpixn == npix && w == pres->width && h == pres->height && pf == pres->pixfmt && w && h;
+        if (have_px) { size_t bpp = (size_t)(npix / ((uint64_t)w * h));
+            for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) { const uint8_t *a = lpix + ((size_t)y * w + x) * bpp, *b = pix + ((size_t)y * w + x) * bpp; uint32_t dv = 0;
                 for (size_t k = 0; k < bpp; k++) dv = MAX(dv, (uint32_t)abs((int)a[k] - (int)b[k]));
                 if (dv) { npx++; big = MAX(big, dv); x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); } } }
         int ok = same || (have_px && npx <= maxpx); ok_all &= ok; if (have_px) worst_px = MAX(worst_px, npx);
-        cap_buf_free(&mine);
+        free(pix);
         if (have_px) printf("replay %d: %llu pixels differ from the live frame (largest byte difference %u, x %u-%u y %u-%u)\n", index + rep, (unsigned long long)npx, big, x0, x1, y0, y1);
         printf("replay %d: digest %s %s live %s (%ux%u VkFormat %u)%s%s\n", index + rep, out, same ? "==" : "!=", live, w, h, pf, pngp[0] ? " → " : "", pngp);
         printf("replay %d: submits CPU %.2f ms (recording, %u submits), GPU %.2f ms, wall %.2f ms to the last fence; %llu draws (%llu skipped), %llu dispatches, %llu render passes, %llu pipelines made; "
@@ -524,8 +532,8 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
                 char sv[32]; snprintf(sv, sizeof sv, "%llu", (unsigned long long)t->serial); int want = 0;
                 if (dump) { const char *p = dump; size_t l = strlen(sv); while ((p = strstr(p, sv))) { if ((p == dump || p[-1] == ',') && (p[l] == 0 || p[l] == ',')) { want = 1; break; } p += l; } }
                 if (dump_rt && im->gpu_owned && im->f.kind < 3 && !again) want = 1;
-                if (want) { size_t n = 0; uint8_t *px = vcap_img_level0(im, &n); char pp[1300]; snprintf(pp, sizeof pp, "%s/%s.r%d_%s.png", outdir, cname, index + rep, sv);
-                    if (px && vcap_png(pp, px, im->w, im->h, im->f.vk, flip)) printf("  ser=%s → %s\n", sv, pp); else printf("  ser=%s: no picture (VkFormat %d)\n", sv, im->f.vk); free(px); }
+                if (want) { size_t n = 0; uint8_t *px = pn_vkb_cap_level0(im, &n); char pp[1300]; snprintf(pp, sizeof pp, "%s/%s.r%d_%s.png", outdir, cname, index + rep, sv);
+                    if (px && pn_vkb_cap_png(pp, px, n, im->w, im->h, im->f.vk, flip)) printf("  ser=%s → %s\n", sv, pp); else printf("  ser=%s: no picture (VkFormat %d)\n", sv, im->f.vk); free(px); }
                 vka_tex_drop(im);
             }
             nvn_hm_clear(&seen, NULL);
@@ -535,18 +543,18 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
             for (int i = 0; i < n; i++) { vka_img *im = ims[i];
                 int named = 0; if (dump) { char sv[32]; snprintf(sv, sizeof sv, "%llu", (unsigned long long)im->serial); size_t l = strlen(sv);
                     for (const char *p = dump; (p = strstr(p, sv)); p += l) if ((p == dump || p[-1] == ',') && (p[l] == 0 || p[l] == ',')) { named = 1; break; } }
-                if (((dump_gpu && im->gpu_owned) || named) && im->f.kind < 3 && im->w >= 64 && im->h >= 64) { size_t nb = 0; uint8_t *px = vcap_img_level0(im, &nb); char pp[1300];
+                if (((dump_gpu && im->gpu_owned) || named) && im->f.kind < 3 && im->w >= 64 && im->h >= 64) { size_t nb = 0; uint8_t *px = pn_vkb_cap_level0(im, &nb); char pp[1300];
                     snprintf(pp, sizeof pp, "%s/%s.r%d_g%llu_%ux%u_f%d.png", outdir, cname, index + rep, (unsigned long long)im->serial, im->w, im->h, im->f.vk);
-                    if (px && vcap_png(pp, px, im->w, im->h, im->f.vk, flip)) printf("  gpu ser=%llu %ux%u VkFormat %d → %s\n", (unsigned long long)im->serial, im->w, im->h, im->f.vk, pp);
+                    if (px && pn_vkb_cap_png(pp, px, nb, im->w, im->h, im->f.vk, flip)) printf("  gpu ser=%llu %ux%u VkFormat %d → %s\n", (unsigned long long)im->serial, im->w, im->h, im->f.vk, pp);
                     else printf("  gpu ser=%llu %ux%u: no picture (VkFormat %d)\n", (unsigned long long)im->serial, im->w, im->h, im->f.vk); free(px); }
                 vka_tex_drop(im); }
             free(ims);
             for (const char *p = dump; p && *p; ) {   // --dump serials by the serial map (a serial whose image another serial made: im->serial is that one's)
                 char *e; unsigned long long sv = strtoull(p, &e, 10); if (e == p) break; p = *e == ',' ? e + 1 : e;
                 vka_img *im = vka_tex_acquire(sv); if (!im) { printf("  ser=%llu: no image\n", sv); continue; }
-                size_t nb = 0; uint8_t *px = im->f.kind < 3 ? vcap_img_level0(im, &nb) : NULL; char pp[1300];
+                size_t nb = 0; uint8_t *px = im->f.kind < 3 ? pn_vkb_cap_level0(im, &nb) : NULL; char pp[1300];
                 snprintf(pp, sizeof pp, "%s/%s.r%d_s%llu_%ux%u_f%d.png", outdir, cname, index + rep, sv, im->w, im->h, im->f.vk);
-                if (px && vcap_png(pp, px, im->w, im->h, im->f.vk, flip)) printf("  ser=%llu (image of serial %llu%s) %ux%u VkFormat %d → %s\n", sv, (unsigned long long)im->serial, im->gpu_owned ? ", gpu-written" : "", im->w, im->h, im->f.vk, pp);
+                if (px && pn_vkb_cap_png(pp, px, nb, im->w, im->h, im->f.vk, flip)) printf("  ser=%llu (image of serial %llu%s) %ux%u VkFormat %d → %s\n", sv, (unsigned long long)im->serial, im->gpu_owned ? ", gpu-written" : "", im->w, im->h, im->f.vk, pp);
                 else printf("  ser=%llu: no picture (VkFormat %d)\n", sv, im->f.vk);
                 if (px && nb) { snprintf(pp, sizeof pp, "%s/%s.r%d_s%llu_%ux%u_f%d.raw", outdir, cname, index + rep, sv, im->w, im->h, im->f.vk); FILE *rf = fopen(pp, "wb"); if (rf) { fwrite(px, 1, nb, rf); fclose(rf); printf("  ser=%llu raw level 0 (%zu bytes) → %s\n", sv, nb, pp); } }
                 free(px); vka_tex_drop(im);

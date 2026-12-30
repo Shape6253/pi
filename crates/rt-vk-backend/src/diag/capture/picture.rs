@@ -73,35 +73,21 @@ fn shown(format: i32) -> Option<(usize, Rgb)> {
 }
 
 /// The rows of a PNG (a filter byte of 0, then 8-bit RGBA) of `width` times `height` pixels in `format`, rows packed.
-/// `flip`: the bottom row first. Opaque, as a render target's alpha is often 0. False = a format it cannot show.
-///
-/// # Safety
-///
-/// `pixels` has the pixels, `out` has room for `(width * 4 + 1) * height` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_picture(
-    pixels: *const u8,
+/// `flip`: the bottom row first. Opaque, as a render target's alpha is often 0. `None` = a format it cannot show.
+pub(super) fn picture(
+    pixels: &[u8],
     width: u32,
     height: u32,
     format: i32,
     flip: bool,
-    out: *mut u8,
-) -> bool {
-    let Some((size, rgb)) = shown(format) else {
-        return false;
-    };
+) -> Option<Vec<u8>> {
+    let (size, rgb) = shown(format)?;
     let (w, h) = (width as usize, height as usize);
-    if w == 0 || h == 0 {
-        return true;
+    let mut out = vec![0; (w * 4 + 1) * h];
+    let pixels = pixels.get(..w * h * size)?;
+    if w == 0 {
+        return Some(out);
     }
-    // SAFETY: as documented.
-    let (pixels, out) = unsafe {
-        out.write_bytes(0, (w * 4 + 1) * h);
-        (
-            std::slice::from_raw_parts(pixels, w * h * size),
-            std::slice::from_raw_parts_mut(out, (w * 4 + 1) * h),
-        )
-    };
     for (y, row) in out.chunks_exact_mut(w * 4 + 1).enumerate() {
         let from = if flip { h - 1 - y } else { y };
         let line = pixels[from * w * size..].chunks_exact(size);
@@ -110,7 +96,7 @@ pub unsafe extern "C" fn pn_vkb_cap_picture(
             to.copy_from_slice(&[r, g, b, 255]);
         }
     }
-    true
+    Some(out)
 }
 
 /// Bytes per pixel accepted by the live screenshot command, or zero.
@@ -239,27 +225,19 @@ fn shot_gamma_and_limits() {
 mod tests {
     use super::*;
 
-    fn picture(pixels: &[u8], (w, h): (u32, u32), format: i32, flip: bool) -> Option<Vec<u8>> {
-        let mut out = vec![7; ((w * 4 + 1) * h) as usize];
-        // SAFETY: the pixels and the room for them.
-        let ok =
-            unsafe { pn_vkb_cap_picture(pixels.as_ptr(), w, h, format, flip, out.as_mut_ptr()) };
-        ok.then_some(out)
-    }
-
     #[test]
     fn rows_are_opaque_and_may_be_turned_over() {
         let px = [1, 2, 3, 0, 4, 5, 6, 0];
         let row = |a: u8| [0, a + 2, a + 1, a, 255];
         let want = |rows: [u8; 2]| Some(rows.map(row).concat());
-        assert_eq!(picture(&px, (1, 2), B8G8R8A8_UNORM, false), want([1, 4]));
-        assert_eq!(picture(&px, (1, 2), B8G8R8A8_UNORM, true), want([4, 1]));
-        assert_eq!(picture(&px, (1, 1), 0, false), None);
+        assert_eq!(picture(&px, 1, 2, B8G8R8A8_UNORM, false), want([1, 4]));
+        assert_eq!(picture(&px, 1, 2, B8G8R8A8_UNORM, true), want([4, 1]));
+        assert_eq!(picture(&px, 1, 1, 0, false), None);
     }
 
     #[test]
     fn floats_are_shown_as_srgb() {
-        let grey = |v: f32| picture(&v.to_ne_bytes(), (1, 1), R32_SFLOAT, false).map(|p| p[1]);
+        let grey = |v: f32| picture(&v.to_ne_bytes(), 1, 1, R32_SFLOAT, false).map(|p| p[1]);
         assert_eq!(
             [-1.0, 0.5, 3.0, f32::NAN].map(grey),
             [0, 128, 255, 0].map(Some)
@@ -267,7 +245,7 @@ mod tests {
         // 1.0, 0.5 and infinity as 11, 11 and 10 bits
         let px = (15u32 << 6 | 14 << 17 | 31 << 27).to_le_bytes();
         assert_eq!(
-            picture(&px, (1, 1), B10G11R11_UFLOAT_PACK32, false),
+            picture(&px, 1, 1, B10G11R11_UFLOAT_PACK32, false),
             Some(vec![0, 255, 188, 255, 255])
         );
     }

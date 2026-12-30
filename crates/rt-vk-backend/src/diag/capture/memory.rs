@@ -257,14 +257,11 @@ impl Capture {
             };
             let head = plain(std::slice::from_ref(&head));
             let tag = u32::from_le_bytes(*b"REGN");
-            // SAFETY: the chunk's bytes, as many as it is said to have.
-            unsafe {
-                (self.h.begin)(tag, self.submit, head.len() as u64 + r.size);
-                (self.h.bytes)(head.as_ptr().cast(), head.len());
-            }
+            (self.h.begin)(tag, self.submit, head.len() as u64 + r.size);
+            (self.h.bytes)(head);
             self.pieces(r.lo, r.size, |p, n| {
                 // SAFETY: memory of the region.
-                unsafe { (self.h.bytes)(p.cast(), n) }
+                (self.h.bytes)(unsafe { std::slice::from_raw_parts(p.cast(), n) })
             });
             self.memory.0[i].hashes = hashes;
         }

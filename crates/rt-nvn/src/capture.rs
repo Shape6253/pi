@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-//! Frame captures (`DM_NVN_CAPTURE`, `engine/gfx/vk_android/vka_capture.c`; the format is in `engine/gfx/nvn/nvn_capture.h`):
+//! Frame captures (`DM_NVN_CAPTURE`, `rt-vk-backend` `diag/capture`; the format is in `engine/gfx/nvn/nvn_capture.h`):
 //! where a record holds an address or a pointer, and the capture's file.
 //!
 //! A capture holds the frame's command records, and those hold host addresses. [`pn_nvn_cap_record`] walks them: the capture

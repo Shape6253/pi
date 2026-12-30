@@ -83,6 +83,10 @@ PROFILE_MOVES = {
         ("engine/host/main.c",
          'pn_nvn_profile(&(PnNvnProfile){.app_pool = DM_GAME_APP_POOL, .key_skip_offset = DM_GAME_SHADER_KEY_SKIP_OFF, .key_skip_length = DM_GAME_SHADER_KEY_SKIP_LEN, .flushed_textures = DM_GAME_TEX_FLUSH_UPLOAD, .render_condition = DM_GAME_RENDER_COND, .hold_frames = DM_GAME_FPS_HOLD, .every_tick = DM_GAME_PRESENT_DISPLAY});'),
     ),
+    "engine/gfx/vk_android/vka_capture.c": (   # the title in a capture's header
+        ("engine/gfx/vk_android/vka_replay.c",
+         'out->title = DM_GAME_ID;'),
+    ),
     "engine/host/plat/movie_avc_android.c": (
         ("engine/host/main.c",
          'pn_hz_movie_profile(DM_GAME_AVC_LOW_LATENCY, DM_GAME_MOVIE_NV12_COLORSPACE);'),

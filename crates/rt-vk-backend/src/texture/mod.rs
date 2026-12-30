@@ -37,6 +37,8 @@ mod upload;
 mod view_formats;
 pub(crate) mod vk;
 mod vpool_spill;
+#[cfg_attr(not(any(target_os = "android", feature = "c-host")), allow(dead_code))]
+pub(crate) mod whole;
 mod write_back;
 
 pub use aliases::*;

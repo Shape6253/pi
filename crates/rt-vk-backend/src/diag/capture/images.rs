@@ -11,7 +11,6 @@ use rt_ir::objects::PnNvnTexture;
 use rt_texture::format::vk;
 use rt_texture::image::PnTexImg;
 use std::collections::HashMap;
-use std::ffi::CStr;
 
 /// The live images looked at.
 const LIVE: usize = 16384;
@@ -35,6 +34,13 @@ pub struct PnVkbCapSub {
     pub row: u64,
     pub img: u64,
     pub bytes: u64,
+}
+
+impl PnVkbCapSub {
+    /// Its plane's `VkImageAspectFlags`, for copies between the image and a buffer.
+    pub(crate) fn aspect(&self, im: &PnTexImg) -> u32 {
+        block(im, self.plane).aspect
+    }
 }
 
 /// A plane of an image.
@@ -122,7 +128,7 @@ fn block(im: &PnTexImg, plane: u32) -> Block {
 
 /// Its subresources, planes first, then levels, then layers; none for an image that cannot be read back: a multisampled one,
 /// or a format without a known block.
-fn subresources(im: &PnTexImg) -> Vec<PnVkbCapSub> {
+pub(super) fn subresources(im: &PnTexImg) -> Vec<PnVkbCapSub> {
     if im.game_samples() > 1 || im.img.is_null() {
         return Vec::new();
     }
@@ -288,25 +294,16 @@ impl Capture {
         };
         let total: u64 = subs.iter().map(|s| s.bytes).sum();
         let mut pixels = vec![0; total as usize];
-        // SAFETY: the image is held, and `pixels` has room for its subresources.
-        let wrong = unsafe { (self.h.read)(image, subs.as_ptr(), head.subs, pixels.as_mut_ptr()) };
-        if !wrong.is_null() {
-            // SAFETY: a text of the host's.
-            let why = unsafe { CStr::from_ptr(wrong) }.to_string_lossy();
-            self.fail(&why);
+        if let Err(why) = (self.h.read)(im, &subs, &mut pixels) {
+            self.fail(why);
             return;
         }
         self.encode_texture(&mut head.texture, TextureOf::Contents);
         let head = [head];
         let parts = [plain(&head), plain(&subs), &pixels];
         let n: usize = parts.iter().map(|p| p.len()).sum();
-        // SAFETY: the chunk's bytes, as many as it is said to have.
-        unsafe {
-            (self.h.begin)(u32::from_le_bytes(*b"TPIX"), self.submit, n as u64);
-            for p in parts {
-                (self.h.bytes)(p.as_ptr().cast(), p.len());
-            }
-        }
+        (self.h.begin)(u32::from_le_bytes(*b"TPIX"), self.submit, n as u64);
+        parts.into_iter().for_each(self.h.bytes);
         self.counts.image_bytes += total;
         self.counts.images += 1;
     }
@@ -336,52 +333,4 @@ pub unsafe extern "C" fn pn_vkb_cap_subs(
         *total = subs.iter().map(|s| s.bytes).sum();
     }
     subs.len() as u32
-}
-
-/// A plane's `VkImageAspectFlags`, for copies between the image and a buffer.
-///
-/// # Safety
-///
-/// `image` is an image.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_aspect(image: *const PnTexImg, plane: u32) -> u32 {
-    // SAFETY: as documented.
-    block(unsafe { &*image }, plane).aspect
-}
-
-/// Bytes of staging storage for the first count image copies. Each subresource
-/// is padded separately to 16 bytes, unlike the packed payload on disk.
-///
-/// # Safety
-/// A non-null subs must point to count readable subresource records.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_staging_bytes(subs: *const PnVkbCapSub, count: u32) -> u64 {
-    if count == 0 || subs.is_null() {
-        return 0;
-    }
-    // SAFETY: the caller supplies the array built by pn_vkb_cap_subs.
-    let copies = unsafe { std::slice::from_raw_parts(subs, count as usize) };
-    copies.iter().fold(0u64, |offset, sub| {
-        offset.wrapping_add(sub.bytes.wrapping_add(15) & !15)
-    })
-}
-
-#[test]
-fn capture_staging_pads_each_subresource() {
-    let subs = [1, 16, 17, 0, 1u64 << 32].map(|bytes| PnVkbCapSub {
-        bytes,
-        ..Default::default()
-    });
-    for (n, want) in [0, 16, 32, 64, 64, (1u64 << 32) + 64]
-        .into_iter()
-        .enumerate()
-    {
-        // SAFETY: every prefix fits within the five records.
-        assert_eq!(
-            unsafe { pn_vkb_cap_staging_bytes(subs.as_ptr(), n as u32) },
-            want
-        );
-    }
-    // SAFETY: an empty table needs no storage.
-    assert_eq!(unsafe { pn_vkb_cap_staging_bytes(std::ptr::null(), 0) }, 0);
 }

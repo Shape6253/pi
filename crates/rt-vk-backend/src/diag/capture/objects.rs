@@ -284,9 +284,8 @@ impl Capture {
                 copy: payload.as_ptr().addr() as u64,
             });
             let record = self.h.record;
-            // SAFETY: the record's payload; the callbacks get this capture, which is not used here meanwhile.
-            let known = unsafe { record(op, payload.as_mut_ptr(), size, from_mut(self).cast()) };
-            if known == 0 {
+            // the two functions it calls get this capture, which is not used here meanwhile
+            if !record(op, payload.as_mut_ptr(), size, from_mut(self)) {
                 self.fail("a record the capture walk does not know");
                 self.red(&format!("op {op} size {size} not walked"));
             }
@@ -399,8 +398,7 @@ impl Capture {
                 pad: [0; 7],
                 iface: [0; 6],
             };
-            // SAFETY: the program, and places for its answers.
-            row.ok = unsafe { (self.h.program)(p, &mut row.key, &mut row.iface) };
+            row.ok = (self.h.program)(p, &mut row.key, &mut row.iface);
             self.objects.program_rows.extend_from_slice(plain(&[row]));
         }
         encoded(PN_VKB_CAP_PROGRAM, index.into())
@@ -465,8 +463,7 @@ impl Capture {
 /// # Safety
 ///
 /// Only from [`super::PnVkbCapHost::record`], with its `capture`; `field` is in its payload.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_addr(
+pub(super) unsafe extern "C" fn pn_vkb_cap_addr(
     capture: *mut c_void,
     field: *mut u64,
     len: u64,
@@ -487,8 +484,7 @@ pub unsafe extern "C" fn pn_vkb_cap_addr(
 /// # Safety
 ///
 /// As [`pn_vkb_cap_addr`]; `payload` is the record's.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_obj(
+pub(super) unsafe extern "C" fn pn_vkb_cap_obj(
     capture: *mut c_void,
     kind: c_int,
     field: *mut u64,

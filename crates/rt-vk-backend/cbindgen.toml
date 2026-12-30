@@ -17,10 +17,12 @@ style = "both"
 usize_is_size_t = true
 
 [export]
+include = ["PnVkbCapNames"]
 exclude = [
     "vka_fg_lsfg4",   # declared by vka_framegen.c as the vka_fg_backend it is
     "Java_dev_peanuts_Bridge_shaderWatch", "Java_dev_peanuts_Bridge_shaderWatchLearn",   # the Java bridge's
     "vka_rcg_ready", "vka_rcg_pred", "vka_rcg_per", "vka_rcg_cmd",   # declared by vka.h
+    "nvn_cap_submit", "nvn_cap_submit_end", "nvn_cap_present",   # declared by nvn_capture.h
 ]
 
 [export.rename]

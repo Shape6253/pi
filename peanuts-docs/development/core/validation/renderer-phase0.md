@@ -36,7 +36,7 @@ Three causes, each fixed:
 
 | Cause | Seen | Fix |
 |---|---|---|
-| Images that follow their storage (a video frame the CPU writes while the frame is in flight) were made again at replay from the pool bytes at capture time, which are not what the GPU sampled | moving content differed in every replay | the capture reads every image back as the GPU has it (`vka_capture.c`; on a *Super Mario Bros. Wonder* course frame the images read back grew from 297.6 to 313.2 MB) |
+| Images that follow their storage (a video frame the CPU writes while the frame is in flight) were made again at replay from the pool bytes at capture time, which are not what the GPU sampled | moving content differed in every replay | the capture reads every image back as the GPU has it (`vka_capture.c`, now `crates/rt-vk-backend/src/diag/capture`; on a *Super Mario Bros. Wonder* course frame the images read back grew from 297.6 to 313.2 MB) |
 | The capture keeps the live run's `DM_VK_PSO_ASYNC=2`, so the replayer made pipelines in the background and skipped their draws | the first replay of each process differed (`N draws (M skipped)`) | `nxreplay` makes every pipeline on the frame path |
 | Shader stores (compute dispatches) stay in the shadow pool's copy, not in guest RAM, so the warm restore found nothing to restore | warm replays of gameplay frames with dispatches alternated between two wrong pictures | before each warm replay the shadow copy takes guest RAM again, outside the timing (`vka_replay.c`) |
 

@@ -9,7 +9,7 @@
 //! `setenv()` or repeatedly scanning `environ`.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_int, c_longlong, c_ulonglong};
+use std::ffi::{CStr, OsString, c_char, c_int, c_longlong, c_ulonglong};
 use std::ptr;
 use std::sync::{OnceLock, RwLock};
 
@@ -103,6 +103,11 @@ static STORE: OnceLock<RwLock<EnvStore>> = OnceLock::new();
 
 fn global_store() -> &'static RwLock<EnvStore> {
     STORE.get_or_init(|| RwLock::new(EnvStore::from_process_env()))
+}
+
+/// The `DM_*` variables as they are in the environment now, in its order: what a frame capture says it was taken with.
+pub fn switches_in_environment() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"DM_"))
 }
 
 pub(crate) fn get_var(key: &str) -> Option<String> {

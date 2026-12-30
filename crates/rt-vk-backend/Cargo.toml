@@ -23,3 +23,7 @@ rt-texture = { path = "../rt-texture" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[features]
+# diag/capture/host.rs, which calls back into the C host, off Android too: for the desktop replay and the comparison with the old C
+c-host = []

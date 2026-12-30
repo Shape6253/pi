@@ -190,7 +190,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `vka_pcache_name`
-fn name(folder: &str, driver: Option<&str>, generation: &str) -> String {
+pub(crate) fn name(folder: &str, driver: Option<&str>, generation: &str) -> String {
     let dash = if driver.is_some() { "-" } else { "" };
     let driver = driver.unwrap_or_default();
     format!("{folder}/vk_pipelines{dash}{driver}{generation}.bin")

@@ -150,6 +150,15 @@ mod platform {
     #[unsafe(no_mangle)]
     pub static dm_present_ns: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+    // DM_NVN_CAPTURE's stop of the game's threads (hle_thread.c): there is no game here.
+    #[unsafe(no_mangle)]
+    extern "C" fn dm_guest_stop_all(_timeout_ns: u64) -> c_int {
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn dm_guest_resume_all() {}
+
     pub fn init_runtime() {
         let t = plat_abs_time();
         unsafe {

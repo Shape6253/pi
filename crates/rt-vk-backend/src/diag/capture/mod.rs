@@ -18,17 +18,24 @@
 //!
 //! A capture is game data. It stays on the phone or in the game's work folder, never in the repository.
 
+#![cfg_attr(not(any(target_os = "android", feature = "c-host")), allow(dead_code))]
+
+#[cfg(any(target_os = "android", feature = "c-host"))]
+mod host;
 mod images;
 mod memory;
 mod objects;
 mod picture;
 mod registry;
 
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub use host::*;
 pub use images::*;
 pub use objects::*;
 pub use picture::*;
 
 use super::cfmt::strtol;
+use rt_config::log::log;
 use rt_ir::objects::{PnNvnProgram, PnNvnTexture};
 use rt_texture::image::PnTexImg;
 use rt_texture::sampler::PnTexSampler;
@@ -38,85 +45,67 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 
-/// What the capture asks the replay for. Every callback is set.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PnVkbCapHost {
+/// A copy done, or what went wrong.
+type Done = Result<(), &'static str>;
+
+/// What the capture asks the replay for (`host.rs`).
+struct PnVkbCapHost {
     /// `DM_NVN_CAPTURE`, null when not set.
-    pub setting: unsafe extern "C" fn() -> *const c_char,
-    /// One log line.
-    pub log: unsafe extern "C" fn(line: *const c_char),
+    setting: fn() -> *const c_char,
     /// Nanoseconds since the host started.
-    pub now: unsafe extern "C" fn() -> u64,
+    now: fn() -> u64,
     /// Makes the file and writes what the capture is of; false = it cannot be written (logged).
-    pub start: unsafe extern "C" fn(path: *const c_char, frame: c_int) -> bool,
+    start: fn(path: &CStr, frame: c_int) -> bool,
     /// A chunk of `n` bytes, which follow with `bytes`.
-    pub begin: unsafe extern "C" fn(tag: u32, submit: u32, n: u64),
-    pub bytes: unsafe extern "C" fn(p: *const c_void, n: usize),
-    /// Ends the file; false = not all of it was written. `raw`: its size without the chunk headers.
-    pub close: unsafe extern "C" fn(raw: *mut u64) -> bool,
+    begin: fn(tag: u32, submit: u32, n: u64),
+    bytes: fn(&[u8]),
+    /// Ends the file: its size without the chunk headers, and whether all of it was written.
+    close: fn() -> (u64, bool),
     /// Waits for the GPU and stops the game's threads, until `nvn_cap_submit_end`.
-    pub stop: unsafe extern "C" fn(),
-    /// Hands each address and pointer of a record to [`pn_vkb_cap_addr`] and [`pn_vkb_cap_obj`]; 0 = not a record it knows.
-    pub record:
-        unsafe extern "C" fn(op: u32, payload: *mut u8, size: u32, capture: *mut c_void) -> c_int,
+    stop: fn(),
+    /// Hands each address and pointer of a record to [`pn_vkb_cap_addr`] and [`pn_vkb_cap_obj`]; false = not a record it knows.
+    record: fn(op: u32, payload: *mut u8, size: u32, capture: *mut Capture) -> bool,
     /// 1 = the GPU works on a copy of guest memory (the shadow buffer pool), a page of which is `page`'s: null = not copied.
-    pub shadow_on: unsafe extern "C" fn() -> c_int,
-    pub page: unsafe extern "C" fn(addr: usize, len: usize) -> *const u8,
+    shadow_on: unsafe extern "C" fn() -> c_int,
+    page: unsafe extern "C" fn(addr: usize, len: usize) -> *const u8,
     /// Whether guest memory can be read.
-    pub readable: unsafe extern "C" fn(addr: u64, n: u64) -> c_int,
+    readable: unsafe extern "C" fn(addr: u64, n: u64) -> c_int,
     /// The live memory pools, at most `max`; returns how many there are.
-    pub pools: unsafe extern "C" fn(lo: *mut u64, size: *mut u64, max: c_int) -> c_int,
+    pools: unsafe extern "C" fn(lo: *mut u64, size: *mut u64, max: c_int) -> c_int,
     /// Entry `index` of the texture registry; false = empty.
-    pub texture: unsafe extern "C" fn(index: c_int, out: *mut PnVkbCapTexture) -> bool,
-    pub textures: unsafe extern "C" fn() -> c_int,
+    texture: fn(index: c_int, out: &mut PnVkbCapTexture) -> bool,
+    textures: fn() -> c_int,
     /// Entry `id` of the sampler registry; false = empty.
-    pub sampler: unsafe extern "C" fn(id: c_int, out: *mut PnTexSampler) -> bool,
-    pub samplers: unsafe extern "C" fn() -> c_int,
+    sampler: fn(id: c_int, out: &mut PnTexSampler) -> bool,
+    samplers: fn() -> c_int,
     /// Whether the CPU wrote a texture before it had an image.
-    pub cpu_written: unsafe extern "C" fn(serial: u64) -> c_int,
+    cpu_written: unsafe extern "C" fn(serial: u64) -> c_int,
     /// A texture's image, the live one a texture would share, and every live one, each held until `release`.
-    pub image: unsafe extern "C" fn(serial: u64) -> *mut PnTexImg,
-    pub shared: unsafe extern "C" fn(t: *const PnNvnTexture) -> *mut PnTexImg,
-    pub live: unsafe extern "C" fn(out: *mut *mut PnTexImg, max: c_int) -> c_int,
-    pub release: unsafe extern "C" fn(image: *mut PnTexImg),
-    /// Reads `n` subresources back, one after the other into `out`; null = done, else what went wrong.
-    pub read: unsafe extern "C" fn(
-        image: *mut PnTexImg,
-        subs: *const PnVkbCapSub,
-        n: u32,
-        out: *mut u8,
-    ) -> *const c_char,
+    image: unsafe extern "C" fn(serial: u64) -> *mut PnTexImg,
+    shared: unsafe extern "C" fn(t: *const PnNvnTexture) -> *mut PnTexImg,
+    live: unsafe extern "C" fn(out: *mut *mut PnTexImg, max: c_int) -> c_int,
+    release: unsafe extern "C" fn(image: *mut PnTexImg),
+    /// Reads subresources back, one after the other into `out`, or says what went wrong.
+    read: fn(&PnTexImg, &[PnVkbCapSub], out: &mut [u8]) -> Done,
     /// A program's stage keys, as a bit per stage that has one, and its interface hashes.
-    pub program: unsafe extern "C" fn(
-        p: *const PnNvnProgram,
-        key: *mut [[u8; 8]; 6],
-        iface: *mut [u64; 6],
-    ) -> u8,
+    program: fn(p: *const PnNvnProgram, key: &mut [[u8; 8]; 6], iface: &mut [u64; 6]) -> u8,
     /// The first ID of a descriptor pool in the host's table.
-    pub desc_base: unsafe extern "C" fn(pool: *const c_void, texture: c_int) -> c_int,
-    /// Reads the presented texture back, writes `picture` and leaves the pixels in place until `close`; false = not readable.
-    /// Then guest memory is ready to be read again.
-    pub presented: unsafe extern "C" fn(
-        t: *const PnNvnTexture,
-        picture: *const c_char,
-        out: *mut PnVkbCapPresent,
-        pixels: *mut *const u8,
-        n: *mut usize,
-    ) -> bool,
+    desc_base: unsafe extern "C" fn(pool: *const c_void, texture: c_int) -> c_int,
+    /// Reads the presented texture back and writes `picture`; `None` = not readable. Then guest memory is ready to be read again.
+    presented:
+        fn(*const PnNvnTexture, picture: &CStr, out: &mut PnVkbCapPresent) -> Option<Vec<u8>>,
 }
 
 /// An entry of the texture registry.
-#[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PnVkbCapTexture {
-    pub id: i32,
-    pub has_view: u8,
+struct PnVkbCapTexture {
+    id: i32,
+    has_view: u8,
     /// It was registered as an image.
-    pub image: u8,
-    pub texture: PnNvnTexture,
+    image: u8,
+    texture: PnNvnTexture,
     /// `view_t`, all 0 without one.
-    pub view: [u16; 8],
+    view: [u16; 8],
 }
 
 /// The present, as the file has it.
@@ -226,7 +215,7 @@ struct Counts {
 }
 
 struct Capture {
-    h: PnVkbCapHost,
+    h: &'static PnVkbCapHost,
     phase: Phase,
     path: CString,
     presents: u64,
@@ -245,7 +234,7 @@ struct Capture {
 const HEAD: &str = "DM_NVN_CAPTURE: ";
 
 impl Capture {
-    fn new(h: PnVkbCapHost) -> Self {
+    fn new(h: &'static PnVkbCapHost) -> Self {
         Capture {
             h,
             phase: Phase::Unread,
@@ -264,10 +253,7 @@ impl Capture {
 
     fn say(&self, red: bool, line: &str) {
         let red = if red { "[RED] " } else { "" };
-        if let Ok(line) = CString::new(format!("{red}{HEAD}{line}")) {
-            // SAFETY: a NUL-terminated text that outlives the call.
-            unsafe { (self.h.log)(line.as_ptr()) }
-        }
+        log(format_args!("{red}{HEAD}{line}"));
     }
 
     fn log(&self, line: &str) {
@@ -287,16 +273,12 @@ impl Capture {
     }
 
     fn now(&self) -> u64 {
-        // SAFETY: a plain query.
-        unsafe { (self.h.now)() }
+        (self.h.now)()
     }
 
     fn put(&self, tag: &[u8; 4], content: &[u8]) {
-        // SAFETY: the content's own bytes.
-        unsafe {
-            (self.h.begin)(u32::from_le_bytes(*tag), self.submit, content.len() as u64);
-            (self.h.bytes)(content.as_ptr().cast(), content.len());
-        }
+        (self.h.begin)(u32::from_le_bytes(*tag), self.submit, content.len() as u64);
+        (self.h.bytes)(content);
     }
 
     /// [`Self::put`] unless there is nothing.
@@ -314,12 +296,11 @@ impl Capture {
     }
 
     fn read_setting(&mut self) -> Phase {
-        // SAFETY: null, or a text of the host's.
-        let setting = unsafe { (self.h.setting)() };
+        let setting = (self.h.setting)();
         if setting.is_null() {
             return Phase::Off;
         }
-        // SAFETY: as above.
+        // SAFETY: a text of the host's.
         let setting = unsafe { CStr::from_ptr(setting) };
         if setting.is_empty() {
             return Phase::Off;
@@ -365,8 +346,7 @@ impl Capture {
         }
         let t0 = self.now();
         if self.submits == 0 {
-            // SAFETY: a path that outlives the call.
-            if !unsafe { (self.h.start)(self.path.as_ptr(), frame) } {
+            if !(self.h.start)(&self.path, frame) {
                 self.phase = Phase::Off;
                 return;
             }
@@ -377,8 +357,8 @@ impl Capture {
         }
         self.submits += 1;
         self.submit = self.submits;
-        // SAFETY: the capture's lock is held, so no thread that is stopped holds it.
-        unsafe { (self.h.stop)() };
+        // the capture's lock is held, so no thread that is stopped holds it
+        (self.h.stop)();
         self.write_pools();
         let t1 = self.now();
         self.write_registries();
@@ -466,23 +446,16 @@ impl Capture {
         }
         let path = self.path.to_string_lossy().into_owned();
         let picture = CString::new(format!("{path}.live.png")).unwrap_or_default();
-        let (mut pixels, mut n) = (std::ptr::null(), 0);
-        // SAFETY: the caller's texture, and places for what it answers.
-        let read = unsafe { (self.h.presented)(t, picture.as_ptr(), &mut p, &mut pixels, &mut n) };
-        if !read {
+        let pixels = (self.h.presented)(t, &picture, &mut p);
+        if pixels.is_none() {
             self.fail("the presented texture could not be read back");
         }
         self.counts.ns += self.now().saturating_sub(t0);
         p.capture_ms = self.counts.ns as f64 / 1e6;
         self.put(b"PRES", plain(&[p]));
-        if !pixels.is_null() && n != 0 {
-            // SAFETY: the host leaves `n` pixels' bytes in place until `close`.
-            self.put(b"LPIX", unsafe { std::slice::from_raw_parts(pixels, n) });
-        }
+        self.put_some(b"LPIX", &pixels.unwrap_or_default());
         self.write_hashes();
-        let mut raw = 0;
-        // SAFETY: a place for the size.
-        let ok = unsafe { (self.h.close)(&mut raw) };
+        let (raw, ok) = (self.h.close)();
         let c = &self.counts;
         let digest: String = p.sha256.iter().map(|b| format!("{b:02x}")).collect();
         let mib = |n: u64| n as f64 / 1_048_576.0;
@@ -549,64 +522,22 @@ static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
 static OFF: AtomicBool = AtomicBool::new(false);
 
 /// Runs `f`; a panic ends the capture and stops here.
-fn with(h: *const PnVkbCapHost, f: impl FnOnce(&mut Capture)) {
+fn with(h: &'static PnVkbCapHost, f: impl FnOnce(&mut Capture)) {
     if OFF.load(Relaxed) {
         return;
     }
-    // SAFETY: every export documents `h` as null or valid.
-    let Some(h) = (unsafe { h.as_ref() }) else {
-        return;
-    };
     let mut capture = CAPTURE.lock().unwrap_or_else(PoisonError::into_inner);
-    let capture = capture.get_or_insert_with(|| Capture::new(*h));
+    let capture = capture.get_or_insert_with(|| Capture::new(h));
     if catch_unwind(AssertUnwindSafe(|| f(capture))).is_err() {
         capture.phase = Phase::Off;
         capture.red("a fault in the capture ended it: the file is not whole");
         if capture.submits != 0 {
-            // SAFETY: a place for the size. A file closed already stays closed.
-            unsafe { (capture.h.close)(&mut 0) };
+            (capture.h.close)(); // (a file closed already stays closed)
         }
     }
     if capture.phase == Phase::Off {
         OFF.store(true, Relaxed);
     }
-}
-
-/// `nvnQueueSubmitCommands`, before the submission is replayed: the `n` command handles at `handles`.
-///
-/// # Safety
-///
-/// `h` is null or points to the callbacks, which stay the same; `handles` is null or has `n` handles whose segments the
-/// caller could replay.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_submit(h: *const PnVkbCapHost, handles: *const u64, n: c_int) {
-    let n = if handles.is_null() {
-        0
-    } else {
-        n.max(0) as usize
-    };
-    let handles = if n == 0 {
-        &[]
-    } else {
-        // SAFETY: as documented.
-        unsafe { std::slice::from_raw_parts(handles, n) }
-    };
-    with(h, |c| c.submission(handles));
-}
-
-/// `nvnQueuePresentTexture`, before the present is queued.
-///
-/// # Safety
-///
-/// `h` as [`pn_vkb_cap_submit`]; `t` is null or the texture, `crop` null or its rectangle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_vkb_cap_present(
-    h: *const PnVkbCapHost,
-    t: *const PnNvnTexture,
-    crop: *const [i32; 4],
-) {
-    // SAFETY: as documented.
-    with(h, |c| c.present(t, unsafe { crop.as_ref() }));
 }
 
 #[cfg(test)]

@@ -74,7 +74,7 @@ static READER: Mutex<Reader> = Mutex::new(Reader {
 });
 
 /// The first of `types` with one of `wants`' properties, in their order.
-fn memory_type(t: &Tex, types: u32, wants: &[u32]) -> Result<u32, i32> {
+pub(super) fn memory_type(t: &Tex, types: u32, wants: &[u32]) -> Result<u32, i32> {
     let ask = |want: &u32| {
         // SAFETY: a plain query.
         Some(unsafe { (t.host.memory_type)(types, *want, 0) }).filter(|ty| *ty != !0)
