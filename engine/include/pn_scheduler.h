@@ -269,6 +269,19 @@
 #define PN_WATCHDOG_DEFAULT_PERIOD_MS 1000
 
 /**
+ * Minimum spacing between queue-call hang looks (matches `PN_WATCHDOG_IDLE_SLICE_MS`).
+ */
+#define PN_QCALL_LOOK_STEP_MS (uint64_t)PN_WATCHDOG_IDLE_SLICE_MS
+
+/**
+ * Consecutive looks seeing the same active queue call before declaring a GPU hang when no
+ * custom `hang_ns` is given (default 6 s: `ceil(6000 / 500) + 1 = 13` looks, so a call starting
+ * just before the first look still waits at least the full 6 s).
+ * Counting looks rather than elapsed time avoids false alarms when Android freezes the app.
+ */
+#define PN_QCALL_HANG_LOOKS 13
+
+/**
  * The different yields of one loop that are remembered.
  */
 #define PN_YIELD_SITES 4
@@ -1199,7 +1212,7 @@ typedef struct PnWindowRate {
 /**
  * `DM_SPIN`, a comma list: `0` (the spin gate returns at once), `poll=<µs>`, `backoff=0` (off) or
  * `<cap µs>[:<start µs>]` (the longest sleep and the run length after which it starts), `pace=0` (no yield pacing),
- * `sites=<1-4>` (the yields one wait may loop over).
+ * `sites=<0-4>` (the yields one wait may loop over).
  */
 typedef struct PnSpinRules {
     /**
@@ -1215,7 +1228,7 @@ typedef struct PnSpinRules {
      */
     uint64_t poll_ns;
     /**
-     * The different yields one wait may loop over; 0: a yield is compared with the last two.
+     * The different yields one wait may loop over; 0: a yield is compared with the last two only.
      */
     uint32_t sites;
     /**
@@ -1261,6 +1274,38 @@ typedef struct PnYieldSites {
 } PnYieldSites;
 
 /**
+ * What a thread's yields looked like since `pn_sched_yield_kind` last told it.
+ */
+typedef struct PnYieldKind {
+    /**
+     * The registers at the last yield, and which of x19-x28 moved from one yield of a run to the next (bit 0: x19).
+     */
+    uint64_t regs[10];
+    uint32_t changed;
+    /**
+     * When the first of these yields came.
+     */
+    uint64_t since;
+    /**
+     * The runs of yields with no other SVC between them.
+     */
+    uint64_t runs;
+    uint64_t yields;
+    /**
+     * The yields that made progress.
+     */
+    uint64_t moved;
+    /**
+     * The guest's own time between two yields of a run, together.
+     */
+    uint64_t work_ns;
+    /**
+     * The longest wait.
+     */
+    uint64_t longest_ns;
+} PnYieldKind;
+
+/**
  * A thread's current waits; all zeroes at its start. Only the thread itself uses it, and C reads none of it.
  */
 typedef struct PnYieldWait {
@@ -1277,6 +1322,14 @@ typedef struct PnYieldWait {
     uint64_t sig;
     uint64_t sig2;
     struct PnYieldSites sites;
+    /**
+     * A step of this run came after more than `ASK_GAP_NS` of guest work.
+     */
+    bool worked;
+    /**
+     * When the run began by the last two yields alone: what counts once the loop worked, and what pacing learns from.
+     */
+    uint64_t t0_two;
     /**
      * When the last yield or timed-out short wait returned.
      */
@@ -1302,6 +1355,7 @@ typedef struct PnYieldWait {
     uint64_t period[4];
     uint64_t paced_t0;
     uint32_t periods;
+    struct PnYieldKind seen;
 } PnYieldWait;
 
 #ifdef __cplusplus
@@ -2307,6 +2361,19 @@ const struct PnQueueEvent *pn_sched_queue_event_find(const struct PnQueueEvents 
 void pn_sched_queue_events_free(struct PnQueueEvents *events);
 
 /**
+ * What the automatic settings do now, for the launcher, a line each: `fps=30`, the frame rate Auto, and `res=0.75`, the
+ * resolution scale Auto. After a space comes why it is lower, where that is known: `heat` or `gpu`. A setting that is not
+ * automatic has no line, nor has the frame rate before the first frame or in a game that has only its own. Returns the length,
+ * 0 = no line; 32 bytes hold every text.
+ *
+ * # Safety
+ *
+ * `out` must be null or point to `n` writable bytes.
+ */
+int32_t nxhost_auto_status(char *out,
+                           int32_t n);
+
+/**
  * # Safety
  * Each pointer is null or points to a valid, initialized value of its type (for a buffer: as many samples as the call names).
  */
@@ -2314,6 +2381,24 @@ enum PnWatchdogAction pn_sched_watchdog_look(struct PnWatchdog *w,
                                              const struct PnWatchdogInput *input);
 
 uint32_t pn_sched_watchdog_slice_ms(bool on, bool test_period_set);
+
+/**
+ * Installs lightweight in-flight tracking wrappers on `vkQueueSubmit` and `vkQueuePresentKHR`.
+ * Call once the Vulkan device table is loaded and before `wd_wrap()` or other threads use it.
+ *
+ * # Safety
+ * Each pointer is null or points to a writable table slot holding null or a Vulkan function of
+ * the matching signature (`PFN_vkQueueSubmit` / `PFN_vkQueuePresentKHR`).
+ */
+void pn_sched_qcall_install(void **queue_submit, void **queue_present);
+
+/**
+ * Checks whether an active `vkQueueSubmit` or `vkQueuePresentKHR` call has been observed for
+ * `qcall_needed_looks(hang_ns)` consecutive looks spaced by `PN_QCALL_LOOK_STEP_MS` (so the
+ * wait is never shorter than `hang_ns`, defaulting to `PN_QCALL_HANG_LOOKS` when `hang_ns` is 0).
+ * Returns a static NUL-terminated call name when stuck, else null.
+ */
+const char *pn_sched_qcall_check(uint64_t now_ms, bool hung, uint64_t hang_ns);
 
 /**
  * [`PnWindowRate::vote`]; 0 = the window has that rate.
@@ -2363,6 +2448,18 @@ struct PnYieldStep pn_sched_yield_idle(struct PnYieldWait *w,
 uint64_t pn_sched_yield_end(struct PnYieldWait *w,
                             bool waited,
                             uint64_t ret);
+
+/**
+ * Writes what the thread's yields looked like since the last call into `out`, for the log: progress or a wait, which
+ * registers moved, how much the guest did between two. It tells a loop that only asks from one that works.
+ *
+ * # Safety
+ *
+ * `out` must point to `cap` writable bytes.
+ */
+void pn_sched_yield_kind(struct PnYieldWait *w,
+                         char *out,
+                         size_t cap);
 
 /**
  * A pass of a spin wait at `now`, after the thread's `svc`th SVC.

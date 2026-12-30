@@ -2,7 +2,8 @@
 // The waits of engine/host/hle_thread.c with crates/rt-scheduler/src/yield_wait.rs (new_yield_wait.h, cut from the file by the test) against the C they were
 // (old_yield_wait.h): the same yields, spin wait passes and short timed waits on both, each with its own clock, and after every one the same calls in the same order
 // (clock reads, sleeps, looks at the other threads), counters and state. Once for each form of DM_SPIN. It also fails when a state such as a paced wait was not
-// reached. Built and run by tests/test_yield_wait_old_c.py.
+// reached. The old C compared a yield with the last two unless DM_SPIN had sites=, and sites= did not look at the guest's work in the run: the new side is told
+// sites=0 where the switch does not name it, and the old one's sites= has that added (pn_sched_yield_moved). Built and run by tests/test_yield_wait_old_c.py.
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -28,12 +29,18 @@ static int test_sleep(const struct timespec *ts) { W->last_sleep = (uint64_t)ts-
 static int test_sched_yield(void) { W->now += 1000; event('y', 0); return 0; }
 // The switch's lines are compared as a set: they are all logged at the first wait now, each at the first use of its part before
 static void test_log(const char *line) {
+    if (!strncmp(line, "yields of", 9)) return;   // new since
     if (strncmp(line, "DM_SPIN", 7)) { W->reports++; while (*line) event('l', (uint64_t)*line++); return; }
     for (int i = 0; i < W->nlog; i++) if (!strcmp(W->log[i], line)) return;
     if (W->nlog < 8) snprintf(W->log[W->nlog++], sizeof W->log[0], "%s", line);
 }
 #define LOG(...) do { char line_[400]; snprintf(line_, sizeof line_, __VA_ARGS__); test_log(line_); } while (0)
-#define pn_env_get(name) (spec)
+static const char *new_spec(void) {
+    static char s[256];
+    snprintf(s, sizeof s, "sites=0,%s", spec ? spec : "");
+    return spec && strstr(spec, "sites=") ? spec : s;
+}
+#define pn_env_get(name) new_spec()
 #define now_ns test_now
 #define nanosleep(ts, rem) test_sleep(ts)
 #define sched_yield test_sched_yield
@@ -50,9 +57,11 @@ typedef struct { const char *name; } module_t;
 #define THR_COMMON int started, exited, host_owned, runs, sleeping, ychk_idle; uint64_t nsvc, nyield, nbackoff, nspin, spin_site, ychk_ns; const char *spin_mod; _Atomic uint64_t ypoll_until
 
 // ---- the waits as they are ----
-typedef struct thr { THR_COMMON; struct thr *all; PnYieldWait ywait; } thr_t;
+typedef struct thr { THR_COMMON; struct thr *all; PnYieldWait ywait; unsigned handle; } thr_t;
 static thr_t me_, other_, *g_all;
 #include "new_yield_wait.h"
+#undef pn_env_get
+#define pn_env_get(name) (spec)
 
 // ---- the waits as they were ----
 #define thr old_thr
@@ -83,7 +92,12 @@ typedef struct thr {
 } thr_t;
 static thr_t me_, other_, *g_all;
 // DM_SPIN=sites= was in Rust already (yield_sites.rs): the last different yields, the newest first
+static bool old_worked;   // a step of the run came after more than 3 µs of the guest's work
+static uint64_t old_two, old_two_y;   // when the run, and the one a yield began, started by the last two yields alone
+static void yield_learn(old_thr_t *me, uint64_t sig, uint64_t end);
 static bool pn_sched_yield_moved(PnYieldSites *s, bool same_run, uint64_t sig, uint32_t sites) {
+    bool further = sig != old_me.yrun_sig && sig != old_me.yrun_sig2;
+    old_worked = same_run && (old_worked || W->now - old_me.poll_ret > 3000);
     uint32_t cap = sites > PN_YIELD_SITES ? PN_YIELD_SITES : sites, at = 0;
     if (!same_run) s->n = 0;
     while (at < s->n && s->sig[at] != sig) at++;
@@ -92,7 +106,16 @@ static bool pn_sched_yield_moved(PnYieldSites *s, bool same_run, uint64_t sig, u
     else if (!known) at = cap - 1;
     for (; at; at--) s->sig[at] = s->sig[at - 1];
     s->sig[0] = sig;
-    return same_run && !known;
+    bool moved = same_run && further && (!known || old_worked);
+    old_me.yrun_t0_y = old_two_y;
+    if (!same_run || moved) old_me.yrun_t0 = old_two, old_worked = false;   // what the caller learns from, before it starts the run again
+    else if (further && old_two == old_two_y && old_me.poll_ret >= old_two + 1000000) yield_learn(&old_me, old_me.yrun_sig, old_me.poll_ret);
+    if (!same_run || further) old_two = old_two_y = W->now;
+    if (same_run && !moved) {
+        old_me.yrun_t0_y = old_two_y;
+        if (old_worked) old_me.yrun_t0 = old_two;
+    }
+    return moved;
 }
 #include "old_yield_wait.h"
 #undef thr
@@ -117,9 +140,9 @@ static bool pn_sched_yield_moved(PnYieldSites *s, bool same_run, uint64_t sig, u
 // ---- the comparison ----
 #define BOTH(old, new) do { W = &wo; old; W = &wn; new; } while (0)
 static long nf, steps;
-enum { SLEEP, EARLY_SLEEP, NOT_IDLE, MOVED, PACED, SHORTENED, HELD, LEARNED, FORGOT, POLL_LONG, SPIN_YIELD, SPIN_SLEEP, COUNTS_WAITING, REPORT, BACK, N_SEEN };
+enum { SLEEP, EARLY_SLEEP, NOT_IDLE, MOVED, PACED, SHORTENED, HELD, LEARNED, FORGOT, POLL_LONG, SPIN_YIELD, SPIN_SLEEP, COUNTS_WAITING, REPORT, BACK, WIDE_LEARN, N_SEEN };
 static const char *names[] = {"a back-off sleep", "an early one", "a busy peer at 50 µs", "a yield that moved on", "a paced wait", "a shortened sleep", "a sleep held back at the deadline",
-    "a learned period", "a period forgotten", "a lengthened timed wait", "a spin wait's sched_yield", "a spin wait's sleep", "a thread that counts as waiting", "a report", "a clock value that is earlier"};
+    "a learned period", "a period forgotten", "a lengthened timed wait", "a spin wait's sched_yield", "a spin wait's sleep", "a thread that counts as waiting", "a report", "a clock value that is earlier", "a period learned within a poll over three places"};
 static uint64_t seen[N_SEEN];
 static int same(void) {
     const PnYieldWait *w = &me_.ywait; const old_thr_t *o = &old_me;
@@ -153,6 +176,13 @@ static void yield1(uint64_t x19, uint64_t x28) {
 static void poll1(int64_t ns, int woken) {
     int64_t a, b, r = woken ? 0 : R_TIMEOUT;
     svc();
+    if (g_spincfg.sites && ns >= 0 && ns < 20000) {
+        uint64_t gap = wo.now + 7 - old_me.poll_ret;
+        bool goes_on = old_me.yrun_svc + 1 == old_me.nsvc && gap <= 20000;
+        old_worked = goes_on && (old_worked || gap > 3000);
+        if (!goes_on) old_two = wo.now + 7;
+        else if (old_worked) old_me.yrun_t0 = old_two;
+    }
     BOTH(a = old_poll_begin(ns), b = poll_wait_begin(ns, NULL, 0));   // a timeout of 0, new since, never comes here
     if (a != b && nf++ < 5) printf("DIFF DM_SPIN=%s: timeout %lld, was %lld\n", spec ? spec : "(unset)", (long long)b, (long long)a);
     check("timed wait");
@@ -182,7 +212,7 @@ static void limiter(void) {
     }
 }
 static void stretch(void) {
-    unsigned kind = (unsigned)R(9), n = 200 + (unsigned)R(600), places = 1 + (unsigned)R(6); uint64_t base = R(5), gap = R(4) ? R(9000) : 19900 + R(200);
+    unsigned kind = (unsigned)R(10), n = 200 + (unsigned)R(600), places = 1 + (unsigned)R(6); uint64_t base = R(5), gap = R(4) ? R(9000) : 19900 + R(200);
     for (unsigned i = 0; i < n; i++) {
         if (!R(40)) peer();
         if (!R(150)) svc();
@@ -195,6 +225,16 @@ static void stretch(void) {
         case 5: poll1(30, !R(300)); work(R(500)); yield1(base, 0); break;   // Hyrule Warriors' loop
         case 6: yield1(base, 0); break;
         case 7: svc(); yield1(base, 0); work(998000 + R(1000)); yield1(base, 0); break;   // waits of about 1 ms, the shortest that is learned
+        case 8: {   // three places, then one of them for over 1 ms, then another: the run goes on, and that wait is learned from
+            static const int at[] = {0, 1, 2, 0};
+            svc();
+            for (int k = 0; k < 4; k++) yield1(base + (uint64_t)at[k], 0);
+            for (int k = 0; k < 1100; k++) yield1(base + 2, 0);
+            uint64_t end = old_me.lw_end;
+            yield1(base, 0);
+            seen[WIDE_LEARN] += old_me.lw_end != end && old_me.yrun_t0 != old_me.yrun_t0_y;
+            i += 50; break;
+        }
         default: switch (R(4)) { case 0: yield1(R(3), 0); break; case 1: spin1(base); break; case 2: poll1(R(3) ? 500 : -1, !R(20)); break; default: spin1(base); yield1(base, 0); } }
     }
 }

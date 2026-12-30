@@ -81,6 +81,31 @@
 #define PN_AUDREN_SVC_FRAME 1024
 
 /**
+ * The most cheats of a file, as Atmosphère's own order of size.
+ */
+#define PN_CHEAT_MAX 256
+
+/**
+ * The most words of one cheat.
+ */
+#define PN_CHEAT_WORDS 8192
+
+/**
+ * The bytes of a name, its 0 included.
+ */
+#define PN_CHEAT_NAME 128
+
+/**
+ * The most words that hold one settable value (a min / max has it twice, an 8-byte value is two words).
+ */
+#define PN_CHEAT_VALUE_WORDS 8
+
+/**
+ * The most cheats listed that the compiler left out.
+ */
+#define PN_CHEAT_LEFT_OUT 64
+
+/**
  * The instructions one cheat may run in a pass (the reference has no limit; a runaway loop must not stall a frame).
  */
 #define PN_CHEAT_STEP_CAP 4000000
@@ -136,6 +161,11 @@
  * The path or a component does not fit (`ENAMETOOLONG`).
  */
 #define PN_FS_TOO_LONG -2
+
+/**
+ * Maximum number of expanded scripted steps (`engine/host/hle_hid.c` `KEY_STEPS`).
+ */
+#define PN_KEY_STEPS (1 << 20)
 
 /**
  * The default Miis of a console.
@@ -213,6 +243,26 @@ enum PnAudrenHeader
 typedef enum PnAudrenHeader PnAudrenHeader;
 #else
 typedef uint8_t PnAudrenHeader;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * What a label marks.
+ */
+enum PnCheatMark
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    PnCheatMark_None,
+    PnCheatMark_SectionStart,
+    PnCheatMark_SectionEnd,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnCheatMark PnCheatMark;
+#else
+typedef uint8_t PnCheatMark;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -368,6 +418,20 @@ typedef enum PnFpsKind PnFpsKind;
 typedef uint8_t PnFpsKind;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
+
+/**
+ * Diagnostic events reported while parsing a `DM_KEYS` or `DM_CTL` specification.
+ */
+typedef enum PnKeyDiagKind {
+    PnKeyDiagKind_MissingColon = 0,
+    PnKeyDiagKind_UnknownKey = 1,
+    PnKeyDiagKind_Overflow = 2,
+} PnKeyDiagKind;
+
+/**
+ * A cheat file and its meta file, read.
+ */
+typedef struct PnCheatFile PnCheatFile;
 
 /**
  * What is known of the SDK's command lists, one for all renderers, and what the last list showed for the log. Zeroed at the
@@ -556,6 +620,129 @@ typedef struct PnAudrenSvc {
     float channel[6][PN_AUDREN_SVC_FRAME];
     struct PnAudrenSvcVoice voice[PN_AUDREN_SVC_VOICES];
 } PnAudrenSvc;
+
+/**
+ * What a file holds beside its entries.
+ */
+typedef struct PnCheatFileInfo {
+    uint32_t entries;
+    /**
+     * The lines of prose, and the first of them.
+     */
+    uint32_t prose;
+    uint32_t prose_line;
+    /**
+     * The headers split off a line of words.
+     */
+    uint32_t glued;
+    /**
+     * The cheats the compiler left out.
+     */
+    uint32_t left_out;
+    /**
+     * The display version the meta file has for the build, "" for none.
+     */
+    char version[24];
+} PnCheatFileInfo;
+
+/**
+ * One entry of a file. Every text ends in a 0.
+ */
+typedef struct PnCheatEntry {
+    char name[PN_CHEAT_NAME];
+    /**
+     * The section it lies in, "" outside any.
+     */
+    char section[PN_CHEAT_NAME];
+    /**
+     * Why it is broken, as the menu shows it after the name.
+     */
+    char why[80];
+    /**
+     * How the meta file's anchors were resolved, and its note.
+     */
+    char note[200];
+    /**
+     * `u8` ... `u64`, `s8` ... `s64`, `f32`, `f64`, "" unknown.
+     */
+    char value_type[8];
+    /**
+     * `nwords` words, until the file is closed.
+     */
+    const uint32_t *words;
+    uint32_t nwords;
+    /**
+     * `{Name}`: always on, if it has words.
+     */
+    bool master;
+    /**
+     * It never runs.
+     */
+    bool broken;
+    /**
+     * No words, and nothing the host does for it.
+     */
+    bool label;
+    PnCheatMark mark;
+    /**
+     * One pass, then it turns itself off.
+     */
+    bool once;
+    /**
+     * An anchor of it was resolved weakly.
+     */
+    bool weak;
+    /**
+     * The off half of a pair.
+     */
+    bool pair_off;
+    /**
+     * The other half, -1 for none.
+     */
+    int32_t pair;
+    /**
+     * How many entries before it have its name.
+     */
+    uint32_t dup;
+    /**
+     * The player may set the value in `value_words`.
+     */
+    bool ask;
+    bool has_min;
+    bool has_max;
+    double min;
+    double max;
+    uint32_t value_words[PN_CHEAT_VALUE_WORDS];
+    uint32_t nvalue_words;
+    /**
+     * The host keeps the highest value of region `never_region` (0 main, 1 heap) + `never_off`.
+     */
+    bool never_decrease;
+    uint8_t never_region;
+    uint64_t never_off;
+} PnCheatEntry;
+
+/**
+ * A cheat the compiler left out.
+ */
+typedef struct PnCheatLeftOut {
+    char name[PN_CHEAT_NAME];
+    char why[160];
+} PnCheatLeftOut;
+
+/**
+ * The comment lines a meta file starts with.
+ */
+typedef struct PnCheatMetaHead {
+    /**
+     * The source it was compiled from, "" for none.
+     */
+    char source[256];
+    /**
+     * The display version of the build asked for, "" for none.
+     */
+    char version[24];
+} PnCheatMetaHead;
 
 /**
  * The state the cheats of a game share. Zeroes are a new one.
@@ -751,6 +938,53 @@ typedef struct PnRomfsTables {
 } PnRomfsTables;
 
 /**
+ * One scripted input step (`engine/host/hle_hid.c` `key_step`).
+ */
+typedef struct PnKeyStep {
+    /**
+     * Start time in seconds, or presented frame number when `frame != 0`.
+     */
+    double at;
+    /**
+     * Hold duration in seconds, or presented frames when `fhold != 0`.
+     */
+    double hold;
+    /**
+     * Button bitmask (`NpadButton` bits 0..15 plus bit 63 for `Shake`).
+     */
+    uint64_t btn;
+    int32_t lx;
+    int32_t ly;
+    int32_t rx;
+    int32_t ry;
+    /**
+     * Non-zero when `at` counts presented frames rather than seconds.
+     */
+    int32_t frame;
+    /**
+     * Non-zero when `hold` counts presented frames rather than seconds.
+     */
+    int32_t fhold;
+    /**
+     * Non-zero when this step holds a normalized touchscreen point `(tx, ty)`.
+     */
+    int32_t tap;
+    float tx;
+    float ty;
+} PnKeyStep;
+
+/**
+ * Callback invoked on parse diagnostics. `token` points into the caller's input slice for `token_len` bytes, or is
+ * null with `token_len == 0` for [`PnKeyDiagKind::Overflow`].
+ */
+typedef void (*PnKeyDiagFn)(enum PnKeyDiagKind kind, const char *token, size_t token_len, void *ctx);
+
+/**
+ * Callback invoked for each expanded step. Returning `false` stops parsing and reports [`PnKeyDiagKind::Overflow`].
+ */
+typedef bool (*PnKeyEmitFn)(const struct PnKeyStep *step, void *ctx);
+
+/**
  * nn::mii::CharInfo: +0 create ID (16 bytes), +0x10 nickname (10 UTF-16 units and a 0), then a byte each in the order of
  * [`MOST`]. Bytes only, so that a game's copy may lie anywhere.
  */
@@ -813,8 +1047,9 @@ typedef struct PnPadRead {
 } PnPadRead;
 
 /**
- * The launcher's callback: its context and the errno of the first write that failed (`ENOSPC`: no space left). It is called on
- * the game's thread, inside a Commit or a mount, and returns at once.
+ * The launcher's callback: its context and the errno of the first write that failed (`ENOSPC`: no space left), negative when the
+ * save cannot be written until the game is started again. It is called on the game's thread, inside a Commit or a mount, and returns
+ * at once.
  */
 typedef void (*PnSaveFailedFn)(void *ctx, int err);
 
@@ -979,6 +1214,54 @@ struct PnAudrenSvcUpdate pn_hz_audren_svc_update(struct PnAudrenSvc *mixer,
  */
 int32_t pn_hz_audren_svc_render(struct PnAudrenSvc *mixer,
                                 int16_t *out);
+
+/**
+ * Reads a cheat file of `n` bytes, called `path` in the log, and its meta file of `meta_n` bytes (NULL: it has none) for `build`,
+ * main's first 16 hex digits. The result goes back to [`pn_hz_cheat_file_close`].
+ *
+ * # Safety
+ * `s` and `meta` are NULL or have their bytes, `path` and `build` are C strings.
+ */
+struct PnCheatFile *pn_hz_cheat_file_open(const char *s,
+                                          size_t n,
+                                          const char *path,
+                                          const char *meta,
+                                          size_t meta_n,
+                                          const char *build,
+                                          struct PnCheatFileInfo *info);
+
+/**
+ * Entry `i`, below the file's `entries`. Its words live until the file is closed.
+ */
+void pn_hz_cheat_file_entry(const struct PnCheatFile *f, uint32_t i, struct PnCheatEntry *out);
+
+/**
+ * Cheat `i` of those the compiler left out, below the file's `left_out`.
+ */
+void pn_hz_cheat_file_left_out(const struct PnCheatFile *f, uint32_t i, struct PnCheatLeftOut *out);
+
+/**
+ * Line `i` for the log about what was wrong with the file, NULL after the last. It lives until the file is closed.
+ */
+const char *pn_hz_cheat_file_log(const struct PnCheatFile *f,
+                                 uint32_t i);
+
+/**
+ * # Safety
+ * `f` comes from [`pn_hz_cheat_file_open`] and is not used again.
+ */
+void pn_hz_cheat_file_close(struct PnCheatFile *f);
+
+/**
+ * What the meta file of `n` bytes (NULL: there is none) says it was compiled from, and the version of `build`.
+ *
+ * # Safety
+ * `s` is NULL or has its bytes, `build` is a C string.
+ */
+void pn_hz_cheat_meta_head(const char *s,
+                           size_t n,
+                           const char *build,
+                           struct PnCheatMetaHead *out);
 
 /**
  * A pass starts with `keys` held: every key conditional of the pass sees the same ones.
@@ -1227,6 +1510,28 @@ int pn_hz_fs_last_part(const char *path,
                        size_t n);
 
 /**
+ * What `DeleteDirectory` and `DeleteDirectoryRecursively` answer before the file system is asked: ResultDirectoryNotDeletable
+ * for the root of a mount, whatever is in it, else 0 (go on). fsp-srv checks this for them (Atmosphere,
+ * `fssrv_filesystem_interface_adapter.cpp`) and not for `CleanDirectoryRecursively`, which empties a root.
+ *
+ * # Safety
+ * `path` is a C string.
+ */
+uint32_t pn_hz_fs_delete_dir(const char *path);
+
+/**
+ * What `RenameDirectory` answers before the file system is asked when one of its paths is the root of a mount: the root and a
+ * folder in it cannot become each other (ResultDirectoryNotRenamable), and nothing goes to another mount
+ * (ResultRenameToOtherFileSystem, which nn::fs checks first). 0 (go on) for any other two paths, and for the root to itself,
+ * which the file system answers.
+ *
+ * # Safety
+ * `from` and `to` are null or C strings.
+ */
+uint32_t pn_hz_fs_rename_dir(const char *from,
+                             const char *to);
+
+/**
  * Counts one entry with a name of `name_len` bytes (padded to 4 in the table).
  */
 void pn_hz_fs_romfs_add(struct PnRomfsTables *t, bool file, size_t name_len);
@@ -1246,12 +1551,58 @@ size_t pn_hz_fs_romfs_work_size(const struct PnRomfsTables *t);
 int pn_hz_fs_empty_dir(const char *p);
 
 /**
- * Whether `p` is a folder with nothing in it. One that cannot be read is not.
+ * Parses one `key[+key]` combo into `st` (the hold and repeat already cut off).
  *
  * # Safety
- * `p` is a C string.
+ *
+ * - `spec` must be null or point to `spec_len` readable bytes that remain valid and unmutated for the duration of
+ *   the call (including during any `diag` callback).
+ * - `st` must be null or a properly aligned, non-overlapping pointer to an initialized, writable `PnKeyStep` that is
+ *   not concurrently accessed by another thread or mutated through `diag`.
+ * - If `diag` is `Some`, it must be a valid C callback that does not unwind into Rust and accepts `ctx`.
  */
-bool pn_hz_fs_is_empty_dir(const char *p);
+void pn_hz_keys_parse_combo(const char *spec,
+                            size_t spec_len,
+                            struct PnKeyStep *st,
+                            PnKeyDiagFn diag,
+                            void *ctx);
+
+/**
+ * Parses a `DM_KEYS` step list and delivers each expanded step to `emit`.
+ *
+ * # Safety
+ *
+ * - `spec` must be null or point to `spec_len` readable bytes that remain valid and unmutated for the duration of
+ *   the call (including during `emit` and `diag` callbacks).
+ * - If `emit` or `diag` is `Some`, it must be a valid C callback that does not unwind into Rust and accepts `ctx`.
+ */
+void pn_hz_keys_parse_list(const char *spec,
+                           size_t spec_len,
+                           PnKeyEmitFn emit,
+                           PnKeyDiagFn diag,
+                           void *ctx);
+
+/**
+ * Stably sorts `steps[..count]` by `at` unless the list mixes frame and second steps.
+ *
+ * # Safety
+ *
+ * `steps` must be null or a properly aligned pointer to `count` initialized, writable `PnKeyStep` values with
+ * exclusive access for the duration of the call.
+ */
+void pn_hz_keys_sort_steps(struct PnKeyStep *steps,
+                           size_t count);
+
+/**
+ * Returns `true` when `count > 0` and every step in `steps[..count]` has both `frame != 0` and `fhold != 0`.
+ *
+ * # Safety
+ *
+ * `steps` must be null or a properly aligned pointer to `count` initialized, readable `PnKeyStep` values that are not
+ * mutated during the call.
+ */
+bool pn_hz_keys_all_framed(const struct PnKeyStep *steps,
+                           size_t count);
 
 /**
  * Whether a game takes this Mii: CharInfoAccessor::IsValid checks the same.

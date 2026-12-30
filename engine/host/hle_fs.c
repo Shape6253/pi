@@ -111,8 +111,7 @@ static void txn_unlock(pthread_rwlock_t **m) { if (*m) pthread_rwlock_unlock(*m)
 // The same host directory can have several guest mount names, but independent
 // save directories must never consume each other's failure state.
 static void save_poison_txn(int txn, int e) {
-    // Callers use a published, permanent mount slot. Failed fd I/O does not
-    // hold the path lock, so it must not read the mutable mount count.
+    // Callers use a published, permanent mount slot. Failed fd I/O does not hold the path lock, so it must not read the mutable mount count.
     if (txn < 0 || txn >= MAX_MOUNT) return;
     int z = 0;
     atomic_compare_exchange_strong(&g_mnt[txn].poison, &z, e ? e : EIO);
@@ -247,7 +246,7 @@ static int dm_fs_test_fail(const char *pt) {
     return 0;
 }
 static int in_txn_dir(const char *hp) { return save_txn_from_path(hp); }
-static int rm_tree(const char *p), rm_guest_tree(const char *hp);
+static int rm_tree(const char *p);
 // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image. A NUP container package
 // ("<file>.nup[:<selector>]", nup_image.h, peanuts-docs/development/android/NUP.md) opens as an image too
 static romfs_img *img_open(const char *path) {
@@ -415,13 +414,12 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
         else if (dm_fs_test_fail("mountclone") || plat_clone_tree(dir, work))   // ENOTSUP: HFS+ and exFAT can neither clone nor swap directories (RENAME_SWAP), so no transaction can work on them
             why = errno == ENOTSUP ? "the save folder's filesystem cannot clone directories (save transactions need APFS: set DM_SAVE to a folder on an APFS volume)" : "cloning the work directory failed";
         if (why) { txn_err = errno ? errno : EIO; g_mnt[s].ro = 1; strlcpy(g_mnt[s].dir, dir, sizeof g_mnt[0].dir);
+            atomic_store(&g_mnt[s].poison, txn_err);   // for every Commit of it (h_fs_Commit)
             LOG("[RED] save transaction: %s (%s, errno=%d) -- mounting the committed directory %s read-only instead: saves cannot be written this session, the committed version is unchanged", why, work, txn_err, dir); }
         else {
             strlcpy(g_mnt[s].commit, dir, sizeof g_mnt[0].commit);
             g_mnt[s].txn_root = s;
             g_mnt[s].journal_reported = 0;   // a mount slot can be reused
-            atomic_store(&g_mnt[s].poison, 0);
-            atomic_store(&g_mnt[s].first_write_ns, 0);
             strlcpy(g_mnt[s].dir, work, sizeof g_mnt[0].dir); }
     } else strlcpy(g_mnt[s].dir, dir, sizeof g_mnt[0].dir);
     g_mnt[s].img = NULL;
@@ -457,7 +455,7 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
     int reused = s < g_nmnt; if (!reused) g_nmnt++;
     char shown[sizeof g_mnt[0].dir]; strlcpy(shown, txn ? g_mnt[s].dir : dir, sizeof shown); int ov = g_mnt[s].overlay[0] != 0;   // read under the lock: an Unmount and a later mount may take the entry again
     pthread_mutex_unlock(&g_lock);
-    if (txn_err) front_save_failed(txn_err);
+    if (txn_err) front_save_failed(-txn_err);
     if (!ro && !txn) mkdir(dir, 0755);
     LOG("fs mount %s: → %s%s%s%s", name, shown, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", ov ? " (overlay first)" : "", reused ? " (an unmounted entry taken again)" : "");
     return RES_OK;
@@ -929,10 +927,6 @@ HLE_FORCE("_ZN2nn2fs18CreateCacheStorageEill", "fsp-srv; cache storage → host 
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host directory", Result, h_fs_MountCache, const char *name, int index) {
     char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount(name, b, 0);
 }
-HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
-    PATH_LOCK();
-    char b[1100]; rm_guest_tree(cache_dir(index, b, sizeof b)); return RES_OK;
-}
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
 // Save data size (Monster Hunter Rise, SDK 11): the save directory has no size of its own, so it reports 256 MB of data and journal, more than a game asks for; extending succeeds without doing anything
 HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save data size: 256 MB data + 256 MB journal", Result, h_fs_SaveSize, int64_t *size, int64_t *journal, const void *uid) {
@@ -1175,17 +1169,18 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv; transactional save: the whole work d
     dm_thread_save_request();   // #299
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
-    if (i == g_nmnt || !g_mnt[i].commit[0]) { pthread_mutex_unlock(&g_lock); return RES_OK; }   // non-transactional mount: nothing to commit
-    dm_mod_save_commit_extra(name, g_mnt[i].dir);   // a mod library's own file joins this commit (hle_mod.c)
-    int notify_error = 0; Result r = commit_mount_locked(i, &notify_error, &path_guard);
+    int notify_error = 0;
+    Result r = RES_OK;   // non-transactional mount: nothing to commit
+    if (i < g_nmnt && g_mnt[i].commit[0]) {
+        dm_mod_save_commit_extra(name, g_mnt[i].dir);   // a mod library's own file joins this commit (hle_mod.c)
+        r = commit_mount_locked(i, &notify_error, &path_guard);
+    } else if (i < g_nmnt) notify_error = -g_mnt[i].poison;   // a save this run cannot write: told each time the game thinks it saved
     pthread_mutex_unlock(&g_lock);
     if (notify_error) front_save_failed(notify_error);
     return r;
 }
-// A mount list is atomic only when every name addresses the same host backing
-// transaction. Validate the whole list first. Independent save trees cannot be
-// swapped atomically together, so refuse them without publishing either tree.
-// Writable mounts without a transaction (cache / temporary storage, journaled on
+// A mount list is atomic only when every name addresses the same host backing transaction. Validate the whole list first. Independent save trees cannot be
+// swapped atomically together, so refuse them without publishing either tree. Writable mounts without a transaction (cache / temporary storage, journaled on
 // Horizon) are already on disk: skipped, as the single-name Commit returns OK.
 HLE_FORCE("_ZN2nn2fs6CommitEPKPKci", "fsp-srv; commit a validated mount list sharing one host save transaction; independent multi-save commits are unsupported", Result, h_fs_CommitList, const char *const *names, int count) { dm_thread_service_request();
     dm_thread_save_request();   // #299
@@ -1196,6 +1191,7 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKPKci", "fsp-srv; commit a validated mount list sha
     for (int k = 0; k < count; k++) {
         if (!names[k] || !*names[k] || strnlen(names[k], sizeof g_mnt[0].name) == sizeof g_mnt[0].name) goto out;
         int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, names[k])) i++;
+        if (i < g_nmnt && g_mnt[i].ro) notify_error = -g_mnt[i].poison;   // as in Commit
         if (i == g_nmnt || g_mnt[i].ro) goto out;
         if (!g_mnt[i].commit[0]) continue;
         if (target >= 0 && (strcmp(g_mnt[target].commit, g_mnt[i].commit) || strcmp(g_mnt[target].dir, g_mnt[i].dir))) {
@@ -1736,22 +1732,24 @@ static int rm_tree(const char *p) {
     if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }   // a symlink to a directory is not entered: opendir would follow it and empty its target
     return empty_dir(p) ? -1 : rmdir(p);
 }
-// The folder a mount stands on stays, whatever the game deletes ("save:/" and all in it): with a save's gone, nothing could be made in it and no Commit went through until the
-// game was started again, and the player lost what was played since (found by Shape6253). The SD card, cache and temporary storage were lost until the game mounted them again
+// The folder a mount stands on: while the mount is there, nothing may delete or move it, or what the game writes next is lost (found by Shape6253)
 static int mount_root(const char *hp) {
     for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].name[0] && !strcmp(g_mnt[i].dir, hp)) return 1;
     return 0;
 }
-static int rm_guest_tree(const char *hp) {
-    if (!mount_root(hp)) return rm_tree(hp);
-    if (!empty_dir(hp)) return 0;
-    int e = errno;
-    LOG("[RED] fs: the root %s of a mount could not be emptied errno=%d: what is left in it stays", hp, e);
-    errno = e; return -1;
+HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
+    PATH_LOCK();
+    char b[1100]; cache_dir(index, b, sizeof b);
+    if (!mount_root(b)) rm_tree(b);
+    else if (empty_dir(b))
+        LOG("[RED] fs: the root %s of a mount could not be emptied errno=%d: what is left in it stays", b, errno);
+    return RES_OK;
 }
+#define NOT_ROOT(path) Result root = pn_hz_fs_delete_dir(path); if (root) { LOG("fs: %s is the root of a mount and is not deleted, as on a console", path); return root; }   // before RW: a read-only root too
 HLE_FORCE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", "fsp-srv → recursive delete (only inside writable mounts)", Result, h_fs_DeleteDirRec, const char *path) { dm_thread_service_request();
     if (is_save_path(path)) dm_thread_save_request();   // #299
-    HP_EX(path, 2); RW(); return rm_guest_tree(hp) ? err_change("rmtree", path) : RES_OK;
+    HP_EX(path, 2); NOT_ROOT(path);
+    RW(); return rm_tree(hp) ? err_change("rmtree", path) : RES_OK;
 }
 // empty a directory and keep the directory itself (13 Sentinels)
 HLE_FORCE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", "fsp-srv → recursively deletes the directory's contents and keeps the directory (only inside writable mounts)", Result, h_fs_CleanDirRec, const char *path) { dm_thread_service_request();
@@ -1769,10 +1767,9 @@ HLE_FORCE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", "fsp-srv global read cache;
 // SDK 11 (Metroid Dread): delete an empty directory
 HLE_FORCE("_ZN2nn2fs15DeleteDirectoryEPKc", "fsp-srv → rmdir(2) (the directory must be empty)", Result, h_fs_DeleteDir, const char *path) { dm_thread_service_request();
     if (is_save_path(path)) dm_thread_save_request();   // #299
-    HP_EX(path, 2); RW();
-    int root = mount_root(hp);
-    if (root ? pn_hz_fs_is_empty_dir(hp) : !rmdir(hp)) return RES_OK;   // a mount's root (above): an empty one is as good as deleted
-    return root || errno == ENOTEMPTY || errno == EEXIST ? RES_DIR_NOT_EMPTY : err_change("rmdir", path);   // POSIX allows either for a directory with entries
+    HP_EX(path, 2); NOT_ROOT(path);
+    RW(); if (!rmdir(hp)) return RES_OK;
+    return errno == ENOTEMPTY || errno == EEXIST ? RES_DIR_NOT_EMPTY : err_change("rmdir", path);   // POSIX allows either for a directory with entries
 }
 static Result rename_entry(const char *from, const char *to) {
     HP_EX(from, 2); RW(); char hp2[1024];
@@ -1796,7 +1793,10 @@ static Result rename_entry(const char *from, const char *to) {
 }
 HLE_FORCE("_ZN2nn2fs10RenameFileEPKcS2_", "fsp-srv → rename(2)", Result, h_fs_RenameFile, const char *from, const char *to) { dm_thread_service_request(); if (is_save_path(from) || is_save_path(to)) dm_thread_save_request(); return rename_entry(from, to); }   // #299
 // The Great Ace Attorney Chronicles (SDK 10) imports it; a directory carries its guest name the same way as a file
-HLE_FORCE("_ZN2nn2fs15RenameDirectoryEPKcS2_", "fsp-srv → rename(2) of a directory", Result, h_fs_RenameDir, const char *from, const char *to) { dm_thread_service_request(); if (is_save_path(from) || is_save_path(to)) dm_thread_save_request(); return rename_entry(from, to); }   // #299
+HLE_FORCE("_ZN2nn2fs15RenameDirectoryEPKcS2_", "fsp-srv → rename(2) of a directory", Result, h_fs_RenameDir, const char *from, const char *to) { dm_thread_service_request(); if (is_save_path(from) || is_save_path(to)) dm_thread_save_request();   // #299
+    Result r = pn_hz_fs_rename_dir(from, to);
+    return r && h_fs_IsPathMounted(from) && h_fs_IsPathMounted(to) ? r : rename_entry(from, to);   // (not mounted: rename_entry says so)
+}
 HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → stat(2)", Result, h_fs_GetEntryType, int32_t *out, const char *path) { dm_thread_service_request();
     // hold image slot ref across img_serve / entry stat
     int mi, si = -1; int64_t k;
