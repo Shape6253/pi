@@ -1011,6 +1011,30 @@ typedef struct PnRomfsTables {
     size_t file_bytes;
 } PnRomfsTables;
 
+typedef struct PnVibration {
+    float amplitude_low;
+    float frequency_low;
+    float amplitude_high;
+    float frequency_high;
+} PnVibration;
+
+typedef struct PnHapticState {
+    int32_t player;
+    uint64_t epoch;
+    struct PnVibration motor[2];
+} PnHapticState;
+
+typedef struct PnVibrationUpdate {
+    int32_t player;
+    int32_t motor;
+    struct PnVibration value;
+} PnVibrationUpdate;
+
+typedef struct PnHapticLevel {
+    float intensity;
+    float sharpness;
+} PnHapticLevel;
+
 /**
  * One scripted input step (`engine/host/hle_hid.c` `key_step`).
  */
@@ -1278,6 +1302,16 @@ struct PnUsers pn_hz_users_read(const char *list,
                                 PnUserLog log);
 
 /**
+ * List all qualified users in console order, or only the preselected open user.
+ * Returns the number of Uids written.
+ *
+ * # Safety
+ * `users` comes from `pn_hz_users_read`. A non-null `out` must have room for
+ * the requested Uids (at most PN_USERS_MAX) and must not overlap `users`.
+ */
+int pn_hz_users_list(const struct PnUsers *users, struct PnUid *out, int max, bool open_only);
+
+/**
  * Which user has the Uid; -1 for none of them, and for null.
  *
  * # Safety
@@ -1381,6 +1415,15 @@ uint32_t pn_hz_audren_list(struct PnAudrenLists *lists,
                            const uint8_t *cl,
                            size_t len,
                            struct PnAudrenFrame *frame);
+
+/**
+ * Mix interleaved AudioOut PCM16 from 5.1 to stereo.
+ *
+ * # Safety
+ * For nonzero frames, src and dst must be disjoint, aligned buffers with
+ * six readable and two writable samples per frame respectively.
+ */
+void pn_hz_audioout_downmix(const int16_t *src, int16_t *dst, size_t frames);
 
 /**
  * Makes the output's 48 kHz stereo frame from the mix buffers `frame` names, into `out`. Returns its samples and sets `loud`
@@ -1789,6 +1832,40 @@ size_t pn_hz_fs_romfs_work_size(const struct PnRomfsTables *t);
  * `p` is a C string.
  */
 int pn_hz_fs_empty_dir(const char *p);
+
+/**
+ * # Safety
+ * The sink must remain callable until replaced. It must only enqueue or copy
+ * the snapshot and never reenter the haptics API.
+ */
+void dm_haptics_init(void (*sink)(struct PnHapticState), int32_t on);
+
+void dm_haptics_route(int32_t player, int32_t on);
+
+void dm_haptics_clear(int32_t player);
+
+uint64_t dm_haptics_epoch(int32_t player);
+
+int32_t dm_haptics_enabled(void);
+
+uint32_t dm_haptics_available(void);
+
+void dm_haptics_suspend(uint32_t reason, int32_t on);
+
+/**
+ * # Safety
+ * A non-null updates pointer must cover count readable updates for this call.
+ */
+void dm_haptics_send(const struct PnVibrationUpdate *updates, int32_t count);
+
+struct PnVibration dm_haptics_actual(int32_t player, int32_t motor);
+
+/**
+ * Mix motor power and its weighted log frequency for phone output.
+ * # Safety
+ * A non-null values pointer must cover count readable vibrations for this call.
+ */
+struct PnHapticLevel dm_haptics_level(const struct PnVibration *values, int32_t count, float gain);
 
 /**
  * Parses one `key[+key]` combo into `st` (the hold and repeat already cut off).

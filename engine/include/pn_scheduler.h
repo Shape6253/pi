@@ -7,6 +7,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define PN_AUDIO_RENDER_FRAME_NS 5000000
+
+/**
+ * The renderer runs 0.5% fast to keep the output queue supplied.
+ */
+#define PN_AUDIO_RENDER_STEP_NS (PN_AUDIO_RENDER_FRAME_NS - (PN_AUDIO_RENDER_FRAME_NS / 200))
+
 /**
  * Wait for the render thread's next frame at most this long before a catch-up render (hle_audren.c `h_ars_Update`).
  */
@@ -1372,6 +1379,13 @@ extern "C" {
 #endif // __cplusplus
 
 /**
+ * Keep the clock through small delays. After a full output queue releases several
+ * blocks together, restart at release instead of rendering a burst of catch-up frames.
+ * A delay longer than the whole output queue also restarts the clock.
+ */
+uint64_t pn_sched_audio_deadline(uint64_t next, uint64_t now, uint32_t depth, bool held);
+
+/**
  * # Safety
  * Each pointer is null or points to a valid, initialized value of its type (for a buffer: as many samples as the call names).
  */
@@ -2392,6 +2406,21 @@ void pn_sched_queue_events_free(struct PnQueueEvents *events);
  */
 int32_t nxhost_auto_status(char *out,
                            int32_t n);
+
+/**
+ * Writes a terminated Android thread name. Keep ASCII prefixes used for thread placement.
+ *
+ * # Safety
+ * `out` must hold 16 writable bytes. A non-null `name` must be readable until
+ * the first NUL or until 15 output bytes have been produced.
+ */
+void pn_sched_thread_name_ascii(char *out, const char *name);
+
+/**
+ * Whether this tick needs a snapshot of the blocking calls. The queue hang
+ * checker runs independently, even between watchdog looks.
+ */
+bool pn_sched_watchdog_due(uint64_t last_check_ms, uint64_t now_ms, uint64_t period_ms);
 
 /**
  * # Safety

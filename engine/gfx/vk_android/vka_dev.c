@@ -993,6 +993,7 @@ typedef struct { uint64_t fence; void *ops; int n; void (*run)(void *, int); uin
 static post_rec g_post[POST_RING];
 typedef struct after_rec { struct after_rec *next; uint64_t fence; void (*fn)(void *); void *arg; } after_rec;
 static after_rec *g_after;
+static int g_after_has;
 static uint64_t g_fence, g_submitted, g_done;
 static uint64_t g_released;   // the last submission the game may go on after though its tail still runs (completion_main); it counts only ahead of g_done
 static pthread_mutex_t g_fmu = PTHREAD_MUTEX_INITIALIZER;
@@ -1070,9 +1071,11 @@ void vka_after(uint64_t fence, void (*fn)(void *), void *arg) {
     pthread_mutex_lock(&g_fmu);
     if (g_done >= fence) { pthread_mutex_unlock(&g_fmu); fn(arg); return; }
     after_rec *a = malloc(sizeof *a); *a = (after_rec){g_after, fence, fn, arg}; g_after = a;
+    __atomic_store_n(&g_after_has, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_fmu);
 }
 void vka_after_drain(void) {
+    if (!__atomic_load_n(&g_after_has, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_fmu);
     after_rec *run = NULL, **pp = &g_after;
     while (*pp) {
@@ -1085,6 +1088,7 @@ void vka_after_drain(void) {
             pp = &a->next;
         }
     }
+    __atomic_store_n(&g_after_has, g_after != NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_fmu);
     for (after_rec *a = run, *n; a; a = n) {
         n = a->next;
@@ -1373,10 +1377,11 @@ static void *wd_main(void *arg) {
         uint32_t slice = PN_SCHED(pn_sched_watchdog_slice_ms(atomic_load_explicit(&g_wd_on, memory_order_relaxed), atomic_load(&g_wd_period_ms)), PN_WATCHDOG_IDLE_SLICE_MS);
         struct timespec ts = {0, (long)slice * 1000000L}; nanosleep(&ts, NULL);
         uint64_t period = atomic_load(&g_wd_period_ms), now = wd_ms(), worst_age = 0, worst_word = 0;
-        uint64_t thresh = wd_setting_ms();
         int hung = vka_hung();
         const char *qs = PN_SCHED(pn_sched_qcall_check(now, hung != 0, vka_hang_ns()), NULL);
         if (qs) vka_gpu_stuck(0, qs);
+        if (!PN_SCHED(pn_sched_watchdog_due(wd.last_check_ms, now, period), 0)) continue;
+        uint64_t thresh = wd_setting_ms();
         if (thresh && !hung) {
             int n = atomic_load(&g_wd_n); if (n > WD_NSLOT) n = WD_NSLOT;
             for (int i = 0; i < n; i++) {

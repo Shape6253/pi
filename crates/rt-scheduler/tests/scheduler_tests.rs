@@ -313,6 +313,33 @@ fn look(w: &mut PnWatchdog, now: u64, call: u64, present: u64) -> PnWatchdogActi
 }
 
 #[test]
+fn watchdog_scan_is_due_only_when_the_episode_can_advance() {
+    let last = 2_000;
+    for (now, period, due) in [
+        (1_999, 1, false),
+        (2_999, 0, false),
+        (3_000, 0, true),
+        (2_049, 50, false),
+        (2_050, 50, true),
+        (2_501, 50, true),
+    ] {
+        let mut wd = PnWatchdog {
+            last_check_ms: last,
+            stalled: true,
+        };
+        let tick = PnWatchdogInput {
+            now_ms: now,
+            period_ms: period,
+            ..Default::default()
+        };
+        assert_eq!(pn_sched_watchdog_due(last, now, period), due);
+        assert_eq!(wd.look(&tick) != PnWatchdogAction::Wait, due);
+        assert_eq!(wd.last_check_ms, if due { now } else { last });
+        assert_eq!(wd.stalled, !due);
+    }
+}
+
+#[test]
 fn watchdog_looks_once_a_period_and_dumps_once_per_stall() {
     let mut w = PnWatchdog::default();
     assert_eq!(look(&mut w, 1000, 0, 900), PnWatchdogAction::Quiet);
@@ -528,4 +555,23 @@ fn feeder_ring_covers_what_the_device_takes_at_once() {
     assert_eq!(audio_feed_target(1, true, false, 960, 48_000), 1392);
     // values no stream should report do not panic
     assert_eq!(audio_feed_target(-1, false, true, -1, 0), 0);
+}
+
+#[test]
+fn render_deadline_resets_only_after_backpressure_or_a_queue_of_delay() {
+    let next = 100_000_000;
+    for depth in [PN_AUDIO_DEPTH_DEFAULT_MIN, PN_AUDIO_DEPTH_DEFAULT_MAX] {
+        let limit = next + 5_000_000 * u64::from(depth);
+        assert_eq!(pn_sched_audio_deadline(next, next - 1, depth, true), next);
+        assert_eq!(pn_sched_audio_deadline(next, next, depth, true), next);
+        assert_eq!(
+            pn_sched_audio_deadline(next, next + 1, depth, true),
+            next + 1
+        );
+        assert_eq!(pn_sched_audio_deadline(next, limit, depth, false), next);
+        assert_eq!(
+            pn_sched_audio_deadline(next, limit + 1, depth, false),
+            limit + 1
+        );
+    }
 }
