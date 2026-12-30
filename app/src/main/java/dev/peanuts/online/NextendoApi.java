@@ -46,15 +46,20 @@ final class NextendoApi {
     static volatile long unansweredAt;
     static final long WAIT_DEFAULT_S = 60, WAIT_MAX_S = 3600;
 
-    final String base, clientId;
+    final String base, clientId, clientIdHeader;
     final Log log;
     private final Wait wait;
     private final LongSupplier clock;
 
     NextendoApi(String base, String clientId, Log log, Wait wait, LongSupplier clock) {
-        if (!base.startsWith("https://") && !base.matches("http://127\\.0\\.0\\.1:[0-9]+")) throw new IllegalArgumentException("Nextendo is called over https only");
+        this(base, clientId, "X-Nextendo-Client-Id", log, wait, clock);
+    }
+
+    NextendoApi(String base, String clientId, String clientIdHeader, Log log, Wait wait, LongSupplier clock) {
+        if (!base.startsWith("https://") && !base.matches("http://127\\.0\\.0\\.1:[0-9]+")) throw new IllegalArgumentException("Provider is called over https only");
         this.base = base;
-        this.clientId = clientId;
+        this.clientId = clientId == null ? "" : clientId;
+        this.clientIdHeader = clientIdHeader;
         this.log = log;
         this.wait = wait;
         this.clock = clock;
@@ -92,7 +97,7 @@ final class NextendoApi {
             h.setInstanceFollowRedirects(false);
             h.setUseCaches(false);
             h.setRequestMethod(method);
-            h.setRequestProperty("X-Nextendo-Client-Id", clientId);
+            if (clientIdHeader != null && !clientIdHeader.isEmpty() && !clientId.isEmpty()) h.setRequestProperty(clientIdHeader, clientId);
             h.setRequestProperty("Accept", "application/json");
             if (bearer != null) h.setRequestProperty("Authorization", "Bearer " + bearer);
             String body = form != null ? form : json != null ? json : "POST".equals(method) || "PUT".equals(method) ? "" : null;
@@ -130,7 +135,7 @@ final class NextendoApi {
             h.setReadTimeout(HTTP_MS);
             h.setInstanceFollowRedirects(false);
             h.setUseCaches(false);
-            h.setRequestProperty("X-Nextendo-Client-Id", clientId);
+            if (clientIdHeader != null && !clientIdHeader.isEmpty() && !clientId.isEmpty()) h.setRequestProperty(clientIdHeader, clientId);
             int code = h.getResponseCode();
             if (code == 429) { long s = retryAfter(h.getHeaderField("Retry-After"), now()); wait.until(now() + s * 1000); return null; }
             if (code != 200 || h.getContentLengthLong() > max) return null;
@@ -140,6 +145,78 @@ final class NextendoApi {
                 for (int n; (n = i.read(buf)) > 0; ) { if (b.size() + n > max) return null; b.write(buf, 0, n); }
                 return b.toByteArray();
             }
+        } finally {
+            h.disconnect();
+        }
+    }
+
+    /** A binary reply (used for cloud save archives). */
+    static final class BinaryReply {
+        final int code;
+        final byte[] body;
+        final String infoHeader;
+        BinaryReply(int code, byte[] body, String infoHeader) {
+            this.code = code;
+            this.body = body;
+            this.infoHeader = infoHeader;
+        }
+        boolean ok() { return code >= 200 && code < 300; }
+    }
+
+    /** Binary request with optional bearer token, extra headers, request body, and capped response size. */
+    BinaryReply callBytes(String method, String path, String bearer, Map<String, String> extraHeaders,
+                          byte[] body, String contentType, int maxBytes) throws IOException {
+        if (waiting()) throw new Waiting();
+        if (bearer != null && !tokenReads(bearer)) throw new IOException("a token that does not read");
+        HttpURLConnection h = (HttpURLConnection) new URL(base + path).openConnection();
+        try {
+            h.setConnectTimeout(HTTP_MS);
+            h.setReadTimeout(HTTP_MS);
+            h.setInstanceFollowRedirects(false);
+            h.setUseCaches(false);
+            h.setRequestMethod(method);
+            if (clientIdHeader != null && !clientIdHeader.isEmpty() && !clientId.isEmpty()) h.setRequestProperty(clientIdHeader, clientId);
+            if (bearer != null) h.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (extraHeaders != null) {
+                for (Map.Entry<String, String> e : extraHeaders.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) h.setRequestProperty(e.getKey(), e.getValue());
+                }
+            }
+            if (body != null) {
+                h.setDoOutput(true);
+                h.setRequestProperty("Content-Type", contentType == null ? "application/octet-stream" : contentType);
+                h.setFixedLengthStreamingMode(body.length);
+                try (OutputStream o = h.getOutputStream()) { o.write(body); }
+            }
+            int code = h.getResponseCode();
+            unansweredAt = 0;
+            if (code == 429) {
+                long s = retryAfter(h.getHeaderField("Retry-After"), now());
+                wait.until(now() + s * 1000);
+                log.line(true, route(path) + ": rate limit, waiting " + s + " s");
+                return new BinaryReply(code, null, null);
+            }
+            String info = h.getHeaderField("x-save-info");
+            if (code < 200 || code >= 300 || "PUT".equals(method) || "DELETE".equals(method)) {
+                return new BinaryReply(code, null, info);
+            }
+            if (h.getContentLengthLong() > maxBytes) {
+                throw new IOException("response exceeds limit");
+            }
+            try (InputStream in = h.getInputStream()) {
+                ByteArrayOutputStream b = new ByteArrayOutputStream();
+                byte[] buf = new byte[16_384];
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    if (b.size() + n > maxBytes) throw new IOException("response exceeds limit");
+                    b.write(buf, 0, n);
+                }
+                return new BinaryReply(code, b.toByteArray(), info);
+            }
+        } catch (IOException e) {
+            unansweredAt = Math.max(1, now());
+            throw e;
+        } catch (RuntimeException e) {
+            throw new IOException(e.getClass().getSimpleName());
         } finally {
             h.disconnect();
         }

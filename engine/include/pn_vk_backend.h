@@ -28,12 +28,12 @@ extern int g_vattr_clear;
 /**
  * Hash buckets per stage (power of two).
  */
-#define PN_VKB_REUSE_BUCKETS 64
+#define PN_VKB_REUSE_BUCKETS 256
 
 /**
- * Ways per bucket (2-way LRU -> 128 slots per stage).
+ * Ways per bucket (4-way LRU -> 1,024 slots per stage).
  */
-#define PN_VKB_REUSE_WAYS 2
+#define PN_VKB_REUSE_WAYS 4
 
 /**
  * Maximum number of attachments in `vka_tex_feedback` (`g_fb_im[9]`).
@@ -3177,7 +3177,8 @@ typedef struct PnVkbMeshHost {
     void (*state_takes)(uint32_t op, const void *record);
     /**
      * A phase of the batch, for draw `index` of the look (`p_draw` and its record) under that state, `barriers` behind its
-     * begin, and `rc` non-zero when a render condition may skip it, or (null) for all. 0 = the draw is not taken.
+     * begin, and `rc` non-zero when a render condition may skip it, or (null) for all. For `BATCH_ADD`, 0 = the draw is not
+     * taken; for `BATCH_SETUP`, non-zero = the batch has task draws (0 skips `BATCH_TASK` and `BATCH_DISTRIBUTE`).
      */
     int (*batch)(int phase, const void *draw, const uint8_t *record, int index, int barriers, int rc);
     /**
@@ -7130,6 +7131,22 @@ uint64_t pn_vkb_mesh_memu_copy_bytes(int32_t instances);
  */
 uint8_t pn_vkb_mesh_bind_flags(uint8_t kind,
                                uint8_t flags);
+
+/**
+ * Fills the Vulkan pipeline barrier stage and access masks for a compute-mesh emulation barrier (`memu_bar(mode)`).
+ *
+ * # Safety
+ *
+ * Each non-null output pointer must be valid and writable for one `u32`.
+ */
+void pn_vkb_mesh_barrier(uint32_t kind,
+                         bool rw,
+                         bool did_transfer,
+                         bool scoped,
+                         uint32_t *src_stage,
+                         uint32_t *src_access,
+                         uint32_t *dst_stage,
+                         uint32_t *dst_access);
 
 /**
  * Fills the Vulkan pipeline barrier stage and access masks for the end of a compute-mesh emulation batch (`memu_bar(1)`).
