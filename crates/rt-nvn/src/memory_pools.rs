@@ -16,13 +16,44 @@
 //! (Vanillaware's ring heaps).
 
 use rt_config::log::{Hex, log};
-use rt_ir::objects::PnNvnMemoryPool;
+use rt_ir::objects::{PnNvnMappingRequest, PnNvnMemoryPool};
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// `NVN_MEMORY_POOL_FLAGS_VIRTUAL`.
 const VIRTUAL: u32 = 0x200;
+const SHADER_CODE: u32 = 0x40;
+const COMPRESSIBLE: u32 = 0x80;
+const PHYSICAL: u32 = 0x100;
+
+/// The work the host has to do after registering a new NVN memory pool.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PnNvnPoolPlacement {
+    /// Only non-virtual shader pools participate in deferred placement.
+    pub track_shader: bool,
+    /// DM_MEM_FILEBACK kinds: 1 for shaders, 2 for possible texture storage.
+    pub fileback: c_int,
+}
+
+/// Shader code takes precedence over the flags that rule out texture storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_nvn_pool_placement(flags: u32, storage: bool) -> PnNvnPoolPlacement {
+    let shader = flags & SHADER_CODE != 0;
+    PnNvnPoolPlacement {
+        track_shader: storage && shader && flags & VIRTUAL == 0,
+        fileback: if !storage {
+            0
+        } else if shader {
+            1
+        } else if flags & (COMPRESSIBLE | PHYSICAL | VIRTUAL) == 0 {
+            2
+        } else {
+            0
+        },
+    }
+}
 const BLOCK: u64 = 1 << 16;
 const PAGE: u64 = 4096;
 
@@ -369,9 +400,158 @@ pub unsafe extern "C" fn pn_nvn_census_log(
     }
 }
 
+/// Bytes of a buffer backed by this pool for the replay's bounds table. Virtual storage
+/// can move, and an oversized buffer still names the part that fits.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_nvn_buffer_span(flags: u32, capacity: u64, offset: i64, size: u64) -> u64 {
+    if flags & VIRTUAL != 0 || offset < 0 {
+        return 0;
+    }
+    size.min(capacity.saturating_sub(offset as u64))
+}
+
+/// Both a pool and its buffers hide the storage when the game cannot map it on the CPU.
+/// This does not change their GPU addresses.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_nvn_pool_map(flags: u32, storage: *mut u8, offset: i64) -> *mut u8 {
+    const CPU_NO_ACCESS: u32 = 1;
+    if flags & CPU_NO_ACCESS != 0 {
+        std::ptr::null_mut()
+    } else {
+        storage.wrapping_offset(offset as isize)
+    }
+}
+
+/// Account for the physical ranges requested, even on a failed mapping. Finish
+/// the census before asking the host to place data in shader-code pools.
+///
+/// # Safety
+/// For a positive count, `requests` describes that many live mapping requests.
+/// Each non-null physical pool stays readable during the calls to `used` and `bind`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_nvn_mapping_uses(
+    requests: *const PnNvnMappingRequest,
+    count: c_int,
+    kind: c_int,
+    used: unsafe extern "C" fn(*const PnNvnMemoryPool, PnNvnPoolUse, i64, u64),
+    bind: extern "C" fn(c_int, u64, u64),
+) {
+    if count <= 0 {
+        return;
+    }
+    // SAFETY: the caller provides the complete array and the pools it names.
+    let requests = unsafe { std::slice::from_raw_parts(requests, count as usize) };
+    for r in requests {
+        if !r.phys.is_null() {
+            // SAFETY: the caller keeps each physical pool live for the census.
+            unsafe { used(r.phys, PnNvnPoolUse::Mapping, r.poff, r.size) };
+        }
+    }
+    for r in requests {
+        // SAFETY: physical pools are live. Read only the storage pointer.
+        if !r.phys.is_null() {
+            let mem = unsafe { (*r.phys).mem };
+            if !mem.is_null() {
+                bind(
+                    kind,
+                    (mem.addr() as u64).wrapping_add_signed(r.poff),
+                    r.size,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_backed_bytes_of_physical_buffers_enter_the_bounds_table() {
+        assert_eq!(pn_nvn_buffer_span(0, 144 << 10, 0, 256 << 10), 144 << 10);
+        assert_eq!(pn_nvn_buffer_span(0, 128, 32, 16), 16);
+        assert_eq!(pn_nvn_buffer_span(1, 128, 64, u64::MAX), 64);
+        for off in [-1, 128, 129] {
+            assert_eq!(pn_nvn_buffer_span(0, 128, off, 32), 0);
+        }
+        assert_eq!(pn_nvn_buffer_span(VIRTUAL | 1, 128, 32, 32), 0);
+        assert_eq!(pn_nvn_buffer_span(0, 128, 32, 0), 0);
+    }
+
+    #[test]
+    fn no_cpu_access_hides_the_pool_and_every_buffer() {
+        let mut bytes = [0u8; 64];
+        let base = bytes.as_mut_ptr();
+        for offset in [0, 17] {
+            assert_eq!(
+                pn_nvn_pool_map(2, base, offset),
+                base.wrapping_add(offset as usize)
+            );
+            assert!(pn_nvn_pool_map(1, base, offset).is_null());
+        }
+    }
+
+    #[test]
+    fn mapping_uses_physical_offsets_and_ignores_unmaps_and_empty_storage() {
+        static SEEN: Mutex<Vec<(i32, u64, u64)>> = Mutex::new(Vec::new());
+        extern "C" fn census(_: *const PnNvnMemoryPool, kind: PnNvnPoolUse, off: i64, n: u64) {
+            SEEN.lock().unwrap().push((kind as i32, off as u64, n));
+        }
+        extern "C" fn note(kind: i32, address: u64, bytes: u64) {
+            SEEN.lock().unwrap().push((kind, address, bytes));
+        }
+        let pool = PnNvnMemoryPool {
+            magic: 0,
+            flags: 0,
+            mem: std::ptr::without_provenance_mut(0x10000),
+            size: 0x8000,
+            vp: std::ptr::null_mut(),
+            vmode: 0,
+        };
+        let empty = PnNvnMemoryPool {
+            mem: std::ptr::null_mut(),
+            ..pool
+        };
+        let first = PnNvnMappingRequest {
+            phys: &pool,
+            poff: 64,
+            voff: 2048,
+            size: 1024,
+            storage_class: 0,
+            reserved: 0,
+        };
+        let requests = [
+            first,
+            PnNvnMappingRequest {
+                phys: std::ptr::null(),
+                ..first
+            },
+            PnNvnMappingRequest {
+                phys: &empty,
+                ..first
+            },
+            PnNvnMappingRequest {
+                poff: -32,
+                size: 8,
+                ..first
+            },
+        ];
+        // SAFETY: all objects live across these calls. The callback records addresses only.
+        unsafe {
+            pn_nvn_mapping_uses(std::ptr::null(), 0, 3, census, note);
+            pn_nvn_mapping_uses(requests.as_ptr(), requests.len() as i32, 3, census, note);
+        }
+        assert_eq!(
+            &*SEEN.lock().unwrap(),
+            &[
+                (PnNvnPoolUse::Mapping as i32, 64, 1024),
+                (PnNvnPoolUse::Mapping as i32, 64, 1024),
+                (PnNvnPoolUse::Mapping as i32, (-32i64) as u64, 8),
+                (3, 0x10040, 1024),
+                (3, 0xffe0, 8),
+            ]
+        );
+    }
 
     #[test]
     fn the_blocks_something_covered_are_counted_once() {
@@ -412,5 +592,20 @@ mod tests {
             [0, 49, 50, 74, 75, 89, 90, 200].map(|end| band(end, 100)),
             [0, 0, 1, 1, 2, 2, 3, 3]
         );
+    }
+
+    #[test]
+    fn pool_placement_distinguishes_shaders_and_texture_candidates() {
+        let plan = |flags, storage| {
+            let p = pn_nvn_pool_placement(flags, storage);
+            (p.track_shader, p.fileback)
+        };
+        assert_eq!(plan(VIRTUAL | SHADER_CODE, false), (false, 0));
+        assert_eq!(plan(SHADER_CODE, false), (false, 0));
+        assert_eq!(plan(0x22, true), (false, 2));
+        for excluded in [PHYSICAL, VIRTUAL, COMPRESSIBLE] {
+            assert_eq!(plan(excluded | 0x22, true), (false, 0));
+            assert_eq!(plan(excluded | SHADER_CODE, true), (excluded != VIRTUAL, 1));
+        }
     }
 }

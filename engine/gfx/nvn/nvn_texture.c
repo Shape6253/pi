@@ -85,12 +85,9 @@ NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
 }
 // CPU texture read (NVN ReadTexels): for packaged textures the pool memory is the ground truth (de-layout and read directly); GPU-written textures are read back from the Vulkan image (vka_tex_sync.c gpb_read_texels)
 static void read_texels(const tex_t *o, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, ptrdiff_t row, ptrdiff_t img) {
-    int bw, bh, bpb = nvn_fmt_bpb(o->d.format, &bw, &bh);
-    uint32_t wb = (uint32_t)((r->width + bw - 1) / bw) * bpb, hb = (uint32_t)(r->height + bh - 1) / bh;
-    if (!row) row = wb;
-    if (!img) img = row * hb;
-    unsigned level = v && v->set_levels ? (unsigned)v->base_level : 0, layer0 = v && v->set_layers ? (unsigned)v->min_layer : 0;
-    gpb_read_texels(o, level, layer0, r, dst, (size_t)row, (size_t)img);
+    PnNvnTexelRead read = pn_nvn_texel_read(o->d.format, (const PnNvnTextureView *)v,
+                                            r->width, r->height, (size_t)row, (size_t)img);
+    gpb_read_texels(o, read.level, read.layer, r, dst, read.row, read.image);
 }
 NVN(nvnTextureReadTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, void *dst) {
     read_texels(CTX(t), (const view_t *)v, r, dst, 0, 0);
@@ -101,11 +98,8 @@ NVN(nvnTextureReadTexelsStrided, void, const NVNtexture *t, const NVNtextureView
 
 // ---------- Samplers ----------
 NVN(nvnSamplerInitialize, NVNboolean, NVNsampler *s, const NVNsamplerBuilder *b) {
-    // Older NVN headers (SDK <= 10, NVN 53) declare NVNsampler as 0x60 bytes and agl hashes bytes 0x08..0x5f to deduplicate sampler pool entries;
-    // newer SDKs (NVN 55+) shrank NVNsampler to 0x30 bytes. Zero the full object for this SDK so trailing bytes never hold stack garbage.
-    int m = dm_sdk_major();   // NVNsampler layout for agl, #521 (0.1.8)
-    memset(s, 0, m > 0 && m <= 10 && !dm_sdk_ounce() ? 0x60 : sizeof(NVNsampler));
-    samp_t *o = (samp_t *)s; o->magic = MAGIC('S', 'M', 'P', 0); o->p = ((const samp_builder_t *)b)->p; return 1;
+    pn_nvn_sampler_init(s, b, dm_sdk_major(), dm_sdk_ounce());
+    return 1;
 }
 
 // ---------- Native images ----------

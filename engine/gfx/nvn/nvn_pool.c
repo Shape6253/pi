@@ -30,13 +30,12 @@ NVN_SHARED(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemor
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, census_setup);
     uint64_t gen = pn_mem_pool_init(o, s->flags, s->mem, s->size);
-    if (o->mem && !(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && (o->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE)) shp_add(o, gen);   // (Shader-code pools)
+    PnNvnPoolPlacement placement = pn_nvn_pool_placement(o->flags, o->mem != NULL);
+    if (placement.track_shader) shp_add(o, gen);
     if (!o->mem && (o->flags & 0x200)) pn_mem_vp_reserve(o, DM_GAME_APP_POOL);   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
     else if (o->mem) {
         gpb_pool_add(o->mem, o->size);
-        // File-backed pools (vka_mem.c, DM_MEM_FILEBACK; shader code by default on Android): kind 1 shader code, 2 a pool that may hold texture storage (not physical, virtual or compressible)
-        int fbk = (o->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) ? 1 : !(o->flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE)) ? 2 : 0;
-        if (fbk) dm_gfx_pool_fileback(o->mem, o->size, fbk);
+        if (placement.fileback) dm_gfx_pool_fileback(o->mem, o->size, placement.fileback);
         nvn_dirty_add_range(o->mem, o->size); pn_nvn_pool_added(o);
     }
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
@@ -87,10 +86,8 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
     if ((uint64_t)bb->off + bb->size > bb->pool->size) ONCE_LOG("BufferInitialize: a buffer reaches past the end of its pool (offset %#llx size %#llx pool %#llx); only an access that leaves the pool is an error, and it is reported where it happens", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
     *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .pool = bb->pool, .off = bb->off, .size = bb->size};
-    if (bb->size > 0 && bb->off >= 0 && (uint64_t)bb->off < bb->pool->size &&
-        !(bb->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
-        uint64_t room = bb->pool->size - (uint64_t)bb->off;
-        uint64_t blen = bb->size < room ? bb->size : room;
+    uint64_t blen = pn_nvn_buffer_span(bb->pool->flags, bb->pool->size, bb->off, bb->size);
+    if (blen) {
         vka_mem_bounds_insert((uint64_t)(uintptr_t)buf,
                               (uint64_t)(uintptr_t)(bb->pool->mem + bb->off),
                               blen,
@@ -111,7 +108,8 @@ NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) { if (!shp_skip
 // A buffer or pool the CPU has no access to (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) maps to NULL, as in NVN, though the host's storage is CPU memory: EA SPORTS FC 27's Frostbite
 // renderer takes a buffer's GPU address as GetAddress + (its data pointer − Map), with a null data pointer for such a buffer (OpcodeCopySubresource), so a real pointer made the
 // copy's destination address 0 (FATAL buffer copy address is in no memory pool)
-NVN(nvnBufferMap, void *, const NVNbuffer *buf) { return BF(buf)->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS ? NULL : BF(buf)->pool->mem + BF(buf)->off; }
+NVN(nvnBufferMap, void *, const NVNbuffer *buf) {
+    return pn_nvn_pool_map(BF(buf)->pool->flags, BF(buf)->pool->mem, BF(buf)->off); }
 NVN(nvnBufferGetSize, size_t, const NVNbuffer *buf) { return (size_t)BF(buf)->size; }
 NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *buf) { return (NVNmemoryPool *)BF(buf)->pool; }
 NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *buf) { return (ptrdiff_t)BF(buf)->off; }
@@ -120,7 +118,8 @@ NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, s
 
 // Memory pool queries
 NVN(nvnMemoryPoolGetFlags, NVNmemoryPoolFlags, const NVNmemoryPool *p) { return (NVNmemoryPoolFlags)((const pool_t *)p)->flags; }
-NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p) { return ((const pool_t *)p)->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS ? NULL : ((const pool_t *)p)->mem; }   // NULL without CPU access (nvnBufferMap)
+NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p) {
+    return pn_nvn_pool_map(((const pool_t *)p)->flags, ((const pool_t *)p)->mem, 0); }
 NVN(nvnMemoryPoolGetSize, size_t, const NVNmemoryPool *p) { return (size_t)((const pool_t *)p)->size; }
 NVN(nvnMemoryPoolInvalidateMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) { (void)p; (void)off; (void)n; }
 NVN(nvnMemoryPoolSetDebugLabel, void, NVNmemoryPool *p, const char *s) { (void)p; (void)s; }

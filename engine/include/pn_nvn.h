@@ -337,6 +337,20 @@ typedef struct PnNvnFrameHost {
 } PnNvnFrameHost;
 
 /**
+ * The work the host has to do after registering a new NVN memory pool.
+ */
+typedef struct PnNvnPoolPlacement {
+    /**
+     * Only non-virtual shader pools participate in deferred placement.
+     */
+    bool track_shader;
+    /**
+     * DM_MEM_FILEBACK kinds: 1 for shaders, 2 for possible texture storage.
+     */
+    int fileback;
+} PnNvnPoolPlacement;
+
+/**
  * Builder state for NVN2 programs (`nvnProgramBuilder*` and `nvnProgramInitializeFromBuilder`).
  *
  * Matches the C `prog_builder_t` ABI (`{ dev, sd, n }`, 24 bytes with 4 bytes of trailing padding on 64-bit targets).
@@ -466,6 +480,16 @@ typedef struct PnNvnSyncHost {
      */
     uint64_t (*gl_sync)(uint64_t fence, uint32_t fenced);
 } PnNvnSyncHost;
+
+/**
+ * View origin and destination strides for ReadTexels and ReadTexelsStrided.
+ */
+typedef struct PnNvnTexelRead {
+    uint32_t level;
+    uint32_t layer;
+    size_t row;
+    size_t image;
+} PnNvnTexelRead;
 
 /**
  * A C string that stays.
@@ -671,12 +695,18 @@ bool pn_nvn_cmd_add(PnNvnCommandBuffer *o,
                     bool log_calls);
 
 /**
- * The game's callback is about to be asked for `need` bytes.
+ * True when the current segment can fit the record, after asking the game at most twice.
+ * False tells the host to lend a segment. A callback that branched to null gets no second
+ * call, but may have supplied usable memory before the fault.
  *
  * # Safety
- * `o` must point to a command buffer.
+ * The caller provides a live command buffer and a synchronous callback adapter. The
+ * adapter can change that buffer, including replacing or disabling its callback.
  */
-void pn_nvn_cmd_asks(const PnNvnCommandBuffer *o, uint32_t need, bool log_calls);
+bool pn_nvn_cmd_ask_for_room(PnNvnCommandBuffer *o,
+                             uint32_t need,
+                             bool log_calls,
+                             int32_t (*ask)(PnNvnCommandBuffer*, uint32_t));
 
 /**
  * The game added too little for a record of `need` bytes (a newer SDK's game hands out small chunks sized for the console's
@@ -751,6 +781,17 @@ void pn_nvn_dp_release(bool texture, const void *pool);
 void pn_nvn_dp_put(const void *pool,
                    int32_t tex_base,
                    int32_t samp_base);
+
+/**
+ * Allocate the next live object serial.
+ */
+uint64_t nvn_new_serial(void);
+
+/**
+ * Replayed objects retain their captured serials. A lower or concurrent floor
+ * must never roll the sequence back across a live allocation.
+ */
+void nvn_serial_floor(uint64_t serial);
 
 /**
  * The answer to `nvnDeviceGetInteger`; `second`: the sdk was built for the Switch 2.
@@ -957,6 +998,11 @@ void pn_nvn_fs_submits(uint64_t frame,
                        uint64_t draws);
 
 /**
+ * Shader code takes precedence over the flags that rule out texture storage.
+ */
+struct PnNvnPoolPlacement pn_nvn_pool_placement(uint32_t flags, bool storage);
+
+/**
  * `DM_NVN_POOLS`: whether the census is kept. Before the first pool.
  */
 void pn_nvn_census_on(bool on);
@@ -992,6 +1038,31 @@ void pn_nvn_pool_used(const PnNvnMemoryPool *pool, enum PnNvnPoolUse kind, int64
  * `unmapped` must be right about the pools' storage.
  */
 void pn_nvn_census_log(uint64_t present, int (*unmapped)(size_t at, uint64_t n));
+
+/**
+ * Bytes of a buffer backed by this pool for the replay's bounds table. Virtual storage
+ * can move, and an oversized buffer still names the part that fits.
+ */
+uint64_t pn_nvn_buffer_span(uint32_t flags, uint64_t capacity, int64_t offset, uint64_t size);
+
+/**
+ * Both a pool and its buffers hide the storage when the game cannot map it on the CPU.
+ * This does not change their GPU addresses.
+ */
+uint8_t *pn_nvn_pool_map(uint32_t flags, uint8_t *storage, int64_t offset);
+
+ * Account for the physical ranges requested, even on a failed mapping. Finish
+ * the census before asking the host to place data in shader-code pools.
+ *
+ * # Safety
+ * For a positive count, `requests` describes that many live mapping requests.
+ * Each non-null physical pool stays readable during the calls to `used` and `bind`.
+ */
+void pn_nvn_mapping_uses(const PnNvnMappingRequest *requests,
+                         int count,
+                         int kind,
+                         void (*used)(const PnNvnMemoryPool*, enum PnNvnPoolUse, int64_t, uint64_t),
+                         void (*bind)(int, uint64_t, uint64_t));
 
 /**
  * Initializes an NVN2 program builder to all zeros, including any trailing padding.
@@ -1336,6 +1407,17 @@ const uint8_t *pn_nvn_twin_original(const struct PnNvnTwins *twins, const uint8_
 void pn_nvn_twin_end(struct PnNvnTwins *twins);
 
 /**
+ * SDKs through 10 (NVN 53) reserve 0x60 bytes. agl hashes the entire
+ * 0x08..0x60 span, including the tail after the parameters (#521).
+ * Newer SDKs, unknown SDKs and NVN2 have only 0x30 bytes to write.
+ *
+ * # Safety
+ * `out` must provide the SDK's writable sampler storage and `builder` a
+ * readable sampler builder, with initialized parameters and no overlap.
+ */
+void pn_nvn_sampler_init(void *out, const void *builder, int sdk, int ounce);
+
+/**
  * The switches, before the first pool.
  */
 void pn_nvn_shp_setup(bool place, bool log_uses);
@@ -1519,6 +1601,20 @@ uint64_t pn_nvn_sync_known(const PnNvnSync *s);
 int nvn_host_signal_sync(void *s);
 
 /**
+ * A zero stride requests tightly packed storage. A supplied row stride also sets the
+ * default image stride, counting whole block rows even for a partial edge.
+ *
+ * # Safety
+ * A non-null view must have readable flags and any fields selected by them.
+ */
+struct PnNvnTexelRead pn_nvn_texel_read(int format,
+                                        const PnNvnTextureView *view,
+                                        int32_t width,
+                                        int32_t height,
+                                        size_t row,
+                                        size_t image);
+
+/**
  * Resets `b` to NVN defaults while preserving `b.dev`.
  *
  * # Safety
@@ -1582,6 +1678,23 @@ void h_nvnWindowSetAcquireTimeout(PnNvnWindow *w, int64_t timeout);
  * `w` must be null or a valid, readable `PnNvnWindow`.
  */
 int64_t h_nvnWindowGetAcquireTimeout(const PnNvnWindow *w);
+
+/**
+ * Store exactly the requested crop. The host logs changes, including a reset.
+ *
+ * # Safety
+ * A non-null window must be valid for exclusive access.
+ */
+bool pn_nvn_window_set_crop(PnNvnWindow *w, int32_t x, int32_t y, int32_t width, int32_t height);
+
+/**
+ * Read the crop, leaving the output untouched if either pointer is null.
+ *
+ * # Safety
+ * A non-null window and its active texture must be readable. A non-null
+ * output must be writable for one rectangle.
+ */
+void pn_nvn_window_get_crop(const PnNvnWindow *w, int32_t (*out)[4]);
 
 #ifdef __cplusplus
 }  // extern "C"

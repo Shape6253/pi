@@ -6,7 +6,7 @@
 #include <string.h>
 #include "nvn.h"
 #include "nvn_tex.h"
-#include "../../include/pn_nvn_objects.h"   // the objects described in Rust (crates/rt-ir/src/objects.rs)
+#include "../../include/pn_nvn.h"   // NVN objects and their serials
 #include "dmsh_abi.h"   // the shader library ABI shared with the shader build (DMSH_SEPTEX_SLOT0)
 
 #define MAGIC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
@@ -21,7 +21,7 @@ typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; int origin_ll
 typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } pool_builder_t;  FITS(pool_builder_t, NVNmemoryPoolBuilder);
 typedef PnNvnMemoryPool pool_t; FITS(pool_t, NVNmemoryPool);
 
-typedef struct { const pool_t *pool; int64_t off; int32_t n; } dpool_t;                       // Texture / sampler descriptor pool
+typedef PnNvnDescriptorPool dpool_t;
 FITS(dpool_t, NVNtexturePool); FITS(dpool_t, NVNsamplerPool);
 
 typedef PnNvnTextureBuilder tex_builder_t; FITS(tex_builder_t, NVNtextureBuilder);
@@ -165,7 +165,3 @@ void gpb_reg_samp(int id, const samp_par *p);
 void gpb_prog_release(prog_t *p);
 void gpb_prog_forget(const prog_t *p, uint64_t serial);   // program finalize, submit lock held: drop it from every queue's bindings (serial: the one it retires, or 0; crates/rt-nvn/src/bindings.rs pn_nvn_prog_unbinds)
 void gpb_prog_prefetch(const prog_t *p);   // makes a new program's shader parts in the background (vka_shader.c)
-// New serial (> 0, globally increasing)
-uint64_t nvn_new_serial(void);
-// Serials handed out from now on are above s (engine/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
-void nvn_serial_floor(uint64_t s);

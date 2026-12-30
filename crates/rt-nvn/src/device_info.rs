@@ -4,7 +4,26 @@
 //! module states (its SDK version, its build spec, NVN2's constants).
 
 use crate::generation::{Device, Generation, RUN_TIME};
+use crate::record::{PnNvnImpl, implementations};
 use rt_config::log::log;
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+// All NVN objects share this sequence, including queues, programs and textures.
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate the next live object serial.
+#[unsafe(no_mangle)]
+pub extern "C" fn nvn_new_serial() -> u64 {
+    SERIAL.fetch_add(1, SeqCst).wrapping_add(1)
+}
+
+/// Replayed objects retain their captured serials. A lower or concurrent floor
+/// must never roll the sequence back across a live allocation.
+#[unsafe(no_mangle)]
+pub extern "C" fn nvn_serial_floor(serial: u64) {
+    SERIAL.fetch_max(serial, SeqCst);
+}
 
 /// The newest GPU code the shader translation takes. The items describe the code the host can translate, not the linked
 /// SDK's driver: precompiled shaders can come from a newer compiler. ASTRAL CHAIN links SDK 6.4 but its `hwfillcolor.vso`
@@ -120,9 +139,76 @@ pub extern "C" fn pn_nvn_gpu_code(own: PnNvnVersion) -> PnNvnVersion {
     own.max(GPU_CODE)
 }
 
+// A combined handle widens each ID as an unsigned 32-bit word. A fetch uses sampler zero.
+// The separate handles are single-word structs in the NVN ABI. Like an image handle, they
+// widen a signed descriptor index directly to 64 bits before any shift.
+extern "C" fn texture_handle(_: *const c_void, texture: c_int, sampler: c_int) -> u64 {
+    u64::from(texture as u32) | (u64::from(sampler as u32) << 20)
+}
+
+extern "C" fn fetch_handle(device: *const c_void, texture: c_int) -> u64 {
+    texture_handle(device, texture, 0)
+}
+
+extern "C" fn image_handle(_: *const c_void, id: c_int) -> u64 {
+    id as u64
+}
+
+extern "C" fn sampler_handle(_: *const c_void, id: c_int) -> u64 {
+    (id as u64) << 20
+}
+
+pub(crate) static TABLE: &[PnNvnImpl] = implementations! {
+    c"nvnDeviceGetTextureHandle" => texture_handle,
+    c"nvnDeviceGetTexelFetchHandle" => fetch_handle,
+    c"nvnDeviceGetImageHandle" => image_handle,
+    c"nvnDeviceGetSeparateTextureHandle" => image_handle,
+    c"nvnDeviceGetSeparateSamplerHandle" => sampler_handle,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+<<<<<<< HEAD
+    fn handles_use_the_descriptor_words_at_their_original_widths() {
+        let d = std::ptr::null();
+        for texture in [0, 1, 0xfffff] {
+            for sampler in [0, 1, 0xfff] {
+                assert_eq!(
+                    texture_handle(d, texture, sampler),
+                    image_handle(d, texture) | sampler_handle(d, sampler)
+                );
+            }
+            assert_eq!(fetch_handle(d, texture), image_handle(d, texture));
+        }
+        assert_eq!(fetch_handle(d, -1), 0xffff_ffff);
+        assert_eq!(texture_handle(d, 0, -1), 0xffff_ffff << 20);
+        assert_eq!(image_handle(d, -1), u64::MAX);
+        assert_eq!(sampler_handle(d, -1), u64::MAX << 20);
+=======
+    fn captured_serials_and_parallel_allocations_share_one_sequence() {
+        assert_eq!(nvn_new_serial(), 1);
+        nvn_serial_floor(1 << 40);
+        nvn_serial_floor(7);
+        let mut serials = std::thread::scope(|scope| {
+            let workers = [(); 4]
+                .map(|()| scope.spawn(|| (0..64).map(|_| nvn_new_serial()).collect::<Vec<_>>()));
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        serials.sort_unstable();
+        assert_eq!(
+            serials,
+            (1..=256).map(|i| (1 << 40) + i).collect::<Vec<_>>()
+        );
+        nvn_serial_floor(1 << 40);
+        assert_eq!(nvn_new_serial(), (1 << 40) + 257);
+>>>>>>> 1e14ae0bc4 (rt-nvn (all games): allocate NVN object serials and advance capture floors in Rust)
+    }
 
     fn value(item: u32, second: bool) -> i32 {
         pn_nvn_device_info(item, second).value
