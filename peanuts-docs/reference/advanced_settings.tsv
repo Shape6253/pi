@@ -230,6 +230,9 @@ DM_PAD_MOTION	developer	Input			text			both
 DM_PATCH_FRONT	developer	Game			text			both						
 DM_PATCH_VARIANT	developer	Game			text			both						
 DM_PHONE_MOTION	developer	Input			text			both						
+DM_PNK_TUNE	developer	Game			text			both						
+DM_PNK_TUNE_OVERRIDES	developer	Game			text			both						
+DM_PNK_TUNE_PATH	developer	Diagnostics			text			both						
 DM_PRELOAD	developer	Diagnostics			text			both						
 DM_PRESENT_HZ	developer	Performance			text			both						
 DM_PRESENT_INTERVAL	developer	Performance			text			both						
@@ -578,6 +581,10 @@ DM_VK_PREWARM_SEED	developer	Graphics			text			both
 DM_VK_PREWARM_WAIT_S	developer	Graphics			text			both						
 DM_VK_PREWARM_WHY	developer	Diagnostics			text			both						
 DM_VK_PROF	developer	Diagnostics			text			both						
+DM_VK_PROFILE_EDITS	developer	Graphics			text			both						
+DM_VK_PROFILE_EDITS_OPTIONAL	developer	Graphics			text			both						
+DM_VK_PROFILE_EDITS_OPT_PATH	developer	Diagnostics			text			both						
+DM_VK_PROFILE_EDITS_PATH	developer	Diagnostics			text			both						
 DM_VK_PRUNE_MS	developer	Graphics			text			both						
 DM_VK_PSO_ASYNC	advanced	Performance	Background pipelines		toggle			game		Game settings > Background pipelines				
 DM_VK_PSO_CAREFUL	developer	Performance			text			both						

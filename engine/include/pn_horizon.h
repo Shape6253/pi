@@ -277,6 +277,16 @@
 #define PN_PAD_DEVICE (int32_t)PN_PAD_PLAYERS
 
 /**
+ * Maximum number of bytes in the per-thread scratch copy used by `scale_f32_load`.
+ */
+#define PNK_TUNE_SCRATCH_SIZE 4096
+
+/**
+ * Maximum number of entries tracked in each bounded restore table.
+ */
+#define PNK_TUNE_RESTORE_CAP 16
+
+/**
  * The command of a [`PnSfRequest`] that is none: the object or the session ended, and there is nothing to answer.
  */
 #define PN_SF_CLOSE 4294967295
@@ -1103,6 +1113,29 @@ typedef struct PnOodle {
     uint64_t destroy;
     uint64_t decode_some;
 } PnOodle;
+
+/**
+ * How many completions and refusals there were.
+ */
+typedef struct PnEosCounts {
+    /**
+     * Completions queued so far, and of those the ones a Tick took.
+     */
+    uint64_t queued;
+    uint64_t delivered;
+    /**
+     * Completions dropped: their platform was released, or the SDK shut down.
+     */
+    uint64_t dropped;
+    /**
+     * Objects refused because every one is in use.
+     */
+    uint64_t exhausted;
+    /**
+     * Completions waiting for a Tick now.
+     */
+    uint64_t pending;
+} PnEosCounts;
 
 typedef struct PnEventFd {
     uint64_t count;
@@ -2270,6 +2303,39 @@ bool pn_hz_oodle_find(const struct PnMainImage *m,
  */
 int pn_hz_oodle_compressor(const uint8_t *c,
                            int64_t n);
+
+/**
+ * Whether the stand-in answers. `sdk`: the game's modules include the EOS SDK (`loader.c` `eos_sdk_in_modules`: a refused online-SDK row in
+ * nro.tsv, or an NRO that exports `EOS_Platform_Create`). `DM_EOS_STANDIN=0` keeps such a game on the refused-load path (RegisterModuleInfo and
+ * LoadModule fail, every `EOS_*` import is a stub that returns 0), `DM_EOS_STANDIN=1` turns it on whatever the modules. The switch is read once,
+ * and the first answer is logged.
+ */
+bool pn_hz_eos_on(bool sdk);
+
+/**
+ * Whether the SDK's NRO exports `name`. Any other `EOS_*` name is not defined, and a lookup of it fails as on Horizon; an import of one still binds
+ * to a stub, which the stand-in answers by its name's pattern.
+ *
+ * # Safety
+ * `name` is NULL or a C string.
+ */
+bool pn_hz_eos_defined(const char *name);
+
+/**
+ * Answers one call of the `EOS_*` function `name` with the argument registers x0-x3; `first`: the first through its stub, which is logged. A Tick
+ * calls the game's delegates before it returns, outside the lock, since they may call the SDK again.
+ *
+ * # Safety
+ * `name` is a C string, `args` has four elements, and they are what the game called the function with.
+ */
+uint64_t pn_hz_eos_call(const char *name,
+                        const uint64_t *args,
+                        bool first);
+
+/**
+ * What the stand-in counted so far, for the comparison with the C it was ported from (`tests/old_c/compare_eos.c`).
+ */
+struct PnEosCounts pn_hz_eos_counts(void);
 
 /**
  * Makes an eventfd: its descriptor, or -1 when all are open.
@@ -3452,6 +3518,89 @@ int32_t pn_hz_pad_vib_handles(uint32_t *out,
                               int32_t room,
                               uint32_t id,
                               uint32_t style);
+
+/**
+ * Initializes the global tuning engine from a `pnk_tune.tsv` file path and `main_build_id`.
+ *
+ * Returns the number of matching rules loaded, `0` when the file is missing/empty or no rules
+ * match `main_build_id`, or `-1` on I/O error reading an existing file.
+ *
+ * # Safety
+ * `rules_path` and `main_build_id` must each be NULL or a valid NUL-terminated C string.
+ */
+int pn_pnk_tune_init(const char *rules_path, const char *main_build_id);
+
+/**
+ * Replaces the live override table from a `key=value,...` specification string.
+ *
+ * Returns the number of valid overrides accepted.
+ *
+ * # Safety
+ * `spec` must be NULL or a valid NUL-terminated C string.
+ */
+int pn_pnk_tune_set_overrides(const char *spec);
+
+/**
+ * Observation gate callback matching `gate_obs_set`'s `void (*)(uint64_t *, int)` signature.
+ *
+ * Forwards `param` (the gate's `arg >> 8` site ID) and `regs` (`x0..=x29`) to
+ * [`pn_pnk_tune_apply`]. Out-of-range or non-positive site IDs fail closed without touching state.
+ *
+ * # Safety
+ * When rules are active, `regs` must be valid for 30 `u64` elements (`x0..=x29`) and any guest
+ * memory accessed by the matched rule must be valid and writable as required by its kind.
+ */
+void pn_pnk_tune_obs_gate(uint64_t *regs, int param);
+
+/**
+ * Initializes the global tuning engine from `DM_PNK_TUNE*` environment settings and `main_build_id`.
+ *
+ * Reads `DM_PNK_TUNE` (default `true`; `"0"` disables without touching disk),
+ * `DM_PNK_TUNE_PATH` (falling back to sibling `pnk_tune.tsv` next to `DM_PROFILE_PATH` in `""`,
+ * `"profile"`, or `"tuning"`), and `DM_PNK_TUNE_OVERRIDES` (comma/semicolon `key=val` list).
+ *
+ * Returns the number of matching rules loaded, `0` when disabled, missing, or unmatched, or `-1`
+ * on I/O error reading an existing file.
+ *
+ * # Safety
+ * `main_build_id` must be NULL or a valid NUL-terminated C string.
+ */
+int pn_pnk_tune_init_from_env(const char *main_build_id);
+
+/**
+ * Applies the tuning rule registered for `site_id` against the saved guest register frame.
+ *
+ * Fast path when no rules are loaded is a single relaxed atomic load.
+ *
+ * # Safety
+ * When rules are active, `regs` must be valid for `nregs` `u64` elements and any guest memory
+ * accessed by the matched rule must be valid and writable as required by its kind.
+ */
+void pn_pnk_tune_apply(uint16_t site_id, uint64_t *regs, size_t nregs);
+
+/**
+ * Returns the number of currently active tuning rules.
+ */
+size_t pn_pnk_tune_rule_count(void);
+
+/**
+ * Looks up a live override value by key name.
+ *
+ * Returns `true` and writes `*out_value` if present.
+ *
+ * # Safety
+ * `key` must be NULL or a valid NUL-terminated C string; `out_value` may be NULL or writable.
+ */
+bool pn_pnk_tune_get_override(const char *key, int32_t *out_value);
+
+/**
+ * Clears active tuning rules and restore tables (keeps global state ready for re-init).
+ *
+ * # Safety
+ * Must not race with concurrent callers passing dangling pointers; internal locks prevent data
+ * races on engine state.
+ */
+void pn_pnk_tune_reset(void);
 
 /**
  * The launcher says whom to tell; NULL for nobody.

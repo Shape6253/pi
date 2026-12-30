@@ -15,6 +15,7 @@
 //! - [`clock`]: elapsed time and user clock changes between snapshots (`hle_time.c`).
 //! - [`console_six_axis`]: the handle of the console's own six-axis sensor on SDK 4 (`hle_hid.c`).
 //! - [`decoder_search`]: where a game's own Oodle decoder is in its main (`hle_oodle.c`).
+//! - [`eos`]: what Epic Online Services answer on a console with no network (`hle_eos.c`, `eos_standin.h`).
 //! - [`eventfd`]: the eventfds a game makes, and what Poll and Select say about them (`hle_net.c`).
 //! - [`font_file`]: whether a font file can stand in for a shared font, and the header it gets (`hle_sdk16.c`).
 //! - [`fps_lock`]: what an engine's own frame rate limit holds at a cap, and which caps it can hold (`hle_fpslock.c`).
@@ -42,6 +43,7 @@
 //! - [`pad_join`]: the join screen of the controller applet, and which controllers become players there (`input_android.c`, `hle_hid.c`).
 //! - [`pad_slots`]: which physical controller holds which player (`input_android.c`).
 //! - [`pads`]: which player sits on which npad, and what a controller read adds up to (`hle_hid.c`).
+//! - [`pnk_tune`]: generic, build-ID-guarded runtime tuning gates loaded from a pack's `pnk_tune.tsv`.
 //! - [`save_notice`]: the player told that the game could not save (`hle_fs.c`).
 //! - [`sf`]: one request to a service the host answers itself (`hle.h`, `hle_sf.c`).
 //! - [`single_joy`]: a controller read as a single Joy-Con, for a game that supports nothing else (`hle_hid.c`).
@@ -64,6 +66,7 @@ pub mod cheat_vm;
 pub mod clock;
 pub mod console_six_axis;
 pub mod decoder_search;
+pub mod eos;
 pub mod eventfd;
 pub mod font_file;
 pub mod fps_lock;
@@ -87,6 +90,7 @@ pub mod pad_gyro;
 pub mod pad_join;
 pub mod pad_slots;
 pub mod pads;
+pub mod pnk_tune;
 mod rows;
 pub mod save_notice;
 pub mod sf;

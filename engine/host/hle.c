@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <time.h>
 #include "../gfx/vk_android/vk_android.h"   // direct guest Vulkan imports
+#include "../include/pn_horizon.h"
 
 // ---------- Unimplemented imports: named stubs (the statically assembled stub table in entry.S, the k-th = movz x9,#k; b unimpl_entry) ----------
 #define MAX_STUB 4096                 // Matches the .rept count in entry.S
@@ -11,13 +12,11 @@ static const char *g_stub_name[MAX_STUB];
 static uint8_t g_stub_seen[MAX_STUB];
 extern uint64_t unimpl_stubs[MAX_STUB];   // 8 bytes per stub
 
-static uint8_t g_stub_eos[MAX_STUB];       // an EOS_* stub, which the offline EOS stand-in answers when it is on (hle_eos.c: for a game whose modules include the EOS SDK)
-// The stand-in is hle_eos.c's; units linked without it (host unit tests) take these, with the stand-in off
-__attribute__((weak)) int eos_standin_on(void) { return 0; }
-__attribute__((weak)) uint64_t eos_standin_call(const char *name, const uint64_t *regs, int first) { (void)name; (void)regs; (void)first; return 0; }
+static uint8_t g_stub_eos[MAX_STUB];       // an EOS_* stub, which the offline EOS stand-in answers when it is on (rt-horizon eos.rs: for a game whose modules include the EOS SDK)
+int eos_standin_on(void) { return pn_hz_eos_on(eos_sdk_in_modules()); }
 
 uint64_t unimpl_c(unsigned idx, uint64_t *regs) {
-    if (g_stub_eos[idx] && eos_standin_on()) { int first = !g_stub_seen[idx]; g_stub_seen[idx] = 1; return eos_standin_call(g_stub_name[idx], regs, first); }
+    if (g_stub_eos[idx] && eos_standin_on()) { int first = !g_stub_seen[idx]; g_stub_seen[idx] = 1; return pn_hz_eos_call(g_stub_name[idx], regs, first); }
     if (!g_stub_seen[idx]) {   // once per stub (a counter in the byte wrapped every 256 calls: Ace Attorney Investigations Collection calls nnProfilerRecordHeartbeat every frame)
         g_stub_seen[idx] = 1;
         LOG("UNIMPL %s (x0=%#llx x1=%#llx x2=%#llx)", g_stub_name[idx], regs[0], regs[1], regs[2]);
@@ -25,13 +24,8 @@ uint64_t unimpl_c(unsigned idx, uint64_t *regs) {
     return 0;
 }
 
-// Name hash over the swhle section, built at the first lookup. Startup resolution is single-threaded;
-// runtime NRO relocation holds the loader's module write lock, so later lookups and stub insertions are serialized too.
-// resolve_import used to strcmp its way through the whole section for every import no module defines, and
-// hle_implements for every weak one: 270 entries (the HLE hooks and the libc / Vulkan / GL passthrough tables of
-// hle_table.c / hle_vk.m / hle_gl.m) per lookup. These were the last by-name linear scans of the loading phase
-// whose module symbol tables module_sym's hash already fixed (loader.c build_symhash, whose comment measured
-// that phase at 77-86 ms of the ① load before it)
+// Name hash over the swhle section, built at first lookup. Startup resolution is single-threaded; runtime NRO relocation holds the loader's module write lock.
+// Avoids linear strcmp scans across hle_table.c / hle_vk.m / hle_gl.m entries (matching loader.c build_symhash).
 static uint32_t name_h(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
 static unsigned *g_hle_idx, g_hle_mask; static const hle_ent *g_hle_sec;
 static const hle_ent *hle_find(const char *name) {
@@ -104,6 +98,7 @@ enum { G_SVC, G_CNTPCT, G_CNTVCT, G_OBS, G_SPIN };
 // Observation gates (inserted offline from the rewriter's OBS table): number → read-only callback; with no callback attached the gate returns after one pass in and out
 static void (*g_obs_fn[OBS_MAX])(uint64_t *regs, int param); static int g_obs_have[OBS_MAX];
 void gate_obs_set(int id, void (*fn)(uint64_t *regs, int param)) { if (id <= 0 || id >= OBS_MAX) die("observation gate number out of range %d", id); g_obs_fn[id] = fn; }
+__attribute__((constructor)) static void pnk_tune_attach(void) { gate_obs_set(OBS_PNK_TUNE, pn_pnk_tune_obs_gate); }
 int gate_obs_present(int id) { return id > 0 && id < OBS_MAX && g_obs_have[id]; }
 int gate_obs_attached(int id) { return id > 0 && id < OBS_MAX && g_obs_fn[id]; }   // a callback serves it (hle_mod.c opens a mod library for a gate none serves)
 uint64_t dm_guest_x18(void) { return (uint64_t)(uintptr_t)dm_slot_get(18); }   // the guest's x18 at a gate, for a mod library (dm_mod.h)

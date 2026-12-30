@@ -18,6 +18,7 @@ use crate::diag::{PN_VKB_WORK_MEMU, pn_vkb_work_begins, pn_vkb_work_ends};
 use rt_ir::*;
 use rt_rendergraph::PN_RG_END_MESH;
 use rt_rendergraph::replay::pn_rg_mesh_stop;
+use std::cell::RefCell;
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
@@ -420,9 +421,77 @@ impl Copies {
 #[derive(Clone, Copy, PartialEq)]
 enum Walk {
     /// Whether there is a draw for it at all, without the state: most passes have none.
+    #[cfg(test)]
     Any,
+    /// Lazy single-pass `BATCH_ADD`: defers `state_begins()`/`state_takes()` until a mesh draw is met,
+    /// and records the prefix into [`BatchLog`] for `BATCH_TASK` and `BATCH_RUN`.
+    AddLazy,
     /// A phase for each draw. The later ones meet the draws of [`BATCH_ADD`] in the same order, and pass over those it did not take.
+    #[cfg(test)]
     Phase(c_int),
+}
+
+#[derive(Clone, Copy)]
+struct StateRec {
+    op: u32,
+    payload: *const c_void,
+}
+
+#[derive(Clone, Copy)]
+struct DrawRec {
+    draw: PDraw,
+    record: *const u8,
+    index: c_int,
+    barriers: c_int,
+    rc: c_int,
+    /// Number of entries in `BatchLog::states` that precede this draw.
+    state_end: u32,
+}
+
+#[derive(Default)]
+struct BatchLog {
+    states: Vec<StateRec>,
+    draws: Vec<DrawRec>,
+}
+
+impl BatchLog {
+    fn clear(&mut self) {
+        self.states.clear();
+        self.draws.clear();
+    }
+}
+
+thread_local! {
+    /// Replay-thread-local cache of `BATCH_ADD` state ops and accepted mesh draws for replaying
+    /// `BATCH_TASK` and `BATCH_RUN` without re-decoding the command stream.
+    static BATCH_LOG: RefCell<BatchLog> = const {
+        RefCell::new(BatchLog {
+            states: Vec::new(),
+            draws: Vec::new(),
+        })
+    };
+}
+
+/// Takes [`BatchLog`] out of TLS so callbacks can never trigger a `RefCell` borrow conflict or leak state on panic.
+struct BatchLogGuard(BatchLog);
+
+impl BatchLogGuard {
+    fn take() -> Self {
+        let mut log = BATCH_LOG.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        log.clear();
+        Self(log)
+    }
+}
+
+impl Drop for BatchLogGuard {
+    fn drop(&mut self) {
+        let mut log = std::mem::take(&mut self.0);
+        log.clear();
+        if log.states.capacity() > 4096 {
+            log.states.shrink_to(1024);
+        }
+        BATCH_LOG.with(|cell| *cell.borrow_mut() = log);
+    }
 }
 
 // As above.
@@ -432,11 +501,50 @@ impl PnVkbMeshHost {
         unsafe { (self.batch)(phase, null(), null(), 0, 0, 0) }
     }
 
-    /// The mesh draws met.
-    fn walk(&self, d: &PnVkbMeshDraw, how: Walk) -> c_int {
+    /// Replays `BATCH_TASK` or `BATCH_RUN` from the exact state ops and accepted draws recorded during `BATCH_ADD`.
+    fn replay_phase(&self, phase: c_int, log: &BatchLog) {
+        let mut state_at = 0usize;
+        // SAFETY: on the replay thread.
+        unsafe { (self.state_begins)() };
+        for dr in &log.draws {
+            let end = dr.state_end as usize;
+            for st in &log.states[state_at..end] {
+                // SAFETY: immutable command-list payload met during `BATCH_ADD`.
+                unsafe { (self.state_takes)(st.op, st.payload) };
+            }
+            state_at = end;
+            let p = (&raw const dr.draw).cast();
+            // SAFETY: draw metadata and record pointer met during `BATCH_ADD`.
+            if unsafe { (self.batch)(phase, p, dr.record, dr.index, dr.barriers, dr.rc) } == 0 {
+                break;
+            }
+        }
+    }
+
+    /// The mesh draws met. When `limit` is `Some(k)`, stops right after processing `k` mesh draws.
+    #[cfg(test)]
+    fn walk(&self, d: &PnVkbMeshDraw, how: Walk, limit: Option<c_int>) -> c_int {
+        self.walk_inner(d, how, limit, None)
+    }
+
+    fn walk_inner(
+        &self,
+        d: &PnVkbMeshDraw,
+        how: Walk,
+        limit: Option<c_int>,
+        mut log: Option<&mut BatchLog>,
+    ) -> c_int {
         let crosses = pn_vkb_mesh_crosses();
         let (mut n, mut barriers, mut stop, mut seen_rc) = (0, 0, -1, false);
-        if how != Walk::Any {
+        #[cfg(test)]
+        let is_any = how == Walk::Any;
+        #[cfg(not(test))]
+        let is_any = false;
+        #[cfg(test)]
+        let mut started = matches!(how, Walk::Phase(_));
+        #[cfg(not(test))]
+        let mut started = false;
+        if started {
             // SAFETY: on the replay thread.
             unsafe { (self.state_begins)() };
         }
@@ -448,13 +556,15 @@ impl PnVkbMeshHost {
                 continue;
             }
             if r.op == OP_RENDER_COND && r.size >= 8 {
-                // SAFETY: `r.size >= 12` covers `PRenderCond::mode`.
-                let mode = if r.size >= 12 {
-                    unsafe { r.payload().cast::<i32>().read_unaligned() }
-                } else {
-                    0
-                };
-                seen_rc = mode != 2;
+                if !is_any {
+                    // SAFETY: `r.size >= 12` covers `PRenderCond::mode`.
+                    let mode = if r.size >= 12 {
+                        unsafe { r.payload().cast::<i32>().read_unaligned() }
+                    } else {
+                        0
+                    };
+                    seen_rc = mode != 2;
+                }
                 look.pass(&r);
                 continue;
             }
@@ -476,32 +586,84 @@ impl PnVkbMeshHost {
                 break;
             }
             if r.op == OP_DRAW {
-                let draw = r.draw();
-                if draw.prim == PN_VKB_PRIM_MESH && draw.mdi_cnt == 0 {
-                    if n == BATCH {
-                        stop = STOP_FULL;
-                        break;
+                // `PDraw::prim` is the first `i32` (offset 0); avoid copying 48 bytes for non-mesh draws.
+                let prim = if r.size >= 12 {
+                    // SAFETY: `r.size >= 12` covers the 8-byte header and `PDraw::prim`.
+                    unsafe { r.payload().cast::<i32>().read_unaligned() }
+                } else {
+                    0
+                };
+                if prim == PN_VKB_PRIM_MESH {
+                    let draw = r.draw();
+                    if draw.mdi_cnt == 0 {
+                        if n == BATCH {
+                            stop = STOP_FULL;
+                            break;
+                        }
+                        let phase = match how {
+                            #[cfg(test)]
+                            Walk::Any => return 1,
+                            Walk::AddLazy => {
+                                if !started {
+                                    // SAFETY: on the replay thread.
+                                    unsafe { (self.state_begins)() };
+                                    if let Some(l) = log.as_deref() {
+                                        for st in &l.states {
+                                            // SAFETY: immutable command-list payload met earlier in this walk.
+                                            unsafe { (self.state_takes)(st.op, st.payload) };
+                                        }
+                                    }
+                                    started = true;
+                                }
+                                BATCH_ADD
+                            }
+                            #[cfg(test)]
+                            Walk::Phase(p) => p,
+                        };
+                        let p = (&raw const draw).cast();
+                        // SAFETY: the draw and its record, for the call.
+                        if unsafe {
+                            (self.batch)(phase, p, r.at, n, barriers, c_int::from(seen_rc))
+                        } == 0
+                        {
+                            stop = STOP_REFUSED;
+                            break;
+                        }
+                        if let Some(l) = log.as_deref_mut() {
+                            l.draws.push(DrawRec {
+                                draw,
+                                record: r.at,
+                                index: n,
+                                barriers,
+                                rc: c_int::from(seen_rc),
+                                state_end: l.states.len() as u32,
+                            });
+                        }
+                        n += 1;
+                        if limit == Some(n) {
+                            break;
+                        }
                     }
-                    let Walk::Phase(phase) = how else {
-                        return 1;
-                    };
-                    let p = (&raw const draw).cast();
-                    // SAFETY: the draw and its record, for the call.
-                    if unsafe { (self.batch)(phase, p, r.at, n, barriers, c_int::from(seen_rc)) }
-                        == 0
-                    {
-                        stop = STOP_REFUSED;
-                        break;
-                    }
-                    n += 1;
                 }
-            } else if r.op < 64 && (MEMU_STATE_OPS >> r.op) & 1 != 0 && how != Walk::Any {
-                // SAFETY: a state record's payload.
-                unsafe { (self.state_takes)(r.op, r.payload()) };
+            } else if r.op < 64 && (MEMU_STATE_OPS >> r.op) & 1 != 0 && !is_any {
+                if started {
+                    // SAFETY: a state record's payload.
+                    unsafe { (self.state_takes)(r.op, r.payload()) };
+                }
+                if let Some(l) = log.as_deref_mut() {
+                    l.states.push(StateRec {
+                        op: r.op,
+                        payload: r.payload(),
+                    });
+                }
             }
             look.pass(&r);
         }
-        if how == Walk::Phase(BATCH_ADD) && n != 0 && stop >= 0 {
+        #[cfg(test)]
+        let count_stop = matches!(how, Walk::Phase(BATCH_ADD) | Walk::AddLazy);
+        #[cfg(not(test))]
+        let count_stop = how == Walk::AddLazy;
+        if count_stop && n != 0 && stop >= 0 {
             // SAFETY: the replay's statistics.
             unsafe { (*d.stops)[stop as usize] += 1 };
         }
@@ -518,24 +680,18 @@ impl PnVkbMeshHost {
             pn_vkb_work_ends(PN_VKB_WORK_MEMU, began);
             return;
         }
-        // SAFETY: null or the draw and command-list record header `[op, size]`.
-        let on_mesh = !d.record.is_null()
-            && unsafe { d.draw.cast::<PDraw>().as_ref() }
-                .is_some_and(|dw| dw.prim == PN_VKB_PRIM_MESH && dw.mdi_cnt == 0)
-            && {
-                let [op, size] = unsafe { d.record.cast::<[u32; 2]>().read_unaligned() };
-                op == OP_DRAW && size >= 8
-            };
-        if (!on_mesh && self.walk(d, Walk::Any) == 0) || self.walk(d, Walk::Phase(BATCH_ADD)) == 0 {
+        let mut guard = BatchLogGuard::take();
+        let added = self.walk_inner(d, Walk::AddLazy, None, Some(&mut guard.0));
+        if added == 0 {
             pn_vkb_work_ends(PN_VKB_WORK_MEMU, began);
             return;
         }
         let has_task = self.all(BATCH_SETUP) != 0;
         if has_task {
-            self.walk(d, Walk::Phase(BATCH_TASK));
+            self.replay_phase(BATCH_TASK, &guard.0);
             self.all(BATCH_DISTRIBUTE);
         }
-        self.walk(d, Walk::Phase(BATCH_RUN));
+        self.replay_phase(BATCH_RUN, &guard.0);
         self.all(BATCH_END);
         pn_vkb_work_ends(PN_VKB_WORK_MEMU, began);
     }
@@ -1573,7 +1729,7 @@ mod tests {
         // RO draws cross mode=0, mode=2 resets rc to 0, mode=3 sets rc=1; bars stay independent.
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_REFUSE_RC.with(|r| *r.borrow_mut() = None);
-        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD)), 4);
+        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD), None), 4);
         assert_eq!(
             WALK_CALLS.with(|c| c.borrow().clone()),
             vec![(0, 0, 0), (1, 1, 1), (2, 1, 0), (3, 1, 1)]
@@ -1583,7 +1739,7 @@ mod tests {
         // RW draw under rc=1 is refused and records STOP_REFUSED (index 9).
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_REFUSE_RC.with(|r| *r.borrow_mut() = Some(1));
-        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD)), 1);
+        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD), None), 1);
         assert_eq!(
             WALK_CALLS.with(|c| c.borrow().clone()),
             vec![(0, 0, 0), (1, 1, 1)]
@@ -1640,7 +1796,7 @@ mod tests {
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_REFUSE_RC.with(|r| *r.borrow_mut() = None);
         WALK_SAME_RT.with(|s| s.borrow_mut().clear());
-        assert_eq!(host_with.walk(&d, Walk::Phase(BATCH_ADD)), 2);
+        assert_eq!(host_with.walk(&d, Walk::Phase(BATCH_ADD), None), 2);
         assert_eq!(
             WALK_CALLS.with(|c| c.borrow().clone()),
             vec![(0, 0, 0), (1, 0, 1)]
@@ -1656,7 +1812,7 @@ mod tests {
         };
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_SAME_RT.with(|s| s.borrow_mut().clear());
-        assert_eq!(host_without.walk(&d, Walk::Phase(BATCH_ADD)), 1);
+        assert_eq!(host_without.walk(&d, Walk::Phase(BATCH_ADD), None), 1);
         assert_eq!(WALK_CALLS.with(|c| c.borrow().clone()), vec![(0, 0, 0)]);
         assert!(WALK_SAME_RT.with(|s| s.borrow().is_empty()));
         assert_eq!(stops[2], 1);
@@ -1677,7 +1833,7 @@ mod tests {
         };
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_SAME_RT.with(|s| s.borrow_mut().clear());
-        assert_eq!(host_with.walk(&d_short, Walk::Phase(BATCH_ADD)), 1);
+        assert_eq!(host_with.walk(&d_short, Walk::Phase(BATCH_ADD), None), 1);
         assert!(WALK_SAME_RT.with(|s| s.borrow().is_empty()));
         assert_eq!(stops[2], 1);
     }
@@ -1743,7 +1899,7 @@ mod tests {
         // first with rc=1 (skipped at replay time via vka_memu_cur) and second with rc=0.
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_REFUSE_RC.with(|r| *r.borrow_mut() = None);
-        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD)), 2);
+        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD), None), 2);
         assert_eq!(
             WALK_CALLS.with(|c| c.borrow().clone()),
             vec![(0, 0, 1), (1, 0, 0)]
@@ -1831,7 +1987,7 @@ mod tests {
         assert_eq!(LOOK_STATE_BEGINS.with(|n| *n.borrow()), 0);
         assert!(WALK_SAME_RT.with(|s| s.borrow().is_empty()));
 
-        // BATCH_SETUP == 1 with d.draw == null runs Walk::Any plus all phases (4 walks over OP_SET_RT).
+        // BATCH_SETUP == 1 with d.draw == null runs a single lazy AddLazy pass and replays TASK/RUN (1 walk over OP_SET_RT).
         reset(1);
         host.look(&base);
         assert_eq!(
@@ -1848,9 +2004,10 @@ mod tests {
         );
         assert_eq!(LOOK_STATE_BEGINS.with(|n| *n.borrow()), 3);
         let walks_with_any = WALK_SAME_RT.with(|s| s.borrow().len());
-        assert_eq!(walks_with_any, 4);
+        assert_eq!(walks_with_any, 1);
 
-        // Starting on a real OP_DRAW (size >= 8) mesh record (mdi_cnt == 0) skips Walk::Any.
+        // Starting on a real OP_DRAW (size >= 8) mesh record (mdi_cnt == 0) runs one pass,
+        // and replayed BATCH_TASK/BATCH_RUN stop right after the mesh draw before trailing OP_SET_RT.
         let mut draw_first = Vec::new();
         push_rec(&mut draw_first, OP_DRAW, &mesh_dw);
         push_rec(&mut draw_first, OP_SET_RT, &set_rt_rec(0xAA));
@@ -1878,26 +2035,25 @@ mod tests {
         );
         assert_eq!(LOOK_STATE_BEGINS.with(|n| *n.borrow()), 3);
         let walks_on_mesh = WALK_SAME_RT.with(|s| s.borrow().len());
-        assert_eq!(walks_on_mesh, 3);
-        assert!(walks_on_mesh < walks_with_any);
+        assert_eq!(walks_on_mesh, 1);
 
-        // Non-OP_DRAW record header never skips Walk::Any even when d.draw is a mesh draw.
+        // Non-OP_DRAW record header also scans once without re-walking for TASK/RUN.
         reset(1);
         let d_non_draw = PnVkbMeshDraw {
             draw: (&raw const mesh_dw).cast(),
             ..base
         };
         host.look(&d_non_draw);
-        assert_eq!(WALK_SAME_RT.with(|s| s.borrow().len()), 4);
+        assert_eq!(WALK_SAME_RT.with(|s| s.borrow().len()), 1);
 
-        // Non-zero mdi_cnt still runs Walk::Any.
+        // Non-zero mdi_cnt also scans once without re-walking for TASK/RUN.
         reset(1);
         let d_mdi = PnVkbMeshDraw {
             draw: (&raw const mdi_dw).cast(),
             ..base
         };
         host.look(&d_mdi);
-        assert_eq!(WALK_SAME_RT.with(|s| s.borrow().len()), 4);
+        assert_eq!(WALK_SAME_RT.with(|s| s.borrow().len()), 1);
 
         // BATCH_SETUP == 0 skips BATCH_TASK and BATCH_DISTRIBUTE while keeping ADD, SETUP, RUN, and END.
         reset(0);
@@ -1907,7 +2063,7 @@ mod tests {
             vec![BATCH_BEGIN, BATCH_ADD, BATCH_SETUP, BATCH_RUN, BATCH_END]
         );
         assert_eq!(LOOK_STATE_BEGINS.with(|n| *n.borrow()), 2);
-        assert_eq!(WALK_SAME_RT.with(|s| s.borrow().len()), 2);
+        assert_eq!(WALK_SAME_RT.with(|s| s.borrow().len()), 1);
 
         // Synthetic/corrupt direct mesh draw with record size < 8 does NOT skip Walk::Any,
         // never calls state_begins, and returns cleanly after BATCH_BEGIN.
@@ -2020,7 +2176,7 @@ mod tests {
         TAKEN_OPS.with(|v| v.borrow_mut().clear());
         WALK_CALLS.with(|c| c.borrow_mut().clear());
         WALK_REFUSE_RC.with(|r| *r.borrow_mut() = None);
-        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD)), 1);
+        assert_eq!(host.walk(&d, Walk::Phase(BATCH_ADD), None), 1);
         assert_eq!(TAKEN_OPS.with(|v| v.borrow().clone()), kept);
     }
 
@@ -2131,19 +2287,28 @@ mod tests {
         BEFORE_EVENTS.with(|v| v.borrow_mut().clear());
         host.before(&ctx, &d_idx);
         assert!(covered);
-        assert_eq!(BEFORE_EVENTS.with(|v| v.borrow().clone()), vec!["pass_open"]);
+        assert_eq!(
+            BEFORE_EVENTS.with(|v| v.borrow().clone()),
+            vec!["pass_open"]
+        );
 
         // Second call (same submission, pass open, covered non-mesh) fast-exits with zero callbacks.
         PASS_OPEN_RET.with(|c| c.set(1));
         BEFORE_EVENTS.with(|v| v.borrow_mut().clear());
         host.before(&ctx, &d_idx);
-        assert_eq!(BEFORE_EVENTS.with(|v| v.borrow().clone()), Vec::<&str>::new());
+        assert_eq!(
+            BEFORE_EVENTS.with(|v| v.borrow().clone()),
+            Vec::<&str>::new()
+        );
 
         // Third call (same submission, pass closed, covered non-mesh) also fast-exits with zero callbacks.
         PASS_OPEN_RET.with(|c| c.set(0));
         BEFORE_EVENTS.with(|v| v.borrow_mut().clear());
         host.before(&ctx, &d_idx);
-        assert_eq!(BEFORE_EVENTS.with(|v| v.borrow().clone()), Vec::<&str>::new());
+        assert_eq!(
+            BEFORE_EVENTS.with(|v| v.borrow().clone()),
+            Vec::<&str>::new()
+        );
 
         // Mesh draw on the same submission (pass open) checks pass_open, has, and reached.
         let mesh_dw = mesh_draw_rec(1);
@@ -2158,5 +2323,312 @@ mod tests {
             BEFORE_EVENTS.with(|v| v.borrow().clone()),
             vec!["pass_open", "has", "reached"]
         );
+    }
+
+    #[test]
+    fn walk_stops_immediately_after_last_mesh_draw_when_bounded() {
+        thread_local! {
+            static STATE_OPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            static BATCH_HITS: std::cell::RefCell<Vec<c_int>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn count_state(_op: u32, _data: *const c_void) {
+            STATE_OPS.with(|c| c.set(c.get() + 1));
+        }
+        unsafe extern "C" fn record_batch(
+            phase: c_int,
+            _d: *const c_void,
+            _at: *const u8,
+            idx: c_int,
+            _bar: c_int,
+            _rc: c_int,
+        ) -> c_int {
+            if phase == BATCH_ADD || phase == BATCH_TASK || phase == BATCH_RUN {
+                BATCH_HITS.with(|v| v.borrow_mut().push(idx));
+            }
+            1
+        }
+        fn push_rec(out: &mut Vec<u8>, op: u32, payload: &[u8]) {
+            let size = (8 + payload.len()) as u32;
+            out.extend_from_slice(&op.to_ne_bytes());
+            out.extend_from_slice(&size.to_ne_bytes());
+            out.extend_from_slice(payload);
+        }
+        let mesh_dw = mesh_draw_rec(1);
+        let tri_dw = PDraw {
+            prim: 4, // non-mesh triangle draw
+            ..mesh_dw
+        };
+        // SAFETY: plain POD structs serialized into an aligned byte stream.
+        let mesh_bytes = unsafe {
+            std::slice::from_raw_parts((&raw const mesh_dw).cast::<u8>(), size_of::<PDraw>())
+        };
+        let tri_bytes = unsafe {
+            std::slice::from_raw_parts((&raw const tri_dw).cast::<u8>(), size_of::<PDraw>())
+        };
+        let state_payload = [0u8; 8];
+        let mut stream = Vec::new();
+        push_rec(&mut stream, OP_DRAW, mesh_bytes);
+        push_rec(&mut stream, OP_BIND_UBO, &state_payload);
+        push_rec(&mut stream, OP_DRAW, mesh_bytes);
+        // Trailing state records after the last mesh draw must be skipped when bounded.
+        for _ in 0..8 {
+            push_rec(&mut stream, OP_BIND_UBO, &state_payload);
+            push_rec(&mut stream, OP_DRAW, tri_bytes);
+        }
+        push_rec(&mut stream, OP_DISPATCH, &state_payload);
+
+        let host = PnVkbMeshHost {
+            no_record: stub_no_rec,
+            read: stub_read,
+            state_begins: stub_noop,
+            state_takes: count_state,
+            batch: record_batch,
+            has: rec_has,
+            reached: rec_reached,
+            split: stub_noop,
+            targets_same: None,
+        };
+        let mut covered = false;
+        let mut stops = [0u64; 10];
+        let d = PnVkbMeshDraw {
+            record: stream.as_ptr(),
+            draw: std::ptr::null(),
+            returns: std::ptr::null(),
+            depth: 0,
+            submission: 99,
+            skip: false,
+            compute: true,
+            covered: &mut covered,
+            stops: &mut stops,
+        };
+
+        STATE_OPS.with(|c| c.set(0));
+        BATCH_HITS.with(|v| v.borrow_mut().clear());
+        let added = host.walk(&d, Walk::Phase(BATCH_ADD), None);
+        assert_eq!(added, 2);
+        assert_eq!(STATE_OPS.with(|c| c.get()), 9); // 1 between meshes + 8 trailing
+        assert_eq!(BATCH_HITS.with(|v| v.borrow().clone()), vec![0, 1]);
+
+        STATE_OPS.with(|c| c.set(0));
+        BATCH_HITS.with(|v| v.borrow_mut().clear());
+        let ran = host.walk(&d, Walk::Phase(BATCH_RUN), Some(added));
+        assert_eq!(ran, 2);
+        assert_eq!(STATE_OPS.with(|c| c.get()), 1); // stops before all 8 trailing state ops
+        assert_eq!(BATCH_HITS.with(|v| v.borrow().clone()), vec![0, 1]);
+    }
+
+    #[test]
+    fn look_lazy_single_pass_matches_multi_walk_and_skips_state_on_miss() {
+        thread_local! {
+            static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            static STATE_SEQ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            static RT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            static REFUSE_MATCH: RefCell<Option<(c_int, c_int)>> = const { RefCell::new(None) };
+        }
+        unsafe extern "C" fn ev_state_begins() {
+            STATE_SEQ.with(|s| s.set(0));
+            EVENTS.with(|e| e.borrow_mut().push("state_begins".into()));
+        }
+        unsafe extern "C" fn ev_state_takes(op: u32, payload: *const c_void) {
+            // SAFETY: test writes a u64 tag into each state record payload.
+            let tag = unsafe { payload.cast::<u64>().read_unaligned() };
+            STATE_SEQ.with(|s| s.set(s.get() + 1));
+            EVENTS.with(|e| e.borrow_mut().push(format!("state:{op}:{tag}")));
+        }
+        unsafe extern "C" fn ev_batch(
+            phase: c_int,
+            dw: *const c_void,
+            rec: *const u8,
+            idx: c_int,
+            bars: c_int,
+            rc: c_int,
+        ) -> c_int {
+            if dw.is_null() {
+                EVENTS.with(|e| e.borrow_mut().push(format!("all:{phase}")));
+                return 1;
+            }
+            let st = STATE_SEQ.with(|s| s.get());
+            EVENTS.with(|e| {
+                e.borrow_mut().push(format!(
+                    "batch:{phase}:{idx}:{bars}:{rc}:st={st}:p={:?}",
+                    !rec.is_null()
+                ))
+            });
+            if REFUSE_MATCH.with(|r| *r.borrow()) == Some((phase, idx)) {
+                0
+            } else {
+                1
+            }
+        }
+        unsafe extern "C" fn ev_same_rt(payload: *const c_void) -> c_int {
+            RT_CALLS.with(|c| c.set(c.get() + 1));
+            // SAFETY: test pushes full `PSetRt`.
+            let rt = unsafe { payload.cast::<PSetRt>().read_unaligned() };
+            c_int::from(rt.depth == 0xAA)
+        }
+        let host = PnVkbMeshHost {
+            no_record: stub_no_rec,
+            read: stub_read,
+            state_begins: ev_state_begins,
+            state_takes: ev_state_takes,
+            batch: ev_batch,
+            has: stub_has,
+            reached: stub_reached,
+            split: stub_noop,
+            targets_same: Some(ev_same_rt),
+        };
+        let reset = |refuse: Option<(c_int, c_int)>| {
+            EVENTS.with(|e| e.borrow_mut().clear());
+            STATE_SEQ.with(|s| s.set(0));
+            RT_CALLS.with(|c| c.set(0));
+            REFUSE_MATCH.with(|r| *r.borrow_mut() = refuse);
+        };
+
+        // 1. Stream with NO mesh draw: zero state_begins, zero state_takes, single RT check.
+        let mut miss = Vec::new();
+        push_rec(&mut miss, OP_BIND_UBO, &1u64);
+        push_rec(&mut miss, OP_BARRIER, &0i32);
+        push_rec(&mut miss, OP_SET_RT, &set_rt_rec(0xAA));
+        push_rec(&mut miss, OP_BIND_SSBO, &2u64);
+        push_rec(
+            &mut miss,
+            OP_DRAW,
+            &PDraw {
+                prim: 4,
+                ..mesh_draw_rec(1)
+            },
+        );
+        miss.extend_from_slice(&OP_END.to_ne_bytes());
+        miss.extend_from_slice(&8u32.to_ne_bytes());
+        let mut covered = false;
+        let mut stops = [0u64; 10];
+        let d_miss = PnVkbMeshDraw {
+            record: miss.as_ptr(),
+            draw: std::ptr::null(),
+            returns: std::ptr::null(),
+            depth: 0,
+            submission: 1,
+            skip: false,
+            compute: true,
+            covered: &mut covered,
+            stops: &mut stops,
+        };
+        reset(None);
+        host.look(&d_miss);
+        assert_eq!(EVENTS.with(|e| e.borrow().clone()), vec!["all:0"]);
+        assert_eq!(RT_CALLS.with(|c| c.get()), 1);
+
+        // 2. Stream with OP_CALL, leading/middle/trailing state ops, and 2 mesh draws.
+        let mut callee = Vec::new();
+        push_rec(&mut callee, OP_BIND_TEX, &20u64);
+        push_rec(&mut callee, OP_DRAW, &mesh_draw_rec(1));
+        callee.extend_from_slice(&OP_END.to_ne_bytes());
+        callee.extend_from_slice(&8u32.to_ne_bytes());
+        let target = callee.as_ptr() as u64;
+
+        let mut hit = Vec::new();
+        push_rec(&mut hit, OP_BIND_UBO, &10u64);
+        push_rec(&mut hit, OP_SET_RT, &set_rt_rec(0xAA));
+        push_rec(
+            &mut hit,
+            OP_RENDER_COND,
+            &PRenderCond {
+                mode: 0,
+                pad: 0,
+                addr: 0x4000,
+            },
+        );
+        push_rec(&mut hit, OP_BARRIER, &0i32);
+        push_rec(&mut hit, OP_CALL, &target);
+        push_rec(&mut hit, OP_BIND_SSBO, &30u64);
+        push_rec(&mut hit, OP_DRAW, &mesh_draw_rec(2));
+        push_rec(&mut hit, OP_BIND_IMG, &40u64); // trailing: only seen in BATCH_ADD
+        hit.extend_from_slice(&OP_END.to_ne_bytes());
+        hit.extend_from_slice(&8u32.to_ne_bytes());
+        let d_hit = PnVkbMeshDraw {
+            record: hit.as_ptr(),
+            stops: &mut stops,
+            ..d_miss
+        };
+
+        // Compare `look()` against explicit multi-walk `walk(..., limit)`.
+        reset(None);
+        host.look(&d_hit);
+        let look_events = EVENTS.with(|e| e.borrow().clone());
+        assert_eq!(RT_CALLS.with(|c| c.get()), 1);
+
+        reset(None);
+        host.all(BATCH_BEGIN);
+        let added = host.walk(&d_hit, Walk::Phase(BATCH_ADD), None);
+        assert_eq!(added, 2);
+        assert_ne!(host.all(BATCH_SETUP), 0);
+        host.walk(&d_hit, Walk::Phase(BATCH_TASK), Some(added));
+        host.all(BATCH_DISTRIBUTE);
+        host.walk(&d_hit, Walk::Phase(BATCH_RUN), Some(added));
+        host.all(BATCH_END);
+        let walk_events = EVENTS.with(|e| e.borrow().clone());
+        assert_eq!(look_events, walk_events);
+
+        // 3. Refusing draw 0 in BATCH_ADD runs state_begins + leading states once, records no stop, skips rest.
+        stops = [0u64; 10];
+        reset(Some((BATCH_ADD, 0)));
+        host.look(&PnVkbMeshDraw {
+            stops: &mut stops,
+            ..d_hit
+        });
+        assert_eq!(stops, [0; 10]);
+        assert_eq!(
+            EVENTS.with(|e| e.borrow().clone()),
+            vec![
+                "all:0".to_string(),
+                "state_begins".to_string(),
+                format!("state:{OP_BIND_UBO}:10"),
+                format!("state:{OP_BIND_TEX}:20"),
+                "batch:1:0:1:1:st=2:p=true".to_string(),
+            ]
+        );
+
+        // 4. Refusing draw 1 in BATCH_ADD records STOP_REFUSED and replays only draw 0 in TASK/RUN.
+        stops = [0u64; 10];
+        reset(Some((BATCH_ADD, 1)));
+        host.look(&PnVkbMeshDraw {
+            stops: &mut stops,
+            ..d_hit
+        });
+        assert_eq!(stops[STOP_REFUSED as usize], 1);
+        assert_eq!(
+            EVENTS.with(|e| e.borrow().clone()),
+            vec![
+                "all:0".to_string(),
+                "state_begins".to_string(),
+                format!("state:{OP_BIND_UBO}:10"),
+                format!("state:{OP_BIND_TEX}:20"),
+                "batch:1:0:1:1:st=2:p=true".to_string(),
+                format!("state:{OP_BIND_SSBO}:30"),
+                "batch:1:1:1:1:st=3:p=true".to_string(),
+                "all:2".to_string(),
+                "state_begins".to_string(),
+                format!("state:{OP_BIND_UBO}:10"),
+                format!("state:{OP_BIND_TEX}:20"),
+                "batch:3:0:1:1:st=2:p=true".to_string(),
+                "all:4".to_string(),
+                "state_begins".to_string(),
+                format!("state:{OP_BIND_UBO}:10"),
+                format!("state:{OP_BIND_TEX}:20"),
+                "batch:5:0:1:1:st=2:p=true".to_string(),
+                "all:6".to_string(),
+            ]
+        );
+
+        // 5. Early refusal in BATCH_TASK stops replay before draw 1's state op.
+        stops = [0u64; 10];
+        reset(Some((BATCH_TASK, 0)));
+        host.look(&PnVkbMeshDraw {
+            stops: &mut stops,
+            ..d_hit
+        });
+        let task_ev = EVENTS.with(|e| e.borrow().clone());
+        assert!(!task_ev.iter().any(|s| s == "batch:3:1:1:1:st=3:p=true"));
+        assert!(task_ev.iter().any(|s| s == "batch:5:1:1:1:st=3:p=true"));
     }
 }

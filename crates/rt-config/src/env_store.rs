@@ -125,6 +125,33 @@ fn switch(key: &str) -> Option<bool> {
     Some(number.any(|d| d != b'0'))
 }
 
+/// Startup configuration for generic `pnk_tune.tsv` runtime tuning gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PnkTuneEnv {
+    /// `DM_PNK_TUNE` (default `true`; `"0"` disables without touching disk).
+    pub enabled: bool,
+    /// `DM_PNK_TUNE_PATH` (explicit path to `pnk_tune.tsv`, if non-empty).
+    pub path: Option<String>,
+    /// `DM_PROFILE_PATH` (used for sibling discovery when explicit path is unset).
+    pub profile_path: Option<String>,
+    /// `DM_PNK_TUNE_OVERRIDES` (comma/semicolon `key=val` list, if non-empty).
+    pub overrides: Option<String>,
+}
+
+/// Reads generic `pnk_tune` settings from `env_store` without caching so startup and tests stay live.
+pub fn pnk_tune_env() -> PnkTuneEnv {
+    let non_empty = |k: &str| get_var(k).filter(|s| !s.is_empty());
+    let enabled = non_empty("DM_PNK_TUNE")
+        .and_then(|v| crate::parse::parse_c_bool(&v))
+        .unwrap_or(true);
+    PnkTuneEnv {
+        enabled,
+        path: non_empty("DM_PNK_TUNE_PATH"),
+        profile_path: non_empty("DM_PROFILE_PATH"),
+        overrides: non_empty("DM_PNK_TUNE_OVERRIDES"),
+    }
+}
+
 /// `DM_THERMAL_CAP=0`, read once: nothing is taken back for the phone's headroom (`rt-gpu-hal` `heat.rs`).
 pub fn thermal_cap_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -185,6 +212,43 @@ pub fn game_clock() -> GameClock {
 pub fn queue_fence() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch("DM_NVN_QUEUE_FENCE") == Some(true))
+}
+
+/// `DM_EOS_STANDIN`, read once: 1 turns the offline EOS stand-in on whatever the modules (`rt-horizon` `eos.rs`), any other
+/// value off; `None` when it is not set or empty.
+pub fn eos_stand_in() -> Option<bool> {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    *FORCED.get_or_init(|| forced(&get_var("DM_EOS_STANDIN")?))
+}
+
+fn forced(value: &str) -> Option<bool> {
+    (!value.is_empty()).then(|| atoi(value) == 1)
+}
+
+/// C's `atoi`.
+fn atoi(value: &str) -> i32 {
+    let blank = |c| matches!(c, '\t'..='\r' | ' ');
+    let value = value.trim_start_matches(blank);
+    let (sign, digits) = match value.strip_prefix('-') {
+        Some(digits) => (-1, digits),
+        None => (1, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let digits = digits.bytes().take_while(u8::is_ascii_digit);
+    digits.fold(0i64, |v, b| {
+        v.saturating_mul(10)
+            .saturating_add(sign * i64::from(b - b'0'))
+    }) as i32
+}
+
+#[test]
+fn the_switch_is_on_for_one_only() {
+    assert_eq!(forced(""), None);
+    for on in ["1", " 1", "\x0b+1x", "01", "4294967297"] {
+        assert_eq!(forced(on), Some(true), "{on:?}");
+    }
+    for off in ["0", "2", "-1", "on", " ", "99999999999999999999"] {
+        assert_eq!(forced(off), Some(false), "{off:?}");
+    }
 }
 
 /// `DM_FPS_AUTO_RATES`, read once: the rates below 60 at which the game runs right, as the profile has them ("30,40" or
