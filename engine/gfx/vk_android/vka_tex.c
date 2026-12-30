@@ -253,6 +253,7 @@ void vka_xp_ts(VkCommandBuffer cb, int site) {
 }
 void vka_barrier_at(VkCommandBuffer cb, const char *file, int line) {
     vka_n_bar++;
+    vka_ub_trk_clear(cb);
     { extern uint64_t vka_disp_cleared; VkCommandBuffer p = cb; if (cb && atomic_compare_exchange_strong(&vka_disp_pend, &p, VK_NULL_HANDLE)) vka_disp_cleared++; }   // this barrier also orders the dispatches before it (vka_disp_settle)
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -788,7 +789,12 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // such a view: without this bit its 2D view was refused outright, "no view of shape 0x1", and it read as unbound)
     if (is3d && (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))) fl |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     // Zero-shared images (below): a large GPU-content image the caller makes (g_zwant: vka_tex_get, its content ST_ZERO) is made to alias the zeroed memory of its create info
-    int zs = g_zwant && TEX_LIVE_BOOL(zshare, 1) && vkz_candidate(t->L.size, (uint64_t)(4.0 * 1048576.0),
+    int no_alias = vka_hal_no_image_aliasing();
+    if (g_zwant && no_alias) {
+        static _Atomic int n_na;
+        if (!atomic_exchange(&n_na, 1)) VLOG("image memory aliasing (zero-shared/family) disabled by HAL quirk");
+    }
+    int zs = !no_alias && g_zwant && TEX_LIVE_BOOL(zshare, 1) && vkz_candidate(t->L.size, (uint64_t)(4.0 * 1048576.0),
                                                                     vkz_max(f->kind >= 3, V.driver_id == VK_DRIVER_ID_MESA_TURNIP, (int64_t)TEX_LIVE_F32(zshare_max_mb_bits, -1.0f)), res, im->samples, is3d, compressed(f),
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -799,7 +805,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // and write the same plain bytes. A compressed alias would read the metadata (Adreno's UBWC flags) another size left at those bytes, and re-initializing an alias when
     // another one wrote last would need every use of every image followed; without the extension each image keeps memory of its own, as before
     uint32_t flw = 0, flh = 0;
-    int fcand = !zs && !res && !g_rswant && !tbuf && !is_vid && f->kind <= 2 && V.comp_ctl && ifam_on() && g_ifam.n && im->levels == 1 && im->layers == 1 && im->samples == 1 && !base && ifam_shape(t)
+    int fcand = !no_alias && !zs && !res && !g_rswant && !tbuf && !is_vid && f->kind <= 2 && V.comp_ctl && ifam_on() && g_ifam.n && im->levels == 1 && im->layers == 1 && im->samples == 1 && !base && ifam_shape(t)
                 && vkif_family(&g_ifam, (uint64_t)(uintptr_t)t->pool, t->off, d->format, im->w, im->h, &flw, &flh);
     VkImageCompressionControlEXT ficc = {VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, .flags = VK_IMAGE_COMPRESSION_DISABLED_EXT};
     if (fcand && !(rawv && V.comp_ctl)) fli.pNext = &ficc;   // (a raw-view image is uncompressed already: icc)
@@ -3206,6 +3212,20 @@ void mtl_tex_init(const tex_t *t) {
     pthread_mutex_unlock(&g_tmu);
 }
 void mtl_tex_release(tex_t *t) {
+#ifdef TESTLAB_INJECT_LEAK
+    // Testlab injection: skip releasing one texture in every 64 releases and retain
+    // 64 KiB of its backing, so the 10,000-cycle leak check grows past its RSS budget.
+    static _Atomic uint64_t testlab_leak_n;
+    if ((atomic_fetch_add(&testlab_leak_n, 1) + 1) % 64 == 0) {
+        static volatile uintptr_t testlab_leak_sink;
+        void *held = malloc(64u << 10);
+        if (held) {
+            memset(held, 0xa5, 64u << 10);
+            testlab_leak_sink = (uintptr_t)held;
+        }
+        return;
+    }
+#endif
     pthread_mutex_lock(&g_tmu);
     if (!vto_release(&g_tex_own, t->serial, t, tex_obj_holds)) {
         static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
@@ -3231,8 +3251,20 @@ static void img_dead_sweep_locked(uint64_t cur_frame) {
     int32_t dv = TEX_LIVE_I32(img_dead, -1);
     int on = dv < 0 ? tex_epoch_default(PnEpochGateId_VkImgDead) : (dv != 0);
 #else
+    int32_t dv = -1;
     int on = tex_epoch_default(2u);
 #endif
+    int pressure = 0;
+    if (dv < 0 && !on) {
+        uint32_t avail_mb = vka_hal_mem_avail_mb();
+        uint64_t used_b = g_img_bytes + vka_imem_zbytes();
+        int low_avail = avail_mb > 0u && avail_mb < 1536u;
+        uint64_t cap_b = vka_hal_tex_cache_cap_bytes((uint64_t)avail_mb << 20, g_psi.pressed || low_avail);
+        if (g_psi.pressed || low_avail || (cap_b > 0u && used_b > cap_b)) {
+            on = 1;
+            pressure = 1;
+        }
+    }
     static vka_img **dead; static int cap; int nd = 0, n1 = 0, n2 = 0; uint64_t b1 = 0, b2 = 0;
     if (cap < g_nlive) { vka_img **d = realloc(dead, (size_t)(g_nlive + 256) * sizeof *d); if (!d) return; dead = d; cap = g_nlive + 256; }
     uint64_t done_fence = vka_done();
@@ -3257,7 +3289,7 @@ static void img_dead_sweep_locked(uint64_t cur_frame) {
     static _Atomic int nlog;   // (a line per sweep that found any, the first 64)
     if (atomic_fetch_add(&nlog, 1) < 64)
         VLOG("dead GPU-written images: %d superseded (%.1f MiB), %d orphaned (%.1f MiB)%s; %d live, %.0f MiB of images (DM_VK_IMG_DEAD=%d)",
-             n2, b2 / 1048576.0, n1, b1 / 1048576.0, on ? ", evicted" : ", kept", g_nlive, after / 1048576.0, on);
+             n2, b2 / 1048576.0, n1, b1 / 1048576.0, pressure ? ", evicted (mem pressure)" : on ? ", evicted" : ", kept", g_nlive, after / 1048576.0, on);
 }
 // PEANUTS end
 // Linear textures the GPU wrote in this submission. Metal makes a linear texture on the pool buffer, so what the GPU renders there is in guest memory for the CPU to read

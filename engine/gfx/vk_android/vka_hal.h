@@ -25,6 +25,7 @@ typedef enum {
     VKA_BACKEND_MALI_PANVK,
     VKA_BACKEND_XCLIPSE,
     VKA_BACKEND_GENERIC_FALLBACK,
+    VKA_BACKEND_POWERVR,
 } vka_backend_class_t;
 
 typedef enum {
@@ -48,6 +49,13 @@ typedef enum {
 #define PN_QUIRK_NO_D24_S8 (1 << 8)
 #define PN_QUIRK_SMALL_PUSH_CONSTANTS (1 << 9)
 #define PN_QUIRK_NO_SPARSE_BINDING (1 << 10)
+#endif
+#ifndef PN_QUIRK_NO_IMAGE_ALIASING
+#define PN_QUIRK_NO_IMAGE_ALIASING (1 << 11)
+#define PN_QUIRK_NO_SAMPLER_MINMAX (1 << 12)
+#endif
+#ifndef PN_QUIRK_NO_MIDPASS_SPLIT
+#define PN_QUIRK_NO_MIDPASS_SPLIT (1 << 13)
 #endif
 
 #define VKA_BCN_MASK_ALL 0x7Fu
@@ -150,6 +158,12 @@ const vka_hal_info_t *vka_hal_get(void);
 vka_backend_class_t vka_hal_backend(void);
 vka_mem_strategy_t vka_hal_mem_strategy(void);
 uint32_t vka_hal_quirks(void);
+static inline int vka_hal_no_image_aliasing(void) {
+    return (vka_hal_quirks() & PN_QUIRK_NO_IMAGE_ALIASING) != 0u;
+}
+static inline int vka_hal_no_midpass_split(void) {
+    return (vka_hal_quirks() & PN_QUIRK_NO_MIDPASS_SPLIT) != 0u;
+}
 uint32_t vka_hal_recommended_flow_pct(void);
 int vka_hal_bcn_native(void);
 int vka_hal_bcn_fallback(void);
@@ -162,6 +176,8 @@ int vka_hal_adapt_step(vka_adapt_state_t *state, const vka_adapt_sample_t *sampl
 void vka_hal_live_adapt_tick(int android_thermal_status, uint32_t frame_ms_tenths, uint32_t target_frame_ms_tenths);
 uint32_t vka_hal_live_lsfg_flow_pct(void);
 int vka_hal_live_lsfg_paused(void);
+uint8_t vka_hal_live_thermal(void);
+uint32_t vka_hal_mem_avail_mb(void);
 const char *vka_hal_backend_name(void);
 const char *vka_hal_mem_name(void);
 

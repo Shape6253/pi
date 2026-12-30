@@ -20,6 +20,9 @@
 #ifndef VK_DRIVER_ID_MESA_RADV
 #define VK_DRIVER_ID_MESA_RADV 3
 #endif
+#ifndef VK_DRIVER_ID_IMAGINATION_PROPRIETARY
+#define VK_DRIVER_ID_IMAGINATION_PROPRIETARY 7
+#endif
 #ifndef VK_DRIVER_ID_QUALCOMM_PROPRIETARY
 #define VK_DRIVER_ID_QUALCOMM_PROPRIETARY 8
 #endif
@@ -123,6 +126,7 @@ static vka_hal_info_t g_hal_info = {
 static vka_backend_class_t classify_backend(int driver_id, uint32_t vendor_id, uint32_t api_version) {
     (void)api_version;
     if (driver_id == VK_DRIVER_ID_MESA_TURNIP) return VKA_BACKEND_TURNIP;
+    if (driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY) return VKA_BACKEND_POWERVR;
     if (driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) return VKA_BACKEND_QUALCOMM_STOCK;
     if (driver_id == VK_DRIVER_ID_ARM_PROPRIETARY) return VKA_BACKEND_MALI_STOCK;
     if (driver_id == VK_DRIVER_ID_MESA_PANVK) return VKA_BACKEND_MALI_PANVK;
@@ -130,6 +134,7 @@ static vka_backend_class_t classify_backend(int driver_id, uint32_t vendor_id, u
         (driver_id == VK_DRIVER_ID_MESA_RADV && (vendor_id == 0x144du || vendor_id == 0x1002u))) {
         return VKA_BACKEND_XCLIPSE;
     }
+    if (vendor_id == 0x1010u) return VKA_BACKEND_POWERVR;
     if (vendor_id == 0x13b5u) return VKA_BACKEND_MALI_STOCK;
     if (vendor_id == 0x5143u) return VKA_BACKEND_QUALCOMM_STOCK;
     return VKA_BACKEND_GENERIC_FALLBACK;
@@ -150,6 +155,7 @@ static uint32_t recommended_flow_for_backend(vka_backend_class_t backend, int *a
         if (async_out) *async_out = 1;
         return 50u;
     case VKA_BACKEND_MALI_STOCK:
+    case VKA_BACKEND_POWERVR:
     case VKA_BACKEND_GENERIC_FALLBACK:
     default:
         if (async_out) *async_out = 0;
@@ -168,6 +174,7 @@ static uint32_t compute_quirks(vka_backend_class_t backend, const vka_hal_caps_i
         q |= PN_QUIRK_SMALL_PUSH_CONSTANTS;
     }
     if (!caps->has_sparse_binding) q |= PN_QUIRK_NO_SPARSE_BINDING;
+    if (!caps->has_sampler_minmax) q |= PN_QUIRK_NO_SAMPLER_MINMAX;
     switch (backend) {
     case VKA_BACKEND_TURNIP:
         q |= PN_QUIRK_HOST_SIGNALED_TIMELINE | PN_QUIRK_PREFER_AFBC_READONLY;
@@ -177,11 +184,18 @@ static uint32_t compute_quirks(vka_backend_class_t backend, const vka_hal_caps_i
         if (!caps->scaled_vertex_probed) q |= PN_QUIRK_SCALED_VERTEX_CVT;
         break;
     case VKA_BACKEND_MALI_STOCK:
-        q |= PN_QUIRK_SLOW_DYNAMIC_PIPELINE | PN_QUIRK_PREFER_AFBC_READONLY;
+        q |= PN_QUIRK_SLOW_DYNAMIC_PIPELINE | PN_QUIRK_PREFER_AFBC_READONLY
+           | PN_QUIRK_NO_IMAGE_ALIASING | PN_QUIRK_NO_MIDPASS_SPLIT;
         break;
     case VKA_BACKEND_MALI_PANVK:
+        q |= PN_QUIRK_PREFER_AFBC_READONLY | PN_QUIRK_NO_MIDPASS_SPLIT;
+        break;
     case VKA_BACKEND_XCLIPSE:
         q |= PN_QUIRK_PREFER_AFBC_READONLY;
+        break;
+    case VKA_BACKEND_POWERVR:
+        q |= PN_QUIRK_SLOW_DYNAMIC_PIPELINE | PN_QUIRK_PREFER_AFBC_READONLY
+           | PN_QUIRK_NO_IMAGE_ALIASING | PN_QUIRK_NO_MIDPASS_SPLIT;
         break;
     case VKA_BACKEND_GENERIC_FALLBACK:
     default:
@@ -272,7 +286,9 @@ static void evaluate_and_store(const vka_hal_caps_in_t *caps, int force_shadow, 
                          : caps->bcn_mask_probed ? (uint8_t)(caps->bcn_native_mask & VKA_BCN_MASK_ALL)
                          : caps->bcn_native ? VKA_BCN_MASK_ALL : 0u;
         prof.backend = pn_hal_classify_backend((int32_t)caps->driver_id, caps->vendor_id, caps->api_version);
+        int prefer_fd = prof.backend == PnGpuBackend_QualcommStock && caps->fd_alias;
         prof.mem_strategy = force_shadow ? PnMemStrategy_ShadowBufferPool
+                          : prefer_fd    ? PnMemStrategy_ExportedAlias
                           : caps->placed ? PnMemStrategy_PlacedMap
                           : caps->fd_alias ? PnMemStrategy_ExportedAlias
                                            : PnMemStrategy_ShadowBufferPool;
@@ -308,7 +324,9 @@ static void evaluate_and_store(const vka_hal_caps_in_t *caps, int force_shadow, 
     };
 #else
     vka_backend_class_t backend = classify_backend(caps->driver_id, caps->vendor_id, caps->api_version);
+    int prefer_fd = backend == VKA_BACKEND_QUALCOMM_STOCK && caps->fd_alias;
     vka_mem_strategy_t mem = force_shadow   ? VKA_MEM_SHADOW
+                           : prefer_fd      ? VKA_MEM_FD_ALIAS
                            : caps->placed   ? VKA_MEM_PLACED
                            : caps->fd_alias ? VKA_MEM_FD_ALIAS
                                             : VKA_MEM_SHADOW;
@@ -724,6 +742,14 @@ int vka_hal_live_lsfg_paused(void) {
     return atomic_load_explicit(&g_live_lsfg_paused, memory_order_acquire) ? 1 : 0;
 }
 
+uint8_t vka_hal_live_thermal(void) {
+    return (uint8_t)atomic_load_explicit(&g_live_thermal_lvl, memory_order_acquire);
+}
+
+uint32_t vka_hal_mem_avail_mb(void) {
+    return read_ram_available_mb();
+}
+
 const char *vka_hal_backend_name(void) {
 #if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
     return pn_hal_backend_name((PnGpuBackend)vka_hal_backend());
@@ -734,6 +760,7 @@ const char *vka_hal_backend_name(void) {
     case VKA_BACKEND_MALI_STOCK: return "MaliStock";
     case VKA_BACKEND_MALI_PANVK: return "MaliPanVk";
     case VKA_BACKEND_XCLIPSE: return "XclipseRadv";
+    case VKA_BACKEND_POWERVR: return "PowerVr";
     case VKA_BACKEND_GENERIC_FALLBACK: default: return "GenericFallback";
     }
 #endif

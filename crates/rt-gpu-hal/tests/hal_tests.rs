@@ -15,13 +15,15 @@ use rt_gpu_hal::{
     PnAdaptiveSample, PnAdaptiveState, PnBcnFormatInfo,
     PnBcnTargetFormat, PnDeviceTier, PnGpuBackend, PnHalProbeInput, PnHalProfile, PnMemPressure,
     PnMemStrategy, PnThermalLevel, PN_BCN_MASK_ALL, PN_BCN_MASK_NONE,
-    PN_QUIRK_HOST_SIGNALED_TIMELINE, PN_QUIRK_NO_D24_S8, PN_QUIRK_NO_NATIVE_BCN,
-    PN_QUIRK_NO_NULL_DESCRIPTOR, PN_QUIRK_NO_PLACED_MEMORY, PN_QUIRK_NO_SPARSE_BINDING,
-    PN_QUIRK_PREFER_AFBC_READONLY, PN_QUIRK_SCALED_VERTEX_CVT, PN_QUIRK_SLOW_DYNAMIC_PIPELINE,
-    PN_QUIRK_SMALL_PUSH_CONSTANTS, VK_API_1_3, VK_DRIVER_ID_ARM_PROPRIETARY,
+    PN_QUIRK_HOST_SIGNALED_TIMELINE, PN_QUIRK_NO_D24_S8, PN_QUIRK_NO_IMAGE_ALIASING,
+    PN_QUIRK_NO_MIDPASS_SPLIT, PN_QUIRK_NO_NATIVE_BCN, PN_QUIRK_NO_NULL_DESCRIPTOR,
+    PN_QUIRK_NO_PLACED_MEMORY, PN_QUIRK_NO_SAMPLER_MINMAX, PN_QUIRK_NO_SPARSE_BINDING,
+    PN_QUIRK_PREFER_AFBC_READONLY,
+    PN_QUIRK_SCALED_VERTEX_CVT, PN_QUIRK_SLOW_DYNAMIC_PIPELINE, PN_QUIRK_SMALL_PUSH_CONSTANTS,
+    VK_API_1_3, VK_DRIVER_ID_ARM_PROPRIETARY, VK_DRIVER_ID_IMAGINATION_PROPRIETARY,
     VK_DRIVER_ID_MESA_PANVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_MESA_TURNIP,
     VK_DRIVER_ID_QUALCOMM_PROPRIETARY, VK_DRIVER_ID_SAMSUNG_PROPRIETARY, VK_VENDOR_AMD,
-    VK_VENDOR_ARM, VK_VENDOR_QUALCOMM, VK_VENDOR_SAMSUNG,
+    VK_VENDOR_ARM, VK_VENDOR_IMG, VK_VENDOR_QUALCOMM, VK_VENDOR_SAMSUNG,
 };
 
 fn find_cbindgen() -> Option<PathBuf> {
@@ -412,6 +414,116 @@ fn xclipse_partial_bcn_without_coarse_feature_and_startup_mem_available_budgetin
     assert_eq!(low_stay.staging_budget_mb, 32);
     assert_eq!(low_stay.packer_recommended_workers, 1);
     assert_eq!(low_stay.packer_mem_budget_mb, 768);
+}
+
+#[test]
+fn powervr_and_malistock_image_aliasing_quirks() {
+    // Google Pixel 10 (Tensor G5 / PowerVR D-Series DXT-48-1536 MC1)
+    let pvr = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_IMAGINATION_PROPRIETARY,
+        vendor_id: VK_VENDOR_IMG,
+        device_id: 0x7106_1212,
+        has_placed: false,
+        has_fd_alias: true,
+        has_bcn_native: false,
+        bcn_native_mask: 0x1f,
+        bcn_mask_probed: true,
+        has_sampler_minmax: false,
+        subgroup_size: 128,
+        ram_total_mb: 11544,
+        ram_available_mb: 2187,
+        ..Default::default()
+    });
+    assert_eq!(pvr.backend, PnGpuBackend::PowerVr);
+    assert_eq!(backend_name_str(pvr.backend), "PowerVr");
+    assert_eq!(pvr.mem_strategy, PnMemStrategy::ExportedAlias);
+    assert!(pvr.bcn_native);
+    assert!(pvr.bcn_fallback);
+    assert_eq!(pvr.bcn_native_mask, 0x1f);
+    assert_ne!(pvr.quirks & PN_QUIRK_NO_IMAGE_ALIASING, 0);
+    assert_ne!(pvr.quirks & PN_QUIRK_NO_SAMPLER_MINMAX, 0);
+    assert_ne!(pvr.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+
+    // Vendor fallback classifies IMG even when driver_id == 0
+    assert_eq!(
+        pn_hal_classify_backend(0, VK_VENDOR_IMG, VK_API_1_3),
+        PnGpuBackend::PowerVr
+    );
+
+    // MaliStock also disables fragile VK_IMAGE_CREATE_ALIAS_BIT aliasing
+    let mali = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_ARM_PROPRIETARY,
+        vendor_id: VK_VENDOR_ARM,
+        has_placed: false,
+        has_fd_alias: false,
+        has_bcn_native: false,
+        bcn_native_mask: 0,
+        bcn_mask_probed: true,
+        ..Default::default()
+    });
+    assert_eq!(mali.backend, PnGpuBackend::MaliStock);
+    assert_ne!(mali.quirks & PN_QUIRK_NO_IMAGE_ALIASING, 0);
+    assert_ne!(mali.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+
+    let panvk = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_MESA_PANVK,
+        vendor_id: VK_VENDOR_ARM,
+        ..Default::default()
+    });
+    assert_eq!(panvk.backend, PnGpuBackend::MaliPanVk);
+    assert_ne!(panvk.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+
+    let xclipse = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_SAMSUNG_PROPRIETARY,
+        vendor_id: VK_VENDOR_SAMSUNG,
+        ..Default::default()
+    });
+    assert_eq!(xclipse.backend, PnGpuBackend::XclipseRadv);
+    assert_eq!(xclipse.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+
+    let turnip = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_MESA_TURNIP,
+        vendor_id: VK_VENDOR_QUALCOMM,
+        ..Default::default()
+    });
+    assert_eq!(turnip.backend, PnGpuBackend::TurnipAdreno);
+    assert_eq!(turnip.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+
+    // Qualcomm Stock prefers ExportedAlias when both PlacedMap and fd_alias work (avoids KGSL vkUnmapMemory retention).
+    let adreno840 = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
+        vendor_id: VK_VENDOR_QUALCOMM,
+        device_id: 0x4405_0a31,
+        has_placed: true,
+        has_fd_alias: true,
+        has_bcn_native: true,
+        has_null_descriptor: true,
+        ram_total_mb: 15559,
+        ram_available_mb: 9898,
+        ..Default::default()
+    });
+    assert_eq!(adreno840.backend, PnGpuBackend::QualcommStock);
+    assert_eq!(adreno840.mem_strategy, PnMemStrategy::ExportedAlias);
+    assert_eq!(adreno840.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+
+    // Without fd_alias, QualcommStock still uses PlacedMap; Turnip keeps PlacedMap when both exist.
+    let qcom_placed_only = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
+        vendor_id: VK_VENDOR_QUALCOMM,
+        has_placed: true,
+        has_fd_alias: false,
+        ..Default::default()
+    });
+    assert_eq!(qcom_placed_only.mem_strategy, PnMemStrategy::PlacedMap);
+
+    let turnip_both = evaluate_hal(&PnHalProbeInput {
+        driver_id: VK_DRIVER_ID_MESA_TURNIP,
+        vendor_id: VK_VENDOR_QUALCOMM,
+        has_placed: true,
+        has_fd_alias: true,
+        ..Default::default()
+    });
+    assert_eq!(turnip_both.mem_strategy, PnMemStrategy::PlacedMap);
 }
 
 #[test]
