@@ -85,6 +85,10 @@ impl CancelToken {
     pub fn as_atomic(&self) -> &AtomicBool {
         &self.flag
     }
+
+    pub fn arc_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
 }
 
 /// Input to the shader-chain runner seam (implemented later by `crates/shader-chain`).
@@ -191,6 +195,20 @@ fn cleanup_path(path: &Path) {
     }
 }
 
+/// `build` removes what it replaces, so it only takes a place that is free, an empty folder or a pack (it has a `pack.tsv`).
+fn check_replaceable(path: &Path) -> Result<(), BuildError> {
+    let free = !path.exists()
+        || (path.is_dir()
+            && (path.join("pack.tsv").is_file() || fs::read_dir(path)?.next().is_none()));
+    if free {
+        return Ok(());
+    }
+    Err(BuildError::InvalidArg(format!(
+        "{} is not a pack and not empty, so it is not replaced: name another folder",
+        path.display()
+    )))
+}
+
 struct TempCleanup {
     paths: Vec<PathBuf>,
     disarm: bool,
@@ -277,7 +295,7 @@ fn discover_profile_dir(req: &BuildRequest, title_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn discover_dump_folder_version(dir: &Path, requested: Option<u64>) -> u64 {
+pub fn discover_dump_folder_version(dir: &Path, requested: Option<u64>) -> u64 {
     if let Some(v) = requested {
         return v;
     }
@@ -485,7 +503,7 @@ fn default_pack_dir(input: &Path, title_id: &str, multi: bool, out_opt: Option<&
     }
 }
 
-fn find_dump_exefs_and_romfs(dir: &Path, version: u64) -> (PathBuf, PathBuf) {
+pub fn find_dump_exefs_and_romfs(dir: &Path, version: u64) -> (PathBuf, PathBuf) {
     if version > 0 {
         let u = dir.join("updates").join(version.to_string());
         let exefs = if u.join("exefs").is_dir() {
@@ -546,9 +564,16 @@ impl BuildOrchestrator {
             return Err(BuildError::InvalidArg(msg));
         }
 
+        if req.pnk.is_some() {
+            let msg = "build does not apply a kit yet, so --pnk is refused".to_string();
+            sink.emit(
+                &BuildEvent::new("error", "probe", elapsed()).with_error("pnk_unsupported", &msg),
+            );
+            return Err(BuildError::Unsupported(msg));
+        }
+
         let mut cleanup = TempCleanup::new();
         let mut members: Vec<MemberSpec> = Vec::new();
-        let mut temp_nups: Vec<PathBuf> = Vec::new();
 
         if is_package_file(&req.input) {
             let Some(ref keys) = req.keys else {
@@ -585,12 +610,14 @@ impl BuildOrchestrator {
             }
             for base in bases {
                 check_cancel(cancel)?;
-                let work_root = req.out.clone().unwrap_or_else(|| {
-                    req.input
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf()
-                });
+                // Beside the pack, never in it: the pack's folder is replaced as a whole, and pack.tsv names this file.
+                let work_root = req
+                    .out
+                    .as_deref()
+                    .unwrap_or(&req.input)
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
                 fs::create_dir_all(&work_root)?;
                 let nup_out = work_root.join(format!(
                     "{}.nup.partial",
@@ -633,7 +660,6 @@ impl BuildOrchestrator {
                         check_cancel(cancel)?;
                         fs::rename(&nup_out, &final_nup)?;
                         if !req.force_nup {
-                            temp_nups.push(final_nup.clone());
                             cleanup.track(final_nup.clone());
                         }
                     }
@@ -739,6 +765,16 @@ impl BuildOrchestrator {
                     .and_then(|s| s.to_str())
                     .unwrap_or("pack")
             ));
+            let backup = pack_dir.with_file_name(format!(
+                "{}.old",
+                pack_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("pack")
+            ));
+            for path in [&pack_dir, &backup] {
+                check_replaceable(path)?;
+            }
             cleanup_path(&staging_dir);
             fs::create_dir_all(&staging_dir)?;
             let mut member_cleanup = TempCleanup::new();
@@ -754,20 +790,32 @@ impl BuildOrchestrator {
                 })
                 .filter(|p| p.is_file());
 
+            let (dump_exefs_opt, dump_romfs_opt) = if member.nup_path.is_none() {
+                let (e, r) = find_dump_exefs_and_romfs(&req.input, member.version);
+                (Some(e), Some(r))
+            } else {
+                (None, None)
+            };
+
             let dump_spec = if let Some(ref nup) = member.nup_path {
                 if let Some(ref sel) = member.nup_selector {
                     format!("{}#{sel}", nup.display())
                 } else {
                     nup.display().to_string()
                 }
+            } else if let Some(ref exefs) = dump_exefs_opt
+                && exefs.is_dir()
+            {
+                exefs.display().to_string()
             } else {
                 req.input.display().to_string()
             };
 
+            // For dump folders, `split_input_path` scans RomFS (`exefs` is handled by `rewrite_pack_modules`).
             let split_input_path: PathBuf = if let Some(ref nup) = member.nup_path {
                 nup.clone()
             } else {
-                find_dump_exefs_and_romfs(&req.input, member.version).1
+                dump_romfs_opt.clone().unwrap()
             };
 
             let shader_pkg_dir = staging_dir.join("shader-pkg");
@@ -988,6 +1036,10 @@ impl BuildOrchestrator {
                     .unwrap_or("game.nup");
                 let sel = member.nup_selector.as_deref().unwrap_or("base");
                 format!("{fname}:{sel}/romfs")
+            } else if let Some(ref r) = dump_romfs_opt
+                && let Ok(rel) = r.strip_prefix(&req.input)
+            {
+                rel.to_string_lossy().replace('\\', "/")
             } else if member.version > 0 {
                 format!("updates/{}/romfs", member.version)
             } else {
@@ -1036,13 +1088,6 @@ impl BuildOrchestrator {
             if let Some(parent) = pack_dir.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let backup = pack_dir.with_file_name(format!(
-                "{}.old",
-                pack_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("pack")
-            ));
             cleanup_path(&backup);
             if pack_dir.exists() {
                 fs::rename(&pack_dir, &backup)?;
@@ -1077,10 +1122,7 @@ impl BuildOrchestrator {
             });
         }
 
-        // Remove temporary .nup files created during package import unless --force-nup kept them.
-        for tmp in temp_nups {
-            cleanup_path(&tmp);
-        }
+        // An imported .nup stays: the pack reads the game's files from it.
         cleanup.disarm();
 
         let (last_tid, last_pack) = results
@@ -1139,6 +1181,34 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BuildError::Cancelled));
         assert!(!out.exists());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_folder_with_other_files_is_never_replaced() {
+        let d = temp_dir("keep");
+        let input = d.join("dump");
+        let out = d.join("roms");
+        let old = d.join("roms.old");
+        for (dir, file) in [(&input, "main"), (&out, "game.nsp"), (&old, "save.bin")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), b"x").unwrap();
+        }
+        let req = BuildRequest {
+            input,
+            out: Some(out.clone()),
+            any_version: true,
+            ..Default::default()
+        };
+        let run = || BuildOrchestrator::new().run(&req, &CancelToken::new(), &NullEventSink, None);
+        assert!(matches!(run().unwrap_err(), BuildError::InvalidArg(_)));
+        assert!(out.join("game.nsp").is_file());
+
+        // A pack may go, but not what lies where it would be put aside.
+        fs::write(out.join("pack.tsv"), b"").unwrap();
+        assert!(matches!(run().unwrap_err(), BuildError::InvalidArg(_)));
+        assert!(old.join("save.bin").is_file() && out.join("game.nsp").is_file());
+        assert!(check_replaceable(&out).is_ok() && check_replaceable(&d.join("new")).is_ok());
         let _ = fs::remove_dir_all(d);
     }
 
@@ -1240,6 +1310,42 @@ mod tests {
             r.select_package(sel)
                 .unwrap_or_else(|e| panic!("selector {sel:?} rejected: {e}"));
         }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn find_dump_exefs_and_romfs_handles_base_update_and_fallback_layouts() {
+        let d = temp_dir("dump_layouts");
+        let base_e = d.join("base/exefs");
+        let base_r = d.join("base/romfs");
+        fs::create_dir_all(&base_e).unwrap();
+        fs::create_dir_all(&base_r).unwrap();
+
+        assert_eq!(discover_dump_folder_version(&d, None), 0);
+        assert_eq!(
+            find_dump_exefs_and_romfs(&d, 0),
+            (base_e.clone(), base_r.clone())
+        );
+
+        // Update dir with only exefs falls back to base/romfs.
+        let upd_e = d.join("updates/65536/exefs");
+        fs::create_dir_all(&upd_e).unwrap();
+        assert_eq!(discover_dump_folder_version(&d, None), 65536);
+        assert_eq!(
+            find_dump_exefs_and_romfs(&d, 65536),
+            (upd_e.clone(), base_r.clone())
+        );
+
+        // Update dir with both exefs and romfs picks both.
+        let upd_r = d.join("updates/65536/romfs");
+        fs::create_dir_all(&upd_r).unwrap();
+        assert_eq!(find_dump_exefs_and_romfs(&d, 65536), (upd_e, upd_r));
+
+        // Explicit flat layout dir (no base/exefs) resolves cleanly for callers checking `is_dir()`.
+        let flat = d.join("flat");
+        fs::create_dir_all(flat.join("exefs")).unwrap();
+        let (fe, fr) = find_dump_exefs_and_romfs(&flat, 0);
+        assert!(!fe.is_dir() && !fr.is_dir());
         let _ = fs::remove_dir_all(d);
     }
 
