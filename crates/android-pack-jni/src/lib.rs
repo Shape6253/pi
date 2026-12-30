@@ -16,8 +16,13 @@
 //! - `nativeExtractArchive`
 //! - `nativeSpvPassesRun`
 //! - `nativeInspectContainer`
+//! - `nativeVerifyAndFilterFeed`
+//! - `nativePlanStreamingOverlay`
 
-use std::collections::BTreeSet;
+pub mod feed;
+pub mod streaming_overlay;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -46,9 +51,9 @@ use rewriter::{load_module, rewrite_module, RewriteOptions, RewriteTarget};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use shader_split::{
-    scan_blob, scan_directory, scan_file_path, scan_nup_subtree, scan_pfs0, scan_switch_romfs,
-    scan_ue_pak, scan_unityfs, scan_ushaderbytecode_v2, write_outputs, ShaderCollector,
-    SplitConfig, DEFAULT_MAX_BLOB_BYTES,
+    scan_blob, scan_directory, scan_file_path, scan_nup_subtree, scan_nup_subtree_prefixed,
+    scan_pfs0, scan_switch_romfs, scan_ue_pak, scan_unityfs, scan_ushaderbytecode_v2,
+    write_outputs, ShaderCollector, SplitConfig, DEFAULT_MAX_BLOB_BYTES,
 };
 use spv_passes::{SpvError, SpvModule, SPVN_ABI_VERSION};
 
@@ -913,10 +918,23 @@ fn parse_nup_subtree_name(s: &str) -> Option<NupSubtree> {
     }
 }
 
+fn nup_dlc_index(addon_tid: u64, app_tid: u64) -> Option<u64> {
+    const TITLE_NUMBER_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+    let addon_num = addon_tid & TITLE_NUMBER_MASK;
+    let app_base = (app_tid & TITLE_NUMBER_MASK) & !0xFFF;
+    let idx = addon_num.checked_sub(app_base)?.checked_sub(0x1000)?;
+    if (1..=2000).contains(&idx) {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 fn scan_nup_input(
     input_path: &Path,
     selector: &str,
     subtrees: &[NupSubtree],
+    include_addons: bool,
     collector: &mut ShaderCollector,
 ) -> Result<(), PnkError> {
     let file = File::open(input_path)
@@ -927,9 +945,64 @@ fn scan_nup_input(
         .select_package(selector)
         .map_err(|e| PnkError::new("archive", format!("select NUP package {selector:?}: {e}")))?
         .clone();
-    for &st in subtrees {
-        scan_nup_subtree(&mut nup, &pkg, st, collector, DEFAULT_MAX_BLOB_BYTES)
+    if pkg.kind == NupPackageKind::Addon {
+        let idx = nup
+            .packages()
+            .iter()
+            .find(|p| matches!(p.kind, NupPackageKind::Base | NupPackageKind::Update))
+            .and_then(|app_pkg| nup_dlc_index(pkg.title_id, app_pkg.title_id))
+            .unwrap_or(pkg.title_id & 0xfff);
+        let pfx = format!("/aoc/{idx}");
+        for &st in subtrees {
+            if st == NupSubtree::Romfs {
+                scan_nup_subtree_prefixed(
+                    &mut nup,
+                    &pkg,
+                    st,
+                    Some(&pfx),
+                    collector,
+                    DEFAULT_MAX_BLOB_BYTES,
+                )
+                .map_err(|e| PnkError::new("split", e.to_string()))?;
+            } else {
+                scan_nup_subtree(&mut nup, &pkg, st, collector, DEFAULT_MAX_BLOB_BYTES)
+                    .map_err(|e| PnkError::new("split", e.to_string()))?;
+            }
+        }
+    } else {
+        for &st in subtrees {
+            scan_nup_subtree(&mut nup, &pkg, st, collector, DEFAULT_MAX_BLOB_BYTES)
+                .map_err(|e| PnkError::new("split", e.to_string()))?;
+        }
+    }
+    if include_addons && !matches!(pkg.kind, NupPackageKind::Addon | NupPackageKind::AddonUpdate) {
+        let mut by_tid: BTreeMap<u64, NupPackage> = BTreeMap::new();
+        for p in nup.packages() {
+            if p.kind == NupPackageKind::Addon
+                && p.romfs_dir != archives::nup::NUP_NONE
+                && by_tid.get(&p.title_id).is_none_or(|cur| p.version > cur.version)
+            {
+                by_tid.insert(p.title_id, p.clone());
+            }
+        }
+        let mut addons: BTreeMap<(u64, u64), NupPackage> = BTreeMap::new();
+        for addon_pkg in by_tid.into_values() {
+            if let Some(idx) = nup_dlc_index(addon_pkg.title_id, pkg.title_id) {
+                addons.insert((idx, addon_pkg.title_id), addon_pkg);
+            }
+        }
+        for ((idx, _), addon_pkg) in &addons {
+            let pfx = format!("/aoc/{idx}");
+            scan_nup_subtree_prefixed(
+                &mut nup,
+                addon_pkg,
+                NupSubtree::Romfs,
+                Some(&pfx),
+                collector,
+                DEFAULT_MAX_BLOB_BYTES,
+            )
             .map_err(|e| PnkError::new("split", e.to_string()))?;
+        }
     }
     Ok(())
 }
@@ -1045,7 +1118,7 @@ pub fn split_shaders_to_dir(
         } else if meta.is_file() {
             let head = read_header_prefix(input_path, 0x50)?;
             if head.starts_with(&NUP_MAGIC) {
-                scan_nup_input(input_path, "", &[NupSubtree::Exefs, NupSubtree::Romfs], &mut collector)?;
+                scan_nup_input(input_path, "", &[NupSubtree::Exefs, NupSubtree::Romfs], true, &mut collector)?;
                 "nup".to_string()
             } else if head.starts_with(&PFS0_MAGIC) {
                 scan_pfs0_input(input_path, &mut collector)?;
@@ -1117,7 +1190,7 @@ pub fn split_shaders_to_dir(
                 }
                 let head = read_header_prefix(input_path, 4)?;
                 if head.starts_with(&NUP_MAGIC) {
-                    scan_nup_input(input_path, "", &[NupSubtree::Romfs], &mut collector)?;
+                    scan_nup_input(input_path, "", &[NupSubtree::Romfs], false, &mut collector)?;
                     "nup:romfs".to_string()
                 } else {
                     scan_romfs_input(input_path, &mut collector)?;
@@ -1132,7 +1205,7 @@ pub fn split_shaders_to_dir(
                     ));
                 }
                 let st = parse_nup_subtree_name(mode_trimmed).unwrap();
-                scan_nup_input(input_path, "", &[st], &mut collector)?;
+                scan_nup_input(input_path, "", &[st], false, &mut collector)?;
                 format!("nup:{mode_trimmed}")
             }
             "pfs0" | "nsp" => {
@@ -1207,7 +1280,7 @@ pub fn split_shaders_to_dir(
                         format!("split_shaders ({}): expected file for mode \"nup\"", input_path.display()),
                     ));
                 }
-                scan_nup_input(input_path, "", &[NupSubtree::Exefs, NupSubtree::Romfs], &mut collector)?;
+                scan_nup_input(input_path, "", &[NupSubtree::Exefs, NupSubtree::Romfs], true, &mut collector)?;
                 "nup".to_string()
             }
             other if other.starts_with("nup:") => {
@@ -1219,14 +1292,14 @@ pub fn split_shaders_to_dir(
                 }
                 let spec = &other["nup:".len()..];
                 if let Some(st) = parse_nup_subtree_name(spec) {
-                    scan_nup_input(input_path, "", &[st], &mut collector)?;
+                    scan_nup_input(input_path, "", &[st], false, &mut collector)?;
                 } else if let Some((sel, st_name)) = spec.rsplit_once('@') {
                     let st = parse_nup_subtree_name(st_name).ok_or_else(|| {
                         PnkError::new("split_arg", format!("unsupported NUP subtree {st_name:?}"))
                     })?;
-                    scan_nup_input(input_path, sel, &[st], &mut collector)?;
+                    scan_nup_input(input_path, sel, &[st], false, &mut collector)?;
                 } else {
-                    scan_nup_input(input_path, spec, &[NupSubtree::Exefs, NupSubtree::Romfs], &mut collector)?;
+                    scan_nup_input(input_path, spec, &[NupSubtree::Exefs, NupSubtree::Romfs], true, &mut collector)?;
                 }
                 other.to_string()
             }
@@ -2115,8 +2188,27 @@ pub fn inspect_container_json(path: &Path) -> Result<String, PnkError> {
         let pkg = nup.select_package("").map_err(map_archive_err)?.clone();
         let mut names = Vec::new();
         if pkg.root_dir != NUP_NONE {
-            let mut stack = vec![(String::new(), pkg.root_dir)];
-            while let Some((prefix, dir_id)) = stack.pop() {
+            let mut visited = HashSet::new();
+            let mut stack = vec![(String::new(), pkg.root_dir, 0usize)];
+            while let Some((prefix, dir_id, depth)) = stack.pop() {
+                if depth > 64 {
+                    return Err(PnkError::new(
+                        "archive",
+                        "NUP directory depth exceeds limit (64)",
+                    ));
+                }
+                if !visited.insert(dir_id) {
+                    return Err(PnkError::new(
+                        "archive",
+                        format!("NUP directory cycle detected at dir_id {dir_id}"),
+                    ));
+                }
+                if visited.len() > 65_536 {
+                    return Err(PnkError::new(
+                        "archive",
+                        "NUP directory count exceeds limit (65536)",
+                    ));
+                }
                 for node in nup.list_dir_nodes(dir_id).map_err(map_archive_err)? {
                     match node {
                         NupNode::Dir(sub) => {
@@ -2125,7 +2217,7 @@ pub fn inspect_container_json(path: &Path) -> Result<String, PnkError> {
                             } else {
                                 format!("{prefix}/{}", sub.name)
                             };
-                            stack.push((sub_rel, sub.id));
+                            stack.push((sub_rel, sub.id, depth + 1));
                         }
                         NupNode::File(file) => {
                             let f_rel = if prefix.is_empty() {
@@ -2381,5 +2473,50 @@ pub extern "system" fn Java_dev_peanuts_build_PnkNative_nativeInspectContainer(
     run_json_op(panic_env, || {
         let p = jstring_to_rust(&mut env, &container_path)?;
         inspect_container_json(Path::new(&p))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_peanuts_build_PnkNative_nativeVerifyAndFilterFeed(
+    mut env: JNIEnv,
+    _cls: JClass,
+    feed_json: JString,
+    sig_hex: JString,
+    pubkey_hex: JString,
+    installed_json: JString,
+) -> jstring {
+    let panic_env = unsafe { env.unsafe_clone() };
+    run_json_op(panic_env, || {
+        let feed = jstring_to_rust(&mut env, &feed_json)?;
+        let sig = jstring_to_rust(&mut env, &sig_hex)?;
+        let pubkey = jstring_to_rust(&mut env, &pubkey_hex)?;
+        let installed = jstring_to_rust(&mut env, &installed_json)?;
+        Ok(feed::verify_and_filter_feed_json(
+            &feed,
+            &sig,
+            &pubkey,
+            &installed,
+            rt_config::PN_EPOCH_FLOOR,
+            rt_config::PN_EPOCH_CURRENT,
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_peanuts_build_PnkNative_nativePlanStreamingOverlay(
+    mut env: JNIEnv,
+    _cls: JClass,
+    pnk_path: JString,
+    input_path: JString,
+    spec_json: JString,
+) -> jstring {
+    let panic_env = unsafe { env.unsafe_clone() };
+    run_json_op(panic_env, || {
+        let pnk = jstring_to_rust(&mut env, &pnk_path)?;
+        let input = jstring_to_rust(&mut env, &input_path)?;
+        let spec = jstring_to_rust(&mut env, &spec_json)?;
+        Ok(streaming_overlay::plan_streaming_overlay_json(
+            &pnk, &input, &spec,
+        ))
     })
 }
