@@ -295,6 +295,10 @@
  */
 #define PN_KEY_STEPS (1 << 20)
 
+#define PN_REC_STICK_STEP 2
+
+#define PN_REC_TOUCH_STEP 5
+
 /**
  * How many languages the console has.
  */
@@ -316,6 +320,16 @@
 #define PN_MII_TEXTURE_FILE 9256
 
 #define PN_MII_SHAPE_FILE 85515
+
+/**
+ * The time between two samples: the sensor's 200 Hz.
+ */
+#define PN_SIX_AXIS_PERIOD_NS 5000000
+
+/**
+ * How often a shaken controller goes from side to side in a second.
+ */
+#define PN_SIX_AXIS_SHAKE_HZ 6.0
 
 /**
  * The layouts of a ByteBuffer output picture: none the host can read, planar, and semi-planar with U or V first.
@@ -1896,6 +1910,77 @@ typedef void (*PnKeyDiagFn)(enum PnKeyDiagKind kind, const char *token, size_t t
 typedef bool (*PnKeyEmitFn)(const struct PnKeyStep *step, void *ctx);
 
 /**
+ * Recording units are hundredths of stick travel and thousandths of touch position.
+ */
+typedef struct PnRecordedInput {
+    uint64_t btn;
+    int32_t q[4];
+    int32_t touch;
+    int32_t tx;
+    int32_t ty;
+} PnRecordedInput;
+
+/**
+ * Snapshot of a co-op node's room state captured under the node's lock.
+ */
+typedef struct PnLocalRoomSnap {
+    /**
+     * LDN state (`COOP_LS_*`).
+     */
+    int ls;
+    /**
+     * Disconnect reason (`COOP_DR_*`).
+     */
+    int reason;
+    /**
+     * Own node index (`0..7`).
+     */
+    int self_node;
+    /**
+     * Nonzero when `info` holds a live `NetworkInfo` (`AP_CREATED` or `STATION_CONNECTED` with `have_info`).
+     */
+    int have;
+    /**
+     * Nonzero while an auto node's game is browsing for rooms.
+     */
+    int browse;
+    /**
+     * Configured co-op role (`COOP_ROLE_*`).
+     */
+    int role;
+    /**
+     * Bound host port (`coop_port`), or `0` when not hosting.
+     */
+    uint16_t port;
+    /**
+     * Raw `0x480`-byte `NetworkInfo` (valid only when `have != 0`).
+     */
+    uint8_t info[PN_LOCAL_NETINFO_LEN];
+} PnLocalRoomSnap;
+
+/**
+ * Parsed host entries from `<name>\t<a.b.c.d>\t<port>` lines (at most `PN_LOCAL_HOSTS_MAX`).
+ */
+typedef struct PnLocalHostList {
+    /**
+     * Number of parsed entries (`0..=PN_LOCAL_HOSTS_MAX`).
+     */
+    int count;
+    /**
+     * NUL-terminated service names (`names[i]` is valid for `i < count`).
+     */
+    char names[PN_LOCAL_HOSTS_MAX][PN_LOCAL_HOST_NAME_CAP];
+    /**
+     * Host-order IPv4 addresses.
+     */
+    uint32_t ips[PN_LOCAL_HOSTS_MAX];
+    /**
+     * Control ports (`1..=65535`).
+     */
+    uint16_t ports[PN_LOCAL_HOSTS_MAX];
+} PnLocalHostList;
+
+/**
  * nn::mii::CharInfo: +0 create ID (16 bytes), +0x10 nickname (10 UTF-16 units and a 0), then a byte each in the order of
  * [`MOST`]. Bytes only, so that a game's copy may lie anywhere.
  */
@@ -1952,6 +2037,21 @@ typedef struct PnMotion {
 } PnMotion;
 
 /**
+ * nn::hid::SixAxisSensorState: acceleration in G, angular velocity in revolutions/s, angle in revolutions, and the
+ * controller's three axes in the world.
+ */
+typedef struct PnSixAxisState {
+    int64_t delta_ns;
+    int64_t sampling;
+    float acc[3];
+    float gyro[3];
+    float angle[3];
+    float dir[9];
+    uint32_t attributes;
+    uint32_t _pad;
+} PnSixAxisState;
+
+/**
  * `AMediaCodecBufferInfo`.
  */
 typedef struct PnAacBufferInfo {
@@ -2002,6 +2102,17 @@ typedef struct PnAv1Workers {
     int32_t threads;
     int32_t delay;
 } PnAv1Workers;
+
+typedef struct PnMovieEvent {
+    void *decoder;
+    int32_t event;
+    uint64_t due;
+} PnMovieEvent;
+
+typedef struct PnMovieEvents {
+    struct PnMovieEvent entries[64];
+    size_t len;
+} PnMovieEvents;
 
 /**
  * A picture in a decoder's buffer. The crop is `width` x `height` from its left and top edge.
@@ -3831,6 +3942,21 @@ void pn_hz_keys_sort_steps(struct PnKeyStep *steps,
 bool pn_hz_keys_all_framed(const struct PnKeyStep *steps,
                            size_t count);
 
+bool pn_hz_rec_idle(const struct PnRecordedInput *s);
+
+/**
+ * Suppress sub-step motion but always preserve a departure from or return to centre.
+ */
+bool pn_hz_rec_same(const struct PnRecordedInput *a, const struct PnRecordedInput *b);
+
+/**
+ * Use the parser's own button names. Never return a truncated token.
+ *
+ * # Safety
+ * A non-null out must hold cap initialized writable bytes disjoint from s.
+ */
+bool pn_hz_rec_keys(const struct PnRecordedInput *s, char *out, size_t cap);
+
 /**
  * The language a tag asks for, its place in the list; -1 when the console has none for it.
  *
@@ -4014,6 +4140,20 @@ void pn_hz_motion_fill(const struct PnMotion *motion,
                        float *direction);
 
 /**
+ * The state of a connected sensor at a 5 ms tick. Without a live motion the controller lies flat: gravity (0, 0, -1), no
+ * rotation. `shake_ns` is the time since a shake began, below 0 for none: it moves from side to side, in cycles that end
+ * where they began.
+ *
+ * # Safety
+ *
+ * `out` must be valid for a write, and `motion` null or valid.
+ */
+void pn_hz_six_axis_state(struct PnSixAxisState *out,
+                          int64_t tick,
+                          const struct PnMotion *motion,
+                          int64_t shake_ns);
+
+/**
  * A decoder for an AAC track; NULL, with the reason in the log, when the phone has none or it refuses the configuration.
  *
  * `rate` and `channels`: the track's (Configure's MediaData), 0 when not known; filled from the AudioSpecificConfig `config`, or
@@ -4092,6 +4232,23 @@ bool pn_hz_movie_h264_colour(const uint8_t *sps,
  */
 int32_t pn_hz_movie_colorspace(int32_t matrix,
                                int32_t full);
+
+/**
+ * Return 1 for a new event, 0 for an earlier or equal one already pending,
+ * and -1 for a full queue. Preserve distinct later notifications.
+ */
+int32_t pn_hz_movie_enqueue(struct PnMovieEvents *queue, struct PnMovieEvent item);
+
+/**
+ * Retire every pending notification for one decoder before destruction.
+ */
+void pn_hz_movie_cancel(struct PnMovieEvents *queue, void *decoder);
+
+/**
+ * Pop the first ready entry in insertion order. Otherwise return the earliest
+ * deadline, or zero when empty, with a null decoder.
+ */
+struct PnMovieEvent pn_hz_movie_next(struct PnMovieEvents *queue, uint64_t now);
 
 /**
  * The layout (`PN_HZ_YUV_*`) of a MediaCodec colour format: COLOR_FormatYUV420Planar 19 and PackedPlanar 20; SemiPlanar 21,
@@ -4516,6 +4673,13 @@ int32_t pn_hz_pad_player(bool handheld, uint32_t id);
 uint32_t pn_hz_pad_sources(uint32_t players, uint32_t ids, int32_t player);
 
 /**
+ * Controllers that gained, lost or switched readers when the supported npads changed.
+ * A secondary controller feeds its own player, player 1, or nobody. Only a change
+ * in that assignment invalidates a quick press waiting for its reader.
+ */
+uint32_t pn_hz_pad_reader_changes(uint32_t players, uint32_t before, uint32_t after);
+
+/**
  * The players the game is told of.
  */
 uint32_t pn_hz_pad_reported(uint32_t players, uint32_t ids);
@@ -4691,6 +4855,24 @@ struct PnSdkVersion pn_hz_sdk_version(const uint8_t *text, size_t len);
  * `text` must be readable for `len` bytes.
  */
 bool pn_hz_sdk_ounce(const uint8_t *text, size_t len);
+
+ * nn::hid::GetSixAxisSensorHandles: how many were written of the handles for a style set on an npad, which is shown to the
+ * game in `shown`. Of several styles the one shown counts.
+ *
+ * # Safety
+ *
+ * `out` must be null or valid for writes of `n` handles.
+ */
+int32_t pn_hz_six_axis_handles(uint32_t *out,
+                               int32_t n,
+                               uint32_t npad,
+                               uint32_t styles,
+                               uint32_t shown);
+
+/**
+ * The NpadStyleTag bits a handle is for, 0 for none.
+ */
+uint32_t pn_hz_six_axis_styles(uint32_t handle);
 
 /**
  * [`style`] for the C side: the single Joy-Con every controller is in a game that supports nothing else, or 0. Player 1 is on No1

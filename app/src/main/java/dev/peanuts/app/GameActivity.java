@@ -2023,10 +2023,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 || code == KeyEvent.KEYCODE_DPAD_RIGHT || code == KeyEvent.KEYCODE_DPAD_CENTER;
     }
 
-    /**
-     * The host moves a controller to another player when the game does not read its own (input_android.c fill: after a connect or a disconnect, when the game's supported
-     * npads change, when its controller applet opens), so the players are looked at once a second and the rumble follows them
-     */
+    // The host can reassign players on reconnect, supported pad changes or applet open. Check once a second so rumble follows the player.
     private final java.util.HashMap<Integer, Integer> padPlayer = new java.util.HashMap<>();
     private final Runnable padPlayers = new Runnable() {
         @Override public void run() {
@@ -2060,7 +2057,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (rumble != null) rumble.route(id);
         if (padMotion != null) padMotion.attach(id);
     }
-    @Override public void onInputDeviceChanged(int id) { deviceAxes.remove(id); }
+    @Override public void onInputDeviceChanged(int id) {
+        deviceAxes.remove(id);
+        if (pads.contains(id) && padMotion != null) padMotion.changed(id);
+    }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (dev.peanuts.build.ShaderCapture.active(this) && gamepad(e.getSource())) return true;   // no gameplay input during preparation

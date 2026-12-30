@@ -8,7 +8,13 @@
 
 mod entropy;
 mod game_env;
+/// cbindgen:ignore
+#[cfg(target_os = "android")]
+mod glslc;
 mod guest_clock;
+/// cbindgen:ignore
+#[cfg(target_os = "android")]
+mod mii;
 /// cbindgen:ignore
 #[cfg(target_os = "android")]
 mod nvdrv;

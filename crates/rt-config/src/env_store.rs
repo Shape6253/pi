@@ -376,6 +376,11 @@ pub fn det_clock_step() -> u64 {
     })
 }
 
+/// `DM_GLSLC_CAPTURE`: the folder for the shaders a game compiles at run time (`rt-horizon` `host_os/glslc.rs`).
+pub fn glslc_capture() -> Option<&'static CStr> {
+    pn_env_get("DM_GLSLC_CAPTURE")
+}
+
 /// `DM_GAME_ENV`: what the game's own `getenv` answers, in place of the profile's `game_env` (`rt-horizon` `host_os`).
 pub fn game_env() -> Option<&'static CStr> {
     pn_env_get("DM_GAME_ENV")
@@ -398,6 +403,11 @@ pub fn ue_free_check() -> bool {
     *ON.get_or_init(|| {
         pn_env_get("DM_UE_FREE_CHECK").is_some_and(|v| v.to_bytes().starts_with(b"1"))
     })
+}
+
+/// `DM_MII_DB`: the file with the player's own Miis (`rt-horizon` `host_os/mii.rs`).
+pub fn mii_db() -> Option<&'static CStr> {
+    pn_env_get("DM_MII_DB")
 }
 
 /// `DM_FPS_AUTO_RATES`, read once: the rates below 60 at which the game runs right, as the profile has them ("30,40" or
