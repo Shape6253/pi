@@ -1087,7 +1087,7 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) ds_clear_pass;
     /**
-     * `DM_VK_SCRATCH_DEPTH`: a depth buffer nothing uses for R11G11B10F passes without one, `-1` = HAL default (`scratch_depth`: Arm's driver), `0` = off, `1` = on.
+     * `DM_VK_SCRATCH_DEPTH`: a depth buffer nothing uses for passes into one R11G11B10F, RGBA32F or R8G8 image without one, `-1` = HAL default (`scratch_depth`: Arm's driver), `0` = off, `1` = on.
      */
     PN_ATOMIC(int32_t) scratch_depth;
     /**
@@ -2082,6 +2082,10 @@ typedef struct PnVulkanDevConfig {
      * `DM_VK_PUSH_STORAGE`: `-1` = auto (Qualcomm's driver before 512.800), `0` = off, `1` = on, `2` = check mode.
      */
     int32_t push_storage;
+    /**
+     * `DM_VK_FILL_SPLIT`: `-1` = auto (the HAL's `fill_split`), `0` = off, `1` = on.
+     */
+    int32_t fill_split;
     /**
      * `DM_VK_MESH`: `-1` = auto (`!(mesh_ext && driver_id == QCOM)`), `0` = off, `1` = on.
      */

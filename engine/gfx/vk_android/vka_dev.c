@@ -73,7 +73,7 @@ static int vka_placed_probe(void) {
         r = vk.vkMapMemory2KHR(V.dev, &mi, &q);
         if (!r && q == at) { volatile uint32_t *w = q; w[0] = 0x5eed1234u; w[n / 4 - 1] = 0xc0ffee00u; ok = w[0] == 0x5eed1234u && w[n / 4 - 1] == 0xc0ffee00u; }
         if (!r) { VkMemoryUnmapInfoKHR ui = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, .memory = mem}; vk.vkUnmapMemory2KHR(V.dev, &ui); }
-        munmap(at, n);
+        // No munmap(at, n): the driver's unmap frees the range, and another thread's map may lie there by now. After a refused map 64 KiB of address space stay reserved
     }
     vk.vkFreeMemory(V.dev, mem, NULL);
     VLOG("placed maps: not advertised by the driver; a placed map %s (vkMapMemory2 %d, asked %p, got %p)%s", ok ? "works" : "does not work", r, at, q,
@@ -217,13 +217,7 @@ static void desc_lock_install(const char *driver_name) {
 }
 // DM_VK_PUSH_STORAGE, on with the same driver, which seems to write to a push set's storage it has freed (crates/rt-gpu-hal push_storage.rs). Before the first command pool
 static void push_storage_install(void) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    const struct PnEngineConfig *cfg = vka_rt_cfg();
-    int sw = cfg ? cfg->dev.push_storage : -1;
-#else
-    int sw = -1;
-#endif
-    pn_hal_push_storage_install((void **)&vk.vkCreateCommandPool, (void **)&vk.vkDestroyCommandPool, sw, vka_hal_defaults()->qcom_old);
+    pn_hal_push_storage_install((void **)&vk.vkCreateCommandPool, (void **)&vk.vkDestroyCommandPool, DEV_CFG(dev.push_storage, -1), vka_hal_defaults()->qcom_old);
 }
 
 static int init_once(void) {
@@ -725,6 +719,8 @@ static int init_once(void) {
                             .prof_one_lane = DM_GAME_NSUBGROUP_ONE_LANE, .prof_prepass_cut = DM_GAME_NMESH_PREPASS_CUT,
                             .prof_push_desc_off = DM_GAME_PUSH_DESC_QCOM_OLD_OFF, .scaled_missing = scaled_missing}, pdr.driverName);   // push_desc_qcom_old
     desc_lock_install(pdr.driverName);   // DM_VK_DESC_LOCK, before the encoder takes the push entry
+    if (pn_vkb_fill_split_install((void *)&vk.vkCmdFillBuffer, (void *)vk.vkCmdUpdateBuffer, DEV_CFG(dev.fill_split, -1), vka_hal_defaults()->fill_split))
+        VLOG("buffer fills: none shorter than 64 KiB begins at a multiple of 64 KiB, which Qualcomm's driver drops (DM_VK_FILL_SPLIT=0: as they come)");   // before the encoder takes the entry
     vka_enc_install();
     vka_gbar_install();   // on top of the encoder: sees every work command the replay records (vka_gbar.c)
     const VkPhysicalDeviceLimits *lim = &V.props.limits;
@@ -1545,13 +1541,13 @@ static void *completion_main(void *arg) {
         int done_last = DEV_LIVE(done_last, 0) ? 1 : 0;
         uint64_t sub = g_submitted, done = g_done, want = done_last ? sub : done + 1; pthread_mutex_unlock(&g_fmu);
         // DM_NVN_TAIL_RELEASE: at a submission's cut the CPU's part of it is done and the game's fence completes; all of ours waits for g_done. A cut not reached is left to the wait below
-        uint64_t next = want; while (next <= sub && g_post[next % POST_RING].fence != next) next++;
-        post_rec *cp = &g_post[next % POST_RING];
-        if (next <= sub && cp->cut && !vka_hung() && cut_reached(cp->cut, next)) {
+        while (want < sub && g_post[want % POST_RING].fence != want) want++;   // (a fence without a record had no signal of its own: its effects are the next record's, so it is done only after those)
+        post_rec *cp = &g_post[want % POST_RING];
+        if (cp->fence == want && cp->cut && !vka_hung() && cut_reached(cp->cut, want)) {
             cp->cut = 0;
             uint64_t left;   // ns until its reports span their time: nothing else can complete before its end, which ends the wait too
-            while ((left = vka_post_release(cp->ops, cp->n)) && left != UINT64_MAX && vka_tl_wait(V.tl, next, left) == VK_TIMEOUT) {}
-            pthread_mutex_lock(&g_fmu); if (!left) __atomic_store_n(&g_released, next, __ATOMIC_RELEASE);
+            while ((left = vka_post_release(cp->ops, cp->n)) && left != UINT64_MAX && vka_tl_wait(V.tl, want, left) == VK_TIMEOUT) {}
+            pthread_mutex_lock(&g_fmu); if (!left) __atomic_store_n(&g_released, want, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&g_fcv); pthread_mutex_unlock(&g_fmu);
         }
         uint64_t v = 0;

@@ -1407,6 +1407,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
+    /** nxlaunch.c save_failed, on a plain thread: the game could not save, err is the errno of the first write that failed */
+    static void saveFailed(int err) {
+        final GameActivity a = activeInstance;
+        if (a != null) a.ui.post(() -> SaveFailedNotice.show(a, err));
+    }
+
     /**
      * oe::ExecuteProgram(index, param) from nxlaunch.c (exec_program_cb, a plain host thread; the host stopped audio and graphics): the launch parameter goes into a
      * cache file, the save lock is released and ProgramSwitchActivity starts on this screen's display, which waits for this process to end and starts program index.

@@ -62,7 +62,7 @@
 /**
  * Layout version of `PnBackendDefaults` and `PnBackendDefaultsInput`; bump on any field change.
  */
-#define PN_BACKEND_DEFAULTS_VERSION 13
+#define PN_BACKEND_DEFAULTS_VERSION 15
 
 /**
  * `DM_VK_CHUNK_PASS` on Qualcomm's own driver when unset (`chunk_pass_default`): an open pass is split and submitted
@@ -674,8 +674,8 @@ typedef struct PnBackendDefaults {
      */
     bool precise_pos;
     /**
-     * `DM_VK_SCRATCH_DEPTH`: a pass into one R11G11B10F image without a depth buffer gets one that nothing reads or writes
-     * (Arm's driver at times leaves such a target empty or full of random values).
+     * `DM_VK_SCRATCH_DEPTH`: a pass into one R11G11B10F, RGBA32F or R8G8 image without a depth buffer gets one that
+     * nothing reads or writes (Arm's driver at times leaves such a target empty, damaged or without a channel).
      */
     bool scratch_depth;
     /**
@@ -683,6 +683,16 @@ typedef struct PnBackendDefaults {
      * reads wrong 16x4 blocks from a compressed one (`rt-texture rgba8ui_no_compression`).
      */
     bool rgba8ui_uncompressed;
+    /**
+     * The preparing step looks after its first programs whether the driver keeps the shader parts it makes, and ends there
+     * if not (`rt-vk-backend` `pipeline/prepare.rs`; `DM_VK_PSO_PREP=2`: it does not look).
+     */
+    bool parts_unsure;
+    /**
+     * `DM_VK_FILL_SPLIT`: a buffer fill of less than 64 KiB does not begin at a multiple of 64 KiB (`rt-vk-backend`
+     * `lost_fill.rs`): Qualcomm's driver drops such a one.
+     */
+    bool fill_split;
 } PnBackendDefaults;
 
 /**

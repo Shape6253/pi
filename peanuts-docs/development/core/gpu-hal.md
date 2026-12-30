@@ -181,13 +181,15 @@ Switches whose unset value depends on the driver read a typed field of `PnBacken
 | `present_queue` | `DM_VK_PRESENT_QUEUE` (`present_queue.rs`: which queue, and the device made without it when the driver refuses) | on `TurnipAdreno`, off elsewhere |
 | `present_gate_wait_ms` | `DM_VK_PRESENT_GATE_WAIT` | 30 on `TurnipAdreno`, 0 elsewhere |
 | `d16_array_uncompressed` | (a sampled D16 array is made without UBWC, `d16_array_no_compression`) | `TurnipAdreno` on an Adreno 740 |
-| `scratch_depth` | `DM_VK_SCRATCH_DEPTH` (`texture/scratch.rs`: a depth buffer nothing uses for passes into one R11G11B10F image without one) | on with Arm's driver (`MaliStock`), off elsewhere |
+| `scratch_depth` | `DM_VK_SCRATCH_DEPTH` (`texture/scratch.rs`: a depth buffer nothing uses for passes into one R11G11B10F, RGBA32F or R8G8 image without one) | on with Arm's driver (`MaliStock`), off elsewhere |
 | `rgba8ui_uncompressed` | `DM_VK_RGBA8UI_PLAIN` (live; an `R8G8B8A8_UINT` image is made without UBWC, `rgba8ui_no_compression`) | `TurnipAdreno` on an Adreno 735 or 750 |
 | `terrain_normal_centroid` | (PR #164 variant) | `TurnipAdreno` on an Adreno 740 |
 | `one_lane_profile`, `gs_fill`, `mesh_through_compute`, `mesh_prepass_skip`, `scaled_formats_missing` | `DM_VK_ONE_LANE`, `DM_VK_GS_FILL`, `DM_VK_MESH`, `DM_VK_MESH_PREPASS_SKIP`, the `DM_VK_VIN_SCALED_CVT` log rule | on `QualcommStock` only |
 | `pso_single_slot` | `DM_VK_PSO_SLOTS` (one slot) | on `TurnipAdreno`, `MaliStock` and `QualcommStock` |
 | `chunk_pass_default` | `DM_VK_CHUNK_PASS` | 150 on `QualcommStock` (`PN_QCOM_CHUNK_PASS_DRAWS`), 0 there on the Adreno 810; 0 on `MaliStock`, `MaliPanVk` and `PowerVr`; 600 elsewhere |
-| `compile_lock` | (`DM_VK_PSO_SLOTS` of 2 or more turns it off) | on with Arm's proprietary driver of the r49 line only |
+| `compile_lock` | (`DM_VK_PSO_SLOTS` of 2 or more turns it off) | on with Arm's proprietary driver of the r49 line and with Samsung's own driver (not RADV) only |
+| `parts_unsure` | (`DM_VK_PSO_PREP=2` turns it off) | on with Samsung's own driver only: the preparing step looks after 16 programs whether the driver keeps their parts, and ends if not |
+| `fill_split` | `DM_VK_FILL_SPLIT` | on with Qualcomm's own driver only (`rt-vk-backend` `lost_fill.rs`) |
 | `guarded_log2` | `DM_VK_GUARDED_LOG2` | on with Arm's proprietary driver only |
 | `precise_pos` | `DM_VK_PRECISE_POS` | on with Arm's proprietary driver only |
 | `push_delta` | `DM_VK_PUSH_DELTA` | on `TurnipAdreno` and `QualcommStock` |
@@ -426,7 +428,7 @@ cannot take on the device it runs on, and step around it, per GPU and driver bui
   mapped page (`<pipeline cache>.inflight`). `crash.c` notes the crashing thread there (`pn_compile_crashed`), and `pn_compile_hold` / `pn_compile_ended` mark an end that
   is no death. The next start judges the page (`judge`) and keeps `<pipeline cache>.skip`. The rules are in
   [rendering.md](../../reference/rendering.md#the-drivers-shader-compiler-crashes-at-every-start-android).
-- **`turn.rs` (rt-pso) and `pipeline/compile.rs` (rt-vk-backend; `compile_lock` in `defaults.rs`, Arm's r49 line):** one call into the driver's compiler at a time.
+- **`turn.rs` (rt-pso) and `pipeline/compile.rs` (rt-vk-backend; `compile_lock` in `defaults.rs`, Arm's r49 line and Samsung's own driver):** one call into the driver's compiler at a time.
   `pn_compile_lock_install` replaces the pipeline and pipeline cache entries of the replay's function table, below every
   other wrapper; with another driver only the two that make pipelines, for the crash guard's record, and nothing waits.
   It is the last lock a thread takes, so it cannot close a cycle with the slot gate or `g_sw_mu`. A compile the others waited 90 s for is given up: nobody waits until it

@@ -2073,8 +2073,9 @@ typedef struct PnVkbExecHost {
      */
     bool (*sync_log)(void);
     /**
-     * Copies back what the GPU wrote into shadowed pools by `fence`.
+     * Whether pools are shadowed, and the copy back of what the GPU wrote into them by `fence`.
      */
+    int (*shadow_on)(void);
     void (*shadow_done)(uint64_t fence);
 } PnVkbExecHost;
 
@@ -3854,7 +3855,7 @@ typedef struct PnVkbTexDevice {
      */
     uint32_t sample_counts;
     /**
-     * R11G11B10F passes without a depth buffer get one of ours (`PnBackendDefaults::scratch_depth`).
+     * Passes into one image of some formats without a depth buffer get one of ours (`PnBackendDefaults::scratch_depth`).
      */
     bool scratch_depth;
     struct PnVkbTexFns fns;
@@ -4312,7 +4313,9 @@ bool pn_vkb_cap_picture(const uint8_t *pixels,
                         uint8_t *out);
 
 /**
- * `mem.alias`: a buffer copied, one cleared and copied, and the first copied again after the CPU wrote it.
+ * `mem.alias`: a buffer copied, one cleared and copied, and the first copied again after the CPU wrote it; then a page that
+ * the CPU writes and the GPU clears one half of, in one submission. A shadow pool copies by pages: the CPU's half has to
+ * reach the GPU, and come through the copy back.
  *
  * # Safety
  * `host`'s functions are the replay's, `base` is four pages of a pool of the game's.
@@ -5418,6 +5421,19 @@ uint32_t pn_vkb_index_bind(struct PnVkbIndex *i,
 void pn_vkb_key(PnVkbKey *k,
                 struct PnVkbVertex *v,
                 const struct PnVkbFacts *f);
+
+/**
+ * Puts [`fill`] in the place of the driver's `vkCmdFillBuffer`. `set`: `DM_VK_FILL_SPLIT`, below 0 while it is unset, then
+ * `default` decides (`PnBackendDefaults::fill_split`). Whether it is there now.
+ *
+ * # Safety
+ * `fill_at` holds the device's `vkCmdFillBuffer` or null, `update` is its `vkCmdUpdateBuffer` or null. Before any thread
+ * records.
+ */
+bool pn_vkb_fill_split_install(PnVkbFn *fill_at,
+                               PnVkbFn update,
+                               int32_t set,
+                               bool default_);
 
 /**
  * Makes memory with a file; the `VkResult` when it cannot be, with nothing left behind.
@@ -7024,7 +7040,7 @@ void pn_vkb_samp_describe(int id,
 
 /**
  * The depth attachment (`VkRenderingAttachmentInfo`) of the pass about to begin in `cmd`: `depth`, its own. For a pass
- * with none that draws into one R11G11B10F image it is a scratch one (`DM_VK_SCRATCH_DEPTH`; unset, the driver's
+ * with none that draws into one image of [`FORMATS`] it is a scratch one (`DM_VK_SCRATCH_DEPTH`; unset, the driver's
  * default), and `pass.scratch` is its format. `keep`: `depth` as it is. The result is read before the next call.
  *
  * # Safety

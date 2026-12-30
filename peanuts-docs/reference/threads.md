@@ -172,6 +172,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Fix:** type 3 compares the 64-bit value (`hle_thread.c`).
 - **Found on:** [Pokémon Legends: Z-A](../../games/0100F43008C44000/README.md) (SDK 19.3.11): Z-A does not call it, but the SDK has it.
 
+### Lock words that name no thread
+
+- **Symptom:** a guest thread waits for a lock for good, and no thread holds it: its word is `0x40000000` (owner 0 with the waiters bit), or names a thread that is gone.
+- **Cause:** `ArbitrateLock` and `SignalProcessWideKey` compared the word alone and then waited for an unlock that no thread was left to make. Horizon looks the owner up (mesosphere `KConditionVariable`): `ArbitrateLock` answers InvalidHandle at once and leaves the word, and a signalled condition waiter gets InvalidState with the waiters bit set in the word.
+- **Fix:** general (`lock_owner` in `hle_thread.c`): the same answers. The owner may be named by its handle, or by its thread ID (SDK 22 on). An exited thread whose record is still there counts as one, as on Horizon with its handle open. A `[RED] lock …: … names no thread` line gives the lock's address and its word (the first eight). After nxnative `99f66ede` and Banana Native `8258bd80`, which know handles only.
+- **Open:** the SDK may stop the game on these answers where it hung before; the log line then names the lock. Not played on a phone.
+- **Check:** `make -C engine/host/tests GAME=<id> peanuts-kernel`, case 5.
+
 ### Unity's stream buffer handshake loses a wake-up on Apple cores
 
 - **Symptom:** boot stops before or soon after the first frame with the CPU at 0% and every guest thread waiting on a condition variable: the main thread in `nn::os::AcquireSemaphore` after posting a command to `UnityGfxDeviceWorker`, the worker in `AcquireSemaphore` too, one condition wait after it (`wait #` one higher); 3 of 5 Mac runs, at random points.
@@ -265,6 +273,14 @@ The yield back-off (`DM_SPIN=backoff=`), yield pacing (`DM_SPIN=pace=0`) and the
 - **Fix:** a wait with a timeout under 20 µs (`WaitProcessWideKeyAtomic`, `WaitSynchronization`, `WaitForAddress`) is a step of the run of yields (`poll_wait_begin` / `poll_wait_end` in `hle_thread.c`, the rule in `crates/rt-scheduler/src/yield_wait.rs`): it continues the run when the SVC before it was one of the run's steps and at most 20 µs of guest work (`SPIN_GAP_NS`) came after it, and once the run has lasted the back-off's start (2 ms) its timeout becomes the back-off's sleep. A lengthened wait still ends at once when it is signalled. A wait that is signalled ends the run. The yields' register test does not apply to waits, since the SDK's own frames hold the time left at the SVC (SDK 3.5.1's `InternalConditionVariableImplByHorizon::TimedWait` keeps it in x21); a loop that works more than 20 µs between its waits starts a new run at each one.
 - **Found on:** [Hyrule Warriors: Definitive Edition](../../games/0100AE00096EA000/README.md#power) (KTGL, SDK 3.5.1): its main thread waits for its frame's event with `TimedWaitEvent(30 ns)` and `SleepThread(1 µs)` in turn, its update thread with `TimedWaitEvent(500 ns)` alone. In its first battle at 60 fps on the Mac: CPU 102% → 27% of a core, CPU energy 4.6 → 1.5 W, wakeups 358,000 → 72,000 a second, frame time p95 17.5 → 16.9 ms.
 - **Check:** `make -C engine/host/tests GAME=<id> build/t_pollwait && engine/host/tests/build/t_pollwait`: loops of waits alone and of waits between short sleeps (condition variable and `WaitSynchronization`) back off after 2 ms, a loop with 30 µs of work between its waits does not, and a lengthened wait returns at the signal.
+
+### Waits with a timeout of 0 in a loop
+
+- **Symptom:** a guest thread keeps a core busy while it waits: its loop asks again and again with a timeout of 0 (`TryWaitEvent`, `TryWaitAny`, `TimedWait` with nothing left), and no yield or sleep comes between.
+- **Cause:** such a question is answered at once, as on Horizon, where a poll costs a thread of another core nothing; here it takes a host core from the threads doing the work. The back-off of [short timed waits](#short-timed-waits-are-polls) left out a timeout of 0, and one between two yields also ended the yields' run.
+- **Fix:** general (`poll_wait_begin` in `hle_thread.c`, the rule in `crates/rt-scheduler/src/yield_wait.rs`): such a question is a step of the run too, and once the run has lasted the back-off's start (2 ms) it becomes a real wait for the back-off's sleep, 250 µs at most, which ends at once with the answer when it is signalled. A loop that does short work between its questions is not waiting, so the run goes on only while at most 3 µs of guest work (`ASK_GAP_NS`) come between two steps, and only with the same handle or address, return address and x19 to x28 as one of the last two steps. `DM_SPIN=backoff=0` turns it off with the rest of the back-off. After Banana Native `0d4c1c23`.
+- **Open:** no game was played with it. A loop that does under 3 µs of work a step and keeps the same registers still counts as waiting.
+- **Check:** `cargo test -p rt-scheduler yield_wait` (in `crates`): the 2 ms start, the gap, an answer that ends the run, and loops that move on. `t_pollwait` has the same through the SVCs, and a wait that ends at the signal.
 
 ### Yields that make progress return at once (`thr_yield`)
 

@@ -231,7 +231,7 @@ static void exec_setup(void) {   // the callbacks, and the device once there is 
     if (!host) {
         const PnVkbExecHost h = {
             .cfg = vka_rt_cfg, .live = vka_rt_live, .log = exec_log, .red = exec_red, .red_repeat = exec_red_repeat, .now = now_ns, .guest_now = post_ns, .store = guest_store,
-            .event = event_store, .sync_log = exec_sync_log, .zero_counters = exec_zero_counters, .report_times = exec_report_times, .floor_done = vka_floor_done, .floor_span = vka_floor_span, .shadow_done = vka_shadow_sync_post,
+            .event = event_store, .sync_log = exec_sync_log, .zero_counters = exec_zero_counters, .report_times = exec_report_times, .floor_done = vka_floor_done, .floor_span = vka_floor_span, .shadow_on = vka_shadow_on, .shadow_done = vka_shadow_sync_post,
         };
         pn_vkb_exec_host(&h);
         pn_vkb_clear_host(&clear_host);
@@ -468,13 +468,13 @@ int vka_rp_flush_wait(void) {
     vka_rg_flush_wait(g_cb); vka_gbar_settle(g_cb);
     vka_enc_stop();
     vka_shadow_sync_pre();
+    vka_shadow_mark_pending(atomic_load_explicit(&g_cur_fence, memory_order_acquire));   // what this part writes stays the GPU's in the submission's next sync
     vka_up_flush();
     vka_up_throttle();
     vka_tex_gw_part();
     VkResult r = vk.vkEndCommandBuffer(g_cb);
-    if (!r) {
+    if (!r)
         r = vka_submit_fence(g_cb, 0, g_sync_fence, gate_take());
-    }
     r = pn_vkb_part_wait(r, sync_fence_step, vka_done, vka_hung, vka_queue_idle, vka_gpu_stuck);
     if (!r) vk.vkResetFences(V.dev, 1, &g_sync_fence);
     if (r) {
@@ -594,9 +594,9 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     g_rec_ns += now_ns() - g_sub_t0;
     g_hrec[fence % NHREC] = (typeof(g_hrec[0])){fence, g_frame, S.serial, g_stat_draws - g_sub_draws0, g_stat_ops - g_sub_ops0, g_stat_skipped - g_sub_skip0, now_ns() - g_sub_t0, 0};
     vka_tex_gw_commit(fence);
-    if (vka_shadow_commit(fence) && signal) pn_vkb_effects_add(fx, &(pop){7, .addr = fence});
+    vka_shadow_sync_pre();   // before the pages it writes are the GPU's: the guest's bytes beside them would stay out
+    vka_shadow_commit(fence);
     if (tailed) pn_vkb_effects_add(fx, &(pop){PN_VKB_EFFECT_TAIL, .addr = signal});
-    vka_shadow_sync_pre();
     vka_floor_commit(tail);
     tc0 = now_ns();
     vka_up_flush(); vka_up_throttle();   // before the submission that may use what it made
