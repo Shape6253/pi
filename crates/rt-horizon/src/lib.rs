@@ -28,8 +28,8 @@
 //! - [`gamepad`]: an Android gamepad's keys and axes as a Switch controller's buttons and sticks (`input_map.c`).
 //! - [`haptics`]: controller motor state and the phone rumble mix.
 //! - [`hipc`]: the requests of a game's own service clients, and the answers they read (`hle_sf.c`).
-//! - `host_os`: the clocks, the suspended application, the entropy, the environment and the guest object table, in the
-//!   Android host only.
+//! - `host_os`: the clocks, the suspended application, the entropy, the environment, the guest object table and the
+//!   hardware Opus decoders (`hle_codec.c`), in the Android host only.
 //! - [`hook_guard`]: what an exlaunch-style hook module writes into main, against what the rewriter changed there
 //!   (`hle_hooks.c`).
 //! - [`inline_keyboard`]: what the calls of an inline keyboard leave for its `Calc`, and what that does (`hle_swkbd.c`).
@@ -88,6 +88,11 @@ pub mod font_file;
 pub mod fps_lock;
 pub mod fps_memory;
 pub mod fps_rows;
+pub mod friends;
+/// cbindgen:ignore
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "host_os/friends.rs"]
+mod friends_service;
 pub mod fs_paths;
 pub mod gamepad;
 /// cbindgen:ignore
@@ -103,7 +108,7 @@ pub mod hle_count;
 #[path = "hle_count_stub.rs"]
 pub mod hle_count;
 pub mod hook_guard;
-#[cfg(any(target_os = "android", feature = "c-host"))]
+#[cfg(any(target_os = "android", feature = "c-host", feature = "c-opus"))]
 mod host_os;
 pub mod inline_keyboard;
 pub mod keys;

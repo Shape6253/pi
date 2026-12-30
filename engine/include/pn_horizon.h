@@ -176,6 +176,13 @@
 
 #define PN_AUDREN_SVC_FRAME 1024
 
+#define PN_CHAT_CAMERA_SLOTS 16
+
+/**
+ * 'CH' in the high half distinguishes a camera picture from a decoder image.
+ */
+#define PN_CHAT_CAMERA_TAG 1128792064
+
 /**
  * The most cheats of a file, as Atmosphère's own order of size.
  */
@@ -542,6 +549,12 @@ typedef uint8_t PnCheatMark;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
+typedef enum PnCheatBuild {
+    PnCheatBuild_Invalid,
+    PnCheatBuild_Other,
+    PnCheatBuild_Current,
+} PnCheatBuild;
+
 /**
  * How a cheat's run ended.
  */
@@ -758,6 +771,19 @@ typedef enum PnOeScriptKind {
     PnOeScriptKind_GfxScale = 2,
     PnOeScriptKind_Bg = 3,
 } PnOeScriptKind;
+
+/**
+ * Offline Bluetooth, as used when Scarlet and Violet 4.0.0 initialize BLE.
+ * The host allocates the handles. Only IBtmCore event acquisition sets the success word.
+ */
+typedef enum PnBluetoothReply {
+    PnBluetoothReply_Empty,
+    PnBluetoothReply_Event,
+    PnBluetoothReply_CoreEvent,
+    PnBluetoothReply_CoreSession,
+    PnBluetoothReply_CoreObject,
+    PnBluetoothReply_Refused,
+} PnBluetoothReply;
 
 /**
  * The decoder of one AAC track.
@@ -1173,6 +1199,32 @@ typedef struct PnChatCameraLayout {
 } PnChatCameraLayout;
 
 /**
+ * The game owns both pointers. They are only compared or returned to the host.
+ */
+typedef struct PnChatCameraSlot {
+    const void *key;
+    uint8_t *mem;
+    uint32_t width;
+    uint32_t height;
+    uint32_t count;
+} PnChatCameraSlot;
+
+/**
+ * Zero-initialized by the host and accessed under its camera lock.
+ */
+typedef struct PnChatCameraStore {
+    struct PnChatCameraSlot slots[PN_CHAT_CAMERA_SLOTS];
+} PnChatCameraStore;
+
+typedef struct PnChatCameraImage {
+    uint8_t *mem;
+    uint32_t size;
+    uint32_t w;
+    uint32_t h;
+    uint32_t stride;
+} PnChatCameraImage;
+
+/**
  * What a file holds beside its entries.
  */
 typedef struct PnCheatFileInfo {
@@ -1359,6 +1411,23 @@ typedef struct PnClockReading {
     int64_t nanos;
     int64_t steady;
 } PnClockReading;
+
+/**
+ * The context is kept under the host clock lock. The SDK sees only the first 32 bytes.
+ */
+typedef struct PnClockContext {
+    uint8_t bytes[32];
+    int64_t drift;
+    bool made;
+} PnClockContext;
+
+/**
+ * A steady point's seconds and its full source ID as a terminated lowercase hex string.
+ */
+typedef struct PnClockPointLog {
+    int64_t seconds;
+    char source[33];
+} PnClockPointLog;
 
 typedef struct PnClockChange {
     int64_t seconds;
@@ -1696,6 +1765,11 @@ typedef struct PnHapticLevel {
     float intensity;
     float sharpness;
 } PnHapticLevel;
+
+typedef struct PnVibrationBatch {
+    int32_t count;
+    int32_t unrouted;
+} PnVibrationBatch;
 
 /**
  * A buffer of the game's: its address and size.
@@ -2063,6 +2137,11 @@ typedef struct PnAv1Workers {
     int32_t threads;
     int32_t delay;
 } PnAv1Workers;
+
+typedef struct PnAv1Rows {
+    double mean;
+    double spread;
+} PnAv1Rows;
 
 typedef struct PnMovieEvent {
     void *decoder;
@@ -2597,6 +2676,13 @@ typedef struct PnVideoLayout {
     uint32_t stride;
 } PnVideoLayout;
 
+typedef struct PnVideoTiming {
+    float p50;
+    float p95;
+    float max;
+    uint32_t late;
+} PnVideoTiming;
+
 /**
  * `hle_force_ent` of `hle.h`: what every reference to a name binds to, whatever the modules define.
  */
@@ -2996,6 +3082,28 @@ int32_t pn_hz_audren_svc_render(struct PnAudrenSvc *mixer,
 struct PnChatCameraLayout pn_hz_chat_camera_layout(int32_t w, int32_t h, int32_t n);
 
 /**
+ * The host has checked and cleared the storage with pn_hz_chat_camera_layout.
+ */
+bool pn_hz_chat_camera_register(struct PnChatCameraStore *store,
+                                const void *key,
+                                uint8_t *mem,
+                                uint32_t w,
+                                uint32_t h,
+                                uint32_t n);
+
+void pn_hz_chat_camera_release(struct PnChatCameraStore *store, const void *key);
+
+uint32_t pn_hz_chat_camera_handle(const struct PnChatCameraStore *store,
+                                  const void *key,
+                                  int32_t picture);
+
+/**
+ * A null picture means the handle does not belong to a live storage.
+ */
+struct PnChatCameraImage pn_hz_chat_camera_image(const struct PnChatCameraStore *store,
+                                                 uint32_t handle);
+
+/**
  * Width of a compiled cheat's eight-byte metadata field, also used by the live editor.
  *
  * # Safety
@@ -3058,6 +3166,16 @@ void pn_hz_cheat_meta_head(const char *s,
                            struct PnCheatMetaHead *out);
 
 /**
+ * Atmosphere names a file by the first sixteen hex digits of the build.
+ * A longer stem still contributes to the other-build list, but cannot
+ * select a cheat file for the running game.
+ *
+ * # Safety
+ * Both pointers are valid nul-terminated strings during the scan.
+ */
+enum PnCheatBuild pn_hz_cheat_build(const char *name, const char *build);
+
+/**
  * A pass starts with `keys` held: every key conditional of the pass sees the same ones.
  */
 void pn_hz_cheat_pass_begin(struct PnCheatVm *vm, uint64_t keys);
@@ -3110,6 +3228,20 @@ bool pn_hz_cheat_value_word(const uint32_t *ins,
  * nor a custom user clock changes the steady point in a snapshot.
  */
 struct PnClockReading pn_clock_reading(int64_t now_ns, int64_t offset, int64_t fixed);
+
+/**
+ * Keep a stable context until the user clock moves by more than a second against
+ * guest ticks. They stop during sleep or suspension. Re-anchor Unity's clock on
+ * wake without changing the user offset that a game compares across saves.
+ * Returns the signed drift change for the host log, zero on first use or no change.
+ */
+int64_t pn_clock_context(struct PnClockContext *ctx,
+                         int64_t user,
+                         const uint8_t (*point)[24],
+                         uint64_t guest_ns,
+                         bool fixed);
+
+struct PnClockPointLog pn_clock_point_log(const uint8_t (*point)[24]);
 
 /**
  * Compare steady points first. Across sources both network times must be present.
@@ -3313,6 +3445,24 @@ bool pn_hz_select_answer(struct PnFdSets sets,
                          size_t n);
 
 /**
+ * # Safety
+ * `font` covers `size` readable bytes and `tag` covers four. On success the
+ * two u32 outputs and the optional record position must be writable.
+ */
+bool pn_hz_font_table(const uint8_t *font,
+                      size_t size,
+                      const char *tag,
+                      uint32_t *offset,
+                      uint32_t *length,
+                      size_t *record);
+
+/**
+ * # Safety
+ * `data` covers `size` readable bytes for this call.
+ */
+uint32_t pn_hz_font_checksum(const uint8_t *data, size_t size);
+
+/**
  * Find a button glyph in an OpenType cmap, or zero when absent.
  *
  * # Safety
@@ -3393,6 +3543,18 @@ struct PnFpsStepPlan pn_hz_fps_steps(struct PnFpsSteps *state,
                                      bool hold);
 
 /**
+ * Highest whole-vsync frame step allowed by the limit. Below 20 fps the
+ * host has no matching step and leaves control to the game.
+ */
+int pn_hz_fps_limit_step(int limit);
+
+/**
+ * A STEPS_I32 row follows the lower of the two active caps. An elapsed
+ * time hook can use arbitrary rates and does not call this.
+ */
+int pn_hz_fps_steps_cap(int target, int limit);
+
+/**
  * Whether the rows can hold at `fps`: a count of display refreshes needs a rate that divides 60.
  */
 bool pn_hz_fpw_rate_ok(const struct PnFpwRows *rows, int fps);
@@ -3455,6 +3617,18 @@ int pn_hz_fps_lock_rows(const char *spec, const char *build, struct PnFpsLockRow
 int pn_hz_drs_floor(const char *spec,
                     const char *build,
                     struct PnDrsFloor *out);
+
+uint32_t pn_hz_friend_add(bool has_node);
+
+/**
+ * # Safety
+ * A non-null uid supplies 16 bytes and out receives 64. The callback fills
+ * a 16-byte player ID when available, otherwise it leaves the zeros alone.
+ */
+uint32_t pn_hz_friend_key(uint8_t *out,
+                          const uint8_t *uid,
+                          int32_t local,
+                          int32_t (*read_id)(uint8_t*));
 
 /**
  * Horizon's file system accessor turns each backslash in a path into a slash before it normalizes the path
@@ -3713,6 +3887,20 @@ struct PnVibration dm_haptics_actual(int32_t player, int32_t motor);
 struct PnHapticLevel dm_haptics_level(const struct PnVibration *values,
                                       int32_t count,
                                       float gain);
+
+/**
+ * Resolve each handle once, then emit the last value for each player and
+ * motor in slot order. Count missing routes before collapsing duplicates.
+ *
+ * # Safety
+ * The input arrays have `n` readable entries. The host's target lookup
+ * keeps them valid. `updates` is separate storage for two motors per player.
+ */
+struct PnVibrationBatch pn_hz_vibration_batch(const uint32_t *handles,
+                                              const struct PnVibration *values,
+                                              int32_t n,
+                                              uint32_t (*targets)(uint32_t),
+                                              struct PnVibrationUpdate *updates);
 
 /**
  * Reads the `size` bytes of a session's message at `m` into `out`. A message that is no [`PnHipcMessage::Command`] has its
@@ -4238,6 +4426,15 @@ bool pn_hz_av1_software(const char *name);
  * Zero means no override. The default frame delay follows the resolved thread count.
  */
 struct PnAv1Workers pn_hz_av1_workers(long cores, int32_t threads, int32_t delay);
+
+/**
+ * Probe eight full rows at a candidate chroma plane boundary.
+ * Missing rows retain the diagnostic sentinel for both measurements.
+ *
+ * # Safety
+ * The decoder keeps the first `n` bytes of `p` readable throughout the probe.
+ */
+struct PnAv1Rows pn_hz_av1_rows(const uint8_t *p, size_t n, size_t row, size_t stride);
 
 /**
  * The colour space the SPS NAL unit `sps` (with its header byte) declares: `matrix` 0 BT.601, 1 BT.709, 2 BT.2020, and `full`
@@ -4901,6 +5098,15 @@ int32_t pn_hz_six_axis_handles(uint32_t *out,
 uint32_t pn_hz_six_axis_styles(uint32_t handle);
 
 /**
+ * # Safety
+ * The session name must be a live NUL-terminated string for the duration of this call.
+ */
+enum PnBluetoothReply pn_hz_sf_bluetooth(const char *name,
+                                         int32_t domain,
+                                         uint32_t object,
+                                         uint32_t cmd);
+
+/**
  * [`style`] for the C side: the single Joy-Con every controller is in a game that supports nothing else, or 0. Player 1 is on No1
  * in such a game, in handheld mode too.
  */
@@ -5287,6 +5493,15 @@ struct PnVideoLayout pn_hz_video_layout(uint16_t width, uint16_t height);
  * Writes and native handle lookups must both fit the complete picture in the pool.
  */
 bool pn_hz_video_fits(uint64_t bytes, uint32_t index, uint64_t capacity);
+
+/**
+ * Summarize a completed codec sampling window in place. Keep the upper
+ * median for even windows and count only gaps strictly over 1.5 times it.
+ *
+ * # Safety
+ * The decoder lock gives exclusive access to `n` initialized samples.
+ */
+struct PnVideoTiming pn_hz_video_timing(float *samples, uint32_t n);
 
 #ifdef __cplusplus
 }  // extern "C"

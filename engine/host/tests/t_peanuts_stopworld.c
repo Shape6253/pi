@@ -80,18 +80,13 @@ static void host_spin(work_t *w, _Atomic int *until) { while (atomic_load(until)
 static void t_spin(uint64_t arg) { guest_spin((work_t *)arg); }
 static void t_hosted(uint64_t arg) { work_t *w = (work_t *)arg; for (;;) { host_spin(w, &w->in_host); guest_spin(w); if (atomic_load(&w->quit) == 2) return; atomic_store(&w->quit, 0); } }
 static void t_owned(uint64_t arg) { work_t *w = (work_t *)arg; dm_thread_mark_host(); _Atomic int on = 1; while (!atomic_load(&w->quit)) { atomic_fetch_add(&w->a, 1); (void)on; } }
-static void t_svc(uint64_t arg) {   // inside an SVC until told, then game code
+static void t_gated(uint64_t arg) {   // inside an SVC or native wait until told, then game code
     work_t *w = (work_t *)arg; uint64_t regs[100] = {0};
-    thr_svc_enter(regs, 0); atomic_store(&w->phase, 1);
+    if (w == &g_svc) thr_svc_enter(regs, 0); else dm_thread_native_wait(1);
+    atomic_store(&w->phase, 1);
     while (atomic_load(&w->in_host)) usleep(200);
-    thr_svc_leave(); atomic_store(&w->phase, 2);
-    guest_spin(w);
-}
-static void t_native(uint64_t arg) {   // in a native HLE wait until told, then game code
-    work_t *w = (work_t *)arg;
-    dm_thread_native_wait(1); atomic_store(&w->phase, 1);
-    while (atomic_load(&w->in_host)) usleep(200);
-    dm_thread_native_wait(0); atomic_store(&w->phase, 2);
+    if (w == &g_svc) thr_svc_leave(); else dm_thread_native_wait(0);
+    atomic_store(&w->phase, 2);
     guest_spin(w);
 }
 static void t_helper(uint64_t arg) { helper_spin((work_t *)arg); }
@@ -201,14 +196,19 @@ int main(void) {
     if (r == 0) dm_guest_resume_all();
 
     // 3
-    atomic_store(&g_svc.in_host, 1); start(t_svc, &g_svc); while (atomic_load(&g_svc.phase) != 1) usleep(100);
-    atomic_store(&g_native.in_host, 1); start(t_native, &g_native); while (atomic_load(&g_native.phase) != 1) usleep(100);
-    t0 = now_ns(); r = dm_guest_stop_all(200000000ull); took = now_ns() - t0;
+    atomic_store(&g_svc.in_host, 1); uint32_t svc_handle = start(t_gated, &g_svc); while (atomic_load(&g_svc.phase) != 1) usleep(100);
+    atomic_store(&g_native.in_host, 1); uint32_t native_handle = start(t_gated, &g_native); while (atomic_load(&g_native.phase) != 1) usleep(100);
+    r = dm_guest_stop_all(200000000ull);
+    // The other threads still need signal delivery. With G held, check the two gates directly.
+    thr_t *svc = r == 0 ? h_peek(svc_handle, O_THREAD) : NULL;
+    thr_t *native = r == 0 ? h_peek(native_handle, O_THREAD) : NULL;
+    int gated = svc && svc->world && svc->paused && (atomic_load(&svc->svc_state) & 1)
+             && native && native->world && native->native_wait > 0;
     atomic_store(&g_svc.in_host, 0); atomic_store(&g_native.in_host, 0);   // the SVC's work and the native wait end while everything is stopped
     usleep(20000);
     int held = r == 0 && atomic_load(&g_svc.phase) == 1 && atomic_load(&g_native.phase) == 1 && sum(&g_svc) == 0 && sum(&g_native) == 0;
     if (r == 0) dm_guest_resume_all();
-    check(r == 0 && took < 100000000ull, "a thread inside an SVC and one in a native wait do not hold the stop up");
+    check(gated, "a thread inside an SVC and one in a native wait do not hold the stop up");
     check(held, "neither comes back to game code before the resume");
     until_moving(&g_svc); until_moving(&g_native);
     check(1, "both run game code after it");
