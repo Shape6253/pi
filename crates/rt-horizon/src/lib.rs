@@ -4,12 +4,31 @@
 //! `engine/host`. Guest memory itself is `rt-memory`'s, threads and pace are `rt-scheduler`'s.
 //!
 //! - [`audren`]: the SDK audio renderer's work buffer size and command lists (`hle_audren.c`).
+//! - [`audren_mix`]: its output, from the mix buffers to 48 kHz stereo (`hle_audren.c`).
+//! - [`audren_svc`]: the audio renderer for an SDK with none of its own, its updates and mix (`hle_audren_svc.c`).
+//! - [`cheat_vm`]: Atmosphère's cheat codes, decoded and run (`hle_cheats.c`).
+//! - [`eventfd`]: the eventfds a game makes, and what Poll and Select say about them (`hle_net.c`).
+//! - [`fps_memory`]: what the memory rows of a game's profile write at a frame rate (`hle_fpslock.c`).
+//! - [`fps_rows`]: where a game's profile says a main keeps its frame rate limits (`hle_fpslock.c`).
 //! - [`fs_paths`]: how a guest path is read, the size of a RomFS's file table, and a folder deleted with all
 //!   in it (`hle_fs.c`).
+//! - [`mii`]: the Miis a game sees, and the stand-in for the data their heads are built from (`hle_mii.c`).
 //! - [`pads`]: which player sits on which npad, and what a controller read adds up to (`hle_hid.c`).
+//! - [`swkbd`]: what the software keyboard reads of a game and writes back (`hle_swkbd.c`).
+//! - [`ue_malloc`]: where Unreal Engine's allocator is in a main, and the vtable the host puts there (`hle_uemalloc.c`).
 //!
 //! The C side reaches this crate through `engine/include/pn_horizon.h`.
 
 pub mod audren;
+pub mod audren_mix;
+pub mod audren_svc;
+pub mod cheat_vm;
+pub mod eventfd;
+pub mod fps_memory;
+pub mod fps_rows;
 pub mod fs_paths;
+pub mod mii;
 pub mod pads;
+mod rows;
+pub mod swkbd;
+pub mod ue_malloc;

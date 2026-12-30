@@ -1645,9 +1645,7 @@ void vka_mem_grew(uint64_t bytes) {
     VLOG("memory: placed pools %.0f MiB, images %.0f MiB (%d), sparse tile blocks %.0f MiB, scratch %.0f MiB (%u blocks): %.0f MiB", pl / 1048576.0, img / 1048576.0, ni, sp / 1048576.0,
          scr / 1048576.0, ns, (pl + img + sp + scr) / 1048576.0);
 }
-// Idle blocks (their value reached) larger than the standard 16 MiB, or beyond 64 MiB of idle blocks in all, are freed (under g_smu): at every miss and at every retire.
-// Kept, every block stayed for the process's life: Mario Kart World 1.8.0's boot uploads (levels of up to 144 MiB, each in a block of its size) left 1.4 GB of scratch
-// before its first frame, and the phone's low-memory killer stopped it
+// Idle blocks (their value reached) larger than the standard 16 MiB, or beyond idle_cap of idle blocks in all, are freed (under g_smu)
 static void sblk_trim_cap(uint64_t done, uint64_t udone, VkDeviceSize idle_cap) {
     VkDeviceSize idle = 0;
     for (sblk **pp = &g_busy; *pp;) {
@@ -1659,8 +1657,11 @@ static void sblk_trim_cap(uint64_t done, uint64_t udone, VkDeviceSize idle_cap) 
         } else { if (id) idle += b->size; pp = &b->next; }
     }
 }
-static void sblk_trim(uint64_t done, uint64_t udone) {
-    sblk_trim_cap(done, udone, 64u << 20);
+static void sblk_trim(uint64_t done, uint64_t udone, VkDeviceSize taken) {   // at every miss (taken: what it asked for) and every retire: rt-memory scratch_keep.rs
+    uint64_t live = pn_mem_scratch_common(taken);
+    for (int c = 0; c < 2; c++) for (const sblk *b = g_open[c]; b; b = b->next) live += pn_mem_scratch_common(b->size);
+    for (const sblk *b = g_busy; b; b = b->next) if (!sblk_idle(b, done, udone)) live += pn_mem_scratch_common(b->size);
+    sblk_trim_cap(done, udone, pn_mem_scratch_idle_cap(now_ns(), live, pn_hal_live_cache_trim() != 0));
 }
 void vka_scratch_trim_urgent(uint64_t idle_cap_bytes) {
     pthread_mutex_lock(&g_smu);
@@ -1678,7 +1679,7 @@ int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
         uint64_t done = vka_done(), udone = up_done(); sblk **best = NULL;
         for (sblk **pp = &g_busy; *pp; pp = &(*pp)->next) if ((*pp)->size >= n && sblk_idle(*pp, done, udone) && (!best || (*pp)->size < (*best)->size)) best = pp;
         b = NULL; if (best) { b = *best; *best = b->next; }
-        sblk_trim(done, udone);
+        sblk_trim(done, udone, n);
         if (!b) b = sblk_new(n > (16u << 20) ? (n + 0xFFFF) & ~(VkDeviceSize)0xFFFF : 16u << 20);
         if (!b) { pthread_mutex_unlock(&g_smu); return 0; }
         b->used = 0; b->up = c; b->next = g_open[c]; g_open[c] = b; o = 0;
@@ -1691,7 +1692,7 @@ int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
 static void retire(int c, uint64_t value) {
     pthread_mutex_lock(&g_smu);
     while (g_open[c]) { sblk *b = g_open[c]; g_open[c] = b->next; b->fence = value; b->next = g_busy; g_busy = b; }
-    if (c) { g_ubytes = 0; sblk_trim(vka_done(), up_done()); }   // (the submission's blocks are trimmed at a miss only: a game that takes more than 16 MiB a frame would make and free them every frame)
+    if (c) { g_ubytes = 0; sblk_trim(vka_done(), up_done(), 0); }   // (the submission's blocks are trimmed at a miss only: a game that takes more than 16 MiB a frame would make and free them every frame)
     pthread_mutex_unlock(&g_smu);
 }
 void vka_scratch_retire(uint64_t fence) { retire(0, fence); }
@@ -1715,7 +1716,6 @@ uint32_t vka_tail_never(void) {
     if (atomic_load_explicit(&vka_gl_any_bind, memory_order_acquire)) never |= PN_VKB_TAIL_GL;
     return never;
 }
-
 // ---------- Upload batches ----------
 // The first content of an image the replay makes (its upload from guest memory, or its clear) is recorded into a command buffer of its own, an upload batch, instead of
 // the submission being recorded. The batch goes to the queue when its staging passes 64 MiB and always before the replay's next part or submission goes
@@ -2014,7 +2014,7 @@ void vka_kgsl_after(int has_hint) {
     }
     char b[96]; size_t o = 0; b[0] = 0; for (int k = 0; k < g_kg_n && o < sizeof b; k++) o += (size_t)snprintf(b + o, sizeof b - o, "%s%u", k ? "," : "", g_kg[k].id);
     if (g_kg_n) VLOG("GPU clock floor through KGSL: the queue's kernel context%s %s (%d descriptor%s on /dev/kgsl-3d0; %s), DM_VK_GPU_FLOOR (DM_VK_GPU_FLOOR_VIA)",
-                     g_kg_n > 1 ? "s" : "", b, g_kg_nfd, g_kg_nfd == 1 ? "" : "s", g_kg_host ? "host DCVS: highest clock only" : "GMU DCVS: floor in % of the highest clock");
+                     g_kg_n > 1 ? "s" : "", b, g_kg_nfd, g_kg_nfd == 1 ? "" : "s", g_kg_host ? "host DCVS: highest clock only, in force with PN_GPU_FLOOR_BEAT=1" : "GMU DCVS: floor in % of the highest clock");
     else VLOG("GPU clock floor through KGSL: %s", g_kg_nfd ? "no kernel context of the device's own (the ADPF floor)" : "no /dev/kgsl-3d0 descriptor (not an Adreno with KGSL; the ADPF floor)");
 }
 int vka_floor_kgsl(void) { return !V.perf_hint && g_kg_n > 0; }
@@ -2067,7 +2067,7 @@ static int floor_mode(void) {
 }
 static int floor_top(void) {
     int s = DEV_LIVE(gpu_floor_pct, 100);
-    return pn_hal_floor_top(s);   // (0..100, capped by the adaptive HAL's thermal advice: Warm 75, Hot 40, Critical 0)
+    return pn_hal_floor_top(s, g_kg_host);   // (0..100, capped by the adaptive HAL's thermal advice: Warm 75, Hot 40, Critical 0; 100 or 0 with host DCVS)
 }
 // The floor without VK_QCOM_queue_perf_hint and without the KGSL constraint above (a driver that is not on KGSL, or DM_VK_GPU_FLOOR_VIA=adpf): the ADPF session (vka_perf.c) reports each frame's span (recording start to the GPU end of
 // its last submission) with its GPU time against the shortest period, so the system raises the clocks the frame's work runs on when the frame takes longer than the period

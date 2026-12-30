@@ -46,6 +46,88 @@
 #define PN_AUDREN_SINK (1 << 9)
 
 /**
+ * The most samples a frame can have, before and after the upsampler. Every block a frame is written to has room for this many
+ * stereo samples.
+ */
+#define PN_AUDREN_FRAME_MAX 1024
+
+/**
+ * No frame was made: a DeviceSink without inputs, or more samples than fit.
+ */
+#define PN_AUDREN_NOT_MIXED -1
+
+/**
+ * No frame was made: the renderer's sample rate is neither of the two the SDK takes, 32000 and 48000.
+ */
+#define PN_AUDREN_BAD_RATE -2
+
+/**
+ * The most voices a renderer has.
+ */
+#define PN_AUDREN_SVC_VOICES 1024
+
+/**
+ * The channel resources, each with a volume for every destination buffer.
+ */
+#define PN_AUDREN_SVC_RESOURCES 1024
+
+/**
+ * The mixes of a renderer, the mix buffers they share, and the longest frame in samples.
+ */
+#define PN_AUDREN_SVC_MIXES 32
+
+#define PN_AUDREN_SVC_BUFFERS 24
+
+#define PN_AUDREN_SVC_FRAME 1024
+
+/**
+ * The instructions one cheat may run in a pass (the reference has no limit; a runaway loop must not stall a frame).
+ */
+#define PN_CHEAT_STEP_CAP 4000000
+
+/**
+ * The first descriptor of an eventfd, and how many there are: below Select's 1024, and the host makes no other from here.
+ */
+#define PN_EFD_BASE 512
+
+#define PN_EFD_MAX 64
+
+/**
+ * EventFd's flags as Horizon numbers them.
+ */
+#define PN_EFD_SEMAPHORE 1
+
+#define PN_EFD_NONBLOCK 4
+
+#define PN_SK_F_GETFL 3
+
+#define PN_SK_F_SETFL 4
+
+#define PN_SK_O_NONBLOCK 4
+
+/**
+ * Poll's events. FreeBSD's POLLWRNORM is POLLOUT.
+ */
+#define PN_SK_POLLIN 1
+
+#define PN_SK_POLLOUT 4
+
+/**
+ * The most rows one build has.
+ */
+#define PN_FPS_ROWS 16
+
+/**
+ * The bytes of a row's name in the log, its 0 included.
+ */
+#define PN_FPS_NAME 48
+
+/**
+ * The most checks of a dynamic resolution row.
+ */
+#define PN_DRS_CHECKS 8
+
+/**
  * The path goes above the mount's root (`ENOENT`).
  */
 #define PN_FS_NOT_FOUND -1
@@ -56,9 +138,44 @@
 #define PN_FS_TOO_LONG -2
 
 /**
+ * The default Miis of a console.
+ */
+#define PN_MII_DEFAULTS 6
+
+/**
+ * The sizes of the stand-in's texture and shape files.
+ */
+#define PN_MII_TEXTURE_FILE 9256
+
+#define PN_MII_SHAPE_FILE 85515
+
+/**
  * The players, on npads No1 to No8 (engine/host/dm_input.h `DM_PLAYERS`).
  */
 #define PN_PAD_PLAYERS 8
+
+/**
+ * The bytes of the applet's text buffers (GetRequiredStringBufferSize).
+ */
+#define PN_SWKBD_TEXT 2004
+
+/**
+ * The slot layouts, by engine version.
+ */
+#define PN_UE5 0
+
+#define PN_UE4_27 1
+
+#define PN_UE5_6 2
+
+#define PN_UE3 3
+
+#define PN_UE4_20 4
+
+/**
+ * The most words of a vtable any layout has.
+ */
+#define PN_UE_SLOTS 32
 
 /**
  * The layout of the SDK's command headers.
@@ -91,6 +208,159 @@ enum PnAudrenHeader
 typedef enum PnAudrenHeader PnAudrenHeader;
 #else
 typedef uint8_t PnAudrenHeader;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * How a cheat's run ended.
+ */
+typedef enum PnCheatEnd {
+    PnCheatEnd_Done,
+    /**
+     * It names a region that has no base yet.
+     */
+    PnCheatEnd_Waits,
+    /**
+     * Over [`PN_CHEAT_STEP_CAP`] instructions.
+     */
+    PnCheatEnd_Runaway,
+    /**
+     * An else outside any conditional (the reference aborts there).
+     */
+    PnCheatEnd_LoneElse,
+    /**
+     * The fault is an instruction it reached.
+     */
+    PnCheatEnd_BadWord,
+    /**
+     * The fault lies in a block it skipped.
+     */
+    PnCheatEnd_BadSkip,
+} PnCheatEnd;
+
+/**
+ * What a read or a write came to.
+ */
+typedef enum PnEfd {
+    PnEfd_Done,
+    /**
+     * The descriptor blocks: wait for a change of a counter, then ask again.
+     */
+    PnEfd_Wait,
+    /**
+     * It does not: EAGAIN.
+     */
+    PnEfd_Again,
+    /**
+     * EBADF: no eventfd has this descriptor.
+     */
+    PnEfd_BadFd,
+    /**
+     * EINVAL: no counter can take 2^64 - 1.
+     */
+    PnEfd_Invalid,
+} PnEfd;
+
+/**
+ * What a memory row writes, or reads.
+ */
+enum PnFpwKind
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    PnFpwKind_None,
+    PnFpwKind_ZeroI32,
+    PnFpwKind_TargetF32,
+    /**
+     * The milliseconds of a frame.
+     */
+    PnFpwKind_FrameMsF32,
+    /**
+     * The same, cut to two decimals.
+     */
+    PnFpwKind_FrameMs2F32,
+    /**
+     * The display's refreshes a frame.
+     */
+    PnFpwKind_VsyncU32,
+    PnFpwKind_InverseF32,
+    PnFpwKind_FrameScaledF32,
+    PnFpwKind_TargetScaledF32,
+    /**
+     * The seconds of the frame before times the first factor, between the rate's own and the second factor.
+     */
+    PnFpwKind_TimeRatioF32,
+    /**
+     * Never written: a flag of the game's own that sets its rate.
+     */
+    PnFpwKind_FlagCapU8,
+    PnFpwKind_TargetI32,
+    PnFpwKind_ZeroU16,
+    /**
+     * A ratio and seconds in one doubleword, written by `fpslocker_rows.h`.
+     */
+    PnFpwKind_TimeStepPair,
+    PnFpwKind_ConstantI32,
+    /**
+     * The first factor over the seconds of the frame before, within the same limits.
+     */
+    PnFpwKind_ElapsedFpsF32,
+    /**
+     * Never written, as `FlagCapU8`.
+     */
+    PnFpwKind_FlagCapU32Gt,
+    PnFpwKind_StepTicksU32,
+    PnFpwKind_TargetOffsetF32,
+    PnFpwKind_FrameOffsetMsF32,
+    /**
+     * One less than `VsyncU32`.
+     */
+    PnFpwKind_VsyncIndexU32,
+    /**
+     * `VsyncU32` at any rate, at least 1.
+     */
+    PnFpwKind_VsyncFloorU32,
+    PnFpwKind_ZeroU8,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnFpwKind PnFpwKind;
+#else
+typedef uint32_t PnFpwKind;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * What an engine limit's field holds, as `hle_fpslock.c` numbers it.
+ */
+enum PnFpsKind
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    PnFpsKind_FpsF32,
+    PnFpsKind_VsyncsI32,
+    PnFpsKind_MsF32,
+    PnFpsKind_FpsI32,
+    PnFpsKind_TicksU32,
+    PnFpsKind_SecsF32,
+    PnFpsKind_ModeU32,
+    PnFpsKind_FpsF64,
+    PnFpsKind_MinVsyncsI32,
+    /**
+     * A framework's step count: the profile's `fps_steps` rows, never a row here.
+     */
+    PnFpsKind_StepsI32,
+    PnFpsKind_ExtraVsyncsU8,
+    PnFpsKind_IntervalI32,
+    PnFpsKind_IntervalModeU32,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnFpsKind PnFpsKind;
+#else
+typedef uint8_t PnFpsKind;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -148,6 +418,324 @@ typedef struct PnAudrenFrame {
 } PnAudrenFrame;
 
 /**
+ * One renderer's samples between the downmix and the output, and what its upsampler keeps from frame to frame. Zeroed at the
+ * start.
+ */
+typedef struct PnAudrenMixer {
+    /**
+     * The last 15 samples of the frame before, then room for a frame (`PN_AUDREN_FRAME_MAX`).
+     */
+    int32_t samples[1039][2];
+    /**
+     * The next output sample's position in thirds of an input sample, from the frame's start.
+     */
+    uint32_t pos;
+} PnAudrenMixer;
+
+/**
+ * What a RequestUpdate held, for the log.
+ */
+typedef struct PnAudrenSvcUpdate {
+    /**
+     * The bytes its header asks of the input and, when that fits, of the output. More than there are: nothing was done.
+     */
+    size_t input;
+    size_t output;
+    uint32_t pools;
+    uint32_t voices;
+    uint32_t resources;
+    uint32_t effects;
+    uint32_t mixes;
+    uint32_t sinks;
+    /**
+     * A voice to be reported for its sample format, which is not mixed, or -1. Of several, each update names one.
+     */
+    int32_t unmixed;
+    uint32_t format;
+} PnAudrenSvcUpdate;
+
+typedef struct PnAudrenSvcMix {
+    bool used;
+    int32_t id;
+    int32_t dest;
+    /**
+     * Its buffers: how many, and the first.
+     */
+    uint32_t buffers;
+    uint32_t first;
+    float volume;
+    float matrix[PN_AUDREN_SVC_BUFFERS][PN_AUDREN_SVC_BUFFERS];
+} PnAudrenSvcMix;
+
+/**
+ * A wave buffer of a voice.
+ */
+typedef struct PnAudrenSvcWave {
+    uint64_t address;
+    uint64_t size;
+    uint64_t context;
+    uint64_t context_size;
+    int32_t start;
+    int32_t end;
+    bool loops;
+} PnAudrenSvcWave;
+
+/**
+ * One voice: its parameters from the last update, and where the rendering is in its wave buffers.
+ */
+typedef struct PnAudrenSvcVoice {
+    struct PnAudrenSvcWave wave[4];
+    bool queued[4];
+    /**
+     * The wave buffer that plays, whether it has begun, and the position in it.
+     */
+    uint32_t at;
+    bool begun;
+    double pos;
+    /**
+     * The samples played, with their fraction and as the game is told.
+     */
+    double total;
+    uint64_t played;
+    uint32_t consumed;
+    bool used;
+    uint8_t play;
+    uint8_t format;
+    bool warned;
+    uint32_t rate;
+    uint32_t channels;
+    uint32_t resource[6];
+    int32_t mix;
+    float pitch;
+    float volume;
+    /**
+     * The ADPCM decoder: the next sample to decode, the last two decoded and the history, each with the older one first.
+     */
+    int16_t coef[16];
+    int64_t next;
+    int16_t decoded[2];
+    int16_t history[2];
+    /**
+     * b0 b1 b2 a1 a2, Q14 divided out; per filter and channel the history x1 x2 y1 y2.
+     */
+    bool biquad_on[2];
+    float biquad[2][5];
+    float biquad_history[2][6][4];
+} PnAudrenSvcVoice;
+
+/**
+ * A renderer's state. The C side allocates it zeroed, sets the first three fields and holds its lock across every call.
+ */
+typedef struct PnAudrenSvc {
+    /**
+     * Samples a second (above 0) and in a frame.
+     */
+    int32_t rate;
+    int32_t samples;
+    /**
+     * The voices in use of `voice`.
+     */
+    uint32_t voices;
+    uint32_t mixes;
+    /**
+     * The device sink's inputs, buffers of the final mix.
+     */
+    uint32_t sink_inputs;
+    int8_t sink_input[6];
+    struct PnAudrenSvcMix mix[PN_AUDREN_SVC_MIXES];
+    float resource[PN_AUDREN_SVC_RESOURCES][PN_AUDREN_SVC_BUFFERS];
+    /**
+     * Within a frame: the mix buffers, and a voice's decoded channels.
+     */
+    float buffer[PN_AUDREN_SVC_BUFFERS][PN_AUDREN_SVC_FRAME];
+    float channel[6][PN_AUDREN_SVC_FRAME];
+    struct PnAudrenSvcVoice voice[PN_AUDREN_SVC_VOICES];
+} PnAudrenSvc;
+
+/**
+ * The state the cheats of a game share. Zeroes are a new one.
+ */
+typedef struct PnCheatVm {
+    /**
+     * The registers and the saved values (C1, C2): reset once per pass.
+     */
+    uint64_t reg[16];
+    uint64_t saved[16];
+    /**
+     * The static registers (C3): kept across passes, cleared by the host when it loads a file.
+     */
+    uint64_t statics[256];
+    /**
+     * The loop tops, word indexes into the cheat that runs.
+     */
+    uint64_t loop_top[16];
+    /**
+     * The keys held in this pass, and at the end of the last pass that ran a cheat (C4 without auto-repeat).
+     */
+    uint64_t held;
+    uint64_t held_before;
+} PnCheatVm;
+
+/**
+ * The game's memory as the host gives it to one cheat. The calls come from inside [`pn_hz_cheat_run`] and must leave its
+ * [`PnCheatVm`] and the cheat's words alone.
+ */
+typedef struct PnCheatHost {
+    /**
+     * Passed to every call.
+     */
+    void *cheat;
+    /**
+     * The base of memory region `m` (0 main, 1 heap, 2 alias, 3 aslr, 4 absolute, 5..15 main), or false: it has none yet, and
+     * the cheat waits for the next pass.
+     */
+    bool (*region)(void *cheat, uint32_t m, uint64_t *base);
+    /**
+     * The `len` bytes (1, 2, 4 or 8) at `addr`, zero-extended, or false.
+     */
+    bool (*read)(void *cheat, uint64_t addr, uint32_t len, uint64_t *out);
+    /**
+     * The low `len` bytes of `val` to `addr`.
+     */
+    void (*write)(void *cheat, uint64_t addr, uint32_t len, uint64_t val);
+} PnCheatHost;
+
+/**
+ * The instruction that cannot run here: its word, and why ("unsupported opcode FFF", "truncated", ...).
+ */
+typedef struct PnCheatFault {
+    uint32_t word;
+    char why[32];
+} PnCheatFault;
+
+typedef struct PnEventFd {
+    uint64_t count;
+    bool used;
+    bool nonblock;
+    /**
+     * A read takes 1, not all of it.
+     */
+    bool semaphore;
+} PnEventFd;
+
+typedef struct PnEventFds {
+    struct PnEventFd fd[PN_EFD_MAX];
+} PnEventFds;
+
+/**
+ * nn::socket::PollFd, and the plain pollfd.
+ */
+typedef struct PnPollFd {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+} PnPollFd;
+
+/**
+ * The three fd_sets of a Select, NULL for one that is not given: 1024 bits, of which only the words that hold descriptors below
+ * Select's count are touched.
+ */
+typedef struct PnFdSets {
+    uint64_t *read;
+    uint64_t *write;
+    uint64_t *except;
+} PnFdSets;
+
+/**
+ * A memory row.
+ */
+typedef struct PnFpwRow {
+    /**
+     * From main, or from the plan's data page (`aux`): the field itself (`direct`), else a pointer that `chain` goes on from.
+     */
+    uint64_t offset;
+    uint64_t chain[4];
+    uint32_t nchain;
+    PnFpwKind kind;
+    /**
+     * Consecutive copies of the field.
+     */
+    uint32_t copies;
+    bool direct;
+    bool aux;
+    /**
+     * The two factors of the kinds that take them.
+     */
+    float a;
+    float b;
+    /**
+     * step_ticks_u32: the ticks a second, and the longest step in ticks (1: a fixed step).
+     */
+    uint32_t ticks;
+    uint32_t ticks_max;
+} PnFpwRow;
+
+typedef struct PnFpwRows {
+    struct PnFpwRow row[PN_FPS_ROWS];
+    uint32_t n;
+} PnFpwRows;
+
+/**
+ * Copies `n` bytes of the game's memory at `at` to `out`; 0 when it cannot be read.
+ */
+typedef int (*PnFpwRead)(uint64_t at, void *out, size_t n);
+
+/**
+ * The game's memory. Each write is one atomic store: the bytes beside it are the game's.
+ */
+typedef struct PnFpwMemory {
+    PnFpwRead read;
+    void (*write8)(uint64_t at, uint8_t value);
+    void (*write16)(uint64_t at, uint16_t value);
+    void (*write32)(uint64_t at, uint32_t value);
+} PnFpwMemory;
+
+/**
+ * An engine limit.
+ */
+typedef struct PnFpsLockRow {
+    char what[PN_FPS_NAME];
+    /**
+     * The global pointer in main, 0 for a field in main itself.
+     */
+    uint64_t ptr_off;
+    uint32_t field;
+    /**
+     * The ticks a second of a ticks row, 0 for every other kind.
+     */
+    uint32_t scale;
+    PnFpsKind kind;
+    uint8_t copies;
+    uint8_t nderef;
+    uint16_t deref[3];
+} PnFpsLockRow;
+
+typedef struct PnFpsLockRows {
+    struct PnFpsLockRow row[PN_FPS_ROWS];
+    uint32_t n;
+} PnFpsLockRows;
+
+/**
+ * What main has at `off`: `width` bytes, 4 or 8.
+ */
+typedef struct PnDrsCheck {
+    uint32_t off;
+    uint8_t width;
+    uint64_t want;
+} PnDrsCheck;
+
+/**
+ * A dynamic resolution floor: the controller's least scale is at main + `place`, its greatest after it.
+ */
+typedef struct PnDrsFloor {
+    char what[PN_FPS_NAME];
+    uint32_t place;
+    uint32_t floor_bits;
+    uint32_t nchecks;
+    struct PnDrsCheck check[PN_DRS_CHECKS];
+} PnDrsFloor;
+
+/**
  * What a RomFS's file table holds besides its root directory: directories and files, and the bytes of their entries.
  */
 typedef struct PnRomfsTables {
@@ -156,6 +744,14 @@ typedef struct PnRomfsTables {
     size_t files;
     size_t file_bytes;
 } PnRomfsTables;
+
+/**
+ * nn::mii::CharInfo: +0 create ID (16 bytes), +0x10 nickname (10 UTF-16 units and a 0), then a byte each in the order of
+ * [`MOST`]. Bytes only, so that a game's copy may lie anywhere.
+ */
+typedef struct PnMiiInfo {
+    uint8_t bytes[88];
+} PnMiiInfo;
 
 /**
  * What the game finds on one npad.
@@ -211,6 +807,78 @@ typedef struct PnPadRead {
     int32_t axes[4];
 } PnPadRead;
 
+/**
+ * Where the SDK's setters put what moves between SDK versions, as offsets in the argument; -1 for what the SDK has no setter
+ * for, or one whose code is not known.
+ */
+typedef struct PnSwkbdLayout {
+    /**
+     * The work buffer's address.
+     */
+    int32_t work;
+    /**
+     * The text check: whether it is on, the callback, the callback that takes user data, and that data.
+     */
+    int32_t tc_flag;
+    int32_t tc_cb;
+    int32_t tc_cb_ud;
+    int32_t tc_ud;
+} PnSwkbdLayout;
+
+/**
+ * What a keyboard shows: UTF-8 texts that end with a 0, the limit of characters (0 or less: none) and the least.
+ */
+typedef struct PnSwkbdRequest {
+    int32_t max;
+    int32_t min;
+    char title[196];
+    char sub[388];
+    char guide[772];
+    char initial[3007];
+} PnSwkbdRequest;
+
+/**
+ * Where a main has the allocator, as offsets in main.
+ */
+typedef struct PnUeRow {
+    /**
+     * The slot layout (`PN_UE5` and the others).
+     */
+    int32_t layout;
+    /**
+     * The instruction the rewriter's cut leaves; 0 where the rewriter's own rule found the place.
+     */
+    uint32_t cut_insn;
+    uint64_t obj;
+    uint64_t vtable;
+    uint64_t cut;
+} PnUeRow;
+
+/**
+ * Where main's segments are, as offsets in main; 0 for what the rewriter's table does not name.
+ */
+typedef struct PnUeMain {
+    uint64_t text_end;
+    uint64_t ro_off;
+    uint64_t data_off;
+    uint64_t size;
+} PnUeMain;
+
+/**
+ * The host's functions for a vtable; NULL for one its layouts have no slot for. `allocation_size` is GetAllocationSize, `nothing`
+ * one that does nothing.
+ */
+typedef struct PnUeFns {
+    const void *malloc;
+    const void *try_malloc;
+    const void *realloc;
+    const void *try_realloc;
+    const void *free;
+    const void *quantize_size;
+    const void *allocation_size;
+    const void *nothing;
+} PnUeFns;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -252,6 +920,227 @@ uint32_t pn_hz_audren_list(struct PnAudrenLists *lists,
                            const uint8_t *cl,
                            size_t len,
                            struct PnAudrenFrame *frame);
+
+/**
+ * Makes the output's 48 kHz stereo frame from the mix buffers `frame` names, into `out`. Returns its samples and sets `loud`
+ * when one of them is not 0; below 0 (`PN_AUDREN_NOT_MIXED`, `PN_AUDREN_BAD_RATE`) nothing is written.
+ *
+ * # Safety
+ * `mixer` is valid and only this call uses it (the render lock); `frame` is a frame `pn_hz_audren_list` found a DeviceSink
+ * for, and every mix buffer that is one of its inputs is there, with nothing writing to it during the call; `out` has room
+ * for `PN_AUDREN_FRAME_MAX` stereo samples; `loud` is valid.
+ */
+int32_t pn_hz_audren_mix(struct PnAudrenMixer *mixer,
+                         const struct PnAudrenFrame *frame,
+                         int16_t *out,
+                         bool *loud);
+
+/**
+ * Answers a RequestUpdate and takes over what it says.
+ *
+ * # Safety
+ * `mixer` is a renderer's state that nothing else uses during the call. `input` and `output` are the game's buffers with
+ * their sizes, at least 0x40 bytes each; the ADPCM coefficients the voices name are readable.
+ */
+struct PnAudrenSvcUpdate pn_hz_audren_svc_update(struct PnAudrenSvc *mixer,
+                                                 const uint8_t *input,
+                                                 size_t input_size,
+                                                 uint8_t *output,
+                                                 size_t output_size);
+
+/**
+ * Renders one frame, `samples` at the renderer's rate, into `out` as interleaved stereo at 48000 Hz; returns its length, at
+ * most `PN_AUDREN_SVC_FRAME`.
+ *
+ * # Safety
+ * `mixer` as in [`pn_hz_audren_svc_update`]; `out` has room for `PN_AUDREN_SVC_FRAME` pairs. The samples and contexts of the
+ * wave buffers the game has queued are readable.
+ */
+int32_t pn_hz_audren_svc_render(struct PnAudrenSvc *mixer,
+                                int16_t *out);
+
+/**
+ * A pass starts with `keys` held: every key conditional of the pass sees the same ones.
+ */
+void pn_hz_cheat_pass_begin(struct PnCheatVm *vm, uint64_t keys);
+
+/**
+ * A pass that ran a cheat ends (never a dry run): its keys are the last ones for the next.
+ */
+void pn_hz_cheat_pass_end(struct PnCheatVm *vm);
+
+/**
+ * Runs a cheat's `n` words once. `fault` is set for [`PnCheatEnd::BadWord`] and [`PnCheatEnd::BadSkip`] only.
+ *
+ * # Safety
+ * `ins` points to `n` words, and the calls of `host` take its `cheat`.
+ */
+enum PnCheatEnd pn_hz_cheat_run(struct PnCheatVm *vm,
+                                const struct PnCheatHost *host,
+                                const uint32_t *ins,
+                                size_t n,
+                                struct PnCheatFault *fault);
+
+/**
+ * Whether every one of a cheat's `n` words can run here; `fault` is the first that cannot.
+ *
+ * # Safety
+ * `ins` points to `n` words.
+ */
+bool pn_hz_cheat_check(const uint32_t *ins, size_t n, struct PnCheatFault *fault);
+
+/**
+ * Whether a cheat waits on a button (8 or C4).
+ *
+ * # Safety
+ * `ins` points to `n` words.
+ */
+bool pn_hz_cheat_waits_on_keys(const uint32_t *ins, size_t n);
+
+/**
+ * Whether word `k` holds a value a player may set: of 0, 1, 4, 6, 7, 9 or C0, never an opcode or an address.
+ *
+ * # Safety
+ * `ins` points to `n` words.
+ */
+bool pn_hz_cheat_value_word(const uint32_t *ins,
+                            size_t n,
+                            size_t k);
+
+/**
+ * Makes an eventfd: its descriptor, or -1 when all are open.
+ */
+int32_t pn_hz_efd_open(struct PnEventFds *table, uint64_t count, int32_t flags);
+
+/**
+ * Whether `fd` is an eventfd.
+ */
+bool pn_hz_efd_is(const struct PnEventFds *table, int32_t fd);
+
+/**
+ * Closes `fd`; false when it was no eventfd.
+ */
+bool pn_hz_efd_close(struct PnEventFds *table, int32_t fd);
+
+/**
+ * Takes the counter of `fd`, or 1 of it with the semaphore flag, into `value`, which is written only with `PnEfd::Done`.
+ */
+enum PnEfd pn_hz_efd_read(struct PnEventFds *table,
+                          int32_t fd,
+                          uint64_t *value);
+
+/**
+ * Adds `value` to the counter of `fd`.
+ */
+enum PnEfd pn_hz_efd_write(struct PnEventFds *table, int32_t fd, uint64_t value);
+
+/**
+ * Fcntl on an eventfd: its answer, or -1 for a command it does not know.
+ */
+int32_t pn_hz_efd_fcntl(struct PnEventFds *table, int32_t fd, int32_t command, int64_t arg);
+
+/**
+ * The events of `events` that `fd` has now, 0 for a descriptor that is no eventfd.
+ */
+int16_t pn_hz_efd_events(const struct PnEventFds *table, int32_t fd, int16_t events);
+
+/**
+ * One look of Poll: writes every revents, and says how many descriptors have one.
+ *
+ * # Safety
+ * `polls` has `n` elements.
+ */
+int pn_hz_efd_poll(const struct PnEventFds *table, struct PnPollFd *polls, uint64_t n);
+
+/**
+ * What Select waits for, as a list for Poll: how many, 0 when no descriptor is in any set, -1 when one is neither an eventfd nor
+ * `known`, or `room` is too small.
+ *
+ * # Safety
+ * The sets have the words that hold `count` descriptors, `polls` has room for `room`, and `known` may be called with `context`.
+ */
+int pn_hz_select_polls(const struct PnEventFds *table,
+                       int32_t count,
+                       struct PnFdSets sets,
+                       bool (*known)(void*, int32_t),
+                       void *context,
+                       struct PnPollFd *polls,
+                       size_t room);
+
+/**
+ * Leaves in the sets what Poll found ready of the list from [`pn_hz_select_polls`]. False, with the sets as they were, when a
+ * descriptor was closed since.
+ *
+ * # Safety
+ * `polls` has `n` elements, made from these sets.
+ */
+bool pn_hz_select_answer(struct PnFdSets sets,
+                         const struct PnPollFd *polls,
+                         size_t n);
+
+/**
+ * Whether the rows can hold at `fps`: a count of display refreshes needs a rate that divides 60.
+ */
+bool pn_hz_fpw_rate_ok(const struct PnFpwRows *rows, int fps);
+
+/**
+ * Where the row's field is, from main at `base` and the plan's data page at `aux` (0: none); 0 while a pointer on the way is
+ * not set.
+ */
+uint64_t pn_hz_fpw_address(const struct PnFpwRow *row,
+                           uint64_t base,
+                           uint64_t aux,
+                           PnFpwRead read);
+
+/**
+ * `fps`, or the rate the game runs at now by a flag of its own (a movie, a cutscene).
+ */
+int pn_hz_fpw_effective_cap(const struct PnFpwRows *rows,
+                            uint64_t base,
+                            uint64_t aux,
+                            int fps,
+                            PnFpwRead read);
+
+/**
+ * Writes every row but the time step pairs for a frame at `fps`, `elapsed` seconds after the one before (0: not known). A field
+ * that holds its value already is not written. Returns how many were.
+ */
+uint32_t pn_hz_fpw_apply(const struct PnFpwRows *rows,
+                         uint64_t base,
+                         uint64_t aux,
+                         int fps,
+                         double elapsed,
+                         const struct PnFpwMemory *memory);
+
+/**
+ * The memory rows of main build `build` in `out`: how many, or -1 for a malformed spec, which leaves `out` as it was. A NULL
+ * `spec` has none.
+ *
+ * # Safety
+ * `spec` and `build` are NULL or C strings, `out` is writable.
+ */
+int pn_hz_fpw_rows(const char *spec,
+                   const char *build,
+                   struct PnFpwRows *out);
+
+/**
+ * The engine limits of main build `build` in `out`, in the same way.
+ *
+ * # Safety
+ * `spec` and `build` are NULL or C strings, `out` is writable.
+ */
+int pn_hz_fps_lock_rows(const char *spec, const char *build, struct PnFpsLockRows *out);
+
+/**
+ * The dynamic resolution floor of main build `build`: 1 with it in `out`, 0 for none (`out` is cleared), -1 for a malformed
+ * spec or one with two rows for a build, which leaves `out` as it was.
+ *
+ * # Safety
+ * `spec` and `build` are NULL or C strings, `out` is writable.
+ */
+int pn_hz_drs_floor(const char *spec,
+                    const char *build,
+                    struct PnDrsFloor *out);
 
 /**
  * Horizon's file system accessor turns each backslash in a path into a slash before it normalizes the path
@@ -305,8 +1194,9 @@ int pn_hz_fs_next_part(const char **rest,
                        bool *last);
 
 /**
- * The name a guest path gives its entry, copied to `name`: what follows the last '/' or ':', slashes at the end left out.
- * Taken as written, so "." and ".." are names here. 1, or `PN_FS_TOO_LONG`.
+ * The name of the entry a guest path leads to, copied to `name`; empty for the mount's root. It is the last name the lookup
+ * (`pn_hz_fs_normalize`, then `pn_hz_fs_next_part`) takes for a path it accepts, so `save:/A/.` names `A`: the name kept with a case
+ * alias must be the one looked up later, or the player's file is not found again. 1, or `PN_FS_TOO_LONG`.
  *
  * # Safety
  * `path` is a C string; `name` has room for `n` bytes and does not overlap it.
@@ -341,6 +1231,93 @@ int pn_hz_fs_empty_dir(const char *p);
  * `p` is a C string.
  */
 bool pn_hz_fs_is_empty_dir(const char *p);
+
+/**
+ * Whether a game takes this Mii: CharInfoAccessor::IsValid checks the same.
+ *
+ * # Safety
+ * `info` is readable.
+ */
+bool pn_hz_mii_valid(const struct PnMiiInfo *info);
+
+/**
+ * Database::BuildDefault: default Mii `index`, the first one for an index there is none for.
+ *
+ * # Safety
+ * `out` is writable.
+ */
+void pn_hz_mii_default(int32_t index, struct PnMiiInfo *out);
+
+/**
+ * Database::BuildRandom: a plain Mii of the gender asked for (RandomDesc's: 0 male, 1 female, 2 either), new by its create ID,
+ * which is made from the 128 random bits `low` and `high`.
+ *
+ * # Safety
+ * `out` is writable.
+ */
+void pn_hz_mii_random(int32_t gender,
+                      uint64_t low,
+                      uint64_t high,
+                      struct PnMiiInfo *out);
+
+/**
+ * Database::GetCount for the sources of `flags`, with `own` Miis of the player's.
+ */
+int32_t pn_hz_mii_count(int32_t own, int32_t flags);
+
+/**
+ * Database::Get: up to `room` Miis of the sources of `flags` into `out`, the `own_count` of the player's first; how many.
+ * `elements`: as CharInfoElement, each with its source (u32, 0 database, 1 default) after it. Mario Kart 8 Deluxe asks for the
+ * default ones with room for 6 and never reads the count (main+0x81e954).
+ *
+ * # Safety
+ * `own` holds `own_count` Miis; `out` is null or has room for `room` CharInfo or CharInfoElement.
+ */
+int32_t pn_hz_mii_get(const struct PnMiiInfo *own,
+                      int32_t own_count,
+                      int32_t flags,
+                      uint8_t *out,
+                      int32_t room,
+                      bool elements);
+
+/**
+ * The player's Mii with the create ID of `info`, or -1.
+ *
+ * # Safety
+ * `own` holds `own_count` Miis; `info` is null or readable.
+ */
+int32_t pn_hz_mii_find(const struct PnMiiInfo *own,
+                       int32_t own_count,
+                       const struct PnMiiInfo *info);
+
+/**
+ * The stand-in for NXTexture{Low,Mid}{Linear,SRGB}.dat, every texture absent. As the Mii rendering code an application links
+ * reads it (Mario Kart 8 Deluxe 4.0.0: main+0x8f1400..+0x8fc000): +0xc the largest decompressed size of each of the 11 kinds
+ * of parts, +0x38 their alignments, from +0x64 a 0x1c-byte entry for each part (u32 offset, size, stored size, 4 zlib
+ * parameters, then u16 width and height at +0x14, format, mip count and kind at +0x18), hats 132, eyes 62, eyebrows 24, beards
+ * 2, wrinkles 12, make-up 12, glasses 20, moles 2, mouths 37, mustaches 6, noselines 18 (main+0x8fb0dc). A texture of size 0
+ * is skipped when the model is built (main+0x8faaf4).
+ *
+ * # Safety
+ * `out` has room for `PN_MII_TEXTURE_FILE` bytes.
+ */
+void pn_hz_mii_texture_file(uint8_t *out);
+
+/**
+ * The stand-in for Shape{Mid,High}.dat: +0xc the 12 largest sizes, +0x3c their alignments, from +0x6c a 0x58-byte entry for
+ * each part (offset, size, stored size, zlib parameters, five vertex attribute offsets and sizes, index offset and size,
+ * bounding box), beards 4, facelines 12, masks 12, hats, foreheads and hair in normal and cap form 132 each, glasses 1, noses
+ * 18, noselines 18 (main+0x8faee8); then the hair transforms (132 × 0x48, +0x12704) and the faceline transforms (12 × 0x24,
+ * +0x14c24).
+ *
+ * Shapes cannot all be absent: the faceline is drawn without a check (its position buffer, main+0x8286c4: a null buffer read
+ * at main+0xa690d0). So every entry names one mesh, 0x20 bytes of zeros inflated: one vertex at the origin (attribute 0, the
+ * position: 4 halves) and the triangle (0, 0, 0). It builds, and draws nothing.
+ *
+ * # Safety
+ * `out` has room for `PN_MII_SHAPE_FILE` bytes.
+ */
+void pn_hz_mii_shape_file(uint8_t *out);
 
 /**
  * What the game finds on npad `id`.
@@ -394,6 +1371,119 @@ uint32_t pn_hz_pad_ids(const uint32_t *ids,
 struct PnPadRead pn_hz_pad_merge(uint64_t buttons,
                                  const uint64_t *axes,
                                  uint32_t n);
+
+/**
+ * Reads the layout off the code of the SDK's SetInitialText, SetTextCheckCallback and SetTextCheckCallback with user data, each
+ * null when the SDK has none. Without them: the first SDK's work buffer, and no text check.
+ *
+ * # Safety
+ * The three are null or functions of the SDK; `set_text` has 64 readable instructions, or loads the work buffer before.
+ */
+struct PnSwkbdLayout pn_hz_swkbd_layout(const uint32_t *set_text,
+                                        const uint32_t *set_check,
+                                        const uint32_t *set_check_ud);
+
+/**
+ * [`to_utf8`] of up to `n` units at `text` into `cap` bytes; the rest of them are 0.
+ *
+ * # Safety
+ * `text` is readable up to its 0 or `n` units; `out` has room for `cap` bytes and does not overlap it.
+ */
+size_t pn_hz_swkbd_utf8(const uint16_t *text,
+                        size_t n,
+                        char *out,
+                        size_t cap);
+
+/**
+ * [`to_utf16`] of `text` into `cap` units; the rest of them are 0.
+ *
+ * # Safety
+ * `text` ends with a 0; `out` has room for `cap` units and does not overlap it.
+ */
+size_t pn_hz_swkbd_utf16(const char *text, size_t max, uint16_t *out, size_t cap);
+
+/**
+ * Reads what a ShowKeyboardArg asks the keyboard to show.
+ *
+ * # Safety
+ * `arg` is an argument of the SDK `layout` was read from, with its work buffer; `request` is writable.
+ */
+void pn_hz_swkbd_request(const uint8_t *arg,
+                         struct PnSwkbdLayout layout,
+                         struct PnSwkbdRequest *request);
+
+/**
+ * Writes the text into the game's String (+0 buffer, +8 capacity), in the argument's encoding and cut to `max` UTF-16 units (0
+ * or less: no limit), and zeros after it. ReadCloseResultAndString only reads the capacity (Pikmin 4: sdk+0x39b7d0), so it
+ * stays; a String without a buffer takes nothing.
+ *
+ * # Safety
+ * `string` is a String with its buffer, `arg` a ShowKeyboardArg; `text` ends with a 0.
+ */
+void pn_hz_swkbd_put(const void *string,
+                     const uint8_t *arg,
+                     int32_t max,
+                     const char *text);
+
+/**
+ * The message a text check left in the dialog buffer, as UTF-8 cut to `cap` bytes with its 0.
+ *
+ * # Safety
+ * `arg` is a ShowKeyboardArg; `dialog` has `PN_SWKBD_TEXT` bytes and `message` room for `cap`.
+ */
+void pn_hz_swkbd_dialog(const uint8_t *arg, const uint8_t *dialog, char *message, size_t cap);
+
+/**
+ * The layout whose name getter is at `slot`, as the rewriter reports it; -1 for none.
+ */
+int32_t pn_hz_ue_layout_at(uint32_t slot);
+
+/**
+ * A layout's name as a profile's row spells it; "?" for a number that is none.
+ */
+const char *pn_hz_ue_layout_name(int32_t number);
+
+/**
+ * The profile's row for main build `build`: 1 with it in `out`, 0 when `spec` (which may be NULL) has none for this build, -1
+ * when the spec is malformed. `out` is written only with a 1.
+ *
+ * # Safety
+ * `spec` and `build` are NULL or C strings, `out` is writable.
+ */
+int pn_hz_ue_row(const char *spec,
+                 const char *build,
+                 struct PnUeRow *out);
+
+/**
+ * Why the row does not fit main, for the log; NULL when it does.
+ */
+const char *pn_hz_ue_row_misfit(struct PnUeRow row, struct PnUeMain image);
+
+/**
+ * The rewriter's cut of Unreal Engine 3's GMalloc setup (`patch_nso.py` ue3_gmalloc_sites; the fixups' `UE3_GMALLOC_OBJ`, `_VT`
+ * and `_CUT`) as a row in `out`, held to what a profile's row is: NULL when it fits main, else why not.
+ *
+ * # Safety
+ * `out` is writable.
+ */
+const char *pn_hz_ue_rule_row(uint64_t obj,
+                              uint64_t vtable,
+                              uint64_t cut,
+                              struct PnUeMain image,
+                              struct PnUeRow *out);
+
+/**
+ * The vtable the host puts in the allocator's object: the guest's, with the host's functions in the slots of the layout;
+ * `narrow` are the ones that take and give 32-bit sizes. Returns the words written, 0 for a layout that is none.
+ *
+ * # Safety
+ * `guest` has the words of the layout's vtable, `out` room for `PN_UE_SLOTS`.
+ */
+size_t pn_hz_ue_vtable(int32_t number,
+                       const void *const *guest,
+                       const struct PnUeFns *wide,
+                       const struct PnUeFns *narrow,
+                       const void **out);
 
 #ifdef __cplusplus
 }  // extern "C"
