@@ -233,7 +233,9 @@ pub struct CompInfo {
     pub need: u64,
     pub entry_count: u32,
     pub sets: u32,
+    pub l2: u32,
 }
+const _: () = assert!(offset_of!(CompInfo, l2) == 32 && size_of::<CompInfo>() == 40);
 
 /// Parsed RomFS 0x50-byte header.
 #[repr(C)]
@@ -1491,7 +1493,7 @@ pub unsafe extern "C" fn nx_nca_parse_bktr_info(
 /// Returns:
 /// - `0`: ok (writes `out`)
 /// - `-1`: bad compression table header (`!"BKTR"` or version != 1)
-/// - `-2`: unsupported entry count (`0` or more sets than an L1 root holds; writes `out.entry_count`)
+/// - `-2`: unsupported entry count (`0` or more sets than L2 nodes can address; writes `out.entry_count`)
 /// - `-3`: table out of bounds
 ///
 /// # Safety
@@ -1516,9 +1518,21 @@ pub unsafe extern "C" fn nx_nca_parse_comp_info(
         return -1;
     }
     const PER: u32 = (0x4000 - 0x10) / 0x18;
-    const MAX_SETS: u32 = (0x4000 - 0x10) / 8;
+    const FAN: u32 = (0x4000 - 0x10) / 8;
     let sets = entry_count / PER + u32::from(entry_count % PER != 0);
-    let need = 0x4000u64 * (1 + u64::from(sets));
+    // Atmosphere's BucketTree::GetNodeL2Count: the root holds L2 node offsets and uses its free slots for the first sets.
+    let l2 = if sets > FAN {
+        let rough = sets / FAN + u32::from(sets % FAN != 0);
+        if rough <= FAN {
+            let rem = sets - (FAN - (rough - 1));
+            rem / FAN + u32::from(rem % FAN != 0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let need = 0x4000u64 * (1 + u64::from(l2) + u64::from(sets));
     // SAFETY: `out` is writable.
     unsafe {
         out.write(CompInfo {
@@ -1527,9 +1541,10 @@ pub unsafe extern "C" fn nx_nca_parse_comp_info(
             need,
             entry_count,
             sets,
+            l2,
         });
     }
-    if entry_count == 0 || sets > MAX_SETS {
+    if entry_count == 0 || (sets > FAN && l2 == 0) {
         return -2;
     }
     if table_size < need || table_size > (256u64 << 20) || table_off > u64::MAX - table_size {
@@ -2487,5 +2502,47 @@ mod tests {
             );
             assert_eq!(title.program_size, 0x0201);
         }
+    }
+
+    #[test]
+    fn comp_info_handles_l2_nodes() {
+        const PER: u32 = (0x4000 - 0x10) / 0x18;
+        const FAN: u32 = (0x4000 - 0x10) / 8;
+        let make_fh = |entries: u32, tsize: u64| {
+            let mut fh = [0u8; 0x200];
+            fh[0x178..0x180].copy_from_slice(&0x1000u64.to_le_bytes());
+            fh[0x180..0x188].copy_from_slice(&tsize.to_le_bytes());
+            fh[0x188..0x18C].copy_from_slice(b"BKTR");
+            fh[0x18C..0x190].copy_from_slice(&1u32.to_le_bytes());
+            fh[0x190..0x194].copy_from_slice(&entries.to_le_bytes());
+            fh
+        };
+        let mut ci = CompInfo::default();
+        // Maximum L1 table: 2046 sets, 0 L2 nodes.
+        let fh = make_fh(FAN * PER, 0x4000 * (1 + u64::from(FAN)));
+        assert_eq!(unsafe { nx_nca_parse_comp_info(&fh, &mut ci) }, 0);
+        assert_eq!(
+            (ci.sets, ci.l2, ci.need),
+            (FAN, 0, 0x4000 * (1 + u64::from(FAN)))
+        );
+        // First L2 table: 2047 sets, 1 L2 node.
+        let sets1 = FAN + 1;
+        let need1 = 0x4000 * (1 + 1 + u64::from(sets1));
+        let fh = make_fh(FAN * PER + 1, need1);
+        assert_eq!(unsafe { nx_nca_parse_comp_info(&fh, &mut ci) }, 0);
+        assert_eq!((ci.sets, ci.l2, ci.need), (sets1, 1, need1));
+        // The Witcher 3 (Hong Kong, 4.04d): 2,216,718 entries, 3,251 sets, 1 L2 node.
+        let need_w3 = 0x4000 * (1 + 1 + 3251);
+        let fh = make_fh(2_216_718, need_w3);
+        assert_eq!(unsafe { nx_nca_parse_comp_info(&fh, &mut ci) }, 0);
+        assert_eq!((ci.sets, ci.l2, ci.need), (3251, 1, need_w3));
+        // Boundary requiring 2 L2 nodes: 4,092 sets.
+        let need2 = 0x4000 * (1 + 2 + 4092);
+        let fh = make_fh(4091 * PER + 1, need2);
+        assert_eq!(unsafe { nx_nca_parse_comp_info(&fh, &mut ci) }, 0);
+        assert_eq!((ci.sets, ci.l2, ci.need), (4092, 2, need2));
+        // Beyond two levels: rejected with -2.
+        let fh = make_fh(FAN * FAN * PER + 1, u64::MAX / 2);
+        assert_eq!(unsafe { nx_nca_parse_comp_info(&fh, &mut ci) }, -2);
     }
 }
