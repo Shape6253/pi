@@ -22,6 +22,7 @@ static void guest_main(void) {
     const PnDecoderMain *decoder = m == end ? NULL : &(PnDecoderMain){{m->base, m->text_end, m->ro_off, m->data_off}, module_sym(m, "LZ5_decompress_safe")};
     pn_hz_decoder_run(decoder, false);   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (rt-horizon/src/decoder_run.rs, exits when the input ends)
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
+    { uint64_t mtop = 0, msz = 0; plat_thread_stack(&mtop, &msz); pn_mem_main_stack_record(mtop, msz); }
     // As Start does: _init_libc1 = __nnmusl_init_locks (makes the stdio locks recursive; without it putc deadlocks) + __init_ssp. Of rtld's three callbacks only B, each module's DT_INIT, is needed (A sets an rtld flag, C runs destructors)
     ((fn0)req("_init_libc0"))();
     LOG(">>> nnosInitialize"); ((fn2)req("nnosInitialize"))(hmain, 0);
@@ -46,7 +47,6 @@ static void flags_init(void) {
     g_flag.dbg = !!pn_env_get("DM_DBG"); g_flag.imports = !!pn_env_get("DM_IMPORTS");
     g_flag.bootprof = !!pn_env_get("DM_BOOTPROF");
 }
-
 // Zero point of the boot timeline = process creation time (p_starttime from sysctl KERN_PROC_PID, wall clock) converted to the now_ns monotonic time base; same definition on Mac / iOS
 static uint64_t proc_start_mono_ns(void) {
     uint64_t mono = now_ns(); int64_t age = plat_process_age_ns();
