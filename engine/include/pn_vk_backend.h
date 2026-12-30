@@ -910,9 +910,10 @@ extern int g_vattr_clear;
 #define PANE_SIDE 640
 
 /**
- * The most images a swapchain has here (`MAXIMG`).
+ * The most images a swapchain has here: as many as an Android window has buffers (`NUM_BUFFER_SLOTS`). PanVK on a Mali phone
+ * makes more than 8.
  */
-#define PN_VKB_SWAPCHAIN_IMAGES 8
+#define PN_VKB_SWAPCHAIN_IMAGES 64
 
 /**
  * Mesh draws on a device without `VK_EXT_mesh_shader`.
@@ -1009,6 +1010,21 @@ extern int g_vattr_clear;
  * Android `ComponentCallbacks2.TRIM_MEMORY_BACKGROUND`.
  */
 #define PN_VKB_TRIM_BACKGROUND 40
+
+/**
+ * Maximum retention window allowed for `DM_VK_IMG_PARK` (in frames).
+ */
+#define IMG_PARK_MAX_FRAMES 120
+
+/**
+ * Maximum number of parked images retained at once.
+ */
+#define IMG_PARK_MAX_COUNT 64
+
+/**
+ * Maximum total bytes retained across all parked images (64 MiB).
+ */
+#define IMG_PARK_MAX_BYTES ((64 * 1024) * 1024)
 
 /**
  * The bindings one stage has of the direct set (`DMSH_VK_STAGE_BINDINGS`), and those of the five graphics stages.
@@ -8121,6 +8137,37 @@ void pn_vkb_present_overlay(struct PnVkbPresent *present,
                             const struct PnVkbPresentTarget *target);
 
 /**
+ * Returns whether a live Frame Generation transition requires swapchain renewal.
+ */
+bool pn_vkb_fg_live_toggle_needs_renew(int prev_fg_on,
+                                       bool fg_on,
+                                       bool has_own_queue,
+                                       bool pq_wanted);
+
+/**
+ * Records the submission metadata for present slot `slot`. Returns its generation token (`0` if
+ * unsubmitted or out of bounds).
+ */
+uint64_t pn_vkb_fg_phase_slot_record(uint32_t slot,
+                                     uint64_t fence,
+                                     bool submitted,
+                                     bool is_first_image);
+
+/**
+ * Validates completion of `fg_k0` on `slot` for `expected_gen` and `fence_done`.
+ * Returns `true` only when the completion is fresh, valid, and not previously reported.
+ */
+bool pn_vkb_fg_phase_slot_complete(uint32_t slot,
+                                   uint64_t expected_gen,
+                                   uint64_t fence_done,
+                                   bool wait_ok);
+
+/**
+ * Resets all per-slot FG phase-done state (e.g. on swapchain recreation or FG teardown).
+ */
+void pn_vkb_fg_phase_slots_reset(void);
+
+/**
  * Sets block `slot` from `h` rows of `w` premultiplied RGBA8 pixels, `stride` bytes apart; null or an odd size = no
  * block. false = the launcher draws it itself.
  *
@@ -8987,6 +9034,12 @@ void pn_vkb_tex_census(void);
 void pn_vkb_tex_join_memory(uint64_t *available,
                             uint64_t *reserved,
                             int *pressed);
+
+/**
+ * Immediately destroys all parked `VkImage` handles and their memory (e.g. on shutdown or
+ * aggressive memory reclaim).
+ */
+void pn_vkb_img_park_drain(void);
 
 /**
  * Makes the pool's set, once; any thread. Before the first pipeline layout: one made earlier would have the direct set
