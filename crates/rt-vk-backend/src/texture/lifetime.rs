@@ -410,6 +410,43 @@ pub unsafe extern "C" fn pn_vkb_tex_evict(im: *mut PnTexImg) {
     }
 }
 
+/// Drop older CPU uploads overwritten by a streaming pool that reuses guest storage
+/// without finalizing its textures. A later use rebuilds the image through the registry.
+///
+/// # Safety
+/// The caller holds the cache lock. `im` is a new CPU-filled image, not yet on the live list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_tex_reuse_storage(im: *const PnTexImg) {
+    use rt_texture::texlimit::{overwritten_upload, upload_storage};
+
+    // SAFETY: the caller keeps the new image alive throughout the sweep.
+    let Some(storage) = upload_storage(unsafe { &*im }) else {
+        return;
+    };
+    let Some(t) = tex() else { return };
+    let c = cache();
+    let frame = t.frame();
+    // SAFETY: the lock protects the list. Removing an image swaps in the last entry,
+    // already visited. No slice or image reference survives give_up.
+    unsafe {
+        for i in (0..(*c).live().len()).rev() {
+            let old = (*c).live()[i];
+            if !overwritten_upload(&*old, &storage, frame) {
+                continue;
+            }
+            t.give_up(c, old);
+            bump_image_epoch();
+            static EVICTED: AtomicU64 = AtomicU64::new(0);
+            let n = EVICTED.fetch_add(1, Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                t.log(format!(
+                    "image cache: evicted {n} overwritten CPU-filled compressed texture(s) on storage reuse"
+                ));
+            }
+        }
+    }
+}
+
 /// Images that linger past their frames go.
 ///
 /// # Safety
@@ -446,6 +483,7 @@ pub unsafe extern "C" fn pn_vkb_tex_drop_pool(pool: *const c_void) {
     // SAFETY: the caller's contract; an image that goes leaves its place in the list to the last one.
     unsafe {
         let c = cache();
+        super::vpool_spill::invalidate_pool(pool.addr() as u64);
         let (mut i, mut n, mut bytes) = (0, 0, 0);
         while let Some(&im) = (*c).live().get(i) {
             if (*im).pool != pool || (*im).holds != 0 || (*im).nkids != 0 {
@@ -511,9 +549,18 @@ pub unsafe extern "C" fn pn_vkb_tex_end(
         bump_image_epoch();
         pn_tex_map_del(&raw mut (*c).early, serial);
         pn_tex_map_del(&raw mut (*c).early_followed, serial);
+        super::vpool_spill::invalidate_serial(serial);
         let Some(image) = im.as_ref() else {
             return true;
         };
+        if !image.mem.is_null() && image.L.size != 0 {
+            let start = image.mem.addr() as u64;
+            super::vpool_spill::invalidate_range(
+                start,
+                start.saturating_add(image.L.size),
+                image.last_frame,
+            );
+        }
         let frame = t.frame();
         let zeros = image.mode == rt_texture::content::PnTexContent::Zero as u8;
         let [linger, stored, fresh, lingers, zeros] =

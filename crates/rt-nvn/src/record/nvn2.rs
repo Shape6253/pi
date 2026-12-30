@@ -21,6 +21,10 @@ const MULTI_DRAWS: c_int = 1024;
 const MESH_INDIRECT_STRIDE: i64 = 8;
 const MESH_INDIRECT_3D_STRIDE: i64 = 12;
 
+/// `PDraw::instances` marker on an indirect mesh draw (`prim == MESH`, `ind != 0`) indicating a 3D `{x, y, z}` record
+/// instead of a 1D `{count, first}` record (matches `PN_VKB_MESH_IND_3D` in `rt-vk-backend`).
+const MESH_INDIRECT_3D: c_int = 3;
+
 /// Whether the game has recorded a mesh draw yet.
 static MESHES: AtomicBool = AtomicBool::new(false);
 
@@ -50,10 +54,42 @@ fn draw_mesh(c: &mut PnNvnCommandBuffer, first: c_int, count: c_int, ind: u64) {
     );
 }
 
-fn warn_mesh_3d_indirect() {
-    log_first!(
-        1,
-        "[nvn] [RED] 3D indirect mesh draw: host copies only 4 bytes {{count}} and fills {{1, 1}} (rt-vk-backend exec/meshes.rs); y and z group counts are clamped to 1"
+fn draw_mesh_3d(
+    c: &mut PnNvnCommandBuffer,
+    first_x: c_int,
+    count_x: c_int,
+    count_y: c_int,
+    count_z: c_int,
+) {
+    mark_meshes();
+    let (instances, base_instance) = if count_y == 1 && count_z == 1 {
+        (1, 0)
+    } else {
+        (count_y, count_z)
+    };
+    draw(
+        c,
+        PDraw {
+            prim: MESH,
+            first: first_x,
+            count: count_x,
+            instances,
+            base_instance,
+            ..PLAIN
+        },
+    );
+}
+
+fn draw_mesh_ind_3d(c: &mut PnNvnCommandBuffer, ind: u64) {
+    mark_meshes();
+    draw(
+        c,
+        PDraw {
+            prim: MESH,
+            instances: MESH_INDIRECT_3D,
+            ind,
+            ..PLAIN
+        },
     );
 }
 
@@ -84,7 +120,7 @@ fn draw_mesh_indirect_count(
     parameter: u64,
     max_count: c_int,
     stride: i64,
-    default_stride: i64,
+    is_3d: bool,
     kind: &str,
 ) {
     if max_count <= 0 {
@@ -97,6 +133,11 @@ fn draw_mesh_indirect_count(
         );
         return;
     }
+    let (default_stride, instances) = if is_3d {
+        (MESH_INDIRECT_3D_STRIDE, MESH_INDIRECT_3D)
+    } else {
+        (MESH_INDIRECT_STRIDE, 1)
+    };
     let Some(step) = effective_stride(stride, default_stride, kind) else {
         return;
     };
@@ -108,6 +149,7 @@ fn draw_mesh_indirect_count(
             c,
             PDraw {
                 prim: MESH,
+                instances,
                 ind: indirect.wrapping_add((mdi_i as u64).wrapping_mul(step)),
                 mdi_cnt: parameter,
                 mdi_i,
@@ -128,12 +170,13 @@ unsafe extern "C" fn draw_mesh_tasks(c: &mut PnNvnCommandBuffer, first: c_int, c
 }
 
 /// 3D mesh task draw (inferred signature generalizing `DrawMeshTasks(first, count)` to 3D; `nvn_protos.h` carries only the name).
-/// The IR encodes a 1D group count, so y and z counts greater than 1 are logged once and only `count_x` is emitted.
+/// Encodes `count_x` in `PDraw::count`, and `count_y` / `count_z` in the unused `instances` / `base_instance` slots
+/// (when either exceeds 1). `first_y` / `first_z` are not carried by Vulkan's `vkCmdDrawMeshTasksEXT`.
 unsafe extern "C" fn draw_mesh_tasks_3d(
     c: &mut PnNvnCommandBuffer,
     first_x: c_int,
-    _first_y: c_int,
-    _first_z: c_int,
+    first_y: c_int,
+    first_z: c_int,
     count_x: c_int,
     count_y: c_int,
     count_z: c_int,
@@ -141,13 +184,13 @@ unsafe extern "C" fn draw_mesh_tasks_3d(
     if count_x <= 0 || count_y <= 0 || count_z <= 0 {
         return;
     }
-    if count_y > 1 || count_z > 1 {
+    if first_y != 0 || first_z != 0 {
         log_first!(
             1,
-            "[nvn] [RED] nvnCommandBufferDrawMeshTasks3D ({count_x}x{count_y}x{count_z}): host IR encodes only a 1D group count; emitting {count_x}"
+            "[nvn] [RED] nvnCommandBufferDrawMeshTasks3D: non-zero first_y={first_y}/first_z={first_z} not applied (Vulkan has no first-workgroup offset)"
         );
     }
-    draw_mesh(c, first_x, count_x, 0);
+    draw_mesh_3d(c, first_x, count_x, count_y, count_z);
 }
 
 /// The GPU reads the 1D record `{count, first}` at `ind`. See [`draw_mesh_tasks_3d_indirect`] and the multi-draw forms below.
@@ -155,11 +198,10 @@ unsafe extern "C" fn draw_mesh_tasks_indirect(c: &mut PnNvnCommandBuffer, ind: u
     draw_mesh(c, 0, 0, ind);
 }
 
-/// The GPU reads a 3D `{x, y, z}` indirect record at `ind`. The replay copy path (`rt-vk-backend exec/meshes.rs`) currently copies
-/// only 4 bytes (`{count}`) and fills `{1, 1}`, so a `[RED]` warning is logged once.
+/// The GPU reads a 3D `{x, y, z}` indirect record at `ind`. Marked with `MESH_INDIRECT_3D` so `rt-vk-backend exec/meshes.rs`
+/// copies all 12 bytes into the Vulkan indirect scratch buffer.
 unsafe extern "C" fn draw_mesh_tasks_3d_indirect(c: &mut PnNvnCommandBuffer, ind: u64) {
-    warn_mesh_3d_indirect();
-    draw_mesh(c, 0, 0, ind);
+    draw_mesh_ind_3d(c, ind);
 }
 
 unsafe extern "C" fn multi_draw_mesh_tasks_indirect(
@@ -202,7 +244,7 @@ unsafe extern "C" fn multi_draw_mesh_tasks_indirect_count(
         parameter,
         max_count,
         stride,
-        MESH_INDIRECT_STRIDE,
+        false,
         "nvnCommandBufferMultiDrawMeshTasksIndirectCount",
     );
 }
@@ -223,15 +265,9 @@ unsafe extern "C" fn multi_draw_mesh_tasks_3d_indirect(
     ) else {
         return;
     };
-    warn_mesh_3d_indirect();
     let n = multi_draw_cap(count, "nvnCommandBufferMultiDrawMeshTasks3DIndirect");
     for i in 0..n {
-        draw_mesh(
-            c,
-            0,
-            0,
-            indirect.wrapping_add((i as u64).wrapping_mul(step)),
-        );
+        draw_mesh_ind_3d(c, indirect.wrapping_add((i as u64).wrapping_mul(step)));
     }
 }
 
@@ -242,23 +278,23 @@ unsafe extern "C" fn multi_draw_mesh_tasks_3d_indirect_count(
     max_count: c_int,
     stride: i64,
 ) {
-    if max_count <= 0 {
-        return;
-    }
-    warn_mesh_3d_indirect();
     draw_mesh_indirect_count(
         c,
         indirect,
         parameter,
         max_count,
         stride,
-        MESH_INDIRECT_3D_STRIDE,
+        true,
         "nvnCommandBufferMultiDrawMeshTasks3DIndirectCount",
     );
 }
 
 /// The bytes of a push constant block (`DMSH_PUSH_SIZE`).
 pub const PN_NVN_PUSH_BLOCK: u64 = 0x100;
+
+/// Bit in `PPushConst::compute` indicating `data[0..8]` holds a little-endian `u64` source address resolved at replay time
+/// instead of inline constant bytes (matches `PN_VKB_PUSH_CONST_DEFERRED` in `rt-vk-backend`).
+pub const PN_NVN_PUSH_DEFERRED: u16 = 0x8000;
 
 /// The bytes form a constant block of the graphics stages or of compute, which their shaders read as c[24] (`DMSH_PUSH_BANK`; NVN2
 /// compute's own c0 layout starts with them, which the translator maps there). Donkey Kong Bananza's upscaler pushes
@@ -322,10 +358,51 @@ unsafe extern "C" fn push_compute_constants(
     unsafe { push_constants(c, true, word, offset, size, data) }
 }
 
-/// Deferred graphics push constants. `nvn_protos.h` carries only the name; by NVN's `*Deferred` convention (as
-/// `BindTexturesDeferred`), `data` is a host pointer whose bytes may change before submit. The IR has no deferred push-constant
-/// pointer op, so bytes are snapshotted at record time and a notice is logged once.
-/// Passing a raw GPU virtual address instead of a host pointer would fault at `copy_from_nonoverlapping`.
+/// Records a deferred push-constant reference: stores the source address (`u64` LE) in `PPushConst::data[0..8]` with
+/// [`PN_NVN_PUSH_DEFERRED`] set in `PPushConst::compute`, without dereferencing `data` at record time. Replay resolves the
+/// bytes via `vka_cpu_read_gpu` (GPU VA) or fault-safe `plat_mem_read` (host pointer) in `rt-vk-backend`.
+fn push_constants_deferred(
+    c: &mut PnNvnCommandBuffer,
+    compute: bool,
+    word: u64,
+    offset: u64,
+    size: u64,
+    data: *const u8,
+) {
+    if word != 0 {
+        log_first!(
+            1,
+            "[RED] push constants with the word before the offset {}: its meaning is not known",
+            Hex(word)
+        );
+    }
+    if offset > PN_NVN_PUSH_BLOCK || size > PN_NVN_PUSH_BLOCK - offset || data.is_null() {
+        log_first!(
+            8,
+            "[RED] push constants at {} + {}: beyond the host's {PN_NVN_PUSH_BLOCK:#x}-byte block, dropped",
+            Hex(offset),
+            Hex(size)
+        );
+        return;
+    }
+    if size == 0 {
+        return;
+    }
+    let own = size_of::<PPushConst>();
+    let at = start(c, OP_PUSH_CONST, own + size_of::<u64>());
+    let addr = (data.addr() as u64).to_le_bytes();
+    // SAFETY: room for `PPushConst` and the 8-byte source address.
+    unsafe {
+        at.cast::<[u16; 2]>()
+            .write([u16::from(compute) | PN_NVN_PUSH_DEFERRED, offset as u16]);
+        at.add(4).cast::<u32>().write(size as u32);
+        at.add(own)
+            .copy_from_nonoverlapping(addr.as_ptr(), addr.len());
+    }
+}
+
+/// Deferred graphics push constants: records `data` (host pointer or GPU virtual address) for replay-time resolution so
+/// mutations between record and submit are observed and raw GPU addresses never fault during recording.
 unsafe extern "C" fn push_graphics_constants_deferred(
     c: &mut PnNvnCommandBuffer,
     word: u64,
@@ -333,16 +410,10 @@ unsafe extern "C" fn push_graphics_constants_deferred(
     size: u64,
     data: *const u8,
 ) {
-    log_first!(
-        1,
-        "[nvn] nvnCommandBufferPushGraphicsConstantsDeferred: snapshotting data at record time (no deferred copy in IR)"
-    );
-    // SAFETY: the game gives `size` bytes at host pointer `data` (or null, dropped by `push_constants`).
-    unsafe { push_constants(c, false, word, offset, size, data) }
+    push_constants_deferred(c, false, word, offset, size, data);
 }
 
 /// Deferred compute push constants; see [`push_graphics_constants_deferred`].
-/// Passing a raw GPU virtual address instead of a host pointer would fault at `copy_from_nonoverlapping`.
 unsafe extern "C" fn push_compute_constants_deferred(
     c: &mut PnNvnCommandBuffer,
     word: u64,
@@ -350,12 +421,7 @@ unsafe extern "C" fn push_compute_constants_deferred(
     size: u64,
     data: *const u8,
 ) {
-    log_first!(
-        1,
-        "[nvn] nvnCommandBufferPushComputeConstantsDeferred: snapshotting data at record time (no deferred copy in IR)"
-    );
-    // SAFETY: the game gives `size` bytes at host pointer `data` (or null, dropped by `push_constants`).
-    unsafe { push_constants(c, true, word, offset, size, data) }
+    push_constants_deferred(c, true, word, offset, size, data);
 }
 
 /// Modes Donkey Kong Bananza sets on every command buffer it begins: they tune how the GPU's front end runs the commands (whether

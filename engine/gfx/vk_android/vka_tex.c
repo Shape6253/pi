@@ -30,7 +30,6 @@
 #include "../../include/pn_pso.h"
 #include "game_profile.h"
 #include "vka_presentpin.h"   // PEANUTS(upstream-candidate): the present's pin only on a serial miss (engine/host/tests/t_android_presentpin.c)
-#include "vka_gwrows.h"   // DM_VK_GW_ROWS (upload_gw_rows)
 #include "vka_sparse_plain.h"   // PEANUTS: profile sparse_plain_all, on by default (first_mode, vka_tex_mirror_mip)
 #include "../nvn/nvn_tex.h"
 _Static_assert(PN_MEM_IF_NVN_TARGET_2D == NVN_TEXTURE_TARGET_2D && PN_MEM_IF_NVN_FLAGS == (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)
@@ -239,9 +238,7 @@ static PnMemIfCensus *g_ifam;
 static int ifam_on(void) { return TEX_CFG_BOOL(tex.img_family, 1); }
 static int ifam_shape(const tex_t *t) {
     const nvn_texdesc *d = &t->d;
-    if (!t->pool || !pn_mem_if_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, 1, 0xffffffffu, 0)) return 0;   // (the cheap checks first)
-    int sp = 0; unsigned fl = 0; if (!nvn_pool_live(t->pool, &fl, &sp)) return 0;
-    return pn_mem_if_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, 1, fl, sp);
+    return pn_mem_if_live_shape(d->target, d->flags, d->depth, d->levels, d->samples, d->stride, t->has_layout, t->pool);
 }
 uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);   // hle_nvn.c: sparse virtual pools
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
@@ -619,16 +616,14 @@ static int gw_rows_on(void) { int v = TEX_LIVE_I32(gw_rows, -1); return v >= 0 ?
 static int upload_gw_rows(vka_img *im, const tex_t *t, VkCommandBuffer cb, const PnGwEntryView *w, uint64_t done) {
     if (t->d.target != NVN_TEXTURE_TARGET_BUFFER || !im->track || im->vpool || im->rsc || im->m.z || vka_nan_on() || !gw_rows_on()) return 0;
     if (nvn_dirty_since_span(im->span, im->mem, im->L.size, im->stamp)) return 0;
-    uint64_t a = (uint64_t)(uintptr_t)t->mem, size = t->L.size, lo = UINT64_MAX, hi = 0, off, n, cap = w->seq; uint32_t r0, r1;
-    gwr_add(&lo, &hi, a, size, w->lo, w->hi);
-    pn_tex_gw_rows_extend_locked(gw_get(), a, size, done, &lo, &hi, &cap);
-    if (!gwr_rows(lo, hi, (uint64_t)im->w * im->f.bpb, im->h, size, &r0, &r1, &off, &n)) return 0;
-    if (dm_guest_unmapped((uintptr_t)(a + off), n)) return 0;   // (unmapped_content: the whole texture)
+    uint64_t a = (uint64_t)(uintptr_t)t->mem, size = t->L.size, cap = w->seq; PnTexRows r;
+    if (!pn_tex_gw_rows_locked(gw_get(), a, size, done, w->lo, w->hi, (uint64_t)im->w * im->f.bpb, im->h, &cap, &r)) return 0;
+    if (dm_guest_unmapped((uintptr_t)(a + r.offset), r.bytes)) return 0;   // (unmapped_content: the whole texture)
     uint64_t seen;
     size_t cn = 0;
-    uint8_t *c = gw_content(t->mem + off, n, &seen, &cn);
+    uint8_t *c = gw_content(t->mem + r.offset, r.bytes, &seen, &cn);
     if (seen < cap) cap = seen;
-    int ok = pn_vkb_tex_upload_elements(im, cb, c ? c : t->mem + off, (size_t)n, r0, r1, &g_gw_rows_up);
+    int ok = pn_vkb_tex_upload_elements(im, cb, c ? c : t->mem + r.offset, (size_t)r.bytes, r.first, r.end, &g_gw_rows_up);
     pn_tex_gw_buf_free(c, cn);
     if (!ok) return 1;   // no scratch or no command buffer after a hang: the write is lost to this image, as when upload_tracked's copy fails
     im->sb_ok = 0; im->edged = 0;   // (the content changed: DM_VK_REUP_SAME's page hashes and the edge hashes no longer describe it, as after upload)
@@ -636,7 +631,7 @@ static int upload_gw_rows(vka_img *im, const tex_t *t, VkCommandBuffer cb, const
     im->gw_seen = cap;   // (not the larger of the two: an older upload may have applied a pending write this slice had to leave out, as upload_tracked sets gw_content's seen)
     if (++g_gw_rows_n <= 8 || !(g_gw_rows_n & (g_gw_rows_n - 1)))
         VLOG("buffer textures given only the rows a done GPU write covers: %llu (%llu MiB; texture serial %llu, rows %u-%u of %u)", (unsigned long long)g_gw_rows_n,
-             (unsigned long long)(g_gw_rows_up >> 20), (unsigned long long)im->serial, r0, r1, im->h);
+             (unsigned long long)(g_gw_rows_up >> 20), (unsigned long long)im->serial, r.first, r.end, im->h);
     return 1;
 }
 // Only the rows of a linear or buffer texture that hold bytes [lo, hi), which the CPU wrote (rt-texture upload.rs written_rows). 0 = the caller uploads all of it
@@ -1048,9 +1043,14 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
     if (im->m.fam && cb) {
         VkBuffer zb; uint64_t zn; int fuse = vka_imem_fam_use(&im->m, &zb, &zn);
         if (fuse == PN_MEM_IF_USE_ALL) { vk.vkCmdFillBuffer(cb, zb, 0, zn, 0); vka_barrier(cb); }
-        if ((fuse == PN_MEM_IF_USE_KEEP && (mode == ST_ZERO || mode == ST_FILL)) || (fuse == PN_MEM_IF_USE_ALL && mode == ST_ZERO)) { im->mode = (uint8_t)mode; g_st_up[mode]++; vka_barrier(cb); return; }
+        if ((fuse == PN_MEM_IF_USE_KEEP && (mode == ST_ZERO || mode == ST_FILL)) || (fuse == PN_MEM_IF_USE_ALL && mode == ST_ZERO)) {
+            pn_vkb_vpool_spill_invalidate_serial(im->serial); if (im->mem) pn_vkb_vpool_spill_invalidate_range((uint64_t)(uintptr_t)im->mem, im->L.size, vka_frame());
+            im->mode = (uint8_t)mode; g_st_up[mode]++; vka_barrier(cb); return;
+        }
     }
-    if (mode != ST_ZERO) im->from_mem = 1;
+    if (mode != ST_ZERO) {
+        im->from_mem = 1; pn_vkb_vpool_spill_invalidate_serial(im->serial); if (im->mem) pn_vkb_vpool_spill_invalidate_range((uint64_t)(uintptr_t)im->mem, im->L.size, vka_frame());
+    }
     im->mode = (uint8_t)mode;
     if (im->rs && mode == ST_ZERO && sparse_gpu(t, &im->f)) { im->vbind = 1; sparse_bind(im, cb, 1); }   // (a GPU-written sparse texture: its tiles bound before the clear below)
     // (an upload into the upload batch may send it and go on in the next one: vka_up_cur is where it ended; NULL: none could be begun after a GPU hang)
@@ -1201,6 +1201,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             if (revived) {
                 im->pdead = 0; im->track = (im->mode == ST_TRACK);
                 im->serial = t->serial;
+                pn_vkb_vpool_spill_invalidate_serial(t->serial);
             }
             if (t->pool && (im->pool != t->pool || revived)) { uint64_t fin = nvn_pool_fin(), g = nvn_pool_live(t->pool, NULL, NULL); if (g) { im->pool = t->pool; im->pfin = fin; im->pgen = g; } } }
         if (!im) im = level_child(t, &f);   // (a texture over mip levels of a live image: that image)
@@ -1228,7 +1229,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             int cw = pn_tex_map_del(&g_tc.early, t->serial), tfcw = pn_tex_map_del(&g_tc.early_followed, t->serial);   // (tfcw: the follow rule's flush mark put it in g_tc.early)
             first = first_mode(t, &f, cw, tfcw); mode = first.content;
             soft = !base && soft_want(t, &f, mode);
-            g_zwant = mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: pn_mem_zshare_candidate)
+            g_zwant = mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !pn_vkb_vpool_spill_has(t->serial);   // (size: pn_mem_zshare_candidate)
             im = img_create_gl(t, &f);   // PEANUTS: GL interop
             if (!im) { im = img_create(t, &f, soft ? soft_levels(d_levels_of(t)) : base); if (im && t->mem) MEM_SH(pn_mem_sh_made((uint64_t)(uintptr_t)t->mem, vka_frame())); }
             g_zwant = 0;
@@ -1236,28 +1237,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         }
         if (im && !im->inited) {
             im->vmin = vmin;
-            // PEANUTS begin: when a new CPU-filled compressed texture is created over guest pool memory whose storage overlaps an older
-            // CPU-filled compressed image not used this frame (e.g. a streaming texture pool reusing memory without nvnTextureFinalize, which is
-            // a no-op on Switch NVN), evict the overwritten zombie image now so it neither leaks VRAM until LMK nor keeps mprotect/re-upload
-            // tracking alive over the new texture's pages. pn_vkb_reg_again() ensures any future use recreates it transparently.
-            if (is_comp_nvn(&im->d, &im->f) && (mode == ST_TRACK || mode == ST_FILL) && im->mem && !im->vpool && im->layers == 1) {
-                uintptr_t a = (uintptr_t)im->mem, e = a + im->L.size;
-                uint64_t cf = vka_frame();
-                static uint64_t g_over_evict;
-                for (int i = g_nlive - 1; i >= 0; i--) {
-                    vka_img *o = g_live[i];
-                    if (o->gpu_owned || !o->from_mem || !is_comp_nvn(&o->d, &o->f) || o->vpool || o->layers != 1 || o->is_video) continue;
-                    if (o->nkids || o->par || o->holds || o->rw_pend || o->cpu_dirty || !o->mem) continue;
-                    if (cf && o->last_frame >= cf) continue;
-                    uintptr_t oa = (uintptr_t)o->mem, oe = oa + o->L.size;
-                    if (oe <= a || oa >= e) continue;
-                    pn_vkb_tex_evict(o);
-                    g_over_evict++;
-                    if (g_over_evict <= 4 || !(g_over_evict & (g_over_evict - 1)))
-                        VLOG("image cache: evicted %llu overwritten CPU-filled compressed texture(s) on storage reuse", (unsigned long long)g_over_evict);
-                }
-            }
-            // PEANUTS end
+            if (mode == ST_TRACK || mode == ST_FILL) pn_vkb_tex_reuse_storage(im);
             live_add(im);
             if (atomic_load_explicit(&vka_rb_track, memory_order_relaxed)) rb_created_locked(im);   // PEANUTS: texture readback: nothing of it is copied out before this batch is on the queue (vka_readback.inc)
             pn_vkb_tex_alias_made(im);   // PEANUTS (PR #167): what the GPU wrote over its storage before goes into it

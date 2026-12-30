@@ -5,7 +5,8 @@
 use rt_ir::objects::PnNvnCommandBuffer;
 use rt_ir::{OP_DRAW, OP_PUSH_CONST, PDraw};
 use rt_nvn::record::{
-    PN_NVN_PUSH_BLOCK, PnNvnRecHost, PnNvnRecSwitch, pn_nvn_rec_meshes, pn_nvn_rec_setup,
+    PN_NVN_PUSH_BLOCK, PN_NVN_PUSH_DEFERRED, PnNvnRecHost, PnNvnRecSwitch, pn_nvn_rec_meshes,
+    pn_nvn_rec_setup,
 };
 use rt_nvn::slots::{
     PN_NVN_NAMES, PnNvnEntries, nvn_big_real, nvn_names, nvn_slot, pn_nvn_lookup, pn_nvn_slots_fill,
@@ -500,11 +501,18 @@ fn mesh_3d_multi_draw_and_deferred_push_constants() {
         );
         let d1 = RecBuf::read_draw(&recs[1].1);
         assert_eq!(
-            (d1.prim, d1.first, d1.count, d1.ind),
-            (NVN_PRIM_MESH, 1, 7, 0)
+            (
+                d1.prim,
+                d1.first,
+                d1.count,
+                d1.instances,
+                d1.base_instance,
+                d1.ind
+            ),
+            (NVN_PRIM_MESH, 1, 7, 3, 2, 0)
         );
         let d2 = RecBuf::read_draw(&recs[2].1);
-        assert_eq!((d2.prim, d2.ind), (NVN_PRIM_MESH, 0x1000));
+        assert_eq!((d2.prim, d2.instances, d2.ind), (NVN_PRIM_MESH, 3, 0x1000));
 
         // 1D multi-draw default stride 8
         assert_eq!(RecBuf::read_draw(&recs[3].1).ind, 0x2000);
@@ -539,18 +547,34 @@ fn mesh_3d_multi_draw_and_deferred_push_constants() {
             (NVN_PRIM_MESH, 0x5008, 0x6000, 1, 0, 0)
         );
         // 3D multi-draw default stride 12
-        assert_eq!(RecBuf::read_draw(&recs[10].1).ind, 0x7000);
-        assert_eq!(RecBuf::read_draw(&recs[11].1).ind, 0x700c);
+        let md0 = RecBuf::read_draw(&recs[10].1);
+        let md1 = RecBuf::read_draw(&recs[11].1);
+        assert_eq!((md0.instances, md0.ind), (3, 0x7000));
+        assert_eq!((md1.instances, md1.ind), (3, 0x700c));
         // 3D multi-draw indirect count default stride 12
         let m0 = RecBuf::read_draw(&recs[12].1);
         let m1 = RecBuf::read_draw(&recs[13].1);
         assert_eq!(
-            (m0.ind, m0.mdi_cnt, m0.mdi_i, m0.mdi_n, m0.mdi_stride),
-            (0x8000, 0x9000, 0, 0, 0)
+            (
+                m0.instances,
+                m0.ind,
+                m0.mdi_cnt,
+                m0.mdi_i,
+                m0.mdi_n,
+                m0.mdi_stride
+            ),
+            (3, 0x8000, 0x9000, 0, 0, 0)
         );
         assert_eq!(
-            (m1.ind, m1.mdi_cnt, m1.mdi_i, m1.mdi_n, m1.mdi_stride),
-            (0x800c, 0x9000, 1, 0, 0)
+            (
+                m1.instances,
+                m1.ind,
+                m1.mdi_cnt,
+                m1.mdi_i,
+                m1.mdi_n,
+                m1.mdi_stride
+            ),
+            (3, 0x800c, 0x9000, 1, 0, 0)
         );
 
         // Cap at MULTI_DRAWS (1024).
@@ -564,11 +588,13 @@ fn mesh_3d_multi_draw_and_deferred_push_constants() {
             0x1_0000 + 1023 * 8
         );
 
-        // Deferred push constants forward cleanly to OP_PUSH_CONST and enforce bounds/null guards.
+        // Deferred push constants store the source address (without dereferencing it) and enforce bounds/null guards.
         let mut push_buf = RecBuf::new(1024);
         let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let gpu_va = 0xDEAD_BEEF_0000usize as *const u8;
         push_gfx_def(&mut push_buf.c, 0, 16, 8, payload.as_ptr());
-        push_cs_def(&mut push_buf.c, 0, 32, 8, payload.as_ptr());
+        push_cs_def(&mut push_buf.c, 0, 32, 8, gpu_va);
+        push_gfx_def(&mut push_buf.c, 0, 0, 0, payload.as_ptr()); // zero-size no-op
         push_gfx_def(&mut push_buf.c, 0, 0, 8, null()); // dropped
         push_cs_def(&mut push_buf.c, 0, PN_NVN_PUSH_BLOCK, 4, payload.as_ptr()); // dropped
         push_gfx_def(&mut push_buf.c, 0, u64::MAX, 8, payload.as_ptr()); // wrapped overflow dropped
@@ -576,10 +602,16 @@ fn mesh_3d_multi_draw_and_deferred_push_constants() {
         let precs = push_buf.records();
         assert_eq!(precs.len(), 2);
         assert_eq!(precs[0].0, OP_PUSH_CONST);
-        assert_eq!(precs[0].1[0], (8u64 << 32) | (16u64 << 16));
-        assert_eq!(precs[0].1[1], u64::from_le_bytes(payload));
+        assert_eq!(
+            precs[0].1[0],
+            (8u64 << 32) | (16u64 << 16) | u64::from(PN_NVN_PUSH_DEFERRED)
+        );
+        assert_eq!(precs[0].1[1], payload.as_ptr().addr() as u64);
         assert_eq!(precs[1].0, OP_PUSH_CONST);
-        assert_eq!(precs[1].1[0], (8u64 << 32) | (32u64 << 16) | 1);
-        assert_eq!(precs[1].1[1], u64::from_le_bytes(payload));
+        assert_eq!(
+            precs[1].1[0],
+            (8u64 << 32) | (32u64 << 16) | u64::from(PN_NVN_PUSH_DEFERRED | 1)
+        );
+        assert_eq!(precs[1].1[1], gpu_va.addr() as u64);
     }
 }

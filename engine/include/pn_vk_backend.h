@@ -523,9 +523,61 @@ extern int g_vattr_clear;
 #define PN_VKB_PRIM_MESH 256
 
 /**
+ * `PDraw::instances` marker on an indirect mesh draw (`prim == PN_VKB_PRIM_MESH`, `ind != 0`) indicating a 3D `{x, y, z}`
+ * record (12 bytes) instead of a 1D `{count, first}` record (8 bytes). Matches `MESH_INDIRECT_3D` in `rt-nvn`.
+ */
+#define PN_VKB_MESH_IND_3D 3
+
+/**
  * `DrawTexture` was recorded (or had nothing to draw).
  */
 #define PN_VKB_TEXTURE_DRAWN 16
+
+/**
+ * Compute pipeline indices for the DLSS stand-in passes.
+ */
+#define PN_VKB_DLSS_PIPE_PREP 0
+
+#define PN_VKB_DLSS_PIPE_EASU 1
+
+#define PN_VKB_DLSS_PIPE_RCAS 2
+
+#define PN_VKB_DLSS_PIPE_GCONV 3
+
+#define PN_VKB_DLSS_PIPE_GACT 4
+
+#define PN_VKB_DLSS_PIPE_GUP 5
+
+#define PN_VKB_DLSS_PIPE_COPY 6
+
+#define PN_VKB_DLSS_NPIPE 7
+
+/**
+ * Work-image slot indices owned by C's `vka_dlss.c`.
+ */
+#define PN_VKB_DLSS_W_T 0
+
+#define PN_VKB_DLSS_W_E 1
+
+#define PN_VKB_DLSS_W_R 2
+
+#define PN_VKB_DLSS_W_YCC 3
+
+#define PN_VKB_DLSS_W_MDC 4
+
+#define PN_VKB_DLSS_W_MDA0 5
+
+#define PN_VKB_DLSS_W_MDA1 6
+
+#define PN_VKB_DLSS_W_LUMA0 7
+
+#define PN_VKB_DLSS_W_LUMA1 8
+
+#define PN_VKB_DLSS_W_H0 9
+
+#define PN_VKB_DLSS_W_H1 10
+
+#define PN_VKB_DLSS_W_COUNT 11
 
 #define QueryPoolInfo_OCCLUSION 0
 
@@ -797,6 +849,12 @@ extern int g_vattr_clear;
  * The share (%) that warns where the configuration names none.
  */
 #define PN_VKB_SKIP_DEFAULT_PCT 5
+
+/**
+ * Bit in `PPushConst::compute` indicating `data[0..8]` holds a little-endian `u64` source address resolved at replay time
+ * instead of inline constant bytes (matches `PN_NVN_PUSH_DEFERRED` in `rt-nvn`).
+ */
+#define PN_VKB_PUSH_CONST_DEFERRED 32768
 
 /**
  * [`PnVkbDiagHost::tail_never`]: the host signals the timelines, so a cut in a submission cannot be seen.
@@ -2977,6 +3035,74 @@ typedef struct PnVkbUpscaleHost {
 } PnVkbUpscaleHost;
 
 /**
+ * Thin Vulkan resource primitives and shared SPIR-V slice table supplied by `vka_dlss.c`.
+ */
+typedef struct PnVkbDlssHost {
+    /**
+     * Compiled SPIR-V words/bytes for `PN_VKB_DLSS_PIPE_*`, kept in C headers (`vka_dlss_fsr.h`, `gsr2/vka_gsr2_spv.h`).
+     */
+    struct PnVkbSpirv shaders[PN_VKB_DLSS_NPIPE];
+    /**
+     * Whether `VK_KHR_push_descriptor` is enabled on the device.
+     */
+    bool (*push_desc)(void);
+    /**
+     * Creates descriptor set layout, pipeline layout, nearest/linear samplers, and the `count` compute pipelines; returns `VkResult`.
+     */
+    int (*init)(const struct PnVkbSpirv *shaders, size_t count);
+    /**
+     * Returns `VkFormatProperties::optimalTilingFeatures` for `fmt`.
+     */
+    uint32_t (*format_features)(int32_t fmt);
+    /**
+     * Ensures work-image `slot` (`PN_VKB_DLSS_W_*`) is `width` x `height` RGBA16F in `GENERAL`.
+     * Returns 2 when newly allocated & cleared, 1 when reused, or negative `VkResult` on failure.
+     */
+    int (*wimg_get)(void *cmd,
+                    uint32_t slot,
+                    uint32_t width,
+                    uint32_t height,
+                    uint64_t *view,
+                    uint64_t *img);
+    /**
+     * Records one compute pass: 4 combined image samplers (`inputs[i] == 0` repeats `inputs[0]`; `linear[i] != 0` picks linear sampler),
+     * 2 storage outputs (`o1 == 0` repeats `o0`), 128-byte push constants, dispatch `(width + 7) / 8` x `(height + 7) / 8`, dynamic invalidate, barrier.
+     */
+    void (*dpass)(void *cmd,
+                  int pipe,
+                  const uint64_t *inputs,
+                  const uint8_t *linear,
+                  uint64_t o0,
+                  uint64_t o1,
+                  const uint32_t *pc,
+                  uint32_t width,
+                  uint32_t height);
+    /**
+     * Records the final 1:1 nearest blit from `src_img` `(0,0,ow,oh)` into `dst` `(dx,dy,ow,oh)` at level `dst_level`, followed by a barrier.
+     */
+    void (*blit)(void *cmd,
+                 uint64_t src_img,
+                 vka_img *dst,
+                 uint32_t dst_level,
+                 int32_t dx,
+                 int32_t dy,
+                 int32_t ow,
+                 int32_t oh);
+    /**
+     * Records a replay barrier (`vka_barrier`).
+     */
+    void (*barrier)(void *cmd);
+    /**
+     * Returns a sampled 2D `VkImageView` of `img` in `fmt` (or the image's own view format when 0), or 0 if not sampleable.
+     */
+    uint64_t (*src_view)(vka_img *img, uint32_t level, uint32_t aspect, int32_t fmt);
+    /**
+     * Resolves a texture's live `vka_img *` (`vka_tex_get`), or null if none.
+     */
+    vka_img *(*tex_image)(const PnNvnTexture *tex, void *cmd);
+} PnVkbDlssHost;
+
+/**
  * What LSFG 4 needs to know of the device beside what the textures know (`pn_vkb_tex_init`).
  */
 typedef struct PnVkbFgDevice {
@@ -4929,6 +5055,24 @@ typedef struct PnVkbTlsigRing {
     int32_t nseen;
 } PnVkbTlsigRing;
 
+/**
+ * The notice's window and what it shows. All zeros at first.
+ */
+typedef struct PnVkbWarmNotice {
+    /**
+     * The frame the window began at; 0 = none has.
+     */
+    uint64_t f0;
+    /**
+     * The counter of skipped draws at the window's start.
+     */
+    uint64_t warm0;
+    /**
+     * The pipelines the notice names; 0 = no notice.
+     */
+    int shown;
+} PnVkbWarmNotice;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -6285,13 +6429,43 @@ void pn_vkb_mesh_before_draw(const struct PnVkbMeshDraw *d);
 void pn_vkb_mesh_write(void);
 
 /**
- * Where an indirect mesh draw's {count, 1, 1} is; false: it was not copied.
+ * Where an indirect mesh draw's `{count, 1, 1}` (1D) or `{x, y, z}` (3D) copy is; false: it was not copied.
+ *
+ * # Safety
+ *
+ * `buffer` and `offset` are valid.
+ */
+bool pn_vkb_mesh_arguments_for(uint64_t record,
+                               int32_t instances,
+                               uint64_t *buffer,
+                               uint64_t *offset);
+
+/**
+ * Where a 1D indirect mesh draw's `{count, 1, 1}` copy is; false: it was not copied.
  *
  * # Safety
  *
  * `buffer` and `offset` are valid.
  */
 bool pn_vkb_mesh_arguments(uint64_t record, uint64_t *buffer, uint64_t *offset);
+
+/**
+ * Direct mesh draw workgroup counts `{x, y, z}` extracted from `PDraw` (`prim == PN_VKB_PRIM_MESH`, `ind == 0`).
+ * Returns `false` when any count is invalid or exceeds `maxg`.
+ *
+ * # Safety
+ *
+ * `draw` must point to a readable `PDraw`, and `out` must be null or point to writable storage for `[u32; 3]`.
+ */
+bool pn_vkb_mesh_direct_dims(const void *draw,
+                             uint32_t maxg,
+                             uint32_t (*out)[3]);
+
+/**
+ * Bytes to copy from an indirect mesh record into compute mesh emulation's `{COUNT, FIRST}` words:
+ * 8 for 1D `{count, first}`, 4 for 3D `{x, y, z}` so `y` is never copied into `VKA_MEMU_R_FIRST`.
+ */
+uint64_t pn_vkb_mesh_memu_copy_bytes(int32_t instances);
 
 /**
  * Whether samples are counted on the GPU (1), or every report is the constant 1 (0). Decided at the first call.
@@ -6530,6 +6704,65 @@ void pn_vkb_upscale_host(const struct PnVkbUpscaleHost *u);
  * `c` is the record; on the replay thread, with a command buffer and no pass open.
  */
 uint32_t pn_vkb_upscale(const void *c, bool scaled);
+
+/**
+ * Initializes the DLSS stand-in pipelines if not already done; returns 1 when ready, 0 otherwise.
+ *
+ * # Safety
+ *
+ * `h` points to valid Vulkan primitives and static SPIR-V descriptors for the duration of the call.
+ */
+int pn_vkb_upscale_ready(const struct PnVkbDlssHost *h);
+
+/**
+ * Bilinear scaling copy with optional sRGB encoding through work image `r`; returns 1 on success, 0 otherwise.
+ *
+ * # Safety
+ *
+ * `h` points to valid Vulkan primitives, `cmd` is the active command buffer outside a render pass, and `d` is a live destination image.
+ */
+int pn_vkb_upscale_scale(const struct PnVkbDlssHost *h,
+                         void *cmd,
+                         uint64_t input,
+                         int sx,
+                         int sy,
+                         int iw,
+                         int ih,
+                         uint32_t tw,
+                         uint32_t th,
+                         vka_img *d,
+                         uint32_t dl,
+                         int dx,
+                         int dy,
+                         int ow,
+                         int oh,
+                         int enc);
+
+/**
+ * Runs the DLSS stand-in upscaler (`mode` 2 = FSR 1, 3 = Snapdragon GSR2 3-pass); returns the mode executed or 0.
+ *
+ * # Safety
+ *
+ * `h` points to valid Vulkan primitives, `cmd` is the active command buffer outside a render pass, `o` is a live `PDlss`, and `s`/`d` are live images.
+ */
+int pn_vkb_upscale_run(const struct PnVkbDlssHost *h,
+                       void *cmd,
+                       const void *o,
+                       int mode,
+                       vka_img *s,
+                       uint32_t sl,
+                       int32_t sfmt,
+                       int sx,
+                       int sy,
+                       int iw,
+                       int ih,
+                       vka_img *d,
+                       uint32_t dl,
+                       int enc,
+                       int dx,
+                       int dy,
+                       int ow,
+                       int oh);
 
 /**
  * The bytes a copy of `n` writes takes, with their arrays. `SIZE_MAX`: one has a `pNext` chain or no array, and is not copied.
@@ -7641,6 +7874,21 @@ bool pn_vkb_skip_warn(struct PnVkbSkipWarn *s,
                       int threshold_pct);
 
 /**
+ * Applies a deferred `OP_PUSH_CONST` record by reading `size` bytes from its stored `u64` source address at replay time.
+ * Tries `read_gpu` first (non-zero = read, covering placed/virtual GPU pools), then `read_mem` (0 = read, fault-safe host
+ * pointer read). Null, out-of-bounds, and unreadable records are logged once and dropped cleanly.
+ *
+ * # Safety
+ *
+ * `d` must point to a valid [`PnVkbState`] and `a` must point to a readable `PPushConst` with 8 bytes of payload when
+ * `PN_VKB_PUSH_CONST_DEFERRED` is set.
+ */
+bool pn_vkb_state_push_deferred(struct PnVkbState *d,
+                                const void *a,
+                                int (*read_gpu)(uint64_t addr, uint64_t size, void *out),
+                                int (*read_mem)(uint64_t addr, void *out, size_t size));
+
+/**
  * NVN's defaults in a zeroed state, with new stamps.
  *
  * # Safety
@@ -8247,6 +8495,15 @@ void pn_vkb_tex_unref(vka_img *im);
  * As [`pn_vkb_tex_hold`]; nobody holds it.
  */
 void pn_vkb_tex_evict(vka_img *im);
+
+/**
+ * Drop older CPU uploads overwritten by a streaming pool that reuses guest storage
+ * without finalizing its textures. A later use rebuilds the image through the registry.
+ *
+ * # Safety
+ * The caller holds the cache lock. `im` is a new CPU-filled image, not yet on the live list.
+ */
+void pn_vkb_tex_reuse_storage(const vka_img *im);
 
 /**
  * Images that linger past their frames go.
@@ -8921,6 +9178,24 @@ uint32_t pn_vkb_tex_view_formats(int32_t format,
 bool pn_vkb_tex_takes_view(int32_t format, int32_t view, uint32_t w, uint32_t h, bool any_size);
 
 /**
+ * Lock-free-fast-pathed check used by `vka_tex.c` to skip zero-sharing (`g_zwant`) when a
+ * texture serial has a spilled virtual-pool image awaiting restore.
+ */
+bool pn_vkb_vpool_spill_has(uint64_t serial);
+
+/**
+ * Lock-free-fast-pathed serial invalidation exported for `vka_tex.c` (`pdead` revive and
+ * early-return `img_first_use` paths).
+ */
+void pn_vkb_vpool_spill_invalidate_serial(uint64_t serial);
+
+/**
+ * Lock-free-fast-pathed range invalidation exported for `vka_tex.c` early-return
+ * `img_first_use` paths (`m.fam`, `ST_TRACK`, `ST_SPARSE`, `ST_FILL`).
+ */
+void pn_vkb_vpool_spill_invalidate_range(uint64_t addr, uint64_t size, uint64_t frame);
+
+/**
  * The GPU writes `im`, null = nothing, in what is being recorded.
  *
  * # Safety
@@ -9086,6 +9361,19 @@ int32_t pn_vkb_tlsig_pop(struct PnVkbTlsigRing *r, struct PnVkbTlsigEnt *out);
  * `r` must be null or point to a uniquely writable [`PnVkbTlsigRing`].
  */
 int32_t pn_vkb_tlsig_take(struct PnVkbTlsigRing *r, void *sem, uint64_t v);
+
+/**
+ * Called each frame with `warm`, the draws and dispatches skipped so far because their pipeline is being made in the background, and `waiting`,
+ * the pipelines queued or being made now. At the end of each window the notice shows when that window skipped draws this way and pipelines still
+ * wait, and hides otherwise: all are made, or nothing on screen lacks one. The pipelines to name, 0 = no notice.
+ *
+ * # Safety
+ * `s` is null or valid and not used by another thread meanwhile.
+ */
+int pn_vkb_warm_notice(struct PnVkbWarmNotice *s,
+                       uint64_t frame,
+                       uint64_t warm,
+                       int waiting);
 
 #ifdef __cplusplus
 }  // extern "C"

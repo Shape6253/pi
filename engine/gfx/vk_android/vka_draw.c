@@ -196,14 +196,14 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: state_pool(d, op == OP_SET_TEX_POOL, a); break;
     case OP_BIND_PROGRAM: state_program(d, a); break;
     case OP_BIND_TEX: a = fresh_handles(a, &t); break;
+    case OP_PUSH_CONST: if (((const p_push_const *)a)->compute & PN_VKB_PUSH_CONST_DEFERRED) return pn_vkb_state_push_deferred((PnVkbState *)d, a, vka_cpu_read_gpu, plat_mem_read); break;
     }
     return pn_vkb_state_op((PnVkbState *)d, op, a, g_vattr_clear != 0);
 }
 // ---------- Static buffers: zeros, a write sink, the support buffer, the default vertex attribute ----------
 static vka_span g_zero, g_sink, g_support, g_vdef;
-// What a vertex shader input that no enabled attribute feeds reads: (0, 0, 0, 1), as Maxwell gives an unfetched generic attribute (peanuts-docs/reference/rendering.md,
-// "Vertex inputs no attribute feeds"). The same 16 bytes for every input type: the translator declares each input a float vec4 and bitcasts, so an integer input
-// sees the bits of 1.0f as it would through a float declaration
+// Unfed vertex shader inputs read (0, 0, 0, 1), as Maxwell gives an unfetched generic attribute (rendering.md).
+// Same 16 bytes for every type: the translator declares each input as float vec4 and bitcasts, so integers see 1.0f bits.
 static const uint32_t g_vdef_words[4] = {0, 0, 0, 0x3f800000u};
 static uint64_t vtx_place(uint64_t addr, uint64_t size, void **buf, uint64_t *at);
 static PnVkbVertexHost g_vtx_host;
@@ -3034,9 +3034,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     d->b.base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     vka_shader *sh[VKA_NSTAGE] = {0}; unsigned bad = 0;
     PT(0);
-    // An NVN2 mesh draw (nvnCommandBufferDrawMeshTasks, hle_nvn.c): the task (optional) and mesh shaders of one program, the fragment stage's shader, in a mesh pipeline
-    // (rt-vk-backend pipeline/describe.rs) drawn with vkCmdDrawMeshTasksEXT: no vertex input, primitive type or index buffer
+    // NVN2 mesh draw (nvnCommandBufferDrawMeshTasks): task (optional) + mesh + fragment shaders in a mesh pipeline.
     int mesh = dw && dw->prim == NVN_PRIM_MESH;
+    if (mesh) d->b.base_instance = 0;
     memu_ent *memu_e = NULL;   // a mesh draw through compute (vka_memu_draw.inc): drawn as a vertex draw of the arena
     int eq_relax = 0;   // mesh_cut: EQUAL drawn as LEQUAL
     int tfc = 0;   // PEANUTS: this draw captures transform feedback (vka_tf.c)
@@ -3402,14 +3402,14 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     } else if (mesh) {   // count workgroups of the task shader, or of the mesh shader without one (the device's limit per dimension: maxTaskWorkGroupCount / maxMeshWorkGroupCount, 65535 on the Adreno 840)
         if (ind) {
             VkBuffer b; VkDeviceSize o;
-            if (!vka_mdx_args(ind, &b, &o)) SKIPU(UNP_INDIRECT, ind, /* PEANUTS: counted */ "indirect mesh draw record at %#llx not in placed guest RAM, or its {count, 1, 1} copy not made: skipped", (unsigned long long)ind);
+            if (!pn_vkb_mesh_arguments_for(ind, dw->instances, (uint64_t *)&b, &o)) SKIPU(UNP_INDIRECT, ind, /* PEANUTS: counted */ "indirect mesh draw record at %#llx not in placed guest RAM, or its scratch copy not made: skipped", (unsigned long long)ind);
             if (vk.vkCmdDrawMeshTasksIndirectEXT) vk.vkCmdDrawMeshTasksIndirectEXT(g_cb, b, o, 1, 12);
             else SKIPD(PN_VKB_SKIP_FEATURE, "vkCmdDrawMeshTasksIndirectEXT not available: skipped");
         } else {
             static uint32_t largest; if ((uint32_t)dw->count > largest) { largest = (uint32_t)dw->count; static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("mesh draw: largest so far %u workgroups (task %016llx mesh %016llx)", largest, sh[6] ? (unsigned long long)sh[6]->key : 0ull, (unsigned long long)sh[7]->key); }
-            uint32_t maxg = sh[6] ? V.task_groups : V.mesh_groups;
-            if ((uint32_t)dw->count > maxg) SKIPD(PN_VKB_SKIP_FEATURE, "mesh draw of %d workgroups: more than the device's %u in one dimension; skipped", dw->count, maxg);
-            vk.vkCmdDrawMeshTasksEXT(g_cb, (uint32_t)dw->count, 1, 1);
+            uint32_t maxg = sh[6] ? V.task_groups : V.mesh_groups, g[3] = {0, 1, 1};
+            if (!pn_vkb_mesh_direct_dims(dw, maxg, &g)) SKIPD(PN_VKB_SKIP_FEATURE, "mesh draw of %dx%ux%u workgroups: invalid or exceeds device limit %u; skipped", dw->count, g[1], g[2], maxg);
+            vk.vkCmdDrawMeshTasksEXT(g_cb, g[0], g[1], g[2]);
         }
     } else if (expand) {   // quads or a line loop: the indices made here, 32-bit, in scratch memory
         uint32_t count = (uint32_t)(dw ? dw->count : di->count);
