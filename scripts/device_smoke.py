@@ -5,6 +5,8 @@
 #
 # Usage: python3 scripts/device_smoke.py run --package <app id> --baseline <apk> --candidate <apk> --games <id>[,<id>...] --build-dir <folder on the device>
 #                [--saves <folder>] [--route <id>=<smoke.tsv>] [--order ABBA] [--serial <adb serial>] [--out <folder>]
+#                [--soak <minutes>]   (--games takes set names too: mali-core, soak; games/route-sets.tsv)
+#                [--gpu-counters <tools/gpuctr build>]   (Mali: external memory bytes and GPU cycles per frame over the route's window, tools/gpuctr/README.md)
 #        python3 scripts/device_smoke.py routes [--games <id>,...] [--route <id>=<smoke.tsv>]   (each route as a phone plays it, or what is wrong with it)
 #        python3 scripts/device_smoke.py rejudge <out folder>   (a stored run read and judged again from its saved logs)
 #
@@ -32,7 +34,7 @@
 # Output in --out (default ./device-smoke/<date-time>): report.json, report.md (its "Tested on:" block goes into a pull request body as the regress guardrail's
 # list of games), and per run its log, screenshots, last-exit.txt and the save as the run left it (save/, a later route can start from it),
 # all of which stay on this machine (the save is game data). Exit status: 0 no regression, 1 a regression, 2 a harness error.
-import argparse, datetime, hashlib, json, re, shlex, statistics, subprocess, sys, tempfile, time
+import argparse, datetime, hashlib, json, re, shlex, statistics, struct, subprocess, sys, tempfile, time, zlib
 from collections import Counter
 from pathlib import Path
 
@@ -45,6 +47,9 @@ CTL = 'dev.peanuts.ctl.Command'
 TMP = '/data/local/tmp/device-smoke'
 STATE = ('peanuts-recent.json', 'peanuts-playtime.tsv', 'last-exit.txt', 'build-queue.tsv', 'library-cache.json')   # app files a start or a build changes
 TICK = 5.0   # seconds between two "stats" lines
+GPUCTR = f'{TMP}/gpuctr'   # tools/gpuctr: the Mali hardware-counter sampler (--gpu-counters)
+GPUCTR_KEYS = {'ext_rd_by': ('ext_rd_mb_per_frame', 1e6), 'ext_wr_by': ('ext_wr_mb_per_frame', 1e6), 'gpu_cy': ('gpu_mcy_per_frame', 1e6),
+               'frag_cy': ('frag_mcy_per_frame', 1e6), 'tiler_cy': ('tiler_mcy_per_frame', 1e6)}   # its window keys: the run's key per frame, and its unit
 TOL = {
     'fps_pct': 5.0, 'p95_pct': 15.0, 'p95_ms': 2.0, 'p99_pct': 15.0, 'p99_ms': 3.0,
     'mw_per_frame_pct': 12.0, 'mw_per_frame': 10.0,
@@ -53,7 +58,35 @@ TOL = {
     'temp_delta_c': 2.5, 'temp_delta_changed_c': 1.0,
     'rss_drift_mib': 64.0, 'rss_drift_changed_mib': 24.0,
     'spread_x': 2.0, 'missing_x': 2.0,
+    'dhash_bits': 12, 'rgb_diff': 12.0,   # a screenshot against the baseline's: regress.py's limits
 }   # beyond these and twice the baseline's own spread: REGRESSION
+
+
+def route_sets():
+    """games/route-sets.tsv: set name -> its title IDs, in the file's order"""
+    out, f = {}, REPO / 'games' / 'route-sets.tsv'
+    if not f.is_file(): raise Stop(f'{f.relative_to(REPO)} is missing: the named route sets')
+    for ln in f.read_text(encoding='utf-8').splitlines():
+        c = ln.split('\t')
+        if ln.strip() and not ln.startswith('#') and len(c) >= 2: out.setdefault(c[0].strip().lower(), []).append(c[1].strip().upper())
+    return out
+
+
+def expand_games(text):
+    """--games: title IDs and set names (games/route-sets.tsv), in order, each game once"""
+    out, sets = [], route_sets()
+    for x in (x.strip() for x in text.split(',')):
+        for g in sets.get(x.lower(), (x.upper(),) if x else ()):
+            if g not in out: out.append(g)
+    return out
+
+
+def soak(route, minutes):
+    """A route stretched to `minutes`: the same start (save, keys, reach, shots), measured from its window's start (else its reach second) to the end"""
+    end = minutes * 60.0
+    start = route['window'][0] if route['window'] else route['reach'][1] if route['reach'] else 0.0
+    if end < route['secs']: raise Stop(f'--soak {minutes}: shorter than the route itself ({route["secs"]:g} s)')
+    return dict(route, secs=end, window=(start, end - start))
 
 
 class Stop(Exception):
@@ -225,6 +258,7 @@ class Device:
     def __init__(self, serial, pkg, diag=None):
         self.serial, self.pkg, self.diag = serial, pkg, diag   # diag: a folder for what the device showed when a command got no answer
         self.files = f'/sdcard/Android/data/{pkg}/files'
+        self.gpuctr = False   # tools/gpuctr is on the device (--gpu-counters)
 
     def adb(self, *a, timeout=180, data=False):
         cmd = ['adb'] + (['-s', self.serial] if self.serial else []) + [str(x) for x in a]
@@ -586,32 +620,47 @@ def one_run(dev, gid, route, rd, keep_minutes):
     if route['reach']: at.add(route['reach'][1])
     if route['window']: at |= {route['window'][0], sum(route['window'])}
     shots = set(route['shots'])
-    for t in sorted(x for x in at if x <= route['secs']):
-        time.sleep(max(0.0, t0 + t - time.time()))
-        if not dev.game_alive(): run['exit'] = 'died'; run['died_at_s'] = round(time.time() - t0, 1); break
-        tick = {'at': t, 's': None, 'frame': None}
-        m, n0 = ask(dev, log, n0, 'stats', r'ctl: stats at frame (\d+)')
-        if m: tick['s'], tick['frame'] = round(time.time() - t0, 2), int(m.group(1))
-        tel = dev.sample_telemetry()
-        if tel: tick['tel'] = tel
-        if t in shots:
-            m, n0 = ask(dev, log, n0, f'screenshot {dev.files}/smoke-shots/{rd.name}-{t:g}.png', r'screenshot of frame (\d+).*→ (\S+)')
-            if m:
-                b = dev.read_ext(m.group(2))
-                if b: (rd / f'shot-{t:g}.png').write_bytes(b)
-        run['ticks'].append(tick)
-    else:
-        time.sleep(max(0.0, t0 + route['secs'] - time.time()))
-        if dev.game_alive():
-            dev.ctl('game', do='stop', confirm='true')
-            for _ in range(20):
-                if not dev.game_alive() and not ((dev.status() or {}).get('game') or {}).get('running'): break
-                time.sleep(1)
+    sampler = None
+    try:
+        for t in sorted(x for x in at if x <= route['secs']):
+            time.sleep(max(0.0, t0 + t - time.time()))
+            if not dev.game_alive(): run['exit'] = 'died'; run['died_at_s'] = round(time.time() - t0, 1); break
+            if dev.gpuctr and route['window'] and t == route['window'][0]:   # the counters over the route's window, one line a second (one fewer: it starts late, and must end before Stop)
+                sampler_out = open(rd / 'gpuctr.txt', 'wb')   # a file, not a pipe: nobody reads it before the end, and a soak writes for 30 minutes
+                sampler = subprocess.Popen(['adb'] + (['-s', dev.serial] if dev.serial else []) + ['shell', f'{GPUCTR} 1000 {max(1, int(route["window"][1]) - 1)}'],
+                                           stdin=subprocess.DEVNULL, stdout=sampler_out, stderr=subprocess.STDOUT)
+            tick = {'at': t, 's': None, 'frame': None}
+            m, n0 = ask(dev, log, n0, 'stats', r'ctl: stats at frame (\d+)')
+            if m: tick['s'], tick['frame'] = round(time.time() - t0, 2), int(m.group(1))
+            tel = dev.sample_telemetry()
+            if tel: tick['tel'] = tel
+            if t in shots:
+                m, n0 = ask(dev, log, n0, f'screenshot {dev.files}/smoke-shots/{rd.name}-{t:g}.png', r'screenshot of frame (\d+).*→ (\S+)')
+                if m:
+                    b = dev.read_ext(m.group(2))
+                    if b: (rd / f'shot-{t:g}.png').write_bytes(b)   # hashed after the route: decoding takes seconds the ticks cannot spare
+            run['ticks'].append(tick)
+        else:
+            time.sleep(max(0.0, t0 + route['secs'] - time.time()))
             if dev.game_alive():
-                dev.sh(f'am force-stop {dev.pkg}')
-                time.sleep(2)
-            run['exit'] = 'stopped'
-        else: run['exit'], run['died_at_s'] = 'died', route['secs']
+                dev.ctl('game', do='stop', confirm='true')
+                for _ in range(20):
+                    if not dev.game_alive() and not ((dev.status() or {}).get('game') or {}).get('running'): break
+                    time.sleep(1)
+                if dev.game_alive():
+                    dev.sh(f'am force-stop {dev.pkg}')
+                    time.sleep(2)
+                run['exit'] = 'stopped'
+            else: run['exit'], run['died_at_s'] = 'died', route['secs']
+    finally:   # a Stop inside the route (adb) leaves no sampler running
+        if sampler and sampler.poll() is None and run.get('exit') is None: sampler.kill(); sampler.wait(); sampler_out.close()
+    if sampler:
+        try: sampler.wait(timeout=30)
+        except subprocess.TimeoutExpired: sampler.kill(); sampler.wait()
+        if not sampler_out.closed: sampler_out.close()
+        run['gpuctr'] = parse_gpuctr((rd / 'gpuctr.txt').read_bytes().decode('utf-8', 'replace').replace('\r\n', '\n'))
+    shots = {f.stem[5:]: h for f in sorted(rd.glob('shot-*.png')) for h in [shot_hashes(f.read_bytes())] if h}
+    if shots: run['shots'] = shots
     b = dev.read_ext(log) or b''
     (rd / 'game.log').write_bytes(b)
     le = dev.read('files/last-exit.txt', True)
@@ -667,25 +716,124 @@ def _parse_vka_perf(text):
         bar = float(bm.group(1)) if bm else None
         if pas is not None or bar is not None:
             replay_stats.append((f, pas, bar))
-    return pace_perf, pace_cost, replay_stats
+    shadow = []   # (frame, MB copied a frame, ms in the syncs a frame): vka_perf.c prints "shadow pool" right after the window's pace line, which names the frame
+    last = None
+    for ln in text.splitlines():
+        m = re.search(r'pace up to frame (\d+) ', ln)
+        if m: last = int(m.group(1)); continue
+        m = re.search(r'shadow pool \([\d.]+ s\):.*; a frame: copied ([\d.]+) MB, sync ([\d.]+) ms', ln)
+        if m and last is not None: shadow.append((last, float(m.group(1)), float(m.group(2))))
+    return pace_perf, pace_cost, replay_stats, shadow
+
+
+def png_thumb(data, w, h):
+    """w × h RGB box averages of a PNG (8-bit RGB or RGBA, not interlaced: what screencap writes), None for any other or a damaged PNG. Pure Python: no imaging package needed"""
+    return png_thumbs(data, ((w, h),))[0]
+
+
+def png_thumbs(data, sizes):
+    """png_thumb for several sizes from one decode (a 1920 × 1080 shot takes seconds in pure Python)"""
+    try: return _png_thumbs(data, sizes)
+    except (zlib.error, struct.error, IndexError, ValueError): return [None] * len(sizes)
+
+
+def _png_thumbs(data, sizes):
+    if data[:8] != b'\x89PNG\r\n\x1a\n': return [None] * len(sizes)
+    pos, idat, hdr = 8, [], None
+    while pos + 8 <= len(data):
+        n, kind = struct.unpack_from('>I4s', data, pos)
+        body = data[pos + 8:pos + 8 + n]; pos += 12 + n
+        if kind == b'IHDR': hdr = struct.unpack('>IIBBBBB', body)
+        elif kind == b'IDAT': idat.append(body)
+        elif kind == b'IEND': break
+    if not hdr: return [None] * len(sizes)
+    W, H, depth, ctype, _, _, lace = hdr
+    if depth != 8 or ctype not in (2, 6) or lace or any(W < w or H < h for w, h in sizes): return [None] * len(sizes)
+    bpp = 3 if ctype == 2 else 4
+    raw, stride = zlib.decompress(b''.join(idat)), W * bpp
+    if len(raw) < H * (stride + 1): return [None] * len(sizes)
+    prev, sums = bytearray(stride), [[[0, 0, 0, 0] for _ in range(w * h)] for w, h in sizes]
+    for y in range(H):
+        f, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f > 4: return [None] * len(sizes)
+        if f == 1:
+            for i in range(bpp, stride): row[i] = (row[i] + row[i - bpp]) & 255
+        elif f == 2:
+            for i in range(stride): row[i] = (row[i] + prev[i]) & 255
+        elif f == 3:
+            for i in range(stride): row[i] = (row[i] + ((row[i - bpp] if i >= bpp else 0) + prev[i]) // 2) & 255
+        elif f == 4:
+            for i in range(stride):
+                a, b, c = (row[i - bpp], prev[i], prev[i - bpp]) if i >= bpp else (0, prev[i], 0)
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                row[i] = (row[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        for (w, h), cells in zip(sizes, sums):
+            base = y * h // H * w
+            for x in range(W):
+                o, cell = x * bpp, cells[base + x * w // W]
+                cell[0] += row[o]; cell[1] += row[o + 1]; cell[2] += row[o + 2]; cell[3] += 1
+        prev = row
+    return [[(r // n, g // n, b // n) for r, g, b, n in cells] for cells in sums]
+
+
+def shot_hashes(data):
+    """A screenshot in regress.py's form: dHash (64 bits: brightness gradients of a 9 × 8 thumbnail, hex) and a 16 × 16 RGB thumbnail (hex). The thumbnails
+    are box averages, not sips': compare them with other device runs only, never with a Mac baseline"""
+    a, t = png_thumbs(data, ((9, 8), (16, 16)))
+    if not a or not t: return None
+    g = [0.299 * r + 0.587 * gg + 0.114 * bb for r, gg, bb in a]
+    bits = ''.join('1' if g[y * 9 + x] > g[y * 9 + x + 1] else '0' for y in range(8) for x in range(8))
+    return {'dhash': f'{int(bits, 2):016x}', 'rgb16': bytes(c for p in t for c in p).hex()}
+
+
+def shot_distance(a, b):   # as regress.py: differing dHash bits, mean absolute RGB difference of the 16 × 16 thumbnails
+    x, y = bytes.fromhex(a['rgb16']), bytes.fromhex(b['rgb16'])
+    return bin(int(a['dhash'], 16) ^ int(b['dhash'], 16)).count('1'), round(sum(abs(p - q) for p, q in zip(x, y)) / len(x), 2)
+
+
+def parse_gpuctr(text):
+    """tools/gpuctr's window lines: each counter's sum over the windows and the windows' milliseconds (None without a window line). A counter
+    that any window gives as `na` (this GPU lacks it) stays 'na'."""
+    sums, ms = {}, 0
+    for ln in text.split('\n')[:-1]:   # whole lines only: a sampler stopped mid-line leaves a cut last one
+        kv = dict(re.findall(r'(\w+)=(\w+)', ln.strip()))
+        if not ln.startswith('gpuctr t_ms=') or not all(k in kv for k in ('dt_ms', *GPUCTR_KEYS)): continue
+        ms += int(kv['dt_ms'])
+        for k in GPUCTR_KEYS:
+            v = kv.get(k, 'na')
+            sums[k] = 'na' if v == 'na' or sums.get(k) == 'na' else sums.get(k, 0) + int(v)
+    return dict(sums, ms=ms) if ms else None
+
+
+def driver_id(run):
+    """The GPU driver a run used: the launcher's pick and the readiness line's name and version. None before the readiness line (a run that ended
+    early names only the pick, which would read as another driver)."""
+    return (run.get('driver'), run.get('driver_name'), run.get('driver_version')) if run.get('driver_name') else None
+
+
+def drivers_on_purpose(rep):
+    """--baseline-env / --candidate-env pick different DM_VK_DRIVER lines: the run compares two drivers on purpose"""
+    pick = lambda side: [x for x in (rep.get(side) or {}).get('env') or () if x.startswith('DM_VK_DRIVER=')][-1:]
+    return pick('baseline') != pick('candidate')
 
 
 def read_log(text):
     lines = text.splitlines()
     first = lambda pat: next((m for l in lines for m in [re.search(pat, l)] if m), None)
     m = first(r'\[readiness\] \w+: [^;]*; (.*?), Vulkan ([\d.]+); driver (.*?), driver ID')
+    mv = first(r'\[readiness\] .*?, driver ID \d+, version ([^\s,;]+)')
     drv_vals = [dm.group(1) for l in lines for dm in [re.search(r'env DM_VK_DRIVER=(\S+)', l)] if dm]
     if drv_vals:
         last_drv = drv_vals[-1]
         driver = 'system' if last_drv == 'system' else last_drv.rstrip('/').rsplit('/', 1)[-1]
     else:
         driver = 'system' if m else None
-    pace_perf, pace_cost, replay_stats = _parse_vka_perf(text)
+    pace_perf, pace_cost, replay_stats, shadow = _parse_vka_perf(text)
     return {
         'build': (first(r'\[nxlaunch\] build (\S+)') or [None, None])[1],
         'commit': (first(r'env DM_BUILD_COMMIT=(\w+)') or [None, None])[1],
         'gpu': m.group(1) if m else None, 'vulkan': m.group(2) if m else None,
-        'driver': driver, 'driver_name': m.group(3) if m else None,
+        'driver': driver, 'driver_name': m.group(3) if m else None, 'driver_version': mv.group(1) if mv else None,
         'red': dict(Counter(normalize_red('[RED]' + p) for l in lines if '[RED]' in l for p in l.split('[RED]')[1:])),
         'gates': sorted({re.sub(r'^.*?\[gate\]', '[gate]', l).strip() for l in lines if '[gate]' in l}),
         'missing_shaders': sum('not in the shader library' in l for l in lines),
@@ -697,6 +845,7 @@ def read_log(text):
         'pace_perf': pace_perf,
         'pace_cost': pace_cost,
         'replay_stats': replay_stats,
+        'shadow': shadow,
     }
 
 
@@ -711,7 +860,8 @@ def judge_run(run, route):
         'rss_start_mib': None, 'rss_end_mib': None, 'rss_peak_mib': None, 'rss_drift_mib': None, 'rss_drift_mib_per_min': None,
         'throttled_ticks': None, 'throttled_at_s': None,
         'submits_per_frame': None, 'passes_per_frame': None, 'barriers_per_frame': None,
-        'replay_ms': None, 'gpu_busy_p50_ms': None,
+        'replay_ms': None, 'gpu_busy_p50_ms': None, 'shadow_mb_per_frame': None, 'shadow_cpu_ms': None,
+        **{k: None for k, _ in GPUCTR_KEYS.values()},
     }
     if route['reach']:
         n, s = route['reach']
@@ -749,6 +899,13 @@ def judge_run(run, route):
             if bar_l: out['barriers_per_frame'] = round(statistics.median(bar_l), 1)
             if recs: out['replay_ms'] = round(statistics.median(recs), 2)
             if gpus: out['gpu_busy_p50_ms'] = round(statistics.median(gpus), 2)
+            sh = _win(run.get('shadow') or [])
+            if sh: out['shadow_mb_per_frame'], out['shadow_cpu_ms'] = round(statistics.median(r[1] for r in sh), 3), round(statistics.median(r[2] for r in sh), 3)
+            g = run.get('gpuctr')
+            if g and out['fps']:   # the counters' rate over their own windows, over the game's frame rate in the route's window
+                for k, (key, unit) in GPUCTR_KEYS.items():
+                    v = g.get(k, 'na')
+                    out[key] = 'na' if v == 'na' else round(v * 1000.0 / g['ms'] / out['fps'] / unit, 3)
 
     if run.get('exit') == 'stopped':
         if route['window']:
@@ -798,13 +955,17 @@ def failures(run, route):
     return f
 
 
-def judge(base, cand, route):
+def judge(base, cand, route, drivers_compared=False):
+    drivers = sorted({driver_id(r) for r in base + cand} - {None}, key=str)
+    if len(drivers) > 1 and not drivers_compared:   # two drivers nobody asked for measure the drivers, not the change: no verdict
+        return 'ERROR', ['GPU drivers differ between the runs: ' + ' | '.join(' '.join(str(x) for x in d if x) for d in drivers)], [], {'drivers': [list(d) for d in drivers]}
     lv = {'NEW-FAIL': [], 'REGRESSION': [], 'CHANGED': []}
     kinds = lambda runs: {re.sub(r' \(.*\)$', '', x) for r in runs for x in failures(r, route)}
     bf, known = kinds(base), []
     for k in sorted(kinds(cand)): (known if k in bf else lv['NEW-FAIL']).append(k)
     def compare(key, worse_up, pct, floor=0.0, gate=True, changed_pct=1.0, changed_floor=0.0):
-        b = [r[key] for r in base if r.get(key) is not None]; c = [r[key] for r in cand if r.get(key) is not None]
+        num = lambda r: isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)   # `na` (a counter the GPU lacks) is no number
+        b = [r[key] for r in base if num(r)]; c = [r[key] for r in cand if num(r)]
         if not b or not c: return None
         bm, cm = statistics.median(b), statistics.median(c)
         spread = round(max(b) - min(b), 3)
@@ -831,7 +992,15 @@ def judge(base, cand, route):
         'barriers_per_frame': compare('barriers_per_frame', True, 15.0, 6.0, gate=False, changed_pct=15.0),
         'replay_ms': compare('replay_ms', True, 15.0, 0.4, gate=False, changed_pct=15.0),
         'gpu_busy_p50_ms': compare('gpu_busy_p50_ms', True, 15.0, 1.0, gate=False, changed_pct=15.0),
+        'shadow_mb_per_frame': compare('shadow_mb_per_frame', True, 15.0, 0.2, gate=False, changed_pct=10.0),   # ShadowBufferPool copies (Mali stock)
+        'shadow_cpu_ms': compare('shadow_cpu_ms', True, 15.0, 0.1, gate=False, changed_pct=10.0),
+        'ext_rd_mb_per_frame': compare('ext_rd_mb_per_frame', True, 10.0, 0.5, changed_pct=3.0),   # external memory traffic: what a tile-based GPU pays for attachment loads and stores
+        'ext_wr_mb_per_frame': compare('ext_wr_mb_per_frame', True, 10.0, 0.5, changed_pct=3.0),
+        'gpu_mcy_per_frame': compare('gpu_mcy_per_frame', True, 15.0, 0.2, gate=False, changed_pct=5.0),
+        'frag_mcy_per_frame': compare('frag_mcy_per_frame', True, 15.0, 0.5, gate=False, changed_pct=5.0),
+        'tiler_mcy_per_frame': compare('tiler_mcy_per_frame', True, 15.0, 0.05, gate=False, changed_pct=5.0),
     }
+    d['drivers'] = [list(x) for x in drivers]
     if any(r.get('throttled_ticks') is not None for r in base + cand):
         tb = max((r.get('throttled_ticks') or 0 for r in base), default=0)
         tc = max((r.get('throttled_ticks') or 0 for r in cand), default=0)
@@ -847,6 +1016,17 @@ def judge(base, cand, route):
     mb = max((r.get('missing_shaders', 0) for r in base), default=0); mc = max((r.get('missing_shaders', 0) for r in cand), default=0)
     d['missing_shaders'] = {'baseline': mb, 'candidate': mc}
     if mc > max(mb * TOL['missing_x'], mb + 5): lv['REGRESSION'].append(f'shaders not in the library {mb} → {mc}')
+    d['shots'] = {}
+    for t in sorted({t for r in cand for t in r.get('shots') or {}}, key=float):   # as regress.py: each candidate shot against its nearest baseline shot, beyond twice the baselines' own spread
+        bs = [r['shots'][t] for r in base if t in (r.get('shots') or {})]; cs = [r['shots'][t] for r in cand if t in (r.get('shots') or {})]
+        if not bs or not cs: continue
+        noise = max([shot_distance(x, y)[1] for i, x in enumerate(bs) for y in bs[i + 1:]] or [0])
+        near = [min((shot_distance(x, y) for x in bs), key=lambda v: v[1]) for y in cs]
+        bits, diff = min(near, key=lambda v: v[1])   # what every candidate run with this shot shows: one run's shot can catch a fade the route's timing moves (as new [RED] kinds)
+        d['shots'][t] = {'dhash_bits': bits, 'rgb_diff': diff, 'baseline_noise': noise, 'worst_rgb_diff': max(v[1] for v in near)}
+        if diff > max(TOL['rgb_diff'], 2 * noise) and bits > TOL['dhash_bits'] // 2 or bits > TOL['dhash_bits'] and diff > max(TOL['rgb_diff'] / 2, 2 * noise):
+            lv['REGRESSION'].append(f'screenshot at {t} s differs (dHash {bits} bits, RGB {diff})')
+        elif diff > max(TOL['rgb_diff'] / 2, 2 * noise): lv['CHANGED'].append(f'screenshot at {t} s moved (RGB {diff})')
     status = next((k for k in ('NEW-FAIL', 'REGRESSION', 'CHANGED') if lv[k]), 'PASS')
     return status, [x for k in ('NEW-FAIL', 'REGRESSION', 'CHANGED') for x in lv[k]], known, d
 
@@ -924,6 +1104,10 @@ def write_report(rep, out):
             if r.get('barriers_per_frame') is not None: tel.append(f'barriers {r["barriers_per_frame"]}')
             if r.get('replay_ms') is not None: tel.append(f'replay {r["replay_ms"]} ms')
             if r.get('gpu_busy_p50_ms') is not None: tel.append(f'GPU p50 {r["gpu_busy_p50_ms"]} ms')
+            if r.get('shadow_mb_per_frame') is not None: tel.append(f'shadow copies {r["shadow_mb_per_frame"]} MB / {r.get("shadow_cpu_ms")} ms a frame')
+            if r.get('ext_rd_mb_per_frame') is not None:
+                tel.append(f'memory read/written {r["ext_rd_mb_per_frame"]}/{r.get("ext_wr_mb_per_frame")} MB a frame, '
+                           f'GPU/fragment/tiler {r.get("gpu_mcy_per_frame")}/{r.get("frag_mcy_per_frame")}/{r.get("tiler_mcy_per_frame")} Mcycles a frame')
             md.append(f'  - run {r["n"]} {r["side"]}: {r.get("exit")}, frame {r.get("max_frame")}, fps {r.get("fps")}, p50/p95 {r.get("frame_p50")}/{r.get("frame_p95")} ms'
                       + (', ' + ', '.join(tel) if tel else '')
                       + (f', {r["error"]}' if r.get('error') else '') + (f', prepared in {r["prepared_s"]} s' if r.get('prepared_s') else ''))
@@ -984,7 +1168,7 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
             if b is not None and f.startswith('./'): (rd / 'save' / f[2:]).parent.mkdir(parents=True, exist_ok=True); (rd / 'save' / f[2:]).write_bytes(b)
         r.update(n=n, side=side, prepared_s=prepared, save_files=nfiles, battery_start_c=start_battery_c, battery_c=dev.battery_c())
         r.pop('timing', None); r.pop('interval', None); r.pop('pace', None)
-        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None)
+        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None)
         g['runs'].append(r)
         tel_msg = []
         if r.get('power_w') is not None: tel_msg.append(f'{r["power_w"]} W ({r.get("mw_per_frame")} mW/f)')
@@ -994,13 +1178,14 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
         dev.app(f'rm -rf {dev.files}/saves-smoke')
         dev.sh(f'rm -rf {dev.files}/saves-smoke')
     base = [r for r in g['runs'] if r['side'] == 'baseline']; cand = [r for r in g['runs'] if r['side'] == 'candidate']
-    g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route)
+    g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep))
 
 
 def cmd_run(a):
-    games = [x.strip().upper() for x in a.games.split(',') if x.strip()]
+    games = expand_games(a.games)
     extra = dict(x.split('=', 1) for x in a.route)
     routes = load_routes(games, {k.upper(): v for k, v in extra.items()})
+    if a.soak is not None: routes = {g: soak(r, a.soak) for g, r in routes.items()}
     a.order = a.order.upper()
     if not re.fullmatch(r'[AB]+', a.order) or 'A' not in a.order or 'B' not in a.order: raise Stop('--order: A (baseline) and B (candidate) runs, such as ABBA')
     apks = {s: {'apk': Path(p).name, 'path': str(Path(p).resolve()), 'sha256': sha256(p)} for s, p in (('baseline', a.baseline), ('candidate', a.candidate))}
@@ -1031,6 +1216,12 @@ def cmd_run(a):
     if cand_env: rep['candidate']['env'] = cand_env
     kept, status = Kept(dev, out), 0
     try:
+        if a.gpu_counters:   # tools/gpuctr onto the device, and one short sample: a device that refuses the counters stops here, before any run
+            dev.gpuctr = True   # from here on the finally removes it
+            dev.put(Path(a.gpu_counters).read_bytes(), GPUCTR); dev.sh(f'chmod 755 {GPUCTR}')
+            probe = dev.sh(f'{GPUCTR} 100 1', timeout=60)
+            if not re.search(r'^gpuctr t_ms=', probe, re.M): raise Stop(f'--gpu-counters: the sampler gives no counters here: {probe[-300:]}')
+            rep['device']['gpuctr'] = next((ln for ln in probe.splitlines() if ln.startswith('gpuctr gpu ')), None)
         if a.run_fan_mode is not None:
             dev.put_setting('fan_mode', a.run_fan_mode)
             rep['device']['env'] = dev.env_snapshot()
@@ -1042,6 +1233,7 @@ def cmd_run(a):
             write_report(rep, out)
     finally:
         rep['restore'] = kept.restore()
+        if dev.gpuctr: dev.sh(f'rm -f {GPUCTR} {TMP}/put')   # after the restore: an adb failure here cannot skip it
         runs = [r for g in rep['games'].values() for r in g.get('runs', [])]
         for side in ('baseline', 'candidate'):
             rep[side]['commit'] = next((r['commit'] for r in runs if r['side'] == side and r.get('commit')), None)
@@ -1067,17 +1259,19 @@ def cmd_rejudge(a):
             log = out / gid / f'{r["n"]:02d}-{r["side"]}' / 'game.log'
             if not log.is_file(): continue
             r.update(read_log(log.read_text(encoding='utf-8', errors='replace'))); r.update(judge_run(r, route))
+            shots = {f.stem[5:]: h for f in sorted(log.parent.glob('shot-*.png')) for h in [shot_hashes(f.read_bytes())] if h}
+            if shots: r['shots'] = shots
             r.pop('timing', None); r.pop('interval', None); r.pop('pace', None)
-        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None)
+        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None)
         base = [r for r in g.get('runs', []) if r['side'] == 'baseline']; cand = [r for r in g.get('runs', []) if r['side'] == 'candidate']
-        if base and cand: g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route)
+        if base and cand: g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep))
     write_report(rep, out)
     print((out / 'report.md').read_text(encoding='utf-8'))
     return 1 if {g['status'] for g in rep['games'].values()} & {'NEW-FAIL', 'REGRESSION'} else 0
 
 
 def cmd_routes(a):
-    games = [x.strip().upper() for x in a.games.split(',')] if a.games else sorted(p.parent.name for p in (REPO / 'games').glob('*/smoke.tsv'))
+    games = expand_games(a.games) if a.games else sorted(p.parent.name for p in (REPO / 'games').glob('*/smoke.tsv'))
     extra = {k.upper(): v for k, v in (x.split('=', 1) for x in a.route)}
     bad = 0
     for g in games:
@@ -1102,6 +1296,8 @@ def main(argv):
     r.add_argument('--run-fan-mode', help='Settings.System fan_mode value during timed game runs (e.g. 0 for Off)')
     r.add_argument('--baseline-env', action='append', default=[], metavar='KEY=VAL', help='Extra env-<id>.txt line(s) for baseline runs')
     r.add_argument('--candidate-env', action='append', default=[], metavar='KEY=VAL', help='Extra env-<id>.txt line(s) for candidate runs')
+    r.add_argument('--soak', type=int, metavar='MINUTES', help='each route stretched to this many minutes, measured from its window to the end (the soak set: --games soak)')
+    r.add_argument('--gpu-counters', metavar='GPUCTR', help='tools/gpuctr build (Mali): external memory bytes and GPU cycles per frame over the route window')
     a = p.parse_args(argv)
     sys.stdout.reconfigure(errors='replace')   # a console in a code page without the report's arrows
     try: return {'run': cmd_run, 'routes': cmd_routes, 'rejudge': cmd_rejudge}[a.cmd](a)

@@ -1,0 +1,13 @@
+[package]
+name = "rt-rendergraph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+description = "Render graph for the Vulkan replay: pass-level barriers and planning for tile-based GPUs"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rt-ir = { path = "../rt-ir" }

@@ -331,6 +331,97 @@ class Telemetry(unittest.TestCase):
         log_sys = LOG + '[nxlaunch] env DM_VK_DRIVER=system\n'
         self.assertEqual(ds.read_log(log_sys)['driver'], 'system')
 
+    def test_route_sets_and_soak(self):
+        self.assertEqual(ds.expand_games('0100000000010000, mali-core,0100abc'), ['0100000000010000', '010015100B514000', '0100B99019412000', '0100ABC'])
+        for g in {g for x in ds.route_sets().values() for g in x}: self.assertTrue((REPO / 'games' / g / 'smoke.tsv').is_file(), g)   # every set's game has its route
+        r = ds.soak(ds.read_route(ROUTE), 30)
+        self.assertEqual((r['secs'], r['window'], r['reach'], r['shots']), (1800.0, (60.0, 1740.0), (2400, 60.0), [70.0, 95.0]))
+        self.assertEqual(ds.soak(ds.read_route('save\tnew\nreach\t1800@60\n'), 2)['window'], (60.0, 60.0))   # no window: from the reach second
+        with self.assertRaises(ds.Stop): ds.soak(ds.read_route(ROUTE), 1)
+
+    def test_shadow_copies(self):   # vka_perf.c's "shadow pool" line after each pace line: MB copied and time in the syncs a frame, the window's median
+        log = ''.join(f'[dm] [vk] pace up to frame {f} (5.0 s): interval 2 100 %; 30.0 fps; GPU busy p50/p90 20.0/30.0 ms\n'
+                      f'[dm] [vk] shadow pool (5.0 s): slabs=3 syncs=150 fast_skips=10 (6.7%) pages_copied=900 hot_chunks=2; a frame: copied {mb} MB, sync {ms} ms\n'
+                      for f, mb, ms in ((3500, 9.0, 0.9), (3800, 2.0, 0.2), (4100, 2.4, 0.3), (4400, 2.2, 0.25)))
+        x = ds.read_log(log)
+        self.assertEqual(x['shadow'][0], (3500, 9.0, 0.9))
+        j = ds.judge_run(run(ticks=ticks((60, 3600), (100, 6000)), **{k: x[k] for k in ('pace', 'shadow')}), ds.read_route(ROUTE))
+        self.assertEqual((j['shadow_mb_per_frame'], j['shadow_cpu_ms']), (2.2, 0.25))   # 3500 is before the window
+        self.assertEqual(ds.read_log(log.replace('; a frame: copied', '; old line'))['shadow'], [])   # older builds print no per-frame part
+
+    def test_screenshots(self):   # PNG thumbnails with every filter type, and shots judged against the baseline's own spread as regress.py does
+        import struct, zlib
+
+        def png(px, W, H, bpp=4):   # rows filtered in turn with filters 0..4, as an encoder may
+            raw, prev = b'', bytes(W * bpp)
+            for y in range(H):
+                row, f, out = bytes(px[y * W * bpp:(y + 1) * W * bpp]), y % 5, bytearray()
+                for i, v in enumerate(row):
+                    a, b, c = (row[i - bpp], prev[i], prev[i - bpp]) if i >= bpp else (0, prev[i], 0)
+                    p = a + b - c; pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    out.append((v - (0, a, b, (a + b) // 2, a if pa <= pb and pa <= pc else b if pb <= pc else c)[f]) & 255)
+                raw += bytes([f]) + bytes(out); prev = row
+            chunk = lambda k, d: struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
+            return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 6 if bpp == 4 else 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+        W, H = 32, 20
+        grad = [v for y in range(H) for x in range(W) for v in (x * 8, y * 12, (x * y) % 256, 255)]
+        self.assertEqual(ds.png_thumb(png(grad, W, H), 2, 1), [(60, 114, 68), (188, 114, 112)])   # box averages of each half
+        rgb = [v for i, v in enumerate(grad) if i % 4 != 3]
+        self.assertEqual(ds.png_thumb(png(rgb, W, H, 3), 2, 1), ds.png_thumb(png(grad, W, H), 2, 1))
+        self.assertIsNone(ds.png_thumb(b'not a png', 2, 2))
+        good = png(grad, W, H)
+        for bad in (good[:60], good[:33] + good[40:], good[:-40]):   # cut off, a short header, a cut stream: no thumbnail, never an exception
+            self.assertIsNone(ds.png_thumb(bad, 2, 1))
+        self.assertIsNone(ds.shot_hashes(good[:60]))
+        same, black = ds.shot_hashes(png(grad, W, H)), ds.shot_hashes(png([0, 0, 0, 255] * (W * H), W, H))
+        self.assertEqual(ds.shot_distance(same, same), (0, 0.0))
+        route = ds.read_route(ROUTE)
+        ok = run(reached=True, fps=59.8, shots={'70': same})
+        self.assertEqual(ds.judge([ok, ok], [ok], route)[0], 'PASS')
+        status, why, _, d = ds.judge([ok, ok], [dict(ok, shots={'70': black})], route)
+        self.assertEqual(status, 'REGRESSION'); self.assertTrue(why[0].startswith('screenshot at 70 s differs'), why)
+        status, _, _, d = ds.judge([ok, ok], [dict(ok, shots={'70': black}), ok], route)   # one candidate run caught a fade: not every run shows it
+        self.assertEqual((status, d['shots']['70']['rgb_diff']), ('PASS', 0.0)); self.assertGreater(d['shots']['70']['worst_rgb_diff'], 100)
+
+    def test_gpu_counters_per_frame(self):   # tools/gpuctr's windows over the game's frame rate; `na` (a counter the GPU lacks) stays na and is not compared
+        text = ('gpuctr gpu hwcpipe_id=14 cores=4 bus_width=128\ngpuctr skip name=frag_cy msg=x\n'
+                'gpuctr t_ms=1000 dt_ms=1000 ext_rd_by=900000000 ext_wr_by=600000000 gpu_cy=300000000 frag_cy=na tiler_cy=6000000\n'
+                'gpuctr error=sample_now msg=x\n'
+                'gpuctr t_ms=3000 dt_ms=2000 ext_rd_by=1800000000 ext_wr_by=1200000000 gpu_cy=600000000 frag_cy=na tiler_cy=12000000\n')
+        g = ds.parse_gpuctr(text)
+        self.assertEqual(g, {'ext_rd_by': 2700000000, 'ext_wr_by': 1800000000, 'gpu_cy': 900000000, 'frag_cy': 'na', 'tiler_cy': 18000000, 'ms': 3000})
+        self.assertIsNone(ds.parse_gpuctr('gpuctr error=open_dev_mali0 errno=13 (Permission denied)\n'))
+        self.assertEqual(ds.parse_gpuctr(text + 'gpuctr t_ms=4000 dt_ms=1000 ext_rd_by=9'), g)   # a line the stopped sampler cut off is left out
+        self.assertEqual(ds.parse_gpuctr(text + 'gpuctr t_ms=4000 dt_ms=1000 ext_rd_by=9\n'), g)
+        route = ds.read_route(ROUTE)
+        j = ds.judge_run(run(ticks=ticks((60, 3600), (100, 4800)), gpuctr=g), route)   # 30 fps
+        self.assertEqual((j['fps'], j['ext_rd_mb_per_frame'], j['ext_wr_mb_per_frame'], j['gpu_mcy_per_frame'], j['frag_mcy_per_frame'], j['tiler_mcy_per_frame']),
+                         (30.0, 30.0, 20.0, 10.0, 'na', 0.2))
+        self.assertIsNone(ds.judge_run(run(ticks=ticks((60, 3600), (100, 4800))), route)['ext_rd_mb_per_frame'])   # no --gpu-counters
+        ok = run(reached=True, fps=30.0, frame_p95=34.0, ext_rd_mb_per_frame=30.0, ext_wr_mb_per_frame=20.0, frag_mcy_per_frame='na')
+        status, why, _, d = ds.judge([ok, dict(ok, ext_rd_mb_per_frame=30.4)], [dict(ok, ext_rd_mb_per_frame=36.0)], route)
+        self.assertEqual(status, 'REGRESSION'); self.assertTrue(any(x.startswith('ext_rd_mb_per_frame 30.2 → 36') for x in why), why)
+        self.assertIsNone(d['frag_mcy_per_frame'])
+        self.assertEqual(ds.judge([ok], [dict(ok, ext_rd_mb_per_frame=24.0)], route)[0], 'CHANGED')   # less traffic: reported, never a failure
+
+    def test_drivers_must_match(self):   # runs on two GPU drivers measure the drivers: no verdict
+        route = ds.read_route(ROUTE)
+        panvk = run(reached=True, fps=30.0, driver='panvk', driver_name='PanVK', driver_version='0x6802063')
+        stock = dict(panvk, driver='system', driver_name='Mali-G57', driver_version='0x1')
+        status, why, _, d = ds.judge([panvk], [stock], route)
+        self.assertEqual(status, 'ERROR'); self.assertIn('GPU drivers differ', why[0]); self.assertEqual(len(d['drivers']), 2)
+        self.assertEqual(ds.judge([panvk], [dict(panvk, driver_version='0x2')], route)[0], 'ERROR')   # another version of the same driver
+        self.assertEqual(ds.judge([panvk], [dict(panvk, fps=30.1)], route)[0], 'PASS')
+        self.assertEqual(ds.judge([panvk], [run(reached=True, fps=30.0)], route)[0], 'PASS')   # a run whose log names no driver (it ended early) does not count
+        self.assertEqual(ds.read_log(LOG)['driver_version'], '0x6802063')
+        mali = '[nxlaunch] [readiness] 010015100B514000: WARN; Mali-G57, Vulkan 1.3.225; driver Mali-G57 (v1.r40p0-01eac0.b0), driver ID 9, version 0xa000000, the system\'s driver; RAM 7.7 GiB\n'
+        self.assertEqual((ds.read_log(mali)['driver_name'], ds.read_log(mali)['driver_version']), ('Mali-G57 (v1.r40p0-01eac0.b0)', '0xa000000'))
+        early = run(exit='died', driver='panvk')   # ended before the readiness line: only the launcher's pick, no other driver
+        self.assertEqual(ds.judge([panvk], [early], route)[0], 'NEW-FAIL')
+        self.assertEqual(ds.judge([panvk], [stock], route, drivers_compared=True)[0], 'PASS')   # --candidate-env DM_VK_DRIVER=...: two drivers on purpose
+        self.assertTrue(ds.drivers_on_purpose({'baseline': {}, 'candidate': {'env': ['DM_VK_DRIVER=system']}}))
+        self.assertFalse(ds.drivers_on_purpose({'baseline': {'env': ['X=1']}, 'candidate': {'env': ['X=2']}}))
+
     def test_vka_perf_counters_and_fallback(self):
         log = LOG + (
             '[dm] [vk] pace up to frame 4000 (5.0 s): interval 1 100 %; 59.8 fps; GPU busy p50/p90 12.1/21.0 ms, recording start to GPU end p50/p90 14.0/15.0 ms; replay recording 3.3 ms a frame (its CPU 3.1), 713 draws\n'

@@ -139,6 +139,10 @@ static void add_pools(const uint8_t *d, size_t n) {   // the replay's pool list,
         if (!dec_addr(NULL, &a.mem, 0, 0) || !a.mem) RFAIL("a pool lies in no captured region");
         if (nvn_hm_get(&g_seen_pool, &a.mem)) continue; nvn_hm_put(&g_seen_pool, &a.mem, (void *)1);
         mtl_pool_add((void *)(uintptr_t)a.mem, a.size); nvn_dirty_add_range((void *)(uintptr_t)a.mem, a.size); rp_pools_added++;
+        // A pool is placed lazily, when the game first takes a GPU address in it (hle_nvn.c, mtl_pool_need). Those calls happened in the live run, before the frame,
+        // so the replay asks for every captured pool now: otherwise, where pools are placed lazily, no buffer, index or uniform range of the frame is in placed memory.
+        // Shader-code pools, which the live run may leave unplaced, are placed too: more memory than live, the same pictures
+        mtl_pool_need((void *)(uintptr_t)a.mem, a.size, "a captured pool (nxreplay)");
     }
 }
 // A TPIX chunk: the image made as the replay makes it (vka_tex_get), then its levels and slices copied in from the captured bytes
@@ -274,8 +278,10 @@ __attribute__((visibility("default"))) int nxhost_replay(int argc, char **argv) 
     head_get(head, hn, "frame", frame, sizeof frame); head_get(head, hn, "build", build, sizeof build); head_get(head, hn, "backend", backend, sizeof backend);
     if (strcmp(backend, "vulkan")) RFAIL("the capture is of the %s replay: this replayer replays Android captures (DM_NVN_CAPTURE on the phone)", backend);
     if (strcmp(title, DM_GAME_ID)) RFAIL("the capture is of %s, this replayer is built for %s", title, DM_GAME_ID);
-    if (ln != strlen(cap_layout()) || memcmp(lay, cap_layout(), ln)) RFAIL("the capture's record layout differs from this build's (nvn_obj.h changed since the capture): capture again");
+    if (ln != strlen(cap_layout()) || memcmp(lay, cap_layout(), ln)) RFAIL("the capture's record layout differs from this build's (nvn_obj.h or ir/ops.toml changed since the capture): capture again");
     if (!head_get(head, hn, "iface", v, sizeof v) || atoi(v) != VCAP_IFACE) RFAIL("the capture's shader interface hashes are of another kind: capture again");
+    // the IR schema the records follow (ir/ops.toml); a capture without the line predates it and has schema 1's records, as the layout check above holds
+    if (head_get(head, hn, "ir_schema", v, sizeof v) && strtoul(v, NULL, 10) != IR_SCHEMA_VERSION) RFAIL("the capture's command IR is schema %s, this build reads schema %u: capture again", v, IR_SCHEMA_VERSION);
     printf("capture %s: %s frame %s, build %s, host %s, chain %s (this build: chain %s)\n", path, title, frame, build, commit, chain, DMSH_CHAIN);
     apply_env(head, hn);
     setenv("DM_VK_STATS", "0", 0);   // frame numbers jump between replays: no every-300-frames lines

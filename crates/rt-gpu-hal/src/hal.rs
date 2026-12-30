@@ -54,6 +54,24 @@ pub const PN_QUIRK_NO_SAMPLER_MINMAX: u32 = 1 << 12;
 /// Tile-based GPU where mid-pass render-pass splits with LOAD_OP_LOAD cause costly tile store+reload; default DM_VK_CHUNK_PASS=0 when unset.
 pub const PN_QUIRK_NO_MIDPASS_SPLIT: u32 = 1 << 13;
 
+/// Quirk bits with no reader yet, so `evaluate_hal` never sets them (a bit is set only where
+/// code acts on it). Each gets its reader with its phase: `SLOW_DYNAMIC_PIPELINE` with the
+/// pipeline strategy (`rt-pso`; intended for Qualcomm and Mali stock, PowerVR, generic),
+/// `HOST_SIGNALED_TIMELINE` with the scheduler (Turnip; `vka_dev.c` probes timelines itself
+/// today), `PREFER_AFBC_READONLY` with tile-friendly image layouts (`rt-texture`; every backend),
+/// `PANEL_REFRESH_CAP` with the pacer. Then the bit leaves this mask.
+pub const PN_QUIRK_RESERVED_MASK: u32 = PN_QUIRK_SLOW_DYNAMIC_PIPELINE
+    | PN_QUIRK_HOST_SIGNALED_TIMELINE
+    | PN_QUIRK_PREFER_AFBC_READONLY
+    | PN_QUIRK_PANEL_REFRESH_CAP;
+/// Quirk bits that report a probed capability (the `hal:` log line, conformance). Code that
+/// depends on the capability reads its own probe; these bits are facts, not switches.
+pub const PN_QUIRK_FACT_MASK: u32 = PN_QUIRK_NO_D24_S8
+    | PN_QUIRK_SMALL_PUSH_CONSTANTS
+    | PN_QUIRK_NO_SPARSE_BINDING
+    | PN_QUIRK_NO_SAMPLER_MINMAX
+    | PN_QUIRK_SCALED_VERTEX_CVT;
+
 /// Bitmask covering all 7 BCn format families (bits 0..6 = BC1..BC7).
 pub const PN_BCN_MASK_ALL: u8 = 0x7F;
 /// Bitmask indicating no native BCn format support.
@@ -169,6 +187,18 @@ pub struct PnHalProfile {
     pub staging_budget_mb: u32,
     pub packer_recommended_workers: u32,
     pub packer_mem_budget_mb: u32,
+    /// ShadowBufferPool: prefer a host-cached memory type for new slabs, flushing CPU writes and
+    /// invalidating before CPU reads where that type is not coherent. Off on every backend until a
+    /// device A/B turns it on per backend; `DM_VK_SHADOW_CACHED` overrides it at run time.
+    pub shadow_cached: bool,
+    /// Dirty-page checks skip ranges and 64-page chunks by their newest generation instead of
+    /// reading every page (same answers). Off on every backend until a device A/B turns it on;
+    /// `DM_DIRTY_CHUNK` overrides it at run time.
+    pub dirty_chunk: bool,
+    /// A done GPU write into a buffer texture's storage re-uploads only the rows it and the
+    /// pending writes cover. Off on every backend until a device A/B turns it on;
+    /// `DM_VK_GW_ROWS` overrides it at run time.
+    pub gw_rows: bool,
 }
 
 pub fn classify_backend(driver_id: i32, vendor_id: u32, _api_version: u32) -> PnGpuBackend {
@@ -366,6 +396,7 @@ pub fn evaluate_hal(input: &PnHalProbeInput) -> PnHalProfile {
     if input.scaled_vertex_probed && input.scaled_vertex_missing > 0 {
         quirks |= PN_QUIRK_SCALED_VERTEX_CVT;
     }
+    quirks &= !PN_QUIRK_RESERVED_MASK;
 
     let ram_mb = if input.ram_total_mb == 0 {
         8192
@@ -415,6 +446,9 @@ pub fn evaluate_hal(input: &PnHalProbeInput) -> PnHalProfile {
         staging_budget_mb,
         packer_recommended_workers,
         packer_mem_budget_mb,
+        shadow_cached: false,
+        dirty_chunk: false,
+        gw_rows: false,
     }
 }
 

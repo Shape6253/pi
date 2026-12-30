@@ -10,9 +10,12 @@ members = [
     "peanuts-pack",
     "rt-config",
     "rt-gpu-hal",
+    "rt-rendergraph",
     "rt-framegen",
     "rt-companion",
     "conformance",
+    "nvn-ir-gen",
+    "rt-ir",
 ]
 
 [workspace.package]
