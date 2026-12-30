@@ -66,7 +66,7 @@ static void module_open(void) {
         .texel_atomics = (vka_hal_quirks() & PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP) != 0,
         .defaults = vka_hal_defaults(),
         .one_lane = one_lane, .one_lane_count = DM_GAME_NSUBGROUP_ONE_LANE, .centroid = centroid, .centroid_count = DM_GAME_NCENTROID_INPUT,
-        .decode = ZSTD_decompress, .pool = module_pool, .table_record = module_table, .flat_inputs = vka_memu_fs_flat, .capture = vka_tf_words,
+        .decode = ZSTD_decompress, .pool = module_pool, .table_record = module_table, .flat_inputs = pn_pso_memu_fs_flat, .capture = vka_tf_words,
         .log = module_log, .red = module_red,
     };
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
@@ -203,12 +203,12 @@ int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask) {
 unsigned vka_shader_imgdecl_count(void) { return pn_vkb_shaders_declaring(); }   // PEANUTS: for the ctl stats line (vka_ctl.c)
 vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) { return (vka_shader *)pn_vkb_shader_make(L, key); }
 
-// A shader of the game's library by key, the library loaded if it is not yet (the prewarm threads, vka_pso.c); NULL = no library, not in it, or refused
 vka_shader *vka_shader_by_key(uint64_t key) {
     const vka_shlib *L = lib_load();
     if (!L) return NULL;
     if (V.memu && !vka_shlib_find(L, key)) { vka_shader *d = vka_memu_by_key(key); if (d) return d; }   // a task / mesh shader's compute or vertex form (the prewarm list's)
-    lib_find(key, &L);
+    const dmsh_vk_entry *found = lib_find(key, &L);
+    if (!found) return NULL;
     return vka_shader_make(L, key);
 }
 // the keys of the library's entries of one stage (DMSH_VK_STAGE_*), at most max of them in out, in key order: how many the library has (more than max: only

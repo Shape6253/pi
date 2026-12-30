@@ -47,8 +47,17 @@ struct Slot {
     /// Counts its uses, and the reports of this one.
     number: AtomicU32,
     reports: AtomicU32,
+    /// When this slot's submission began on the host monotonic clock (`ns`).
+    begin_ns: AtomicU64,
     kept: [Use; KEPT],
     ran: Ran,
+}
+
+/// Flags drivers whose reported `timestampPeriod` makes a single submission's GPU span exceed the
+/// host wall time from submission begin to completion by more than 1.5x.
+#[inline]
+pub(super) fn timestamp_period_suspect(gpu_span_ns: u64, wall_ns: u64) -> bool {
+    wall_ns > 2_000_000 && gpu_span_ns > wall_ns.saturating_mul(3) / 2
 }
 
 impl Slot {
@@ -98,6 +107,7 @@ pub(super) struct Times {
     first_top: AtomicU64,
     /// How long a part must be to be logged, in ms (the bits of an `f64`).
     longest: AtomicU64,
+    period_warned: AtomicBool,
     frames: [Frame; FRAMES],
 }
 
@@ -126,6 +136,7 @@ impl Times {
                     parts: AtomicU32::new(0),
                     number: AtomicU32::new(0),
                     reports: AtomicU32::new(0),
+                    begin_ns: AtomicU64::new(0),
                     kept: [const {
                         Use {
                             number: AtomicU32::new(0),
@@ -141,6 +152,7 @@ impl Times {
             seen: AtomicU32::new(0),
             first_top: AtomicU64::new(0),
             longest: AtomicU64::new(200f64.to_bits()),
+            period_warned: AtomicBool::new(false),
             frames: [const {
                 Frame {
                     number: AtomicU64::new(0),
@@ -291,10 +303,34 @@ impl Times {
     }
 
     /// The work of slot `k` is done: its parts' times go to its frame.
+    #[cfg(test)]
     pub fn slot_done(&self, h: &PnVkbExecHost, d: &Device, k: u32) {
+        let _ = self.slot_done_span(h, d, k);
+    }
+
+    fn slot_done_checked(&self, h: &PnVkbExecHost, d: &Device, k: u32) {
+        let Some((tick, span_ns)) = self.slot_done_span(h, d, k) else {
+            return;
+        };
+        let begin_ns = self.slot(k).begin_ns.load(Relaxed);
+        let wall_ns = if begin_ns != 0 {
+            (h.now)().saturating_sub(begin_ns)
+        } else {
+            0
+        };
+        if timestamp_period_suspect(span_ns, wall_ns) && !self.period_warned.swap(true, Relaxed) {
+            h.red(format!(
+                "GPU time: timestampPeriod {tick:.2} ns looks too high (GPU span {:.1} ms vs wall {:.1} ms)",
+                span_ns as f64 / 1e6,
+                wall_ns as f64 / 1e6
+            ));
+        }
+    }
+
+    fn slot_done_span(&self, h: &PnVkbExecHost, d: &Device, k: u32) -> Option<(f64, u64)> {
         let s = self.slot(k);
         if !s.timed.replace(false) {
-            return;
+            return None;
         }
         let parts = s.parts.load(Relaxed).clamp(1, PARTS);
         let frame = s.frame.load(Relaxed);
@@ -303,8 +339,9 @@ impl Times {
         let ok = d.results(self.parts.load(Relaxed), k * PER_SLOT, t, 0) == 0;
         let f = self.frame(frame);
         if f.number.load(SeqCst) != frame {
-            return;
+            return None;
         }
+        let mut out = None;
         let (first, last) = (t[0][0], t[t.len() - 1][0]);
         if ok && last > first {
             let tick = d.d.tick_ns;
@@ -324,8 +361,10 @@ impl Times {
             f.busy.fetch_add((p.busy as f64 * tick) as u64, SeqCst);
             let ns = |t: u64| (t as f64 * tick) as u64;
             f.span.fetch_add(ns(last) - ns(first), SeqCst);
+            out = Some((tick, ((last - first) as f64 * tick) as u64));
         }
         f.pending.fetch_sub(1, SeqCst);
+        out
     }
 
     /// Slot `k` is used again: the times of its reports are read before its queries are reset.
@@ -628,7 +667,10 @@ pub extern "C" fn pn_vkb_times_begin(cmd: *mut c_void, slot: u32, frame: u64) {
         true => EXEC.times.slot(slot).ran.count(),
         false => u32::MAX,
     });
-    with(|h, d| EXEC.times.begin(h, d, cmd, slot, frame));
+    with(|h, d| {
+        EXEC.times.slot(slot).begin_ns.store((h.now)(), Relaxed);
+        EXEC.times.begin(h, d, cmd, slot, frame);
+    });
 }
 
 /// The part being recorded draws with these shaders (0: none), for the lines about a hang and a long part.
@@ -644,7 +686,7 @@ pub fn dispatched(compute: u64) {
 /// The GPU is done with the submission in `slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_times_done(slot: u32) {
-    with(|h, d| EXEC.times.slot_done(h, d, slot));
+    with(|h, d| EXEC.times.slot_done_checked(h, d, slot));
 }
 
 /// `slot` is about to be used again, its work done.
@@ -752,5 +794,13 @@ mod tests {
         }
         assert_eq!(t.slot(16).frame.load(Relaxed), 100);
         assert_eq!(t.slot(24).frame.load(Relaxed), 108);
+    }
+
+    #[test]
+    fn timestamp_period_suspect_flags_overreported_period() {
+        assert!(!timestamp_period_suspect(50_000_000, 1_000_000));
+        assert!(!timestamp_period_suspect(30_000_000, 20_000_000));
+        assert!(timestamp_period_suspect(31_000_000, 20_000_000));
+        assert!(timestamp_period_suspect(49_500_000, 31_600_000));
     }
 }

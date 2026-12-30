@@ -106,6 +106,9 @@ struct Pools(Vec<Pool>);
 static POOLS: Mutex<Pools> = Mutex::new(Pools(Vec::new()));
 /// How many there are, for readers without the lock.
 static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Conservative `[MIN_LO, MAX_HI)` address envelope covering all live virtual pools.
+static MIN_LO: AtomicU64 = AtomicU64::new(u64::MAX);
+static MAX_HI: AtomicU64 = AtomicU64::new(0);
 /// One more with every mapping request and every sparse pool that goes: a cache built from the tables holds while it is the
 /// same. A pool that goes undecided had no page mapped and does not move it.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -405,10 +408,27 @@ impl Pools {
             .is_some_and(|p| a.wrapping_add(n) > p.base)
     }
 
+    fn update_bounds(&self) {
+        if let (Some(first), Some(last)) = (self.0.first(), self.0.last()) {
+            MIN_LO.store(first.base, Release);
+            let max_hi = self
+                .0
+                .iter()
+                .map(|p| p.base.saturating_add(p.len))
+                .max()
+                .unwrap_or(last.base.saturating_add(last.len));
+            MAX_HI.store(max_hi, Release);
+        } else {
+            MIN_LO.store(u64::MAX, Release);
+            MAX_HI.store(0, Release);
+        }
+        COUNT.store(self.0.len(), Release);
+    }
+
     fn insert(&mut self, pool: Pool) {
         let i = self.0.partition_point(|p| p.base <= pool.base);
         self.0.insert(i, pool);
-        COUNT.store(self.0.len(), Release);
+        self.update_bounds();
     }
 
     /// The pool an object's `vp` names: its base.
@@ -431,7 +451,7 @@ impl Pools {
                 pool.len as usize,
             )
         };
-        COUNT.store(self.0.len(), Release);
+        self.update_bounds();
         if o.vmode == SPARSE {
             GENERATION.fetch_add(1, SeqCst);
         }
@@ -641,6 +661,18 @@ pub unsafe extern "C" fn pn_mem_vp_alias(
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_mem_vp_any_pool() -> bool {
     COUNT.load(Acquire) > 0
+}
+
+/// Lock-free conservative check whether `[a, a + n)` may overlap any virtual pool range.
+/// Returns `false` when no virtual pool exists or the range lies outside `[MIN_LO, MAX_HI)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_vp_maybe_contains(a: u64, n: u64) -> bool {
+    if COUNT.load(Acquire) == 0 || n == 0 {
+        return false;
+    }
+    let hi = MAX_HI.load(Acquire);
+    let lo = MIN_LO.load(Acquire);
+    lo < hi && a < hi && a.saturating_add(n) > lo
 }
 
 /// Changes with every mapping, and when a sparse pool goes; 0 while there was no mapping.
@@ -957,8 +989,14 @@ mod tests {
         }
     }
 
+    fn global_vp_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn copy_clips_large_mappings_and_zero_fills_only_holes() {
+        let _vp = global_vp_lock();
         let mut backing = vec![0x5a; LEAF as usize];
         backing[LEAF as usize - 1] = 0x37;
         let mut physical = object(LEAF);
@@ -1011,6 +1049,7 @@ mod tests {
     /// Frame capture hashes and copies a record's memory in place: it must not take a range that touches a pool's own.
     #[test]
     fn a_pools_own_range_is_what_the_kernel_cannot_read() {
+        let _vp = global_vp_lock();
         let page = host_page();
         let mut physical = object(0x4000);
         let mut storage = vec![0u8; 0x8000];
@@ -1071,6 +1110,7 @@ mod tests {
 
     #[test]
     fn unaligned_requests_are_refused_without_moving_generation() {
+        let _vp = global_vp_lock();
         let mut o = object(0x100000);
         // SAFETY: local object reserved and released within this test.
         unsafe { pn_mem_vp_reserve(&mut o, 0x10000) };
@@ -1093,5 +1133,21 @@ mod tests {
         assert_eq!(pn_mem_vp_generation(), gen_before);
         // SAFETY: local object reserved above.
         unsafe { pn_mem_vp_release(&mut o) };
+    }
+
+    #[test]
+    fn maybe_contains_tracks_envelope() {
+        let _vp = global_vp_lock();
+        let mut o = object(0x100000);
+        assert!(!pn_mem_vp_maybe_contains(0x1000, 16));
+        // SAFETY: local object reserved and released within this test.
+        unsafe { pn_mem_vp_reserve(&mut o, 0x20000) };
+        let base = o.vp.addr() as u64;
+        assert!(pn_mem_vp_maybe_contains(base, 16));
+        assert!(pn_mem_vp_maybe_contains(base - 8, 16));
+        assert!(!pn_mem_vp_maybe_contains(base.saturating_sub(0x1000), 16));
+        // SAFETY: local object reserved above.
+        unsafe { pn_mem_vp_release(&mut o) };
+        assert!(!pn_mem_vp_maybe_contains(base, 16));
     }
 }

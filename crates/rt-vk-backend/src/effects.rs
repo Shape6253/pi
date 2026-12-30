@@ -123,7 +123,7 @@ pub struct PnVkbRcEntry {
 
 /// Addresses kept at most: a condition on a report at one past them reads memory.
 const REPORTS: usize = 1 << 20;
-const RC_CACHE_SIZE: usize = 256;
+const RC_CACHE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Default)]
 struct RcCacheSlot {

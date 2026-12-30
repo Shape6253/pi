@@ -23,7 +23,7 @@ therefore a GPL-3.0-or-later work whatever `nxLsfg` says, and the Mac and iPhone
 build shader libraries is the same GPL combined work.
 
 **Mesh draws through compute are GPL-3.0-or-later.** On a device without `VK_EXT_mesh_shader` the host draws NVN2 task and mesh programs through compute with
-[`engine/gfx/vk_android/vka_memu.c`](../engine/gfx/vk_android/vka_memu.c), `vka_memu_spv.c`, `vka_memu_draw.inc`, `vka_memu_abi.h` and the passes in `memu/`, after
+[`engine/gfx/vk_android/vka_memu.c`](../engine/gfx/vk_android/vka_memu.c), [`crates/rt-pso/src/memu/`](../crates/rt-pso/src/memu/), `memu_vs.rs`, `memu_spv.rs`, `vka_memu_spv.c`, `vka_memu_draw.inc`, `vka_memu_abi.h` and the passes in `memu/`, after
 [Hokkaido](https://github.com/pavelgajdo/Hokkaido)'s compute mesh emulation (GPL-3.0-or-later; its #569 and #642), so every `libnxhost.so` is a GPL-3.0-or-later work as a whole.
 
 **The split's Oodle decoder is GPL-3.0-or-later.** `lib/arm64-v8a/libunoodle.so` is [ooz](https://github.com/powzix/ooz) by Powzix (its
@@ -54,7 +54,7 @@ permissive licences (the library links those its Android target needs: the proc-
 
 Local wireless play between devices runs on pokopia-native's co-op module (`engine/peanuts/coop`, its `windows/src/coop` at
 commit 035bd9c, MIT: "Copyright (c) 2026 the pokopia-native contributors" with the MIT permission notice in
-[`LICENSE`](../engine/peanuts/coop/LICENSE); its room code, handshake and message tags are now `crates/rt-horizon/src/coop_auth.rs`, its DNS-SD TXT, address ranking and name rules are now `crates/rt-horizon/src/coop_disc.rs`, and its address classes, config parsing, passphrase hash, `NetworkInfo` build/check and scan filter are now `crates/rt-horizon/src/coop_ldn.rs`), as [Recompia](https://github.com/Dittobyte/Recompia) carries it at 75dae2f2. Recompia's relay UDP
+[`LICENSE`](../engine/peanuts/coop/LICENSE); its room code, handshake and message tags are now `crates/rt-multiplayer/src/local/auth.rs`, its DNS-SD TXT, address ranking and name rules are now `crates/rt-multiplayer/src/local/disc.rs`, its address classes, config parsing, passphrase hash, `NetworkInfo` build/check and scan filter are now `crates/rt-multiplayer/src/local/ldn.rs`, and its framing, rate-limit buckets and relay wire helpers are now `crates/rt-multiplayer/src/local/mpnet.rs`), as [Recompia](https://github.com/Dittobyte/Recompia) carries it at 75dae2f2. Recompia's relay UDP
 extension in it (marked "relay UDP extension") comes from a GPL-3.0 repository, which the GPL-3.0 APK already covers. What was left out and the
 local changes are in the module's [README](../engine/peanuts/coop/README.md). Thanks to them.
 
