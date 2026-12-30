@@ -2646,6 +2646,11 @@ typedef struct PnShaderConfig {
      * twin made too and compared (shadow), `2` = Rust.
      */
     int32_t spv_rt;
+    /**
+     * `DM_VK_POOL_RELAY`: on a device without vertex-pipeline stores, a vertex module's texture pool reads are passed
+     * to the pixel stage, which reports them (`crates/rt-pso` relay): `0` = off (default), `1` = on.
+     */
+    int32_t pool_relay;
 } PnShaderConfig;
 
 /**
@@ -2895,6 +2900,13 @@ void pn_rt_config_hal_force_flags_env(bool *force_shadow,
  * Reads `DM_VK_FD_ALIAS` without latching global config (used by `vka_readiness.c` / `vka_fd_alias.h`).
  */
 bool pn_rt_config_fd_alias_env(void);
+
+/**
+ * Reads `DM_VK_FORCE_NO_VSTORES` without latching global config (`crates/rt-texture` pool.rs): the
+ * texture pool reads take the device as one without `vertexPipelineStoresAndAtomics` (a test of
+ * such devices, default `false`).
+ */
+bool pn_rt_config_force_no_vstores_env(void);
 
 /**
  * Reads `DM_THERMAL_CAP` without latching global config (used by `vka_perf.c`).

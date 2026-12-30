@@ -9,7 +9,9 @@ pub mod dual_src;
 pub mod facts;
 pub mod fout_comps;
 pub mod has_cap;
+pub mod pool_fb;
 pub mod precise_depth;
+pub mod relay_cache;
 pub mod shadow;
 pub mod spec_freeze;
 pub mod subgroup_rows;
@@ -23,9 +25,19 @@ pub use facts::{
 };
 pub use fout_comps::{fout_comps, pn_pso_fout_comps};
 pub use has_cap::{has_cap, pn_pso_has_cap};
+pub use pool_fb::{
+    PN_PSO_PFB_EARLY, PN_PSO_PFB_VTX_STORES, PoolFbArgs, PoolFbOut, RelayPlan, pn_pso_pool_fb,
+    pn_pso_relay_pixel, pn_pso_relay_plan, pn_pso_relay_vertex, pool_fb, relay_pixel, relay_plan,
+    relay_vertex,
+};
 pub use precise_depth::{pn_pso_precise_depth, precise_depth};
+pub use relay_cache::{
+    PnPsoDropModuleFn, PnPsoMakeModuleFn, PnPsoModuleInfo, PnPsoStageInfo, pn_pso_relay_forget,
+    pn_pso_relay_init, pn_pso_relay_line, pn_pso_relay_note, pn_pso_stages_pick, pn_pso_twin_add,
+    pn_pso_twin_pick, pn_pso_twin_take, relay_kept,
+};
 pub use shadow::{
-    pn_pso_sh_dual_src, pn_pso_sh_fout_comps, pn_pso_sh_fs_scan, pn_pso_sh_has_cap,
+    pn_pso_sh_dual_src, pn_pso_sh_fout_comps, pn_pso_sh_fs_scan, pn_pso_sh_has_cap, pn_pso_sh_pfb,
     pn_pso_sh_precise_depth, pn_pso_sh_spec_freeze, pn_pso_sh_subgroup_rows, pn_pso_sh_vin_retype,
     pn_pso_shadow_line,
 };

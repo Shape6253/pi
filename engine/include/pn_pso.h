@@ -19,6 +19,17 @@
 #define PN_PSO_UNBOUNDED_IMAGE 2
 
 /**
+ * The device has vertexPipelineStoresAndAtomics: vertex, tessellation and geometry modules may take the code
+ * (`VKA_PFB_VTX_STORES`).
+ */
+#define PN_PSO_PFB_VTX_STORES 1
+
+/**
+ * A pixel shader whose tests give the same result early gets EarlyFragmentTests (`VKA_PFB_EARLY`).
+ */
+#define PN_PSO_PFB_EARLY 2
+
+/**
  * A pixel shader's facts for the pass planner.
  */
 typedef struct PnPsoFsFacts {
@@ -40,9 +51,52 @@ typedef struct PnPsoFsFacts {
     uint8_t unbounded_reads;
 } PnPsoFsFacts;
 
+/**
+ * Makes a shader module of `nw` words into `*out`; 0 when made (the replay's vkCreateShaderModule below its hooks).
+ */
+typedef int32_t (*PnPsoMakeModuleFn)(const uint32_t *w, size_t nw, uint64_t *out);
+
+/**
+ * Destroys a module made by [`PnPsoMakeModuleFn`].
+ */
+typedef void (*PnPsoDropModuleFn)(uint64_t m);
+
+/**
+ * `VkPipelineShaderStageCreateInfo` as the replay fills it (64-bit layout, 48 bytes).
+ */
+typedef struct PnPsoStageInfo {
+    uint32_t s_type;
+    const void *p_next;
+    uint32_t flags;
+    /**
+     * One `VkShaderStageFlagBits`.
+     */
+    uint32_t stage;
+    /**
+     * The `VkShaderModule`.
+     */
+    uint64_t module;
+    const char *p_name;
+    const void *p_spec;
+} PnPsoStageInfo;
+
 typedef uint32_t *(*PnPsoSpecFreezeFn)(const uint32_t*, size_t, uint32_t, uint32_t, size_t*);
 
 typedef uint32_t *(*PnPsoDualSrcFn)(const uint32_t*, size_t, size_t*, char*, size_t);
+
+typedef uint32_t *(*PnPsoPoolFbFn)(const uint32_t*,
+                                   size_t,
+                                   uint32_t,
+                                   uint32_t,
+                                   uint32_t,
+                                   uint32_t,
+                                   uint32_t,
+                                   uint32_t,
+                                   size_t*,
+                                   int*,
+                                   int*,
+                                   char*,
+                                   size_t);
 
 typedef int (*PnPsoFoutCompsFn)(const uint32_t*, size_t, uint8_t*);
 
@@ -121,6 +175,105 @@ int32_t pn_pso_fout_comps(const uint32_t *w,
 int32_t pn_pso_has_cap(const uint32_t *w, size_t nw, uint32_t cap);
 
 /**
+ * C ABI of [`pool_fb`]. Returns 1 with the rewritten module in `out`, its length in `*out_nw`, the reads given the
+ * code in `*sites` and the mode added in `*early`; 0 when the module reads no pool (`err` empty); -3 when it cannot
+ * take the code, with the reason in `err` (`errn` bytes, NUL-terminated and cut to fit, as `snprintf`); -2 when
+ * `out` is null or `out_cap` too small, with the length needed in `*out_nw` (call again with that much room); -1 on
+ * a null `w` or `out_nw`, or a panic. `*sites` and `*early` are 0 unless the module was rewritten; `sites`, `early`
+ * and `err` may be null.
+ *
+ * # Safety
+ * `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
+ * writable `usize`, `sites` and `early` each be null or point to a writable `int32_t`, and `err` be null or point to
+ * `errn` writable bytes.
+ */
+int32_t pn_pso_pool_fb(const uint32_t *w,
+                       size_t nw,
+                       uint32_t set,
+                       uint32_t tex_binding,
+                       uint32_t fb_set,
+                       uint32_t fb_binding,
+                       uint32_t flags,
+                       uint32_t alpha_spec,
+                       uint32_t *out,
+                       size_t out_cap,
+                       size_t *out_nw,
+                       int32_t *sites,
+                       int32_t *early,
+                       char *err,
+                       size_t errn);
+
+/**
+ * C ABI of [`relay_plan`]: true with the plan in `*out_location`, `*out_slots` and `*out_sites` (each may be null;
+ * all 0 on false); false also on a null `vs` or `fs`, or a panic.
+ *
+ * # Safety
+ * `vs` must point to `vn` readable words and `fs` to `fn_`, and each out pointer be null or point to a writable
+ * `uint32_t`.
+ */
+bool pn_pso_relay_plan(const uint32_t *vs,
+                       size_t vn,
+                       const uint32_t *fs,
+                       size_t fn_,
+                       uint32_t set,
+                       uint32_t tex_binding,
+                       uint32_t max_locations,
+                       uint32_t *out_location,
+                       uint32_t *out_slots,
+                       uint32_t *out_sites);
+
+/**
+ * C ABI of [`relay_vertex`]. Returns 1 with the module in `out` and its length in `*out_nw`; -2 when `out` is null
+ * or `out_cap` too small, with the length needed in `*out_nw`; -3 when refused, with the reason in `err` (`errn`
+ * bytes, NUL-terminated and cut to fit); -1 on a null `w` or `out_nw`, or a panic. `err` may be null.
+ *
+ * # Safety
+ * `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
+ * writable `usize`, and `err` be null or point to `errn` writable bytes.
+ */
+int32_t pn_pso_relay_vertex(const uint32_t *w,
+                            size_t nw,
+                            uint32_t set,
+                            uint32_t tex_binding,
+                            uint32_t location,
+                            uint32_t slots,
+                            uint32_t *out,
+                            size_t out_cap,
+                            size_t *out_nw,
+                            char *err,
+                            size_t errn);
+
+/**
+ * C ABI of [`relay_pixel`]. Returns 1 with the module in `out`, its length in `*out_nw`, the reads and IDs given the
+ * code in `*sites` and the mode added in `*early`; -2 when `out` is null or `out_cap` too small, with the length
+ * needed in `*out_nw`; -3 when refused, with the reason in `err` (`errn` bytes, NUL-terminated and cut to fit); -1
+ * on a null `w` or `out_nw`, or a panic. `*sites` and `*early` are 0 unless the module was made; `sites`, `early`
+ * and `err` may be null.
+ *
+ * # Safety
+ * `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
+ * writable `usize`, `sites` and `early` each be null or point to a writable `int32_t`, and `err` be null or point to
+ * `errn` writable bytes.
+ */
+int32_t pn_pso_relay_pixel(const uint32_t *w,
+                           size_t nw,
+                           uint32_t set,
+                           uint32_t tex_binding,
+                           uint32_t fb_set,
+                           uint32_t fb_binding,
+                           uint32_t flags,
+                           uint32_t alpha_spec,
+                           uint32_t location,
+                           uint32_t slots,
+                           uint32_t *out,
+                           size_t out_cap,
+                           size_t *out_nw,
+                           int32_t *sites,
+                           int32_t *early,
+                           char *err,
+                           size_t errn);
+
+/**
  * C ABI of [`precise_depth`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when
  * there is nothing to do; -2 when `out` is null or `out_cap` too small, with the length needed in `*out_nw` (call
  * again with that much room); -1 on a null `w` or `out_nw`, or a panic.
@@ -134,6 +287,89 @@ int32_t pn_pso_precise_depth(const uint32_t *w,
                              uint32_t *out,
                              size_t out_cap,
                              size_t *out_nw);
+
+/**
+ * C ABI: pixel module `early` has the twin `late` without EarlyFragmentTests; `kind` as [`crate::PoolFbOut::early`]
+ * (1 right for every pipeline without alpha to coverage, 2 only with the alpha test off too). Null handles are
+ * ignored; a second twin for the same module replaces the first.
+ */
+void pn_pso_twin_add(uint64_t early,
+                     uint64_t late,
+                     int32_t kind);
+
+/**
+ * C ABI: the module a pipeline takes for pixel module `m`: its late twin when it has one and the pipeline has alpha
+ * to coverage (`a2c`), or the alpha test on (`alpha_func`) and the twin's kind is 2; else `m`.
+ */
+uint64_t pn_pso_twin_pick(uint64_t m,
+                          int32_t a2c,
+                          int32_t alpha_func);
+
+/**
+ * C ABI: module `m` is being destroyed: its late twin (0 when none), forgotten here, for the caller to destroy.
+ */
+uint64_t pn_pso_twin_take(uint64_t m);
+
+/**
+ * C ABI, once when the hook is installed: relay `on` (else nothing is kept and no relay is made; twins work either
+ * way), the pool feedback flags ([`crate::PN_PSO_PFB_EARLY`]) the relay pixel modules are made with, the Locations
+ * the vertex outputs and pixel inputs allow, and the callbacks that make and destroy modules. Relay stays off
+ * without both callbacks.
+ */
+void pn_pso_relay_init(int32_t relay,
+                       uint32_t pfb_flags,
+                       uint32_t max_vertex_out_components,
+                       uint32_t max_fragment_in_components,
+                       PnPsoMakeModuleFn make,
+                       PnPsoDropModuleFn drop);
+
+/**
+ * C ABI around the driver's vkCreateShaderModule: returns its result `r` unchanged and, with relay on, `r` 0 and
+ * module `*m` made, keeps the words of `ci` for a relay: as a vertex module when `err` (the pool feedback's refusal,
+ * NUL-terminated, may be null or empty) says it is a vertex-pipeline stage on a device without vertex stores and
+ * the module has a Vertex entry point, as a pixel module when it has a Fragment entry point (`ci` holds the words as
+ * they came in, before the pool feedback rewrite). Other modules are not kept.
+ *
+ * # Safety
+ * `ci` must be null or point to a readable `PnPsoModuleInfo` (a `VkShaderModuleCreateInfo`) whose `p_code` is null or points to `code_size`
+ * readable bytes, `m` be null or point to a readable u64, and `err` be null or a NUL-terminated string.
+ */
+int32_t pn_pso_relay_note(int32_t r,
+                          const void *ci,
+                          const void *m,
+                          const char *err);
+
+/**
+ * C ABI at pipeline build, over its `n` stages: the pixel stage takes [`pn_pso_twin_pick`]'s module; then a pipeline
+ * of exactly a vertex and a pixel stage (no tessellation, geometry, task or mesh) whose vertex words and pixel words
+ * (of the early module, when the twin was picked) are kept gets the relay modules in both stages, made on its first
+ * pipeline and reused (keyed by the vertex module, the early pixel module and whether its tests stay late). Returns
+ * 1 when a relay was applied, 0 when not (relay off, words not kept, or the pair refused: no plan, a rewrite
+ * refused or a module not made; remembered and counted once), -1 on a null `st` or a panic.
+ *
+ * # Safety
+ * `st` must be null or point to `n` writable `PnPsoStageInfo`.
+ */
+int32_t pn_pso_stages_pick(struct PnPsoStageInfo *st,
+                           uint32_t n,
+                           int32_t a2c,
+                           int32_t alpha_func);
+
+/**
+ * C ABI: module `m` is being destroyed: its kept words are forgotten and every relay module made from it is
+ * destroyed through the callback given to [`pn_pso_relay_init`].
+ */
+void pn_pso_relay_forget(uint64_t m);
+
+/**
+ * C ABI: the relay's counts as one line for the log into `out` (`n` bytes, NUL-terminated, cut to fit); empty when
+ * nothing was kept. Returns the length written.
+ *
+ * # Safety
+ * `out` must be null or point to `n` writable bytes.
+ */
+size_t pn_pso_relay_line(char *out,
+                         size_t n);
 
 /**
  * `vka_spv_spec_freeze` (`c`) in `mode` 0, 1 or 2.
@@ -162,6 +398,29 @@ uint32_t *pn_pso_sh_dual_src(PnPsoDualSrcFn c,
                              char *err,
                              size_t errn,
                              int mode);
+
+/**
+ * `vka_spv_pool_fb` (`c`) in `mode` 0, 1 or 2: the texture pool's read feedback (`crate::pool_fb`). `mode` comes
+ * second here (the others take it last) so the C call keeps its line's statements where they were.
+ *
+ * # Safety
+ * The arguments are those of `vka_spv_pool_fb`; `c` must be that function. `sites` and `early` may be null.
+ */
+uint32_t *pn_pso_sh_pfb(PnPsoPoolFbFn c,
+                        int mode,
+                        const uint32_t *w,
+                        size_t nw,
+                        uint32_t set,
+                        uint32_t tex_binding,
+                        uint32_t fb_set,
+                        uint32_t fb_binding,
+                        uint32_t flags,
+                        uint32_t alpha_spec,
+                        size_t *out_nw,
+                        int *sites,
+                        int *early,
+                        char *err,
+                        size_t errn);
 
 /**
  * A pixel shader module's scans in one call: its output components into `fcomp` (when not null), as

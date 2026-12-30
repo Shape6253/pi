@@ -1,4 +1,4 @@
-// The game's barriers between compute dispatches (Android): recorded as the narrowest Vulkan barrier that keeps NVN's ordering (the choice: vka_gbar.h).
+// The game's barriers between compute dispatches (Android): recorded as the narrowest Vulkan barrier that keeps NVN's ordering (the choice: crates/rt-rendergraph gbar.rs).
 // A game whose compute dispatches are many and small (Pokémon Pokopia's GPU particle emitters: up to 1,500 1-group dispatches a frame, each followed by the game's barrier)
 // paid a full ALL_COMMANDS barrier for each, about 8 us of Adreno GPU time apiece (peanuts-docs/reference/rendering.md "A full barrier between the game's compute dispatches").
 // A game barrier taken outside a draw pass (vka_exec.c OP_BARRIER) is left pending here when nothing but dispatches and state was recorded since the last full barrier; the
@@ -9,7 +9,7 @@
 // DM_VK_BAR_NARROW=0 (live) records every game barrier as a full barrier at once, as before.
 #if defined(__ANDROID__)
 #include "vka.h"
-#include "../../include/pn_rendergraph.h"   // the choice of barrier: crates/rt-rendergraph gbar.rs (the rule vka_gbar.h describes)
+#include "../../include/pn_rendergraph.h"   // the choice of barrier: crates/rt-rendergraph gbar.rs
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
 #include "../../include/pn_engine_config.h"
 #define GBAR_LIVE_BOOL(field, def) \
@@ -65,8 +65,8 @@ W(vkCmdDispatchBase, PN_RG_GBAR_C_DISPATCH, (VkCommandBuffer cb, uint32_t bx, ui
 // toward the host) is work of its own: what is pending is recorded before it
 static void VKAPI_CALL g_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *m,
                                               uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i) {
-    // PEANUTS begin: treat COMPUTE->ALL as VKGB_C_FULL (avoids duplicate settle) and reset since=VKGB_NONE after non-compute scoped barriers to ALL_COMMANDS
-    // (vkgb_host_bar); DM_VK_BAR_SCOPED=0 (live) keeps the rule from before them
+    // PEANUTS begin: treat COMPUTE->ALL as PN_RG_GBAR_C_FULL (avoids duplicate settle) and reset since to none after non-compute scoped barriers to ALL_COMMANDS
+    // (pn_rg_gbar_host); DM_VK_BAR_SCOPED=0 (live) keeps the rule from before them
     int full = 0, dst_all = 0, scoped = vka_bar_scoped();
     for (uint32_t k = 0; k < nm && !full; k++) {
         uint32_t h = pn_rg_gbar_host(s, d, m[k].srcAccessMask, m[k].dstAccessMask, nb || ni, scoped);

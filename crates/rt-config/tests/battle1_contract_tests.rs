@@ -31,7 +31,7 @@ use rt_config::{
     pn_rt_config_fd_alias_env, pn_rt_config_force_no_null_desc_env,
     pn_rt_config_hal_force_flags_env, pn_rt_config_live_str, pn_rt_config_lsfg_env,
     pn_rt_config_red_repeat_env, pn_rt_config_selftest_frames_env, pn_rt_config_set_live_str,
-    pn_rt_config_str, pn_rt_config_str_or, pn_rt_config_thermal_cap_env,
+    pn_rt_config_str, pn_rt_config_str_or, pn_rt_config_thermal_cap_env, pn_rt_config_force_no_vstores_env,
 };
 
 /// Guard for FFI tests that temporarily mutate process env or global string table.
@@ -368,6 +368,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_FOUT_COMPS",
         "DM_VK_GS_CLAIM",
         "DM_VK_SPV_RT",
+        "DM_VK_POOL_RELAY",
         "DM_VK_ADAPT",
     ];
     for &k in &startup_only {
@@ -585,6 +586,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert!(cfg.shader.fout_comps);
     assert!(cfg.shader.gs_claim);
     assert_eq!(cfg.shader.spv_rt, 0);
+    assert_eq!(cfg.shader.pool_relay, 0);
     assert_eq!(cfg.pso.adapt, 0);
 }
 
@@ -724,6 +726,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_FOUT_COMPS".into(), "0".into());
     env.insert("DM_VK_GS_CLAIM".into(), "0".into());
     env.insert("DM_VK_SPV_RT".into(), "7".into());
+    env.insert("DM_VK_POOL_RELAY".into(), "3".into());
     env.insert("DM_VK_ADAPT".into(), "5".into());
     env.insert("DM_VK_GS_FILL".into(), "1".into());
     env.insert("DM_VK_QUAD_SHFL".into(), "0".into());
@@ -918,6 +921,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert!(!cfg.shader.fout_comps);
     assert!(!cfg.shader.gs_claim);
     assert_eq!(cfg.shader.spv_rt, 2, "clamped to 0..=2");
+    assert_eq!(cfg.shader.pool_relay, 1, "clamped to 0..=1");
     assert_eq!(cfg.pso.adapt, 1, "clamped to 0..=1");
     assert_eq!(cfg.shader.gs_fill, 1);
     assert_eq!(cfg.shader.quad_shfl, 0);
@@ -1686,6 +1690,7 @@ fn pre_init_non_latching_env_helpers_work() {
         "DM_VK_FORCE_BCN_FALLBACK",
         "DM_VK_FD_ALIAS",
         "DM_THERMAL_CAP",
+        "DM_VK_FORCE_NO_VSTORES",
     ];
     let saved: Vec<(&str, Option<std::ffi::OsString>)> =
         keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
@@ -1700,6 +1705,7 @@ fn pre_init_non_latching_env_helpers_work() {
     assert!(!pn_rt_config_force_no_null_desc_env());
     assert!(pn_rt_config_fd_alias_env());
     assert!(!pn_rt_config_thermal_cap_env());
+    assert!(!pn_rt_config_force_no_vstores_env());
 
     let (mut on, mut mult, mut target, mut flow) = (true, 99, 99, 99);
     unsafe { pn_rt_config_lsfg_env(&raw mut on, &raw mut mult, &raw mut target, &raw mut flow) };
@@ -1722,12 +1728,14 @@ fn pre_init_non_latching_env_helpers_work() {
         std::env::set_var("DM_VK_FORCE_BCN_FALLBACK", "true");
         std::env::set_var("DM_VK_FD_ALIAS", "0");
         std::env::set_var("DM_THERMAL_CAP", "1");
+        std::env::set_var("DM_VK_FORCE_NO_VSTORES", "1");
     }
 
     assert_eq!(pn_rt_config_red_repeat_env(), 4);
     assert!(pn_rt_config_force_no_null_desc_env());
     assert!(!pn_rt_config_fd_alias_env());
     assert!(pn_rt_config_thermal_cap_env());
+    assert!(pn_rt_config_force_no_vstores_env());
     unsafe { pn_rt_config_lsfg_env(&raw mut on, &raw mut mult, &raw mut target, &raw mut flow) };
     assert!(on);
     assert_eq!((mult, target, flow), (3, 120, 75));

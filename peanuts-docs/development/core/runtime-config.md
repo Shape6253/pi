@@ -166,7 +166,7 @@ Startup-immutable Vulkan replay switches live in eight C99 sub-structs inside `P
 7. **`PnMemConfig` (`vka_mem.c`, `vka_fd_alias.h`)**:
    - `mem_fileback_ram_gb` (`9`), `place_part_mb` (`1024`), `giveback_async` (`-1`), `mem_fileback` (`-1`), `placed` (`true`), `prefault` (`true`), `release_part` (`true`), `defer_free` (`false`), `lc_global` (`true`), `vwin` (`true`), `fd_alias` (`true`).
 8. **`PnShaderConfig` (`vka_shader.c`, `vka_spvpatch.c`)**:
-   - `one_lane_keys[16]`, `one_lane_mode` (`0`), `one_lane_nkeys` (`0`), `subgroup_pin` (`-1`), `subgroup_gs` (`-1`), `shuffle_lds` (`-1`), `i64_addr_lower` (`-1`), `tex_dyn` (`-1`), `gs_fill` (`-1`), `quad_shfl` (`-1`), `img_decl` (`-1`), `one_lane_base` (`true`), `shlib_check` (`false`), `table_pool` (`true`), `cs_img_ubo` (`true`), `fout_comps` (`true`), `gs_claim` (`true`), `spv_rt` (`0`; `DM_VK_SPV_RT`: the C rewrites, their Rust twins compared, or the Rust twins).
+   - `one_lane_keys[16]`, `one_lane_mode` (`0`), `one_lane_nkeys` (`0`), `subgroup_pin` (`-1`), `subgroup_gs` (`-1`), `shuffle_lds` (`-1`), `i64_addr_lower` (`-1`), `tex_dyn` (`-1`), `gs_fill` (`-1`), `quad_shfl` (`-1`), `img_decl` (`-1`), `one_lane_base` (`true`), `shlib_check` (`false`), `table_pool` (`true`), `cs_img_ubo` (`true`), `fout_comps` (`true`), `gs_claim` (`true`), `spv_rt` (`0`; `DM_VK_SPV_RT`: the C rewrites, their Rust twins compared, or the Rust twins), `pool_relay` (`0`; `DM_VK_POOL_RELAY`: a vertex module's pool reads relayed through the pixel stage on a device without vertex-pipeline stores).
 
 ### 49-slot `PnConfigStrTable` (`PnConfigStrId`)
 
@@ -204,7 +204,7 @@ String environment values live in `crates/rt-config/src/strings.rs` behind `PnCo
 |  |  |  |  | 47 | `ResScale` | `DM_RES_SCALE` | Startup |
 |  |  |  |  | 48 | `ResScalePot` | `DM_RES_SCALE_POT` | Startup |
 
-### Seven pre-init non-latching helpers
+### Eight pre-init non-latching helpers
 
 Because early Android surface creation (`nxhost_set_window`), `vka_hal_init`, `vka_framegen`, and `vka_perf` can query specific switches before `vka_rt_config_init()` runs, `crates/rt-config/src/parse.rs` exports **seven pre-init non-latching FFI helpers** that read `std::env::var` cleanly without latching global state:
 
@@ -215,6 +215,7 @@ Because early Android surface creation (`nxhost_set_window`), `vka_hal_init`, `v
 5. `pn_rt_config_hal_force_flags_env(&force_shadow, &force_bcn_fallback)` (`DM_VK_FORCE_SHADOW` / `DM_VK_FORCE_BCN_FALLBACK`, via `vka_rt_hal_force_flags`)
 6. `pn_rt_config_fd_alias_env()` (`DM_VK_FD_ALIAS`, via `vka_rt_fd_alias_enabled`)
 7. `pn_rt_config_thermal_cap_env()` (`DM_THERMAL_CAP`, via `vka_rt_thermal_cap`)
+8. `pn_rt_config_force_no_vstores_env()` (`DM_VK_FORCE_NO_VSTORES`, a test switch; `crates/rt-texture` `pn_tex_pool_fb_flags` reads it once, at device init, and keeps it)
 
 ## Lock-free `PnLiveControls` and UI synchronization
 
