@@ -52,7 +52,6 @@ static uint64_t proc_start_mono_ns(void) {
     uint64_t mono = now_ns(); int64_t age = plat_process_age_ns();
     return age > 0 ? mono - (uint64_t)age : mono;
 }
-// Host loading: read the NSO, relocate, forced take-over, probes / tick gate / keys, start prefetch. By default it runs synchronously in main; dm_host_preload_start(same arguments), at the very start of the process, runs it on a background thread.
 static pthread_key_t g_race_keys[512];
 static unsigned g_race_n, g_race_want;
 static void *keyrace_thread(void *unused) {

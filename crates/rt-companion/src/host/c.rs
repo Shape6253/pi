@@ -29,6 +29,8 @@ unsafe extern "C" {
     pub fn dm_guest_heap_range(base: *mut u64, open: *mut usize);
     // hle_sdk16.c
     pub safe fn dm_shared_font_contains(at: usize, len: usize) -> c_int;
+    // rt-memory guest_layout.rs
+    pub safe fn pn_mem_main_stack_contains(at: usize, len: usize) -> c_int;
     // hle_thread.c
     pub safe fn dm_guest_code_range(from: u64, to: u64);
     pub safe fn dm_guest_stop_all(timeout_ns: u64) -> c_int;

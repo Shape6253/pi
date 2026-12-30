@@ -114,6 +114,7 @@ int dm_shared_font_contains(uintptr_t addr, size_t len) {
     uintptr_t b = (uintptr_t)g_font_lo, last = addr + (len - 1);
     return addr >= b && last - b < g_font_len;
 }
+int pn_mem_main_stack_contains(uintptr_t addr, size_t len) { (void)addr; (void)len; return 0; }
 static int g_ue_live; int dm_ue_heap_live(void) { return g_ue_live; }   // rt-horizon ue_malloc/heap.rs: the game's Unreal heap is on the host's malloc
 const char *dm_module_dir(void) { return g_pack; }
 const char *dm_main_dir(void) { return g_pack; }
