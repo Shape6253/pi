@@ -1455,6 +1455,17 @@ typedef struct PnMainImage {
 } PnMainImage;
 
 /**
+ * The game's main, for its decoder.
+ */
+typedef struct PnDecoderMain {
+    struct PnMainImage image;
+    /**
+     * Its export `LZ5_decompress_safe`, null without one (DRAGON QUEST XI S 1.0.4: main+0x4ab3e00, LZ5_versionNumber 20001).
+     */
+    const void *lz5;
+} PnDecoderMain;
+
+/**
  * Oodle's functions in a main, as offsets: `decompress`, or the streaming decoder's four when that is 0.
  */
 typedef struct PnOodle {
@@ -2425,6 +2436,24 @@ typedef struct PnUdpWait {
      */
     int64_t left_ms;
 } PnUdpWait;
+
+/**
+ * An Unreal console variable the rewriter found in main: its registered name and its `TAutoConsoleVariable`'s offset in main.
+ */
+typedef struct PnUeCvar {
+    char name[32];
+    uint64_t off;
+} PnUeCvar;
+
+/**
+ * `plat_mem_read`: 0 when all of it was read, without a fault when it cannot be.
+ */
+typedef int (*PnGuestRead)(uint64_t, void*, size_t);
+
+/**
+ * `dm_guest_write_prepare`.
+ */
+typedef void (*PnGuestPrepare)(void*, size_t);
 
 /**
  * Where a main has the allocator, as offsets in main.
@@ -3667,6 +3696,16 @@ void pn_coop_mp_peer_tag(uint32_t ip,
                          size_t cap);
 
 /**
+ * Runs the mode the environment asks for and ends the process; returns when it asks for none. Called on the guest main thread
+ * twice: before the SDK starts, and `late`, after nninitStartup and the module constructors. The job runs at the second.
+ *
+ * # Safety
+ * `main` is null when the game has no main, or it is the loaded, relocated one, which stays as it is.
+ */
+void pn_hz_decoder_run(const struct PnDecoderMain *main,
+                       bool late);
+
+/**
  * Oodle's decoder in a main. Without one the answer is false, with the reason in `why` (`n` bytes).
  *
  * # Safety
@@ -4147,6 +4186,34 @@ size_t pn_hz_hipc_answer(uint8_t *m,
 uint64_t pn_hz_hipc_seen_bit(uint32_t object, uint32_t command);
 
 /**
+ * What a guest import resolves to: `function`, or with `DM_HLECOUNT` the stub that counts it under `name` (`kind`:
+ * HLE, STUB or FORCE). `function` itself when it is null, and once the stubs are sealed.
+ *
+ * # Safety
+ *
+ * `kind` and `name` must be valid NUL-terminated strings.
+ */
+void *pn_hz_count_wrap(const char *kind,
+                       const char *name,
+                       void *function);
+
+/**
+ * The modules are loaded: the stubs become executable, and `DM_HLECOUNT_AT` counts its seconds from `since_start_ns`
+ * after the process started.
+ */
+void pn_hz_count_seal(uint64_t since_start_ns);
+
+/**
+ * The guest called SVC `number`.
+ */
+void pn_hz_count_svc(int number);
+
+/**
+ * Writes the file now, where the process leaves without its exit handlers.
+ */
+void pn_hz_count_flush(void);
+
+/**
  * What a writable view changed in main at [`off`, `off` + `n`), against the rewriter's tables: `view` holds the words now, `before`
  * what they were. Writes back the far hooks it refuses and returns their words, and logs every piece written. A rest of `n` that is
  * no whole word is not looked at.
@@ -4164,6 +4231,16 @@ int pn_hz_hook_guard(const char *dir,
                      uint8_t *view,
                      const uint8_t *before,
                      size_t n);
+
+/**
+ * Called before the modules are loaded, with the profile's `game_env`.
+ *
+ * C has to call something of this file: that takes it out of the archive, and the two tables above with it.
+ *
+ * # Safety
+ * `profile_env` is a C string that stays valid.
+ */
+void pn_hz_host_os_init(const char *profile_env);
 
 /**
  * The place of `kb` in the table, given to it if it has none; -1 when the table is full.
@@ -5460,6 +5537,28 @@ int64_t pn_hz_udp_recv(struct PnUdpWait *wait,
                        int32_t flags,
                        void *a,
                        uint32_t *an);
+
+/**
+ * Main, before the game runs: where it is loaded, the `n` console variables the rewriter found in it, and its profile's
+ * `ue_texture_pool`, as it is and as `pn_mem_ue_pool_target_mb` caps it. `read` is `plat_mem_read`, `prepare`
+ * `dm_guest_write_prepare`. Only the first call counts.
+ *
+ * # Safety
+ * `vars` has `n` variables (NULL only with 0). Main stays loaded at `base`; `read` and `prepare` hold to what those two do.
+ */
+void pn_hz_ue_cvar_main(const uint8_t *base,
+                        const struct PnUeCvar *vars,
+                        size_t n,
+                        int32_t profile_mb,
+                        int32_t capped_mb,
+                        PnGuestRead read,
+                        PnGuestPrepare prepare);
+
+/**
+ * Every present (`nvn_present.c`, whose own empty one is weak): raises the pool the game set too small. Nothing in a program that
+ * loaded no main.
+ */
+void dm_ue_cvar_tick(void);
 
 /**
  * The layout whose name getter is at `slot`, as the rewriter reports it; -1 for none.

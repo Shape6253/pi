@@ -9,7 +9,7 @@
 //! `setenv()` or repeatedly scanning `environ`.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_int, c_ulonglong};
 use std::ptr;
 use std::sync::{OnceLock, RwLock};
 
@@ -200,6 +200,32 @@ fn how_far_the_sound_follows() {
     }
 }
 
+/// `DM_UE_TEXTURE_POOL`, the megabytes Unreal's texture streaming pool is raised to (`rt-horizon` `ue_cvar.rs`, which asks once);
+/// `None` when it is not set.
+pub fn ue_texture_pool() -> Option<i32> {
+    get_var("DM_UE_TEXTURE_POOL").map(|value| atoi(&value))
+}
+
+#[test]
+fn a_number_as_c_reads_it() {
+    for (text, number) in [
+        ("1000", 1000),
+        (" \t\n\x0b\x0c\r+12 MB", 12),
+        ("-1", -1),
+        ("0x10", 0),
+        ("", 0),
+        ("- 5", 0),
+        ("+-5", 0),
+        ("\u{a0}5", 0),
+        ("4294967297", 1),
+        ("9223372036854775807", -1),
+        ("99999999999999999999", -1),
+        ("-99999999999999999999", 0),
+    ] {
+        assert_eq!(atoi(text), number, "{text:?}");
+    }
+}
+
 /// Initializes the single-boundary process environment snapshot if not yet initialized.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_rt_env_init() {
@@ -250,6 +276,25 @@ pub fn queue_fence() -> bool {
     *ON.get_or_init(|| switch("DM_NVN_QUEUE_FENCE") == Some(true))
 }
 
+/// A value of the snapshot, which keeps every text it gave out.
+fn raw(key: &CStr) -> Option<&'static CStr> {
+    // SAFETY: a C string that is never freed, or null.
+    unsafe {
+        let value = pn_rt_env_get(key.as_ptr());
+        (!value.is_null()).then(|| CStr::from_ptr(value))
+    }
+}
+
+/// `DM_OODLE_JOB`: the job file for the game's own decoder (`rt-horizon` `decoder_run.rs`).
+pub fn oodle_job() -> Option<&'static CStr> {
+    raw(c"DM_OODLE_JOB").filter(|job| !job.is_empty())
+}
+
+/// `DM_OODLE_SERVE`, whatever its value: the game's own decoder answers on stdin and stdout.
+pub fn oodle_serve() -> bool {
+    raw(c"DM_OODLE_SERVE").is_some()
+}
+
 /// `DM_EOS_STANDIN`, read once: 1 turns the offline EOS stand-in on whatever the modules (`rt-horizon` `eos.rs`), any other
 /// value off; `None` when it is not set or empty.
 pub fn eos_stand_in() -> Option<bool> {
@@ -285,6 +330,55 @@ fn the_switch_is_on_for_one_only() {
     for off in ["0", "2", "-1", "on", " ", "99999999999999999999"] {
         assert_eq!(forced(off), Some(false), "{off:?}");
     }
+}
+
+/// `DM_HLECOUNT` and `DM_HLECOUNT_AT`: the file of the HLE call counts, and the seconds of its snapshots.
+pub struct HleCount {
+    /// `%d` in it is the process ID.
+    pub file: String,
+    /// `<s>[,<s>…]` from process start, empty without the switch.
+    pub at: String,
+}
+
+/// [`HleCount`], read once, `None` without `DM_HLECOUNT`.
+pub fn hle_count() -> Option<&'static HleCount> {
+    static ASKED: OnceLock<Option<HleCount>> = OnceLock::new();
+    let read = || {
+        Some(HleCount {
+            file: get_var("DM_HLECOUNT")?,
+            at: get_var("DM_HLECOUNT_AT").unwrap_or_default(),
+        })
+    };
+    ASKED.get_or_init(read).as_ref()
+}
+
+/// The C side's `pn_env_get`: the value as it is, valid for the whole run.
+fn pn_env_get(key: &str) -> Option<&'static CStr> {
+    let value = global_store().read().ok()?.get_ptr(key);
+    // SAFETY: the store never moves or frees a string.
+    (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) })
+}
+
+/// `DM_DETCLOCK`, read once: the guest clock's step per present in ns, 0 without it (`rt-horizon` `host_os`).
+pub fn det_clock_step() -> u64 {
+    unsafe extern "C" {
+        fn strtoull(text: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulonglong;
+    }
+    static STEP: OnceLock<u64> = OnceLock::new();
+    *STEP.get_or_init(|| {
+        // SAFETY: a C string; no end is asked for.
+        pn_env_get("DM_DETCLOCK").map_or(0, |v| unsafe { strtoull(v.as_ptr(), ptr::null_mut(), 0) })
+    })
+}
+
+/// `DM_GAME_ENV`: what the game's own `getenv` answers, in place of the profile's `game_env` (`rt-horizon` `host_os`).
+pub fn game_env() -> Option<&'static CStr> {
+    pn_env_get("DM_GAME_ENV")
+}
+
+/// `DM_ALLOC_BIG_ALIGN` (`rt-memory` `sa_align`).
+pub fn alloc_big_align() -> Option<&'static CStr> {
+    pn_env_get("DM_ALLOC_BIG_ALIGN")
 }
 
 /// `DM_FPS_AUTO_RATES`, read once: the rates below 60 at which the game runs right, as the profile has them ("30,40" or

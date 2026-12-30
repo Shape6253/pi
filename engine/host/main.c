@@ -2,6 +2,7 @@
 #include "dm.h"
 #include "front.h"
 #include "../include/pn_horizon.h"
+#include "../include/pn_memory.h"
 #include "game_args.h"
 #include "../include/pn_rt_env.h"
 #include "../gfx/nvn/dmsh_chain.h"
@@ -10,7 +11,6 @@
 #include <unistd.h>
 void probe_install(void); void hid_keys_init(void); void stubs_report(void); void crash_install(void); void guest_thread_init(void); void guest_gate_stack(int own_stack); uint32_t svc_thread_main_init(void);
 typedef void (*fn0)(void); typedef void (*fn2)(uint64_t, uint64_t); typedef void (*fnp)(void *);
-static int pack_modules(const char *dir, char *buf, size_t n, const char **names, int max) { return pn_hz_pack_modules(dir, buf, n, names, max); }   // rt-horizon/src/pack_modules.rs
 static void *req(const char *n){ void *p=guest_sym(n); if(!p) die("missing symbol %s", n); return p; }
 
 // Game arguments: argv[0] is fixed to "game", and whatever follows "--" is appended as is (else the profile's game_args), then DM_GAME_ARGS_ADD's words (on a real device nn::init takes them from the process argument area and hands them to the SDK through SetHostArgc/Argv)
@@ -18,14 +18,15 @@ static char *g_argv[64] = {"game"}; static int g_argc = 1;
 static void guest_main(void) {
     guest_thread_init();
     guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
-    { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
+    module_t *m = g_mod, *end = g_mod + g_nmod; while (m < end && strcmp(m->name, "main")) m++;
+    const PnDecoderMain *decoder = m == end ? NULL : &(PnDecoderMain){{m->base, m->text_end, m->ro_off, m->data_off}, module_sym(m, "LZ5_decompress_safe")};
+    pn_hz_decoder_run(decoder, false);   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (rt-horizon/src/decoder_run.rs, exits when the input ends)
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
     // Copy Start step by step: _init_libc1 = __nnmusl_init_locks (initializes the stdio etc. locks as recursive locks; skipping it self-deadlocks on nested locking in putc) + __init_ssp.
     // The three callbacks passed in by rtld: A only sets an rtld flag (skipped), B = each module's DT_INIT (before nnMain), C = destructors (not done)
     ((fn0)req("_init_libc0"))();
     LOG(">>> nnosInitialize"); ((fn2)req("nnosInitialize"))(hmain, 0);
-    // Redirect a legacy fixed stack range after Horizon initialization.
-    { void dm_legacy_stack_region(void); dm_legacy_stack_region(); }
+    { void dm_legacy_stack_region(void); dm_legacy_stack_region(); }   // redirect a legacy fixed stack range after Horizon initialization
     ((fn0)req("_init_libc1"))();
     LOG(">>> nninitInitializeSdkModule"); ((fn0)req("nninitInitializeSdkModule"))();
     // The game arguments are in place before nninitStartup, as on hardware (nn::os takes them from the process argument area in nnosInitialize): Unreal Engine's nninitStartup
@@ -36,8 +37,7 @@ static void guest_main(void) {
     ((fn0)req("_init_libc2"))();
     run_module_inits();   // rtld callback B: each module's DT_INIT (global constructors)
     { void dm_guest_spawn_selftest(void); dm_guest_spawn_selftest(); }   // DM_GUEST_SPAWN_TEST self-test of host-created guest threads (hle_guestthread.c)
-    { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5, hle_oodle.c)
-    { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
+    pn_hz_decoder_run(decoder, true);   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5), and DM_OODLE_JOB: decode a job file and exit (for the offline shader tools)
     LOG(">>> nnMain"); ((fn2)req("nnMain"))((uint64_t)g_argc, (uint64_t)g_argv);
     LOG("nnMain returned");
 }
@@ -91,11 +91,12 @@ static void host_preload(int argc, char **argv) {
 #endif
     g_t0_ns = proc_start_mono_ns();
     fastboot_apply();
+    pn_hz_host_os_init(DM_GAME_ENV);   // the game's getenv, getentropy (rt-horizon/src/host_os.rs)
+    pn_mem_sa_init(DM_GAME_ALLOC_BIG_ALIGN);   // StandardAllocator::Allocate (rt-memory/src/sa_align/hook.rs)
     flags_init();
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
-    // Time zone: the game converts absolute time to local time along two paths, both ending in the host libc -- nn::time::ToCalendarTime (hle_time.c, localtime_r) and the guest libc's
-    // localtime_r / mktime (hle_table.c wires them straight to the host). So only when the host follows the system time zone do the original game's screens (chronicle discovery time etc.) show this machine's time.
-    // Only deterministic comparison (DM_FIXED_TIME) pins it to UTC: the same replay must convert to the same calendar time on this machine (UTC+8) and on the second Mac (UTC+9)
+    // Time zone: nn::time::ToCalendarTime (hle_time.c) and the guest libc's localtime_r / mktime (hle_table.c) both end in the host libc, so the game shows this machine's time. DM_FIXED_TIME
+    // pins it to UTC: a replay must convert to the same calendar time on every machine
     if (pn_env_get("DM_FIXED_TIME")) setenv("TZ", "UTC", 1);
     // Open file limit: the soft limit starts at 256 on iOS (and in a default macOS shell), while the game's file handles, the RomFS archives, save transactions and Metal caches share it. Raise it to 4096 (as far as the hard limit allows)
     struct rlimit rl; if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4096) {
@@ -130,7 +131,7 @@ static void host_preload(int argc, char **argv) {
     const char *add = pn_env_get("DM_GAME_ARGS_ADD");   // run-time arguments after those (the Android launcher's engine settings, profile key scene_arg; game_args.h)
     if (add && *add) { g_argc = game_args_add(g_argv, g_argc, 63, strdup(add)); LOG("game arguments added: %s", add); }
     static char pm[512];   // an Android pack names the modules it was made with (pack.tsv "modules"): a game whose registered builds have different module sets loads those of its dump's build
-    if (!n) n = pack_modules(argv[1], pm, sizeof pm, names, DM_GAME_NMOD);
+    if (!n) n = pn_hz_pack_modules(argv[1], pm, sizeof pm, names, DM_GAME_NMOD);
 #ifdef DM_RUNTIME_PROFILE   // the generic host reads the profile's own module list instead of a static const initialized from the macro
     if (!n) { for (int k = 0; k < (int)DM_GAME_NMOD; k++) names[n++] = g_profile.modules[k]; }
 #else
@@ -138,6 +139,7 @@ static void host_preload(int argc, char **argv) {
 #endif
     load_modules(argv[1], names, n);
     pn_pnk_tune_init_from_env(dm_main_build());
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) pn_hz_ue_cvar_main(g_mod[i].base, g_mod[i].ue_cvar, (size_t)g_mod[i].n_ue_cvar, DM_GAME_UE_TEXTURE_POOL, pn_mem_ue_pool_target_mb(DM_GAME_UE_TEXTURE_POOL, false), plat_mem_read, dm_guest_write_prepare);   // rt-horizon ue_cvar.rs, for dm_ue_cvar_tick
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)
     uint64_t ta = now_ns();
@@ -157,9 +159,7 @@ static void *keyrace_thread(void *unused) {
     for (unsigned i = 0; i < g_race_want; i++) if (pthread_key_create(&g_race_keys[g_race_n++], NULL)) break;
     return NULL;
 }
-// Start host loading early. When to call: as one of the first things in the process (iOS: in the App's main() before entering UIApplicationMain); the environment variables loading needs must already be set
-// (DM_ROMFS / DM_SAVE / DM_TEMP etc. and the cwd -- loading and the prefetch start read them); the arguments must be identical, item by item, to those of the later dm_main (a difference reports a failure and exits).
-// May be called only once; if not called, loading is synchronous inside main and behavior is exactly as before this call existed. Does not depend on UIKit / Metal.
+// Start host loading early, once, as one of the first things in the process: its environment variables (DM_ROMFS, DM_SAVE, DM_TEMP ...) and the cwd must be set, and the arguments must be those of the later main. Without this call main loads
 void dm_host_preload_start(int argc, char **argv) {
     if (atomic_exchange(&g_pre.started, 1)) return;
     g_pre.argc = argc; g_pre.argv = calloc((size_t)argc + 1, sizeof(char *));

@@ -67,6 +67,7 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_haptics
 	$(B)/t_guest_layout
 	$(B)/t_pack_modules
+	$(B)/t_uecvar
 	$(B)/t_game_args
 	$(B)/t_android_av
 	$(B)/t_android_mavc $(QUIET)
@@ -127,7 +128,7 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 # Android (PN_ASIF) with the real platform layer beside them (PLAT_LIB) and runs them in `run`, each even when one before it failed; any other computer leaves them out
 # and says so. A test's own definitions are taken before PLAT_LIB's (muldefs). CI's arm64 runner is where they run (rust-core.yml "C host tests").
 ARM64 = $(filter aarch64,$(shell uname -m))
-ARM64_T = t_account t_bigstack t_condvar t_condvar_old t_diag_dedup t_fpslock t_fs_commit_list t_fs_directory t_heap_size t_language t_net_bigstack t_nfc t_notify_sched t_nro t_oe t_opus_hw t_pctl t_pollwait t_preempt t_resolution t_save_sync_metadata t_shared_font t_svc_memory t_svc_memory_16k t_svc_memory_dirty t_svc_memory_switchpool t_svc_memory_unlimited t_swkbd t_symbols t_system_event t_thread_leak t_time t_ue_heap_alignment t_uecvar
+ARM64_T = t_account t_bigstack t_condvar t_condvar_old t_diag_dedup t_fpslock t_fs_commit_list t_fs_directory t_heap_size t_language t_net_bigstack t_nfc t_notify_sched t_nro t_oe t_opus_hw t_pctl t_pollwait t_preempt t_resolution t_save_sync_metadata t_shared_font t_svc_memory t_svc_memory_16k t_svc_memory_dirty t_svc_memory_switchpool t_svc_memory_unlimited t_swkbd t_symbols t_system_event t_thread_leak t_time t_ue_heap_alignment
 # Built, but not run: t_pollwait counts a back-off too early on Linux (the test or the host, not known yet), t_preempt was not done after a minute, t_svc_memory_dirty wants
 # a computer with 16 KiB pages
 ARM64_OPEN = t_pollwait t_preempt t_svc_memory_dirty
@@ -242,7 +243,7 @@ $(B)/t_fs: t_fs.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../save_sync.h ../hle.h
 # (plat/plat.h), so CLANG must target it; plat_android.c is the platform layer save_sync.c and hle_fs.c call, and _GNU_SOURCE is what the Android build defines for every file
 # The Rust that hle_fs.c, nup_image.h and plat_android.c call, for that target: librt_host.a is this computer's. nup_host.rs has the files, which need no other of their crates.
 RUSTC ?= rustc
-$(B)/libpn_nup_host.a: nup_host.rs $(RT_CRATES)/rt-horizon/src/fs_paths.rs $(RT_CRATES)/rt-horizon/src/nsp_toc.rs $(RT_CRATES)/rt-scheduler/src/thread_name.rs | $(B)
+$(B)/libpn_nup_host.a: nup_host.rs $(RT_CRATES)/rt-companion/src/nup.rs $(RT_CRATES)/rt-horizon/src/fs_paths.rs $(RT_CRATES)/rt-horizon/src/nsp_toc.rs $(RT_CRATES)/rt-scheduler/src/thread_name.rs | $(B)
 	$(RUSTC) --edition 2024 --crate-type staticlib --crate-name pn_nup_host --target aarch64-linux-android -C panic=abort -O $< -o $@
 $(B)/t_nup_dump: t_nup_dump.c t_fs_stub.c ../hle_fs.c ../save_sync.c ../plat/plat_android.c ../nup_image.h ../romfs_image.h $(B)/zstddec.o ../../include/pn_horizon.h ../../include/pn_scheduler.h $(GAME_H) $(B)/libpn_nup_host.a | $(B)
 	$(CLANG) -O2 -Wno-unused-function -D_GNU_SOURCE -DDM_NUP_ZSTD -I.. $(GINC) -o $@ t_nup_dump.c t_fs_stub.c ../save_sync.c ../plat/plat_android.c $(B)/zstddec.o $(B)/libpn_nup_host.a -ldl
@@ -285,8 +286,9 @@ $(B)/t_fpslock: t_fpslock.c ../hle_fpslock.c ../hle.h ../dm.h ../../include/pn_h
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_fpslock.c $(call RT_LINK,horizon memory) $(PLAT_LIB)
 $(B)/t_fps_pace: t_fps_pace.c ../../include/pn_scheduler.h $(RT_LIB) | $(B)   # t_fps_pace (#887)
 	$(CLANG) -O1 -Wall -o $@ t_fps_pace.c $(call RT_LINK,scheduler)
-$(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h ../../include/pn_memory.h $(RT_LIB) $(GAME_H) $(filter %.a,$(PLAT_LIB)) | $(B)
-	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c $(call RT_LINK,memory) $(PLAT_LIB)
+run: $(B)/t_uecvar
+$(B)/t_uecvar: t_uecvar.c ../../include/pn_horizon.h $(RT_LIB) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -o $@ t_uecvar.c $(call RT_LINK,horizon)
 # Mod libraries (hle_mod.c, dm_mod.h): the host against the CTGP and DRAGON BALL FighterZ mod libraries (engine/mods/ctgp, engine/mods/dbfz) built for this machine.
 # No Apple or Android header: it builds on Linux too
 run: $(B)/t_mod $(B)/libpn_mod_ctgp.so $(B)/libpn_mod_dbfz.so

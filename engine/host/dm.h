@@ -46,6 +46,7 @@ enum { R_AARCH64_ABS64 = 257, R_AARCH64_GLOB_DAT = 1025, R_AARCH64_JUMP_SLOT = 1
 #define ELF64_ST_VISIBILITY(o) ((o) & 3)       // visibility: 0 = STV_DEFAULT
 enum { STB_LOCAL = 0, STB_WEAK = 2, STV_DEFAULT = 0 };
 
+#include "../include/pn_horizon.h"   // PnUeCvar; pn_hz_hook_guard: what a writable view changed in main's text, against the rewriter's tables
 // Run-time state of one NSO module
 typedef struct {
     char name[16];
@@ -59,7 +60,7 @@ typedef struct {
     uint64_t ue3_gmalloc_obj, ue3_gmalloc_vt, ue3_gmalloc_cut;   // Unreal Engine 3's GMalloc setup cut by the rewriter (patch_nso.py ue3_gmalloc_sites): its object, vtable and cut; 0 = none
     uint64_t fps_target_ptr;   // a target frame rate the game steps by, an int32 at [main + fps_target_ptr] + fps_target_field (patch_nso.py, fps_target.py; hle_fpslock.c); 0 = none
     uint32_t fps_target_field;
-    struct { char name[32]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
+    PnUeCvar ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
     int n_ue_cvar;
     uint64_t fps_state_off;    // frame step state page (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3 and Breath of the Wild 1.9.0 main); 0 = none
     uint64_t fps_limit_state_off;   // selected host limit without an engine frame step
@@ -121,7 +122,6 @@ module_t *module_of(const void *p);
 extern int g_hook_pack;
 extern uint8_t *g_rtld;   // the stand-in rtld's three pages before main (code, read-only, data; RTLD_PAGE bytes each), or NULL
 #define RTLD_PAGE 0x4000
-#include "../include/pn_horizon.h"   // pn_hz_hook_guard: what a writable view changed in main's text, against the rewriter's tables
 void svc_hook_views_check(void);   // the guard over the views of main still mapped (hle_svc.c), after each module's init
 // Gate dispatch: rewritten svc / timer reads come in through the common entry, ret_addr = the return point of that gate block, regs points to the saved x0..x30
 uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs);
@@ -150,14 +150,14 @@ int dm_mod_save_hidden(const char *file);
 uint64_t now_ns(void);
 void dm_fs_time(uint64_t *open_ns, uint64_t *read_ns, uint64_t *read_bytes);   // cumulative host time in open / pread for the game, all threads (hle_fs.c)
 int dm_guest_wait_take(uint64_t *total_ns, uint64_t *max_ns, uint64_t *sleep_ns, uint64_t *native_ns, char *what, size_t n);   // this thread's guest waits since its last call: in all, the longest (and what ended it), SleepThread's sleeps, native HLE waits; 0 = not a guest thread (hle_thread.c)
-uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance while frozen, guest_clock_freeze)
-uint64_t guest_ticks(void);           // The guest's system counter on that clock: 19.2 MHz, or 31.25 MHz for the Switch 2 (hle_os.c)
+uint64_t guest_ns(void);              // Guest clock (host_os.rs; does not advance while frozen, guest_clock_freeze)
+uint64_t guest_ticks(void);           // The guest's system counter on that clock: 19.2 MHz, or 31.25 MHz for the Switch 2 (host_os.rs)
 int dm_detclock_enabled(void);
 void dm_guest_clock_advanced(void);
 void guest_clock_freeze(int on);
-void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (1 background, 2 system keyboard); see hle_os.c
-void guest_clock_read_wait(void);     // A guest read of the system counter: waits while the app is in the background (hle_os.c)
-void dm_guest_suspend(int on);         // The application suspended as Horizon suspends it (hle_os.c): guest threads stop at their next SVC, spin gate or sleep (dm_guest_suspend_wait)
+void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (1 background, 2 system keyboard); see host_os.rs
+void guest_clock_read_wait(void);     // A guest read of the system counter: waits while the app is in the background (host_os.rs)
+void dm_guest_suspend(int on);         // The application suspended as Horizon suspends it (host_os.rs): guest threads stop at their next SVC, spin gate or sleep (dm_guest_suspend_wait)
 void dm_guest_suspend_wait(void);      // where a guest thread stops while suspended (not inside host work)
 int dm_guest_suspended(void);
 int dm_is_guest_thread(void);          // hle_thread.c: the calling thread has a guest thread record (host threads running guest code do not stop at the suspend gate)

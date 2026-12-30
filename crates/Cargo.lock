@@ -670,6 +670,7 @@ dependencies = [
 name = "rt-horizon"
 version = "0.3.0-alpha.1"
 dependencies = [
+ "libc",
  "rt-config",
  "sha2",
 ]
@@ -754,6 +755,7 @@ dependencies = [
 name = "rt-vk-backend"
 version = "0.3.0-alpha.1"
 dependencies = [
+ "jni-sys",
  "libc",
  "rt-config",
  "rt-framegen",

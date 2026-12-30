@@ -20,6 +20,8 @@
 //! - [`coop_disc`]: DNS-SD LAN discovery TXT records, address ranking, candidate selection and names (`engine/peanuts/coop/coop_disc.c`).
 //! - [`coop_ldn`]: co-op address classes, config parsing, passphrase hash, `NetworkInfo` build/check and scan filter (`engine/peanuts/coop/coop_ldn.c`).
 //! - [`decoder_search`]: where a game's own Oodle decoder is in its main (`hle_oodle.c`).
+//! - `decoder_run`: the game's own Oodle or LZ5 decoder, run for the offline shader tools (`DM_OODLE_JOB`, `DM_OODLE_SERVE`).
+//! - [`decoder_search`]: where a game's own Oodle decoder is in its main.
 //! - [`eos`]: what Epic Online Services answer on a console with no network (`hle_eos.c`, `eos_standin.h`).
 //! - [`eventfd`]: the eventfds a game makes, and what Poll and Select say about them (`hle_net.c`).
 //! - [`font_file`]: whether a font file can stand in for a shared font, and the header it gets (`hle_sdk16.c`).
@@ -30,9 +32,12 @@
 //!   in it (`hle_fs.c`).
 //! - [`haptics`]: controller motor state and the phone rumble mix.
 //! - [`hipc`]: the requests of a game's own service clients, and the answers they read (`hle_sf.c`).
+//! - `host_os`: the clocks, the suspended application, the entropy, the environment and the guest object table, in the
+//!   Android host only.
 //! - [`hook_guard`]: what an exlaunch-style hook module writes into main, against what the rewriter changed there
 //!   (`hle_hooks.c`).
 //! - [`inline_keyboard`]: what the calls of an inline keyboard leave for its `Calc`, and what that does (`hle_swkbd.c`).
+//! - [`hle_count`]: how many times the guest calls each host function, for `DM_HLECOUNT` (`hle_count.c`).
 //! - [`keys`]: the `DM_KEYS` and `DM_CTL` scripted input parser and step order (`hle_hid.c`).
 //! - [`language`]: the console's languages, the one `DM_LANG` asks for and its region (`hle_oe.c`, `hle_sdk16.c`).
 //! - [`local_room`]: Peanuts Local room state formatting, UTF-8 name cleaning, host kick validation and host-list parsing (`peanuts_local.c`).
@@ -56,6 +61,8 @@
 //! - [`sf`]: one request to a service the host answers itself (`hle.h`, `hle_sf.c`).
 //! - [`single_joy`]: a controller read as a single Joy-Con, for a game that supports nothing else (`hle_hid.c`).
 //! - [`swkbd`]: what the software keyboard reads of a game and writes back (`hle_swkbd.c`).
+//! - [`ue_cvar`]: Unreal Engine's texture streaming pool, raised to what a profile or `DM_UE_TEXTURE_POOL` asks for
+//!   (`hle_uecvar.c`).
 //! - [`ue_malloc`]: where Unreal Engine's allocator is in a main, and the vtable the host puts there (`hle_uemalloc.c`).
 //! - [`touch`]: the touch screen's points, its last reads and the gestures made from them (`hle_touch.c`).
 //! - [`trust`]: server TLS SPKI pin decoding, host pin table, and redirected-certificate pin-forgiveness policy (`engine/peanuts/net/pn_trust.c`).
@@ -79,6 +86,8 @@ pub mod coop_auth;
 pub mod coop_disc;
 pub mod coop_ldn;
 pub mod coop_mpnet;
+#[cfg(unix)]
+pub mod decoder_run;
 pub mod decoder_search;
 pub mod eos;
 pub mod eventfd;
@@ -89,7 +98,15 @@ pub mod fps_rows;
 pub mod fs_paths;
 pub mod haptics;
 pub mod hipc;
+#[cfg(unix)]
+pub mod hle_count;
+/// cbindgen:ignore
+#[cfg(not(unix))]
+#[path = "hle_count_stub.rs"]
+pub mod hle_count;
 pub mod hook_guard;
+#[cfg(any(target_os = "android", feature = "c-host"))]
+mod host_os;
 pub mod inline_keyboard;
 pub mod keys;
 pub mod language;
@@ -100,6 +117,18 @@ pub mod movie_aac;
 pub mod movie_colour;
 pub mod movie_picture;
 pub mod movie_stream;
+// The host links the importer section reader on Android. Standalone tests
+// include the same module from engine/host/tests/nsp_host.rs.
+/// cbindgen:ignore
+#[cfg(any(
+    target_os = "android",
+    all(
+        test,
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    )
+))]
+mod nsp;
 pub mod nsp_toc;
 pub mod oe;
 pub mod pack_modules;
@@ -116,4 +145,5 @@ pub mod swkbd;
 pub mod touch;
 pub mod trust;
 pub mod udp_local;
+pub mod ue_cvar;
 pub mod ue_malloc;
