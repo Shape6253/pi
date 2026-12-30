@@ -599,6 +599,7 @@ impl PnEngineConfig {
             (1, "DM_VK_PRESENT_QUEUE_LIMIT"),
             (2, "DM_VK_PRESENT_EARLY"),
             (4, "DM_VK_INPUT_PREDICT"),
+            (8, "DM_VK_PRESENT_DRAIN"),
         ] {
             if get_nonempty(key)
                 .and_then(|v| parse_c_bool(&v))
@@ -661,6 +662,11 @@ impl PnEngineConfig {
             && let Some(i) = parse_c_i32(&v)
         {
             self.pso.depth_only_blend = i32::from(i != 0);
+        }
+        if let Some(v) = get_nonempty("DM_VK_GS_FIXED_TOPOLOGY")
+            && let Some(i) = parse_c_i32(&v)
+        {
+            self.pso.gs_fixed_topology = i32::from(i != 0);
         }
         if let Some(v) = get_nonempty("PN_SHADERWATCH") {
             self.pso.shaderwatch = parse_c_bool(&v).unwrap_or(false);
@@ -1043,6 +1049,11 @@ impl PnEngineConfig {
             && let Some(i) = parse_c_i32(&v)
         {
             self.shader.guarded_log2 = i32::from(i != 0);
+        }
+        if let Some(v) = get_nonempty("DM_VK_VS_LAYER")
+            && let Some(i) = parse_c_i32(&v)
+        {
+            self.shader.vs_layer = i.clamp(-1, 3);
         }
         if let Some(v) = get_nonempty("DM_VK_MSAA_DOWN")
             && let Some(i) = parse_c_i32(&v)

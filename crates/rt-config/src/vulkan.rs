@@ -323,7 +323,7 @@ pub struct PnPresentConfig {
     pub mailbox: bool,
     /// `DM_VK_LATENCY`: `1` measures input to screen times, `2` to `6` also compare a way to less of it (default `0`: off).
     pub latency: u32,
-    /// The options of rt-scheduler's `pacing`, a bit each: `DM_VK_PRESENT_QUEUE_LIMIT` 1, `DM_VK_PRESENT_EARLY` 2, `DM_VK_INPUT_PREDICT` 4 (default `0`: off).
+    /// The options of rt-scheduler's `pacing`, a bit each: `DM_VK_PRESENT_QUEUE_LIMIT` 1, `DM_VK_PRESENT_EARLY` 2, `DM_VK_INPUT_PREDICT` 4, `DM_VK_PRESENT_DRAIN` 8 (default `0`: off).
     pub pacing: u32,
 }
 
@@ -358,6 +358,8 @@ pub struct PnPsoConfig {
     pub prewarm_why: i32,
     /// `DM_VK_DEPTH_ONLY_BLEND`: `-1` = auto (the HAL's `depth_only_blend`), `0` = off, `1` = on.
     pub depth_only_blend: i32,
+    /// `DM_VK_GS_FIXED_TOPOLOGY`: `-1` = auto (the HAL's `fixed_topology_gs`), `0` = off, `1` = on.
+    pub gs_fixed_topology: i32,
     /// `DM_VK_CS_WARM`: `-1` = auto (`Turnip`), `0` = off, `1` = on.
     pub cs_warm: i32,
     /// `DM_VK_CS_WARM` `max=` option: max compute shaders to warm (default `256`).
@@ -397,7 +399,7 @@ pub struct PnPsoConfig {
     /// `DM_VK_PSO_PREP_GUARD`: track `.inflight`/`.skip` guard files (default `true`).
     pub pso_prep_guard: bool,
     /// `DM_VK_PSO_PREP_STUCK_S`: a preparing-step thread compiling one program for longer than this many seconds no
-    /// longer holds the step: the program is left out (`.skip`) and the step ends (default `90`; `0` = never).
+    /// longer holds the step: the program is left out (`.skip`) and the step goes on (default `90`; `0` = never).
     pub pso_prep_stuck_s: u32,
     /// `DM_GLSLC_CAPTURE`: non-empty runtime GLSLC capture directory set (disables prewarm/pcache).
     pub glslc_capture: bool,
@@ -415,6 +417,7 @@ impl Default for PnPsoConfig {
             prewarm_mem_mb: 2048,
             prewarm_why: 64,
             depth_only_blend: -1,
+            gs_fixed_topology: -1,
             cs_warm: -1,
             cs_warm_max: 256,
             cs_warm_stop_ms: 1000,
@@ -749,6 +752,10 @@ pub struct PnShaderConfig {
     pub quad_shfl: i32,
     /// `DM_VK_GUARDED_LOG2`: `-1` = HAL default (`guarded_log2`: Arm's driver), `0` = off, `1` = on.
     pub guarded_log2: i32,
+    /// `DM_VK_VS_LAYER`: how a vertex shader selects the layer it draws into: `-1` = what the device has, `0` = as the
+    /// library has it, `1` = with Vulkan 1.2's capabilities, `2` = through a geometry shader, `3` = not at all: all goes into
+    /// the first one.
+    pub vs_layer: i32,
     /// `DM_VK_MSAA_DOWN`: 2x textures made and read as 1x: `0` = off, `1` = where the device has no 2x targets, `2` =
     /// everywhere.
     pub msaa_down: i32,
@@ -803,6 +810,7 @@ impl Default for PnShaderConfig {
             gs_fill: -1,
             quad_shfl: -1,
             guarded_log2: -1,
+            vs_layer: -1,
             msaa_down: 0,
             quad_deriv: true,
             img_decl: -1,

@@ -8,19 +8,22 @@ use super::layouts::PnVkbLayout;
 use super::make::Host;
 use super::modules::{Owner, compute, module};
 use super::vk::{self, *};
+use crate::diag;
 use crate::facts::PnVkbShader;
-use rt_pso::description::{dynamic_states, retyped_outputs, unwritten_targets};
+use rt_pso::description::{dynamic_states, is_topology, retyped_outputs, unwritten_targets};
 use rt_pso::heavy::pn_heavy_has;
 use rt_pso::module::host::Few;
 use rt_pso::module::kept::Kept;
-use rt_pso::module::library::{BASE, CENTROID_INPUT, Entry, F_SUBGROUP, UINT_MIXED, base_size};
+use rt_pso::module::library::{
+    BASE, CENTROID_INPUT, Entry, F_SUBGROUP, Shader, UINT_MIXED, base_size,
+};
 use rt_pso::module::*;
 use rt_pso::pipeline_queue::{LONG, UNKNOWN};
 use rt_pso::pn_pso_stages_pick;
 use rt_pso::prewarm::record::Key;
 use std::ffi::c_void;
 use std::ptr::{from_ref, null};
-use std::sync::atomic::{AtomicU64, Ordering::Acquire};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Acquire, Ordering::Relaxed};
 
 /// The replay's stages (`VKA_NSTAGE`).
 pub(super) const VERTEX: usize = 0;
@@ -37,8 +40,70 @@ const F_GL_DEPTH: u16 = 1024;
 const F_ALPHA_TEST: u16 = 2048;
 const SPEC_GL_DEPTH: u32 = 0;
 const SPEC_ALPHA_FUNC: u32 = 1;
+/// `VK_SHADER_STAGE_GEOMETRY_BIT`
+const GEOMETRY_STAGE: u32 = 8;
 /// `VKA_FS_RETYPE`
 const RETYPED: i32 = 4;
+
+/// Of a primitive of this `VkPrimitiveTopology`; 0: a patch. (One with neighbours counts as one without, see
+/// [`neighbours`].)
+fn corners(topology: u8) -> u32 {
+    match topology {
+        0 => 1,
+        1 | 2 | 6 | 7 => 2,
+        3..=5 | 8 | 9 => 3,
+        _ => 0,
+    }
+}
+
+/// A geometry shader of ours selects some vertex shader's layer.
+static LAYERED: AtomicBool = AtomicBool::new(false);
+
+/// A draw of lines or triangles with neighbours, which the geometry shader that selects its vertex shader's layer does not
+/// take: said in the log, from the second such draw on.
+///
+/// # Safety
+/// `vertex` is null or the first part of a [`PnVkbPipelineShader`] that lives as long as the process.
+#[cold]
+pub unsafe fn neighbours(vertex: *const PnVkbShader, topology: i32) {
+    static SAID: AtomicI32 = AtomicI32::new(0);
+    if !LAYERED.load(Relaxed) || SAID.load(Relaxed) >= 8 {
+        return;
+    }
+    let r = PnModuleRecipe {
+        kind: PN_MODULE_LAYER,
+        u: if topology < 8 { 2 } else { 3 },
+        ..Default::default()
+    };
+    // SAFETY: as documented; its modules live as long as it does.
+    let made = unsafe {
+        let shader = vertex.cast::<PnVkbPipelineShader>().as_ref();
+        shader.and_then(|s| Some((s.key(), s.modules.cast::<Kept>().as_ref()?.find(&r)?)))
+    };
+    if let Some((key, 1..)) = made {
+        diag::red(&SAID, 8, move || {
+            format!(
+                "vertex shader {key:016x}: primitives with neighbours, and a geometry shader selects its layer that takes them without: they may be drawn wrong"
+            )
+        });
+    }
+}
+
+/// Whether a geometry shader of ours selects the layer of this vertex shader.
+///
+/// # Safety
+/// `vertex` is null or the first part of a [`PnVkbPipelineShader`] that lives as long as the process.
+pub unsafe fn layered(vertex: *const PnVkbShader) -> bool {
+    // SAFETY: as documented; its modules live as long as it does.
+    unsafe {
+        let shader = vertex.cast::<PnVkbPipelineShader>().as_ref();
+        shader.is_some_and(|s| {
+            let ask = || maker().is_some_and(|m| m.is_layered(s.key()));
+            let kept = s.modules.cast::<Kept>().as_ref();
+            kept.is_some_and(|k| k.layered(ask))
+        })
+    }
+}
 
 /// The first part of the replay's `vka_shader` (`vka.h`), read in place.
 #[repr(C)]
@@ -65,19 +130,23 @@ impl PnVkbPipelineShader {
         unsafe { &*self.shader.entry.cast() }
     }
 
+    /// It as its words are made from.
+    pub fn words(&self) -> Option<Shader<'_>> {
+        let shader = PnModuleShader {
+            lib: self.shader.lib,
+            entry: self.shader.entry.cast(),
+            key: self.shader.key,
+            atomics: self.atomics.load(Acquire),
+        };
+        // SAFETY: the replay's shader and its library live as long as the process.
+        unsafe { shader.read() }
+    }
+
     fn owner(&self) -> Option<Owner<'_>> {
-        // SAFETY: the replay's shader, its library and its modules live as long as the process.
-        unsafe {
-            let shader = PnModuleShader {
-                lib: self.shader.lib,
-                entry: self.shader.entry.cast(),
-                key: self.shader.key,
-                atomics: self.atomics.load(Acquire),
-            };
-            let kept = self.modules.cast::<Kept>().as_ref()?;
-            let shader = shader.read()?;
-            Some(Owner { shader, kept })
-        }
+        // SAFETY: as above, its modules too.
+        let kept = unsafe { self.modules.cast::<Kept>().as_ref() }?;
+        let shader = self.words()?;
+        Some(Owner { shader, kept })
     }
 
     /// Its module by `r`; 0: none, or it cannot be made (said in the log).
@@ -293,6 +362,19 @@ impl<'a> Description<'a> {
         let n = d.fill_stages(host)?;
         d.fill_input();
         d.fill_targets(host);
+        // (a draw's key and its dynamic state ask alike: PnVkbFacts::fixed_topology)
+        let vertex = shaders[VERTEX].map_or(null(), |s| from_ref(s).cast());
+        // SAFETY: the replay's shader.
+        if host.fixed_topology() && (shaders[GEOMETRY].is_some() || unsafe { layered(vertex) }) {
+            static SAID: Few = Few::new();
+            d.states.retain(|s| !is_topology(*s));
+            if SAID.within(1) {
+                let of = shaders[GEOMETRY].map_or("a layer's", |_| "the game's");
+                log(&format!(
+                    "pipelines with a geometry shader have their topology fixed, here {of}: with a dynamic one Arm's driver draws nothing (DM_VK_GS_FIXED_TOPOLOGY)"
+                ));
+            }
+        }
         d.dynamic.count = d.states.len() as u32;
         d.dynamic.states = d.states.as_ptr();
         d.rendering.colors = key.state.cfmt.as_ptr();
@@ -484,6 +566,20 @@ impl<'a> Description<'a> {
             }
             self.stages[n] = stage;
             n += 1;
+            // The device's vertex stage may not select a layer: a geometry shader of ours does (rt-pso vertex_layer.rs)
+            if *at == VERTEX && Some(at) == last {
+                let r = PnModuleRecipe {
+                    kind: PN_MODULE_LAYER,
+                    u: corners(k.topo).into(),
+                    ..Default::default()
+                };
+                let through = s.module(r);
+                if through != 0 {
+                    LAYERED.store(true, Relaxed);
+                    self.stages[n] = vk::stage(GEOMETRY_STAGE, through);
+                    n += 1;
+                }
+            }
         }
         // A pixel module that reports its pool reads was given early depth tests where they give the late ones' result;
         // alpha to coverage, or its alpha test on, takes the twin without them (driver.rs)

@@ -7,6 +7,7 @@
 //! rest in the order of the `PN_VKB_DYN_*` bits.
 
 use crate::diag;
+use crate::exec::times::drew;
 use crate::facts::*;
 use crate::state::{DepthStencil, PnVkbState, Polygon};
 use crate::vertex::PnVkbVertex;
@@ -332,7 +333,9 @@ impl PnVkbDyn {
             // not set for a mesh pipeline, whose bind may have left them undefined
             self.topo = FORGOTTEN;
             self.pr = FORGOTTEN;
-        } else {
+        } else if !f.fixed_topology() {
+            // (each time where pipelines may have it fixed: the bind of one leaves it undefined, drawn with or not)
+            let all = all || has(PN_VKB_DRAW_FIXED_TOPOLOGY);
             let topology = f.topology as u32;
             m |= set(all, &mut self.topo, topology, PN_VKB_DYN_TOPOLOGY);
         }
@@ -418,7 +421,12 @@ pub unsafe extern "C" fn pn_vkb_dyn_draw(
         } else {
             0
         };
-        vertex | (*d).draw(f, &*f.pass, &*f.state)
+        let state = (*d).draw(f, &*f.pass, &*f.state);
+        if state & PN_VKB_DYN_NOTHING == 0 {
+            let key = |s: *const PnVkbShader| s.as_ref().map_or(0, |s| s.key);
+            drew(key(f.vertex), key(f.pixel));
+        }
+        vertex | state
     }
 }
 
@@ -670,6 +678,22 @@ mod tests {
         d.state.rast_discard = 0;
         draw(&mut held, &mut d);
         assert_eq!(d.drawn.bc_full, 1, "a geometry shader may draw anywhere");
+    }
+
+    #[test]
+    fn a_fixed_topology_is_not_set_and_each_other_one_is() {
+        let (mut held, mut d) = (nothing_held(), Draw::new());
+        d.facts.flags |= PN_VKB_DRAW_FILTER | PN_VKB_DRAW_FIXED_TOPOLOGY;
+        let sets = |m: u32| m & PN_VKB_DYN_TOPOLOGY != 0;
+        d.facts.flags |= PN_VKB_DRAW_GEOMETRY;
+        assert!(!sets(draw(&mut held, &mut d)));
+        d.facts.flags &= !PN_VKB_DRAW_GEOMETRY;
+        // (the shader is the test's own, without modules: not one of ours that needs a geometry shader)
+        d.facts.vertex = std::ptr::null();
+        assert!(sets(draw(&mut held, &mut d)));
+        assert!(sets(draw(&mut held, &mut d)));
+        d.facts.flags &= !PN_VKB_DRAW_FIXED_TOPOLOGY;
+        assert!(!sets(draw(&mut held, &mut d)), "held");
     }
 
     #[test]

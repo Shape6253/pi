@@ -502,6 +502,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert_eq!(cfg.pso.prewarm_mem_mb, 2048);
     assert_eq!(cfg.pso.prewarm_why, 64);
     assert_eq!(cfg.pso.depth_only_blend, -1);
+    assert_eq!(cfg.pso.gs_fixed_topology, -1);
     assert_eq!(cfg.pso.cs_warm, -1);
     assert_eq!(cfg.pso.cs_warm_max, 256);
     assert_eq!(cfg.pso.cs_warm_stop_ms, 1000);
@@ -597,6 +598,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert_eq!(cfg.shader.gs_fill, -1);
     assert_eq!(cfg.shader.quad_shfl, -1);
     assert_eq!(cfg.shader.guarded_log2, -1);
+    assert_eq!(cfg.shader.vs_layer, -1);
     assert_eq!(cfg.shader.msaa_down, 0);
     assert!(cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, -1);
@@ -621,6 +623,7 @@ fn the_pacing_options_are_a_bit_each_and_off_by_default() {
         ("DM_VK_PRESENT_QUEUE_LIMIT", 1),
         ("DM_VK_PRESENT_EARLY", 2),
         ("DM_VK_INPUT_PREDICT", 4),
+        ("DM_VK_PRESENT_DRAIN", 8),
     ] {
         for (value, want) in [("1", bit), ("0", 0), ("", 0)] {
             let mut cfg = PnEngineConfig::cool_baseline();
@@ -683,6 +686,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_PREWARM_MEM_MB".into(), "1536".into());
     env.insert("DM_VK_PREWARM_WHY".into(), "12".into());
     env.insert("DM_VK_DEPTH_ONLY_BLEND".into(), "0".into());
+    env.insert("DM_VK_GS_FIXED_TOPOLOGY".into(), "1".into());
     env.insert("PN_SHADERWATCH".into(), "1".into());
     env.insert("DM_VK_CS_WARM".into(), "1,max=64,stop=250".into());
     env.insert("DM_VK_PSO_ASYNC".into(), "9".into());
@@ -786,6 +790,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_GS_FILL".into(), "1".into());
     env.insert("DM_VK_QUAD_SHFL".into(), "0".into());
     env.insert("DM_VK_GUARDED_LOG2".into(), "1".into());
+    env.insert("DM_VK_VS_LAYER".into(), "2".into());
     env.insert("DM_VK_MSAA_DOWN".into(), "1".into());
     env.insert("DM_VK_QUAD_DERIV".into(), "0".into());
     env.insert("DM_VK_IMG_DECL".into(), "1".into());
@@ -836,6 +841,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(cfg.pso.prewarm_mem_mb, 1536);
     assert_eq!(cfg.pso.prewarm_why, 12);
     assert_eq!(cfg.pso.depth_only_blend, 0);
+    assert_eq!(cfg.pso.gs_fixed_topology, 1);
     assert!(cfg.pso.shaderwatch);
     assert_eq!(cfg.pso.cs_warm, 1);
     assert_eq!(cfg.pso.cs_warm_max, 64);
@@ -990,6 +996,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(cfg.shader.gs_fill, 1);
     assert_eq!(cfg.shader.quad_shfl, 0);
     assert_eq!(cfg.shader.guarded_log2, 1);
+    assert_eq!(cfg.shader.vs_layer, 2);
     assert_eq!(cfg.shader.msaa_down, 1);
     assert!(!cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, 1);
@@ -1603,7 +1610,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.nvn_overlap_stats.load(Ordering::Acquire), 0);
     assert_eq!(live.nvn_tail_release.load(Ordering::Acquire), -1);
     assert_eq!(live.nvn_record_twin.load(Ordering::Acquire), -1);
-    assert_eq!(live.tf_pass.load(Ordering::Acquire), 0);
+    assert_eq!(live.tf_pass.load(Ordering::Acquire), 1);
 
     // Verify FFI live control helpers and generation increments
     let mut ffi_live = PnLiveControls::new();

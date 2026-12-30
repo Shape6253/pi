@@ -7,6 +7,7 @@
 
 use crate::diag;
 use crate::facts::*;
+use crate::pipeline::describe::neighbours;
 use crate::state::{Blend, Color, PnVkbState, Polygon};
 use crate::vertex::{PnVkbKeyVertex, PnVkbVertex};
 pub use rt_pso::prewarm::record::{PnVkbKey, PnVkbKeyBlend};
@@ -288,7 +289,15 @@ fn fill(k: &mut PnVkbKey, f: &PnVkbFacts, pass: &PnVkbPass, state: &PnVkbState) 
     k.topo = if has(PN_VKB_DRAW_MESH) {
         0
     } else {
-        pn_rg_topology_class(f.topology) as u8
+        if (6..=9).contains(&f.topology) {
+            // SAFETY: the draw's vertex shader, which outlives it.
+            unsafe { neighbours(f.vertex, f.topology) };
+        }
+        if f.fixed_topology() {
+            f.topology as u8
+        } else {
+            pn_rg_topology_class(f.topology) as u8
+        }
     };
     k.patch_cp = if f.topology == VK_PATCH_LIST {
         state.patch as u8
@@ -412,6 +421,18 @@ mod tests {
         // SAFETY: valid pointers, and no vertex input in the key.
         unsafe { pn_vkb_key(&mut k, &mut PnVkbVertex::default(), &d.facts()) };
         k
+    }
+
+    #[test]
+    fn the_topology_itself_where_a_geometry_shader_needs_it_fixed() {
+        const STRIP: i32 = 4;
+        let mut d = Draw::new();
+        d.facts.topology = STRIP;
+        assert_eq!(key(&mut d).topo, 3, "the class");
+        d.facts.flags |= PN_VKB_DRAW_GEOMETRY;
+        assert_eq!(key(&mut d).topo, 3, "a driver that takes both");
+        d.facts.flags |= PN_VKB_DRAW_FIXED_TOPOLOGY;
+        assert_eq!(key(&mut d).topo, 4);
     }
 
     #[test]

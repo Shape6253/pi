@@ -146,11 +146,11 @@ A bit is set only where code outside the HAL acts on it (principle: driver decis
 **Capabilities counted as missing** (`DM_VK_CAPS_OFF`, `caps_off.rs`): to tell a driver's fault from the replay's own
 stand-in path, a device that has a capability can take the path of one that lacks it. `vka_hal_init_caps()` passes the
 switch's names to `pn_hal_caps_off`, which clears the device's `null_desc`, `divisor`, `dual_src` and `logic_op` flags
-it names and returns `PN_CAP_OFF_*` bits; `evaluate_hal` takes them as `caps_off`, counts `nullDescriptor` as missing and
+it names, counts the device as one whose vertex shaders select no layer for `shader_layer`, and returns `PN_CAP_OFF_*` bits; `evaluate_hal` takes them as `caps_off`, counts `nullDescriptor` as missing and
 adds `PN_QUIRK_NO_IMAGE_ALIASING` for `image_alias`. The backend stays the device's own. It is read once, at start, and
 the log names what it turned off (the `draw path` line before it still shows the device's own flags). The RG406V's Mali
-system driver lacks all five (its `draw path` line in job `20261218-094917-2566039-hal-mvdk-bcn2`: null descriptors,
-instance divisors, logic op and dual source no; image aliasing is a `MaliStock` quirk), so `DM_VK_CAPS_OFF=all` on the
+system driver lacks all six (its `draw path` line in job `20261218-094917-2566039-hal-mvdk-bcn2`: null descriptors,
+instance divisors, logic op and dual source no; image aliasing is a `MaliStock` quirk; `shaderOutputLayer` 0 in its `vkjson`), so `DM_VK_CAPS_OFF=all` on the
 Thor replays a capture with its stand-ins (`tools/android_replay.py --env DM_VK_CAPS_OFF=all`). What it does not
 reproduce: the device still enables those features at `vkCreateDevice`, pipelines from the prewarm and hot lists keep
 their recorded keys, the other quirks and defaults of `MaliStock` stay off, and Mali also lacks push descriptors and
@@ -194,6 +194,7 @@ Switches whose unset value depends on the driver read a typed field of `PnBacken
 | `pso_miss_frame_budget_ms` | `DM_VK_PSO_MISS_BUDGET_MS` (live) | 6 on Qualcomm's driver before 512.800 when `prewarm_threads` is 0, 0 elsewhere: with `DM_VK_PSO_ASYNC` a miss's draws are skipped until a background thread made its pipeline; above 0, a frame takes such pipelines that are still queued back and makes them on the frame path until it spent that many ms (`vka_psosync.h` `vkps_budget_take`); a build a thread has started is not waited for |
 | `classic_rp` | `DM_VK_CLASSIC_RP` default (a game's `render_pass = classic_rp` policy turns it on; only the switch turns it off) | off on every backend until measured |
 | `robust_buffer_access` | `DM_VK_ROBUST_BUFFER` | on `MaliStock` only; the others are not measured |
+| `fixed_topology_gs` | `DM_VK_GS_FIXED_TOPOLOGY` | on `MaliStock`: a pipeline with a geometry shader has its primitive topology in it instead of set by the draw. A Mali-G57 (r40p0) draws nothing where both meet; newer drivers of Arm's are not measured |
 
 No code outside `vka_dev.c` and the HAL tests the driver: `vka_readiness.c` (which probes before device setup) takes its backend and memory strategy from `vka_hal_backend_name_of` and `vka_hal_mem_strategy_name_of`, and the conformance report its Vulkan implementation from `vka_hal_vulkan_impl` (`scripts/check_driver_branches.py`, baseline empty). `vka_auto.h` builds the `[auto]` log lines from the same fields.
 
@@ -416,7 +417,7 @@ cannot take on the device it runs on, and step around it, per GPU and driver bui
   It moved here from `vka_pso.c` and `vka_psoguard.h` with the same file layout.
   A thread that has been inside one program for longer than `DM_VK_PSO_PREP_STUCK_S` (90 s) is given up while the
   step waits (`pn_prep_gone`): its program is left out at once (and in `.skip` for the next start), the thread is detached (back from the driver it
-  ends), the step ends and the game starts; the shader modules are then not dropped after the step.
+  ends), and the step goes on with another one, up to eight in all.
 - **`compile_guard.rs` (rt-pso; the same switch):** the pipelines made from a game's shaders outside that step, on any thread.
   `pn_compile_enter` names the pipeline until `pn_compile_leave`; around each driver call between them it stands in a
   mapped page (`<pipeline cache>.inflight`). `crash.c` notes the crashing thread there (`pn_compile_crashed`), and `pn_compile_hold` / `pn_compile_ended` mark an end that
@@ -425,7 +426,7 @@ cannot take on the device it runs on, and step around it, per GPU and driver bui
 - **`turn.rs` (rt-pso) and `pipeline/compile.rs` (rt-vk-backend; `compile_lock` in `defaults.rs`, Arm's r49 line):** one call into the driver's compiler at a time.
   `pn_compile_lock_install` replaces the pipeline and pipeline cache entries of the replay's function table, below every
   other wrapper; with another driver only the two that make pipelines, for the crash guard's record, and nothing waits.
-  It is the last lock a thread takes, so it cannot close a cycle with the slot gate, `g_pcl_rw` or `g_sw_mu`. A compile the others waited 90 s for is given up: nobody waits until it
+  It is the last lock a thread takes, so it cannot close a cycle with the slot gate or `g_sw_mu`. A compile the others waited 90 s for is given up: nobody waits until it
   returns.
 - **`heavy.rs` (rt-pso):** the shaders whose build took a second or more on this driver (`<pipeline cache>.heavy`), which the
   background threads build alone. It moved here from `vka_pso.c` with the same file.

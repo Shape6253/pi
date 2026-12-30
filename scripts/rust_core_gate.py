@@ -58,6 +58,7 @@ UNITTEST_MODULES = [
     "tests/test_fs_paths_old_c.py",
     "tests/test_fs_sd_overlay.py",
     "tests/test_mount_root.py",
+    "tests/test_conformance_pools.py",
     "tests/test_pads_old_c.py",
     "tests/test_placed_memory_probe.py",
     "tests/test_hal_rt_migration.py",
@@ -193,6 +194,7 @@ LF_CHECK_ROOTS = [
     "tests/test_fs_paths_old_c.py",
     "tests/test_fs_sd_overlay.py",
     "tests/test_mount_root.py",
+    "tests/test_conformance_pools.py",
     "tests/test_pads_old_c.py",
     "tests/test_placed_memory_probe.py",
     "tests/test_hal_rt_migration.py",
@@ -307,7 +309,7 @@ def check_lf_only() -> int:
         ]
         for f in files:
             data = f.read_bytes()
-            if b"\r" in data:
+            if b"\r" in data and b"\0" not in data[:8192]:   # (a binary, such as SPIR-V, has bytes, not lines)
                 bad.append(str(f.relative_to(REPO)))
     if bad:
         print("Found CR bytes (CRLF) in:", file=sys.stderr)

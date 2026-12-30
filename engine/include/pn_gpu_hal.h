@@ -50,6 +50,11 @@
 #define PN_CAP_OFF_LOGIC_OP (1 << 4)
 
 /**
+ * `shader_layer`: a vertex shader cannot select a layer or viewport (`vertex_layer.rs`).
+ */
+#define PN_CAP_OFF_SHADER_LAYER (1 << 5)
+
+/**
  * Days a row past its review date is still applied.
  */
 #define PN_COMPAT_GRACE_DAYS 90
@@ -658,6 +663,11 @@ typedef struct PnBackendDefaults {
      * a compressed one after depth writes (`rt-texture d16_array_no_compression`).
      */
     bool d16_array_uncompressed;
+    /**
+     * A pipeline with a geometry shader has its primitive topology fixed, not set by the draw: Arm's driver draws nothing
+     * where both meet (Mali-G57, r40p0, a program of plain Vulkan calls). `DM_VK_GS_FIXED_TOPOLOGY`.
+     */
+    bool fixed_topology_gs;
 } PnBackendDefaults;
 
 /**

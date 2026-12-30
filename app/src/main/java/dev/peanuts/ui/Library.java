@@ -1429,9 +1429,10 @@ public final class Library {
         if (b != null && b.failed && b.step.equals("prepare")) pc = null;   // a build that stopped in Prepare: one card, this build's (its Retry builds again), not upstream's failed card beside it
         boolean buildCard = b != null && !(b.step.equals("prepare") && pc != null && !b.failed);   // during Prepare upstream's own card is the card
         List<BuildQueue.Item> waiting = queueWaiting(), stoppedQ = queueStopped();   // the build queue's other games (issue #348): Up next, and the ones it stopped
-        int building = (pc != null ? 1 : 0) + (buildCard ? 1 : 0) + waiting.size() + stoppedQ.size();
+        int building = (pc != null ? 1 : 0) + (buildCard ? 1 : 0) + waiting.size() + stoppedQ.size(), stopped = stoppedQ.size() + (buildCard && b.failed ? 1 : 0);
+        String builds = HomeFilters.buildTab(building, stopped);
         if (building == 0 && filter == BUILDING) filter = ALL;   // the last job finished: the filter goes away
-        if (building == 0) ScreensOff.hide();   // nothing builds any more: the screens come back by themselves
+        if (building == stopped) ScreensOff.hide();   // nothing builds any more: the screens come back by themselves
         int all = rows.size(), ready = 0, toBuild = 0, noProfile = 0;
         List<Row> bl = new ArrayList<>(), rd = new ArrayList<>(), bd = new ArrayList<>(), np = new ArrayList<>();
         for (Row r : rows) {
@@ -1508,8 +1509,8 @@ public final class Library {
         LinearLayout chipRow = PUi.row(a);
         if (chipsOn[ALL]) chip(chipRow, "All " + all, ALL);
         if (building > 0) {
-            SpannableString s = new SpannableString("Building " + building);
-            if (filter != BUILDING) s.setSpan(new ForegroundColorSpan(PUi.col(a, R.color.pn_primary)), 9, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);   // the count in banana: something runs
+            SpannableString s = new SpannableString(builds);
+            if (filter != BUILDING && building > stopped) s.setSpan(new ForegroundColorSpan(PUi.col(a, R.color.pn_primary)), builds.lastIndexOf(' ') + 1, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);   // the count in banana: something runs
             chip(chipRow, s, BUILDING);
         }
         if (chipsOn[READY]) chip(chipRow, "Ready " + ready, READY);
@@ -1557,7 +1558,7 @@ public final class Library {
                 PUi.add(box, accessNeeded ? underAccess(line, PUi.dp(a, 4)) : line, 0, clp);
             }
             HomeDock dk = HomeDock.of(frame());
-            if (dk != null && dk.getVisibility() == View.VISIBLE) dk.pinTabs(chips, pinnedTabs(all, building, ready, toBuild, noProfile, chipsOn));   // a phone upright: the tabs stay at the top
+            if (dk != null && dk.getVisibility() == View.VISIBLE) dk.pinTabs(chips, pinnedTabs(all, building, builds, ready, toBuild, noProfile, chipsOn));   // a phone upright: the tabs stay at the top
             View on = keyed.get("chip:" + filter);
             if (on != null) chips.post(() -> { if (on.getRight() > chips.getWidth() + chips.getScrollX() || on.getLeft() < chips.getScrollX()) chips.smoothScrollTo(Math.max(0, on.getLeft() - PUi.dp(a, 16)), 0); });   // large type: the chosen tab stays in sight
         }
@@ -1652,7 +1653,7 @@ public final class Library {
             dev.peanuts.launch.PlayLedger.Entry pe = play(r.id());
             s.append('\n').append(r.id()).append('\t').append(r.name()).append('\t').append(r.status()).append('\t').append(isBuilding(r) ? 1 : 0)
                     .append(r.game != null && shows.test(r.game) ? 1 : 0).append(companionInstalled(r) ? 1 : 0)
-                    .append(r.title == null ? "-" : String.valueOf(r.title.versionState)).append(isNew(r) ? 'N' : '-')
+                    .append(r.title == null ? "-" : String.valueOf(r.title.versionState)).append(isNew(r) ? 'N' : '-').append(kitFix(r) ? 'F' : '-')
                     .append(':').append(r.used()).append(':').append(pe == null ? 0L : pe.ms);
         }
         return s.toString();
@@ -1732,10 +1733,10 @@ public final class Library {
     }
 
     /** The tabs again, for the top of a phone's page while it scrolls (HomeDock.pinTabs): a finger's, the controller has L and R */
-    private View pinnedTabs(int all, int building, int ready, int toBuild, int noProfile, boolean[] chipsOn) {
+    private View pinnedTabs(int all, int building, String builds, int ready, int toBuild, int noProfile, boolean[] chipsOn) {
         LinearLayout row = PUi.row(a);
         int[] which = {ALL, BUILDING, READY, BUILD, NO_PROFILE};
-        CharSequence[] words = {"All " + all, "Building " + building, "Ready " + ready, "Build needed " + toBuild, a.getString(R.string.not_supported_yet) + " " + noProfile};
+        CharSequence[] words = {"All " + all, builds, "Ready " + ready, "Build needed " + toBuild, a.getString(R.string.not_supported_yet) + " " + noProfile};
         for (int i = 0; i < which.length; i++) {
             boolean shows = which[i] == BUILDING ? building > 0 : chipsOn[which[i]];
             if (!shows) continue;
@@ -2433,7 +2434,7 @@ public final class Library {
             if (k.askFound) k.tap = () -> askFound(r, f);
             else if (k.kitFix) k.tap = () -> askKitFix(r);
             else if (pnkUpdate != null && KitsUi.pnkCanDownload(pnkUpdate) && pnkUpdate.hasUpdate) k.tap = () -> askPnkUpdate(r, pnkUpdate);
-            else if (k.plays) k.tap = () -> play(r);
+            else if (k.plays) k.tap = () -> { if (kitFix(r)) askKitFix(r); else play(r); };   // asked again: the answer can be newer than the cover
             else k.tap = () -> sheet(r.title);
             k.hold = manageOrSheet;
         }
@@ -3304,7 +3305,7 @@ public final class Library {
 
     private void kits() {
         List<String> ids = new ArrayList<>();
-        Map<String, File> packs = new HashMap<>();
+        Map<String, File> packs = new HashMap<>(), dumps = new HashMap<>();   // dumps: the game file or folder of a game that can be built again from here
         for (Row r : rows()) {
             String id = r.id() == null ? "" : r.id().toUpperCase(java.util.Locale.ROOT);
             if (id.isEmpty()) continue;
@@ -3312,6 +3313,7 @@ public final class Library {
             File pack = r.entry != null && r.entry.packDir != null && !r.entry.packDir.isEmpty() ? new File(r.entry.packDir)   // (Kits.fix: none without the pack's kit record)
                     : r.title != null && r.title.status == LibraryScanner.Status.READY ? r.title.packDir : null;
             if (pack != null) packs.put(id, pack);
+            if (pack != null && r.title != null && r.entry != null && r.entry.gameDir != null) dumps.put(id, new File(r.entry.gameDir));
         }
         boolean remote = dev.peanuts.build.Kits.remote();
         if (remote) {
@@ -3322,6 +3324,7 @@ public final class Library {
         dev.peanuts.build.KitsAhead.syncFeedOnce(a, () -> {
             if (current == this && !a.isFinishing() && !a.isDestroyed()) kits();
         });
+        int look = codeLook.incrementAndGet();
         new Thread(() -> {
             Map<String, String> fixes = new HashMap<>();
             java.util.Set<String> changed = new java.util.HashSet<>();
@@ -3341,6 +3344,7 @@ public final class Library {
                 if (dev.peanuts.build.PnkStore.changedSince(a, e.getKey(), e.getValue())) changed.add(e.getKey());   // a .pnk kit installed, updated or removed since the build
                 if (!remote) continue;
                 String fix = dev.peanuts.build.KitsAhead.judged(a, e.getKey(), e.getValue(), s -> android.util.Log.i("PeanutsKits", s));   // a pending fix waits for its kit
+                if (dev.peanuts.build.Kits.asks(fix) || dev.peanuts.build.Kits.FIX_PENDING.equals(fix)) dumps.remove(e.getKey());   // its kit's question comes first
                 if (dev.peanuts.build.Kits.asks(fix)) fixes.put(e.getKey(), fix);
             }
             UI.post(() -> {
@@ -3352,8 +3356,36 @@ public final class Library {
                 packFits.clear();   // a newer kit can leave a built pack behind (Prepare.upToDate asks Kits.fix): Build all checks them again
                 if (current == this) render();
             });
+            oldCodes(look, packs, dumps);
         }, "kits-fixes-home").start();
     }
+
+    /** The games whose code an older app made. After the kits' marks, which must not wait: the first look after an app update hashes each game's modules */
+    private void oldCodes(int look, Map<String, File> packs, Map<String, File> dumps) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        synchronized (codeLook) {
+            if (look == codeLook.get()) UI.post(() -> marked(oldCode.retainAll(dumps.keySet())));
+            for (Map.Entry<String, File> e : dumps.entrySet()) {
+                if (look != codeLook.get()) return;   // a newer list of games waits, and what this look found out is kept (PackCheck.code)
+                String id = e.getKey();
+                boolean old = dev.peanuts.build.KitsAhead.oldCode(a, id, packs.get(id), e.getValue(), s -> android.util.Log.i("PeanutsKits", s));
+                UI.post(() -> marked(old ? oldCode.add(id) : oldCode.remove(id)));   // each game's at once: the next one's modules can take minutes
+            }
+        }
+    }
+
+    /** Draws Home again after changes of oldCode, once for answers that come together (kept ones do) */
+    private static void marked(boolean changed) {
+        if (!changed) return;
+        UI.removeCallbacks(MARKS);
+        UI.postDelayed(MARKS, 100);
+    }
+    private static final Runnable MARKS = () -> {
+        Library l = current;   // Home may have been made anew since the look began
+        if (l != null && !l.a.isFinishing() && l.box != null && l.box.isAttachedToWindow()) l.render();   // not in front: fill draws it when it comes back
+    };
+    private static final java.util.concurrent.atomic.AtomicInteger codeLook = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.Set<String> oldCode = java.util.concurrent.ConcurrentHashMap.newKeySet();   // title IDs, upper case (oldCodes)
 
     /**
      * What helps when a build stopped for a missing build kit (BuildListener.NO_KIT), on the build card and the Builds page: Try again, or before the player
@@ -3393,6 +3425,12 @@ public final class Library {
             PUi.sheet(a, "Build " + r.name() + " again?", wrapText(dev.peanuts.build.PnkStore.KIT_CHANGED + " Your game files and saves stay as they are."))
                     .setPositiveButton("Rebuild now", (x, w) -> resumeBuild(r.title))
                     .setNegativeButton("Play now", (x, w) -> { if (r.game != null) play(r); else render(); }).show();
+            return;
+        }
+        if (oldCode(r)) {
+            PUi.sheet(a, "New code for " + r.name(), wrapText(dev.peanuts.build.OldCode.ask(r.name())))
+                    .setPositiveButton(dev.peanuts.build.Kits.fixStep(dev.peanuts.build.Kits.FIX_CODE)[0], (x, w) -> resumeBuild(r.title))
+                    .setNegativeButton("Play now", (x, w) -> { PeanutsPrefs.oldCodeSeen(a, r.id(), dev.peanuts.app.BuildConfig.VERSION_CODE); if (r.game != null) play(r); else render(); }).show();
             return;
         }
         String now = dev.peanuts.build.Kits.version(a, r.id());
@@ -3465,7 +3503,11 @@ public final class Library {
         return r.title != null ? r.title.packDir : null;
     }
 
-    private boolean kitFix(Row r) { return r.status() == READY && (kitChanged(r) || kitFixes.containsKey(r.id()) && PeanutsPrefs.kitFixSeen(a, r.id()) != today()); }
+    private boolean kitFix(Row r) { return r.status() == READY && r.id() != null && (kitChanged(r) || kitFixes.containsKey(r.id()) && PeanutsPrefs.kitFixSeen(a, r.id()) != today()
+            || oldCode(r) && PeanutsPrefs.oldCodeSeen(a, r.id()) != dev.peanuts.app.BuildConfig.VERSION_CODE); }
+
+    /** Its code was made by an older app (oldCodes), and no newer kit asks */
+    private boolean oldCode(Row r) { return r.id() != null && !kitFixes.containsKey(r.id()) && oldCode.contains(r.id().toUpperCase(java.util.Locale.ROOT)); }
 
     /** A built game whose .pnk kit changed since its build (kits(), PnkStore.changedSince): it needs a build, which "Play now" does not put off */
     private static boolean kitChanged(Row r) { return r.status() == READY && r.id() != null && pnkChanged.contains(r.id().toUpperCase(java.util.Locale.ROOT)); }
