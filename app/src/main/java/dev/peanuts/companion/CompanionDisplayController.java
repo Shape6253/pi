@@ -40,16 +40,19 @@ public final class CompanionDisplayController {
     /** How long the game may take to get home after it was sent there: still elsewhere then, Android refused the move */
     private static final long MOVE_HOME_MS = 3000;
     private static final long SCREEN_OPENING_MS = 1500;
+    private static final long DETACH_TIMEOUT_MS = 5000;
 
-    private final Activity game;
+    private Activity game;
     private final String gameName;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable detachTimeout = () -> { if (isDetached()) Companion.stopIfDetached(this); };
 
     private CompanionPresentation shown;
     private DisplayManager.DisplayListener listener;
     private DisplayManager listenerDm;   // where the listener is registered: DisplayManager's listeners are process-wide, stop() must unregister it
     private Context held;   // the game hold's context while it runs (GameHold)
     private boolean stopped;
+    private boolean detached;   // detached for a configuration-change relaunch: GameHold stays up until rebind or final stop
     /** Set once decide() resolves: whether this run is allowed to take the second display at all. Until then, a hot-plugged display is ignored. */
     private boolean allowed;
     /** Set while the game's activity is stopped (Home or another app is in front, or the screen is off): the companion's window is off the second display
@@ -114,8 +117,36 @@ public final class CompanionDisplayController {
         this.gameName = gameName;
     }
 
+    /** Rebinds session state from a controller detached during a configuration-change relaunch, keeping GameHold alive. */
+    public CompanionDisplayController(Activity game, String gameName, CompanionDisplayController prev) {
+        this.game = game;
+        this.gameName = gameName;
+        prev.cancelDetachTimeout();
+        this.held = prev.held;
+        prev.held = null;
+        prev.detached = false;
+        this.startedAt = prev.startedAt;
+        this.allowed = prev.allowed;
+        this.wanted = prev.wanted;
+        this.away = prev.away;
+        this.liveCropAvailable = prev.liveCropAvailable;
+        this.builtInOff = prev.builtInOff;
+        this.mode = prev.mode;
+        this.hidden = prev.hidden;
+        this.preparedSeen = prev.preparedSeen;
+        this.preparing = prev.preparing;
+        this.tvRun = prev.tvRun;
+        this.home = prev.home;
+        this.perDisplay = prev.perDisplay;
+    }
+
+    private void cancelDetachTimeout() {
+        ui.removeCallbacks(detachTimeout);
+    }
+
     boolean owns(Activity candidate) { return candidate != null && candidate == game; }
     boolean isStopped() { return stopped; }
+    boolean isDetached() { return detached; }
 
     /** GameActivity.prewarmTick: the host is preparing shaders before the game starts (or has not said yet) */
     void preparing(boolean on) { preparing = on; if (on) preparedSeen = true; }   // (seen even when it ends before the limit first looks)
@@ -215,6 +246,11 @@ public final class CompanionDisplayController {
         if (stopped) return;
         tellPage("free");
         if (wanted >= 0 && !hidden) { if (GameScreen.mode() < 0) openPage(); else GameScreen.back(); }
+        if (!allowed && wanted == GameScreen.LOADING) {
+            ui.removeCallbacks(loadingLimit);
+            ui.postDelayed(loadingLimit, LOADING_MAX_MS);
+            decide();
+        }
         retarget();   // Settings › TV and monitors may have changed meanwhile
         place();   // the game may come back on another display (Recents): it goes home first, the companion is shown after that
         outside();   // a screen that came, or another choice in Settings meanwhile
@@ -461,8 +497,9 @@ public final class CompanionDisplayController {
      *  the game's own window should have them). The game's activity is started again on its own display: it is singleTask, so that only brings it to the front, and an intent with no title ID
      *  is a no-op in its onNewIntent. Its display, and the controller, are the game's again. */
     void refocusGame() {
+        if (!perDisplay || stopped || away || game == null || game.isFinishing()) return;   // without per-display focus the built-in display stays on top (screenTouched)
         Display d = game.getDisplay();
-        if (!perDisplay || d == null || stopped || away || game.isFinishing()) return;   // without per-display focus the built-in display stays on top (screenTouched)
+        if (d == null) return;
         try {
             game.startActivity(new android.content.Intent(game, game.getClass()).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                             | android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION),
@@ -633,6 +670,7 @@ public final class CompanionDisplayController {
         // A pack from before main.orig.bin gets the file now, on a thread of its own, before the host starts: the runtime waits for it (dev.peanuts.pack.PackUpgrade)
         try { dev.peanuts.pack.PackUpgrade.atGameStart(game); } catch (RuntimeException e) { Log.w(Companion.TAG, "pack upgrade: " + e); }
         stopped = false;
+        detached = false;
         startedAt = SystemClock.elapsedRealtime();
         preparedSeen = false;
         allowed = false;
@@ -647,6 +685,50 @@ public final class CompanionDisplayController {
         movedHomeAt = 0;
         perDisplay = perDisplayFocus();
         Screens.log(game, "the game starts on display " + home);
+        registerDisplayListener();
+        wanted = firstPage(game);
+        openPage();
+        tellPage("free");
+        if (wanted == GameScreen.LOADING) ui.postDelayed(loadingLimit, LOADING_MAX_MS);
+        decide();
+        cover();   // Play on the TV: the built-in screen black while the game is there
+        // A TV that is there already: Android makes the game's screen again when it moves between displays, and a TV that came meanwhile reached no listener
+        // (seen on the AYN Thor, 2026-11-23: one simulated TV taken off and another put on at once left the game on the built-in screen)
+        outside();
+        GameHold.start(game, gameName);
+        held = game.getApplicationContext();
+    }
+
+    /** Reattaches on the recreated Activity after a configuration change without stopping/restarting GameHold or resetting session state. */
+    public void rebindStart() {
+        if (listener != null) return;
+        stopped = false;
+        detached = false;
+        turn.done();
+        movedHomeAt = 0;
+        registerDisplayListener();
+        if (!away) {
+            if (allowed) {
+                show();
+                CompanionBeside.update();
+            } else {
+                if (wanted >= 0 && !hidden) openPage();
+                tellPage("free");
+                if (wanted == GameScreen.LOADING) ui.postDelayed(loadingLimit, LOADING_MAX_MS);
+                decide();
+            }
+            cover();
+            outside();
+        } else {
+            tellPage("away");
+        }
+        if (held == null) {
+            GameHold.start(game, gameName);
+            held = game.getApplicationContext();
+        }
+    }
+
+    private void registerDisplayListener() {
         DisplayManager dm = (DisplayManager) game.getSystemService(Activity.DISPLAY_SERVICE);
         listener = new DisplayManager.DisplayListener() {
             @Override public void onDisplayAdded(int id) {
@@ -665,39 +747,52 @@ public final class CompanionDisplayController {
                 if (id == home && screenUp) { screenUp = false; CompanionScreen.close(); Log.i(Companion.TAG, "the game's display went away: the built-in screen is cleared before Android moves the game there"); }   // the black screen, or the page (shown again where it belongs, below)
                 if (id == home) home = Display.INVALID_DISPLAY;   // the clip-on screen or the TV came off: the game stays where Android puts it (the built-in display)
                 if (allowed && shown != null && shown.getDisplay() != null && shown.getDisplay().getDisplayId() == id) { dismissPresentation(); show(); }
-                if (!allowed) { GameScreen.close(); if (!away) openPage(); }
+                if (!allowed && id == GameScreen.displayId()) { GameScreen.close(); if (!away) openPage(); }
                 CompanionBeside.update();   // the TV that had the companion went: beside the game again at once
                 ui.postDelayed(() -> { if (!stopped) place(); }, DISPLAY_SETTLE_MS);   // Android moves the game's task off that display: CompanionScreen must not stay under it
             }
-            /** The device's own screen, off while the game was on the TV, is on again: the companion goes there now */
+            /** The device's own screen, off while the game was on the TV, is on again; pause or resume GameScreen when its display changes state. */
             @Override public void onDisplayChanged(int id) {
-                if (id == Display.DEFAULT_DISPLAY && builtInOff && !stopped && !away && !isOff(dm.getDisplay(id))) { builtInOff = false; place(); }
+                if (stopped) return;
+                if (id == Display.DEFAULT_DISPLAY && builtInOff && !away && !isOff(dm.getDisplay(id))) { builtInOff = false; place(); }
+                if (id == GameScreen.displayId() && !away) {
+                    Display d = dm.getDisplay(id);
+                    GameScreen.setActive(d != null && !isOff(d));
+                }
             }
         };
         if (dm != null) {
             dm.registerDisplayListener(listener, null);
             listenerDm = dm;
         }
-        wanted = firstPage(game);
-        openPage();
-        tellPage("free");
-        if (wanted == GameScreen.LOADING) ui.postDelayed(loadingLimit, LOADING_MAX_MS);
-        decide();
-        cover();   // Play on the TV: the built-in screen black while the game is there
-        // A TV that is there already: Android makes the game's screen again when it moves between displays, and a TV that came meanwhile reached no listener
-        // (seen on the AYN Thor, 2026-11-23: one simulated TV taken off and another put on at once left the game on the built-in screen)
-        outside();
-        GameHold.start(game, gameName);
-        held = game.getApplicationContext();
+    }
+
+    /** Detaches Activity-bound windows and listeners for a configuration-change relaunch while keeping GameHold running. */
+    public void detachForConfigChange() {
+        if (stopped) return;
+        closeHere();
+        closeAsk();
+        stopped = true;
+        detached = true;
+        ui.removeCallbacksAndMessages(null);
+        GameScreen.close();
+        dismissPresentation();
+        screenUp = false; screenPage = false;
+        if (listenerDm != null && listener != null) { try { listenerDm.unregisterDisplayListener(listener); } catch (RuntimeException ignored) {} }
+        listener = null; listenerDm = null;
+        game = null;   // release destroyed Activity immediately while waiting for rebind or timeout
+        ui.postDelayed(detachTimeout, DETACH_TIMEOUT_MS);
     }
 
     public void stop() {
-        if (stopped) return;
+        if (stopped && !detached) return;
+        cancelDetachTimeout();
         tell(held, "stopped");
         closeHere();
         closeAsk();
         CompanionBeside.stop();
         stopped = true;
+        detached = false;
         wanted = -1;
         GameScreen.close();
         ui.removeCallbacksAndMessages(null);
@@ -706,6 +801,7 @@ public final class CompanionDisplayController {
         screenUp = false; screenPage = false; tvRun = false; CompanionScreen.close();
         if (listenerDm != null && listener != null) { try { listenerDm.unregisterDisplayListener(listener); } catch (RuntimeException ignored) {} }
         listener = null; listenerDm = null;   // unregistered: the listener holds the game activity, and DisplayManager's listeners outlive it
+        game = null;
     }
 
     /** Polls Bridge.rtState() until it leaves RT_PENDING, then decides once whether to take the display. A title update/reinstall never changes this mid-run,
