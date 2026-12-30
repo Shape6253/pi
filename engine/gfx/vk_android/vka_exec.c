@@ -503,7 +503,7 @@ static int ts_init(void) {
     g_ts_ok = 0;
     uint32_t nq = 0; vk.vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nq, NULL);
     VkQueueFamilyProperties qp[16]; if (nq > 16) nq = 16; vk.vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nq, qp);
-    if (V.qf >= nq || !qp[V.qf].timestampValidBits || V.props.limits.timestampPeriod <= 0) { VRED("GPU time: the queue has no timestamps"); return 0; }
+    if (V.qf >= nq || !qp[V.qf].timestampValidBits || V.props.limits.timestampPeriod <= 0) { VLOG("GPU time: the queue has no timestamps (optional hardware feature unavailable; GPU timing disabled)"); return 0; }
     qf.create = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool"); qf.reset = (PFN_vkCmdResetQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCmdResetQueryPool");
     qf.write = (PFN_vkCmdWriteTimestamp)vk.vkGetDeviceProcAddr(V.dev, "vkCmdWriteTimestamp"); qf.get = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
     VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = NSLOT * QPS};
@@ -634,6 +634,7 @@ static void sh_save(unsigned slot) {   // the slot's last use is done: its segme
 static int g_sub_cont;
 void vka_rp_sub_cont(int on) { g_sub_cont = on != 0; }
 static void dcp_sub_reset(unsigned k);
+static void aux_sub_reset(unsigned k);
 void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture prepare, not only when replaying the first handle
     int cont = g_sub_cont; g_sub_cont = 0;
     if (!cont) vka_shadow_discard();
@@ -670,6 +671,7 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     uint64_t done = vka_done();
     for (unsigned i = 0; i < NSLOT; i++) if (g_slot_ts[i] && g_slot[i].fence <= done) gpu_slot_done(i);
     dcp_sub_reset(k);
+    aux_sub_reset(k);
     g_cb = g_slot[k].cb;
     vk.vkResetCommandBuffer(g_cb, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -741,6 +743,7 @@ static void parts_peek(unsigned k) {
 }
 static uint64_t g_cur_fence;   // (below)
 static void chunk(void) {
+    if (!g_cb) return;
     unsigned k = (g_slot_i - 1) % NSLOT;
     parts_peek(k);
     if (g_nx >= NCHUNK) return;
@@ -769,6 +772,46 @@ static void chunk(void) {
     g_cb = next; vka_gbar_cb(g_cb);
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
+}
+// Flush the current submission command buffer mid-pass-end so host CPU code (such as SW BCn decode) can read back GPU results safely.
+int vka_rp_flush_wait(void) {
+    if (!g_cb || vka_hung()) return 0;
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vka_gbar_settle(g_cb);
+    vka_enc_stop();
+    vka_up_flush();
+    vka_up_throttle();
+    vka_tex_gw_part();
+    vka_shadow_sync_pre();
+    VkResult r = vk.vkEndCommandBuffer(g_cb);
+    static VkFence g_sync_fence;
+    if (!g_sync_fence) {
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vk.vkCreateFence(V.dev, &fi, NULL, &g_sync_fence)) g_sync_fence = VK_NULL_HANDLE;
+    }
+    int submitted = 0;
+    if (!r && g_sync_fence) {
+        r = vka_submit_fence(g_cb, 0, g_sync_fence, gate_take());
+        submitted = 1;
+        if (!r) r = vk.vkWaitForFences(V.dev, 1, &g_sync_fence, VK_TRUE, vka_hang_ns());
+        if (!r) vk.vkResetFences(V.dev, 1, &g_sync_fence);
+    }
+    if (submitted && r != VK_SUCCESS) {
+        VRED_ONCE("mid-submission sync wait failed: %d", r);
+        g_sync_fence = VK_NULL_HANDLE;
+        g_cb = VK_NULL_HANDLE;
+        vka_draw_cb_switch(VK_NULL_HANDLE);
+        return 0;
+    }
+    vk.vkResetCommandBuffer(g_cb, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vk.vkBeginCommandBuffer(g_cb, &bi);
+    vka_enc_start(g_cb);
+    vka_gbar_cb(g_cb);
+    vka_draw_cb_switch(g_cb);
+    vka_dyn_invalidate();
+    return (submitted && !r) ? 1 : 0;
 }
 // PEANUTS: DM_VK_CHUNK_PASS's default, on its own line to change after a wider comparison: 150 since 2026-11-21 (was 600), measured only on Breath of the Wild with
 // Turnip (see DM_VK_CHUNK above). Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler, in every game
@@ -1066,7 +1109,7 @@ void vka_clear_outside(const vka_pclear *c) {
 static int color_masked(vka_img *im, VkFormat fmt, uint8_t kind, uint32_t lv, uint32_t l0, uint32_t nl, VkRect2D rc, uint32_t mask, const VkClearColorValue *val);   // PEANUTS
 static void clear_color(const p_clear_color *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
-    if (S.rc_skip) return;
+    if (!g_cb || S.rc_skip) return;
     if (!S.has_rt || c->index < 0 || c->index >= S.rt.n || c->index >= 8 || !S.rt.color[c->index]) { VRED_ONCE("color clear of target %d, which is not bound", c->index); return; }
     if (!c->mask) return;
     if (vka_rs_on() && vka_rp_rs(&S.rt, S.has_rt) < 0) { vka_rs_st.skip++; return; }   // PEANUTS: DM_RES_SCALE: the bound targets at one scale before the clear measures its rectangle (as a pass does)
@@ -1078,6 +1121,11 @@ static void clear_color(const p_clear_color *c) {
     uint32_t lv, l0, nl; rt_range(im, v, hv, &lv, &l0, &nl);
     if (lv >= im->levels || !nl) return;
     VkRect2D rc; int part = scissored(im, lv, &rc);
+#ifdef TESTLAB_INJECT_CLEAR
+    // Testlab injection: ignore the bound scissor and clear the whole target, so a
+    // scissored clear writes outside its rectangle (gfx.clear.readback reads the wrong texel).
+    if (part) { uint32_t w, h; level_size(im, lv, &w, &h); rc = (VkRect2D){{0, 0}, {w, h}}; part = 0; }
+#endif
     if (!rc.extent.width) return;
     vka_fmt fl = f; fl.srgb = 0;   // in a pass the attachment is the sRGB view: the clear colour stays linear there
     vka_pclear pc = {c->index, im, f.vk, VK_IMAGE_ASPECT_COLOR_BIT, lv, l0, nl, rc, !part, {.color = color_value(&f, c->rgba)}, {.color = color_value(&fl, c->rgba)}};
@@ -1085,8 +1133,10 @@ static void clear_color(const p_clear_color *c) {
     vka_img_written(im); g_stat_ops++;
     // PEANUTS: a channel-masked clear is drawn outside the pass (color_masked)
     uint32_t has = fmt_chan_mask(f.view);   // PEANUTS: a mask that covers every channel of the format is a whole clear
-    if ((c->mask & has) != has) { vka_rp_end(); color_masked(im, f.vk, f.kind, lv, l0, nl, rc, c->mask, &pc.out.color); vka_barrier(g_cb); return; }
-    int inpass = clear_in_pass(&pc); if (!inpass) vka_clear_outside(&pc);
+    if ((c->mask & has) != has) { vka_rp_end(); if (!g_cb) return; color_masked(im, f.vk, f.kind, lv, l0, nl, rc, c->mask, &pc.out.color); vka_barrier(g_cb); return; }
+    int inpass = clear_in_pass(&pc);
+    if (!g_cb) return;
+    if (!inpass) vka_clear_outside(&pc);
     if (g_rcl > 0 && im->d.target == NVN_TEXTURE_TARGET_3D) { g_rcl--; VLOG("rc 3d clear: frame %llu serial %llu %ux%ux%u fmt %#x level %u slices %u+%u of %u, %s, %s, rgba %g %g %g %g", (unsigned long long)g_frame, (unsigned long long)im->serial,
         im->w, im->h, vka_img_slices(im, 0), t->d.format, lv, l0, nl, vka_img_slices(im, lv), part ? "scissored" : "whole", inpass ? "in the pass" : "outside", c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]); }   // DM_VK_RC_LOG
 }
@@ -1215,7 +1265,7 @@ static int color_masked(vka_img *im, VkFormat fmt, uint8_t kind, uint32_t lv, ui
 // PEANUTS end
 static void clear_ds(const p_clear_ds *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
-    if (S.rc_skip || !S.has_rt || !S.rt.depth) return;
+    if (!g_cb || S.rc_skip || !S.has_rt || !S.rt.depth) return;
     if (vka_rs_on() && vka_rp_rs(&S.rt, S.has_rt) < 0) { vka_rs_st.skip++; return; }   // PEANUTS: DM_RES_SCALE: as clear_color
     vka_img *im = vka_tex_get(S.rt.depth, g_cb);
     if (!im || im->f.kind < 3) return;
@@ -1233,6 +1283,7 @@ static void clear_ds(const p_clear_ds *c) {
     vka_pclear pc = {-1, im, im->f.vk, asp, lv, l0, nl, rc, !part, val, val};
     if (!masked && asp && clear_in_pass(&pc)) { vka_img_written(im); g_stat_ops++; return; }
     vka_rp_end();
+    if (!g_cb) return;
     if (masked) { stencil_masked(im, lv, l0, nl, rc, sm, (uint32_t)c->stencil & 0xff); vka_img_written(im); g_stat_ops++; vka_barrier(g_cb); if (!asp) return; }
     vka_clear_outside(&pc);
     vka_img_written(im); g_stat_ops++;
@@ -1258,6 +1309,7 @@ static void clear_tex(const p_clear_tex *c) {
     if ((c->mask & has) != has) {
         if (is3d) { VRED_ONCE("ClearTexture with channel mask %#x of a 3D texture is not on Vulkan yet: skipped", c->mask); return; }
         vka_rp_end();
+        if (!g_cb) return;
         int32_t x0 = c->r.xoffset > 0 ? c->r.xoffset : 0, y0 = c->r.yoffset > 0 ? c->r.yoffset : 0;
         int64_t x1 = (int64_t)c->r.xoffset + c->r.width, y1 = (int64_t)c->r.yoffset + c->r.height; if (x1 > w) x1 = w; if (y1 > h) y1 = h;
         if (x1 <= x0 || y1 <= y0) return;
@@ -1380,6 +1432,52 @@ static VkImage sconv_image(VkFormat f, uint32_t w, uint32_t h) { return sconv_im
 // PEANUTS(upstream-candidate) begin: key dcp_pipeline by (format, ms) and select sampler2DMS shader for multisample depth resolve
 static struct { VkFormat f; int ms; VkPipeline p; } g_dcp[16]; static int g_ndcp;
 static VkPipelineLayout g_dcp_lay; static VkDescriptorSetLayout g_dcp_dsl; static VkShaderModule g_dcp_vs, g_dcp_fs, g_dcpm_fs; static VkSampler g_dcp_smp;
+enum { AUX_MAXPOOLS = 8 };
+static VkDescriptorPool g_aux_pool[NSLOT][AUX_MAXPOOLS]; static int g_aux_npool[NSLOT], g_aux_cur_pool[NSLOT];
+static void aux_sub_reset(unsigned k) {
+    for (int i = 0; i < g_aux_npool[k]; i++) vk.vkResetDescriptorPool(V.dev, g_aux_pool[k][i], 0);
+    g_aux_cur_pool[k] = 0;
+}
+VkDescriptorSet vka_aux_desc_alloc(VkDescriptorSetLayout dsl) {
+    if (g_cb == VK_NULL_HANDLE || g_pool == VK_NULL_HANDLE || !dsl) return VK_NULL_HANDLE;
+    unsigned k = (g_slot_i - 1) % NSLOT;
+    for (;;) {
+        int i = g_aux_cur_pool[k];
+        if (i == g_aux_npool[k]) {
+            if (i == AUX_MAXPOOLS) { VRED_ONCE("aux pass: descriptor pools exhausted in one submission"); return VK_NULL_HANDLE; }
+            VkDescriptorPoolSize ps[] = {
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512},
+            };
+            VkDescriptorPoolCreateInfo pi = {
+                VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = 512,
+                .poolSizeCount = sizeof ps / sizeof *ps,
+                .pPoolSizes = ps,
+            };
+            if (vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &g_aux_pool[k][i])) {
+                VRED_ONCE("aux pass: descriptor pool not made");
+                return VK_NULL_HANDLE;
+            }
+            g_aux_npool[k]++;
+        }
+        VkDescriptorSetAllocateInfo ai = {
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = g_aux_pool[k][i],
+            .descriptorSetCount = 1,
+            .pSetLayouts = &dsl,
+        };
+        VkDescriptorSet s = VK_NULL_HANDLE;
+        VkResult r = vk.vkAllocateDescriptorSets(V.dev, &ai, &s);
+        if (!r) return s;
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) {
+            VRED_ONCE("aux pass: vkAllocateDescriptorSets %d", r);
+            return VK_NULL_HANDLE;
+        }
+        g_aux_cur_pool[k]++;
+    }
+}
 enum { DCP_MAXPOOLS = 4 };
 static VkDescriptorPool g_dcp_pool[NSLOT][DCP_MAXPOOLS]; static int g_dcp_npool[NSLOT], g_dcp_cur_pool[NSLOT];
 static void dcp_sub_reset(unsigned k) {
@@ -1822,7 +1920,8 @@ static void rcg_settle(void) {   // the block's predicate made, if the GPU decid
     if (!S.rcg.on || S.rcg.sub == g_n_sub) return;
     uint32_t off = 0;
     if (!g_cb || g_rcg_n >= vka_rcg_per()) { if (g_cb) VRED_ONCE("render conditions on the GPU: more than %u in one submission; the rest are decided at record time", vka_rcg_per()); S.rcg.on = 0; return; }
-    vka_rp_end(); vka_ub_flush(); vka_disp_settle(g_cb);
+    vka_rp_end(); if (!g_cb) return;
+    vka_ub_flush(); vka_disp_settle(g_cb);
     if (!vka_rcg_pred(g_cb, (g_slot_i - 1) % NSLOT, g_rcg_n, S.rcg.flags, S.rcg.a, S.rcg.b, S.rcg.ka, S.rcg.kb, &off)) { S.rcg.on = 0; return; }
     g_rcg_n++; S.rcg.off = off; S.rcg.sub = g_n_sub;
 }
@@ -1948,7 +2047,7 @@ static void mdx_before_draw(const uint8_t *p, const p_draw *d) {
     mdx_sub();
     int ind_mesh = d && d->prim == NVN_PRIM_MESH && d->ind;
     if (!vka_rp_on()) { if (g_mdx_scan_ep != g_mdx_ep || (ind_mesh && mdx_find(d->ind) < 0)) mdx_scan(p); return; }
-    if (ind_mesh && mdx_find(d->ind) < 0) { vka_rp_end(); g_mdx_splits++; mdx_scan(p); }
+    if (ind_mesh && mdx_find(d->ind) < 0) { vka_rp_end(); g_mdx_splits++; if (!g_cb) return; mdx_scan(p); }
 }
 int vka_mdx_args(uint64_t ind, VkBuffer *b, VkDeviceSize *o) {
     if (!mdx_on()) return vka_gpu_addr(ind, 12, b, o) && !(*o & 3);   // PEANUTS: virtual pool indirect mesh
@@ -2145,7 +2244,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) oq_reset(); break; }
         case OP_CLEAR_BUF: mdx_write(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); buf_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
         case OP_COPY_B2B: mdx_write(); if (g_cb) { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vka_rw_pre(g_cb); buf_copy(s_, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'c', 0, s_, d); } break;
-        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end(); vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
+        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end(); if (!g_cb) break; vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
         case OP_SET_RT: S.rt = *(const p_set_rt *)a; S.has_rt = 1; break;
         case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
@@ -2187,6 +2286,7 @@ void vka_rp_gate(uint64_t g, VkEvent ev) {
     if (g > g_gate_next) g_gate_next = g;   // (two gates before a submission: the later one, as gates open in order)
     if (g_cb && ev) {   // (outside a pass: a wait with the host stage may not be in one)
         vka_rp_end();
+        if (!g_cb) return;
         gate_ev_arg ga = {g_cb, ev};
         if (!vka_enc_call(gate_ev_wait, &ga, sizeof ga)) gate_ev_wait(&ga);
     }

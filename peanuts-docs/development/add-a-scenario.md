@@ -6,18 +6,28 @@ The conformance suite (`engine/gfx/vk_android/vka_conformance.c`, run by `app/ho
 checklist: write the scenario, emit metrics, declare budgets, add known entries, re-baseline a device, and prove the
 scenario catches a bug with a compile-time injection.
 
-New logic goes in Rust under `crates/conformance`, exposed through a thin C ABI; C is only for the existing
-scenarios in `vka_conformance.c`. Do not add a new `.c`, `.cpp` or `.h` file under `engine/` or `app/host/`:
-`scripts/check_no_new_c_subsystems.py` rejects that. Keep all messages in English and never commit a device serial
-or local path.
+New logic goes in Rust, exposed through a thin C ABI; C is only for the harness in `vka_conformance.c` (the
+scenario's `run_*` function, command recording and metric fields). `crates/conformance` is the off-device judge
+and has no C ABI or link into `libnxhost.so`; unless you add that wiring, put the scenario's check logic in an
+existing Rust crate that already has a C ABI and is linked into the host (`crates/rt-gpu-hal` is the one
+`vka_conformance.c` already uses; export the function through `engine/include/pn_gpu_hal.h`, regenerated with
+`cbindgen`). Guard the call with the crate's `PN_HAS_*` macro and return `CONF_SKIP` when the Rust library is not
+linked so the C file still compiles standalone. Do not add a new `.c`, `.cpp` or `.h` file under `engine/` or
+`app/host/`: `scripts/check_no_new_c_subsystems.py` rejects that. Keep all messages in English and never commit a
+device serial or local path.
 
 ## 1. Write the scenario
 
-- Put new logic in Rust in `crates/conformance` (or an existing Rust crate with a C ABI), then call it from the
-  existing C scenario function in `engine/gfx/vk_android/vka_conformance.c`. Edit existing files only.
+- Put new logic in Rust in the linked crate with a C ABI, then add a new `static conf_status_t run_<name>(ANativeWindow
+  *w, conf_res_t *out)` function to the existing `engine/gfx/vk_android/vka_conformance.c` and call it from there.
+  Edit existing C files only; do not add a new `.c`, `.cpp` or `.h` file.
 - Add or reuse fields in `conf_res_t` and `metrics_mask` bits in `vka_conformance.c`; register the scenario in
   `k_scenarios[]` with `id`, `version`, `category`, `description` and its run function. Start with `ensure_vka(out)`
-  so a device without Vulkan reports `SKIP`.
+  so a device without Vulkan reports `SKIP`. `metrics_mask` bits 0..31 are already used by the existing scenarios;
+  start new bits at `1ull << 32`.
+- Keep the on-device numeric limits as literals in the C run function (for example `out->diff > 1`), even when the
+  Rust helper also checks them: `c_limits_match_scenarios_toml` in `crates/conformance/tests/judging.rs` reads the
+  literal from the C function body to compare it with `scenarios.toml`.
 - Return `CONF_PASS`, `CONF_FAIL`, `CONF_SKIP` or `CONF_PASS_FALLBACK`; put a short human-readable result in
   `out->detail` and the measured values in the metric fields. Set `out->path` and `out->simulated` when the scenario
   is a fallback path.
@@ -40,17 +50,32 @@ budgets = [
   { metric = "kept", eq = 3, when = { feature_on = 1 } },
 ]
 tracked = [
-  { metric = "fps_avg", better = "higher", regress_pct = 10 },
-  { metric = "cpu_frame_ms", better = "lower", regress_pct = 15 },
+  { metric = "fps_avg", better = "higher", regress_pct = 10, spread_cap_pct = 30 },
+  { metric = "cpu_frame_ms", better = "lower", regress_pct = 15, spread_cap_pct = 30 },
 ]
 ```
 
 A budget rule needs `metric` and at least one of `min`, `max` or `eq` (inclusive); `when` applies it only when all
 listed metrics equal the given values. `tracked` rules compare against the same device key's baseline, never an
-absolute number. A row whose status is `SKIP` is never budget-judged. Keep the numbers in `scenarios.toml` equal to the
-on-device limits in `vka_conformance.c`; `c_limits_match_scenarios_toml` in `crates/conformance/tests/judging.rs`
-extracts each numeric limit from the C function and compares it with the matching budget. Do not raise a budget to
-make a failing scenario pass: fix the code or record a known failure.
+absolute number. `spread_cap_pct` is optional on a tracked rule; it caps the tolerance widened by the baseline's
+repeat spread and defaults to 30. A row whose status is `SKIP` is never budget-judged. Keep the numbers in
+`scenarios.toml` equal to the on-device limits in `vka_conformance.c`; `c_limits_match_scenarios_toml` in
+`crates/conformance/tests/judging.rs` extracts each numeric limit from the C function and compares it with the
+matching budget. Do not raise a budget to make a failing scenario pass: fix the code or record a known failure.
+
+Adding a scenario also touches the conformance test fixtures and callers that hardcode the scenario list:
+
+- `ALL_IDS`, `metric_sets()` and the `c_limits_match_scenarios_toml` checks in
+  `crates/conformance/tests/judging.rs`; the counts and ids in `tests/runner_cli.rs` and
+  `tests/state_combine.rs`.
+- One result row for the new scenario in both committed baseline reports under `tests/conformance/baselines/`
+  (the tests load them as report fixtures), in the same shape the device run emits.
+- The expected CLI outputs under `crates/conformance/tests/golden/`: regenerate them with
+  `UPDATE_GOLDEN=1 cargo test --manifest-path crates/Cargo.toml -p conformance --test golden` and review the diff.
+- The scenario-count assertions in `tests/test_testlab_*.py` (legacy `9/9` warnings, `PASS=`, `NOT-RUN=`,
+  `len(...)`, certified summary text); derive them from the report or the scenario loader instead of typing 9.
+- `peanuts-docs/development/core/conformance.md` describes the scenario registry and per-scenario list; update it
+  when the scenario ids change.
 
 ## 3. Add known entries
 
@@ -74,17 +99,27 @@ A device run compares the new report with `tests/conformance/baselines/<device_k
 baseline `performance_mode` for the run and restores the original value afterwards. Keep the phone in the
 performance_mode you found it in, do not commit a serial, and never mix real and simulated baselines.
 
+For a new scenario with no `tracked` rules, a full `--save-baseline` is not required: run the scenario on the device,
+then copy just its result row from the saved report into both baseline files so the fixture stays complete. Only
+re-baseline every row with `--save-baseline` when all values are meant to move, and update the tests that assert the
+previous baseline numbers when you do.
+
 `run --device` defaults to `--repeat 3`: it records medians and each tracked metric's spread (`spread_pct`),
-widening the regression tolerance to `max(regress_pct, 2 x baseline spread)`. An explicit `--repeat 1` is a quick
-single-run check: a tracked-metric regression is reported as `REGRESSION?` with exit 2 and
+widening the regression tolerance to `min(max(regress_pct, 2 x baseline spread), spread_cap_pct)`. `spread_cap_pct`
+is declared per tracked rule in `tests/conformance/scenarios.toml` and defaults to 30 when omitted; a reason whose
+tolerance the cap lowered says `tolerance capped at X%`. An explicit `--repeat 1` is a quick single-run check:
+a tracked-metric regression is reported as `REGRESSION?` with exit 2 and
 `single run: rerun with --repeat 3 to confirm`; budget failures stay `NEW-FAIL` with exit 1. Device state differences
 show as `WARN` lines: charging is informational and never softens a verdict; only a `performance_mode` mismatch or
 thermal throttling turns a tracked regression into `REGRESSION?`. `--save-baseline` copies the report and state
 sidecar into `tests/conformance/baselines/` only when the run exits 0; a run with `NEW-FAIL`, `NEW-SKIP`,
-`REGRESSION` or `REGRESSION?` is refused and the existing baseline stays unchanged. A crash of `nxconformance`
-without a report is reported as `NEW-FAIL` with exit 1. A scenario declared in `scenarios.toml` but absent from an
-unfiltered report is `NEW-FAIL`; with `--filter` set the absent scenarios are listed as `NOT-RUN` and do not affect
-the exit code, while an empty report or a filter matching nothing exits 2.
+`REGRESSION` or `REGRESSION?` is refused and the existing baseline stays unchanged. When a tracked metric's spread
+in the report being saved would derive a tolerance above `spread_cap_pct`, `--save-baseline` prints a
+`testlab: warning:` line and adds it to the baseline note so the wide-spread baseline can be recaptured; the cap
+still applies if it is saved. A crash of `nxconformance` without a report is reported as `NEW-FAIL` with exit 1. A
+scenario declared in `scenarios.toml` but absent from an unfiltered report is `NEW-FAIL`; with `--filter` set the
+absent scenarios are listed as `NOT-RUN` and do not affect the exit code, while an empty report or a filter
+matching nothing exits 2.
 
 ```sh
 python3 scripts/testlab.py run --device [<serial>] --match-baseline-state
@@ -142,3 +177,9 @@ python3 -m unittest -v tests.test_conformance_apk.ConformanceApkTests.test_ndk_c
 `--level 0` runs the testlab unit tests, no-new-C, hotpath, reflection and CRLF guards, and conformance input
 validation. The NDK clang check needs an Android NDK (`ANDROID_HOME` or `~/Android/Sdk`); run the device checks with
 `testlab.py doctor` reporting `adb` OK.
+
+`rust_core_gate.py`, `run --level 1` and `cargo test --workspace` run the Rust golden parity tests, which need a
+Python with the `capstone` and `lz4` modules. Set `PYTHON=<that python>` when invoking
+`scripts/rust_core_gate.py` directly, and `TESTLAB_PYTHON=<that python>` for `scripts/testlab.py`; `doctor` reports
+the interpreter it will use as `lz4_python`. Set `ANDROID_HOME` (or `ANDROID_SDK_ROOT`) to the SDK for
+`test_ndk_clang_syntax_checks`, which otherwise skips.

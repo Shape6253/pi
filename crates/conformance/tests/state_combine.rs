@@ -11,10 +11,10 @@ use common::{
     repo_root, row, row_mut, run_cli, simulated_report, write_json,
 };
 use conformance::{
-    JudgeOptions, KnownEntries, KnownEntry, Report, VerdictRow, WarningSink, combine_reports,
-    compare_device_states, exit_code, format_state_warn, format_text, judge_repeated_reports,
-    judge_report, load_state_sidecar, spread_lines_for, state_path_for, state_thermal_throttled,
-    write_state_sidecar,
+    JudgeOptions, KnownEntries, KnownEntry, Report, VerdictRow, WarningSink,
+    baseline_spread_warnings, combine_reports, compare_device_states, exit_code, format_state_warn,
+    format_text, judge_repeated_reports, judge_report, load_scenarios, load_state_sidecar,
+    spread_lines_for, state_path_for, state_thermal_throttled, write_state_sidecar,
 };
 use serde_json::{Value, json};
 
@@ -456,6 +456,262 @@ fn no_spread_block_keeps_existing_reason_format() {
     assert!(!result.reason.contains("tolerance"));
 }
 
+#[test]
+fn baseline_spread_tolerance_default_cap_bounds_widening() {
+    let repo = repo_root();
+    let mut baseline = rp6(&repo);
+    row_mut(&mut baseline, "perf.soak")["spread"] = json!({
+        "fps_avg": {"spread_pct": 60.0},
+        "cpu_frame_ms": {"spread_pct": 60.0},
+    });
+    let mut current = rp6(&repo);
+    set_fps(&mut current, base_fps(&repo) * 0.75);
+    let result = by_id(&judge(
+        &repo,
+        &current,
+        Some(&baseline),
+        &JudgeOptions::default(),
+        &KnownEntries::new(),
+    ))["perf.soak"]
+        .clone();
+    assert_eq!(result.verdict, "PASS");
+    assert!(result.reason.contains("tracked fps_avg tolerance 30%"));
+    assert!(
+        result
+            .reason
+            .contains("2 x baseline spread 60.00% = 120.00%")
+    );
+    assert!(result.reason.contains("tolerance capped at 30%"));
+    set_fps(&mut current, base_fps(&repo) * 0.6);
+    let result = by_id(&judge(
+        &repo,
+        &current,
+        Some(&baseline),
+        &JudgeOptions::default(),
+        &KnownEntries::new(),
+    ))["perf.soak"]
+        .clone();
+    assert_eq!(result.verdict, "REGRESSION");
+    assert!(result.reason.contains("40.00% worse > 30%"));
+    assert!(result.reason.contains("tolerance capped at 30%"));
+}
+
+#[test]
+fn baseline_spread_tolerance_uses_rule_cap_when_declared() {
+    let repo = repo_root();
+    let temp = TempDir::new("spread-cap-rule");
+    let text = fs::read_to_string(common::scenarios_path(&repo)).expect("scenarios");
+    let custom = temp.path().join("scenarios.toml");
+    fs::write(
+        &custom,
+        text.replace("spread_cap_pct = 30", "spread_cap_pct = 50"),
+    )
+    .expect("custom scenarios");
+    let scenarios = load_scenarios(&custom).expect("load custom scenarios");
+    let mut baseline = rp6(&repo);
+    row_mut(&mut baseline, "perf.soak")["spread"] = json!({
+        "fps_avg": {"spread_pct": 60.0},
+    });
+    let mut current = rp6(&repo);
+    set_fps(&mut current, base_fps(&repo) * 0.6);
+    let mut warnings = WarningSink::new();
+    let verdicts = judge_report(
+        &current,
+        &scenarios,
+        &KnownEntries::new(),
+        Some(&baseline),
+        &JudgeOptions::default(),
+        &mut warnings,
+    );
+    let result = by_id(&verdicts)["perf.soak"].clone();
+    assert_eq!(result.verdict, "PASS");
+    assert!(result.reason.contains("tracked fps_avg tolerance 50%"));
+    assert!(result.reason.contains("tolerance capped at 50%"));
+    set_fps(&mut current, base_fps(&repo) * 0.4);
+    let mut warnings = WarningSink::new();
+    let verdicts = judge_report(
+        &current,
+        &scenarios,
+        &KnownEntries::new(),
+        Some(&baseline),
+        &JudgeOptions::default(),
+        &mut warnings,
+    );
+    let result = by_id(&verdicts)["perf.soak"].clone();
+    assert_eq!(result.verdict, "REGRESSION");
+    assert!(result.reason.contains("60.00% worse > 50%"));
+    assert!(result.reason.contains("tolerance capped at 50%"));
+}
+
+#[allow(clippy::approx_constant)] // 6.28 is the archived report value, not 2*pi.
+#[test]
+fn wide_spread_sim_baseline_still_flags_6ms_slow_injection() {
+    // Values from the RP6 injection-recipe proof: the first simulated-Mali
+    // baseline capture (fps_avg spread 165.58%, cpu_frame_ms 72.24%) and the
+    // 6 ms slow-injection report judged against it (61.91 vs 146.75 fps).
+    let repo = repo_root();
+    let mut baseline = rp6_sim(&repo);
+    let base_row = row_mut(&mut baseline, "perf.soak");
+    base_row["metrics"]["fps_avg"] = json!(146.75);
+    base_row["metrics"]["cpu_frame_ms"] = json!(6.149);
+    base_row["spread"] = json!({
+        "fps_avg": {
+            "min": 143.64,
+            "median": 146.75,
+            "max": 386.63,
+            "spread_pct": 165.5809
+        },
+        "cpu_frame_ms": {
+            "min": 1.838,
+            "median": 6.149,
+            "max": 6.28,
+            "spread_pct": 72.2394
+        }
+    });
+    let mut current = rp6_sim(&repo);
+    let current_row = row_mut(&mut current, "perf.soak");
+    current_row["metrics"]["fps_avg"] = json!(61.91);
+    current_row["metrics"]["cpu_frame_ms"] = json!(9.059);
+    current_row["spread"] = json!({
+        "fps_avg": {
+            "min": 61.47,
+            "median": 61.91,
+            "max": 62.09,
+            "spread_pct": 1.0015
+        },
+        "cpu_frame_ms": {
+            "min": 9.018,
+            "median": 9.059,
+            "max": 9.166,
+            "spread_pct": 1.6337
+        }
+    });
+    let verdicts = judge(
+        &repo,
+        &current,
+        Some(&baseline),
+        &JudgeOptions::default(),
+        &KnownEntries::new(),
+    );
+    assert_eq!(exit_code(&verdicts), 1);
+    let result = by_id(&verdicts)["perf.soak"].clone();
+    assert_eq!(result.verdict, "REGRESSION");
+    assert!(result.reason.contains("fps_avg=61.91"));
+    assert!(result.reason.contains("57.81% worse > 30%"));
+    assert!(result.reason.contains("tolerance capped at 30%"));
+    assert!(
+        result
+            .reason
+            .contains("2 x baseline spread 165.58% = 331.16%")
+    );
+}
+
+#[test]
+fn baseline_spread_warnings_flag_capped_wide_spreads() {
+    let repo = repo_root();
+    let scenarios = load_scenarios_default(&repo);
+    let mut wide = rp6_sim(&repo);
+    row_mut(&mut wide, "perf.soak")["spread"] = json!({
+        "fps_avg": {"spread_pct": 165.5809},
+        "cpu_frame_ms": {"spread_pct": 72.2394}
+    });
+    let warnings = baseline_spread_warnings(&wide, &scenarios);
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("perf.soak fps_avg 165.58%"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("tolerance will be capped at 30%"))
+    );
+    let narrow = rp6_sim(&repo);
+    assert!(baseline_spread_warnings(&narrow, &scenarios).is_empty());
+    let mut over_half = rp6_sim(&repo);
+    row_mut(&mut over_half, "perf.soak")["spread"] = json!({
+        "fps_avg": {"spread_pct": 20.0}
+    });
+    let warnings = baseline_spread_warnings(&over_half, &scenarios);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("fps_avg 20.00%"));
+    assert!(warnings[0].contains("tolerance 40%"));
+    assert!(warnings[0].contains("above the spread cap 30%"));
+}
+
+#[test]
+fn scenario_spread_cap_pct_must_be_positive_number() {
+    let repo = repo_root();
+    let temp = TempDir::new("spread-cap-invalid");
+    let text = fs::read_to_string(common::scenarios_path(&repo)).expect("scenarios");
+    for bad in ["0", "\"thirty\"", "-1"] {
+        let custom = temp.path().join("scenarios.toml");
+        fs::write(
+            &custom,
+            text.replacen(
+                "spread_cap_pct = 30",
+                &format!("spread_cap_pct = {}", bad),
+                1,
+            ),
+        )
+        .expect("custom scenarios");
+        let err = load_scenarios(&custom).expect_err("invalid spread_cap_pct");
+        assert!(
+            err.to_string().contains("spread_cap_pct"),
+            "{}: {}",
+            bad,
+            err
+        );
+    }
+}
+
+#[test]
+fn scenario_spread_cap_pct_must_not_be_below_regress_pct() {
+    let repo = repo_root();
+    let temp = TempDir::new("spread-cap-below-regress");
+    let text = fs::read_to_string(common::scenarios_path(&repo)).expect("scenarios");
+    let below = temp.path().join("scenarios-below.toml");
+    fs::write(
+        &below,
+        text.replacen(
+            "regress_pct = 10, spread_cap_pct = 30",
+            "regress_pct = 10, spread_cap_pct = 5",
+            1,
+        ),
+    )
+    .expect("custom scenarios");
+    let err = load_scenarios(&below).expect_err("cap below regress_pct");
+    assert!(err.to_string().contains("spread_cap_pct"), "{}", err);
+    assert!(err.to_string().contains("regress_pct"), "{}", err);
+
+    let default_cap = temp.path().join("scenarios-default-cap.toml");
+    fs::write(
+        &default_cap,
+        text.replacen(
+            "regress_pct = 10, spread_cap_pct = 30",
+            "regress_pct = 40",
+            1,
+        ),
+    )
+    .expect("custom scenarios");
+    let err = load_scenarios(&default_cap).expect_err("default cap below regress_pct");
+    assert!(err.to_string().contains("spread_cap_pct"), "{}", err);
+    assert!(err.to_string().contains("regress_pct"), "{}", err);
+
+    let equal = temp.path().join("scenarios-equal.toml");
+    fs::write(
+        &equal,
+        text.replacen(
+            "regress_pct = 10, spread_cap_pct = 30",
+            "regress_pct = 30, spread_cap_pct = 30",
+            1,
+        ),
+    )
+    .expect("custom scenarios");
+    load_scenarios(&equal).expect("cap equal to regress_pct is valid");
+}
+
 fn three_reports(repo: &Path) -> Vec<Report> {
     let base = rp6(repo);
     let base_fps = row(&base, "perf.soak")["metrics"]["fps_avg"]
@@ -529,7 +785,10 @@ fn combine_reports_median_and_spread() {
         json!(3)
     );
     assert_eq!(combined.value()["summary"]["failed"], json!(1));
-    assert_eq!(combined.value()["summary"]["passed"], json!(8));
+    assert_eq!(
+        combined.value()["summary"]["passed"],
+        json!(scenarios.len() - 1)
+    );
     assert_eq!(combined.value()["summary"]["duration_sec"], json!(3.0));
     assert_eq!(
         combined.value()["summary"]["total_duration_sec"],
@@ -801,8 +1060,9 @@ fn legacy_expected_warning(missing: usize, total: usize) -> String {
 }
 
 #[test]
-fn rejudge_metrics_stripped_rp6_is_9_pass_with_one_warn() {
+fn rejudge_metrics_stripped_rp6_is_all_pass_with_one_warn() {
     let repo = repo_root();
+    let total = load_scenarios_default(&repo).len();
     let temp = TempDir::new("legacy-rejudge");
     let path = temp.path().join("release-report.json");
     let report = legacy_report(&repo);
@@ -814,7 +1074,7 @@ fn rejudge_metrics_stripped_rp6_is_9_pass_with_one_warn() {
         .iter()
         .filter(|line| line.contains("legacy report"))
         .collect();
-    let expected = legacy_expected_warning(9, 9);
+    let expected = legacy_expected_warning(total, total);
     assert_eq!(warns, vec![&expected.as_str()]);
     assert_eq!(result.stdout.matches("WARN legacy report:").count(), 1);
     assert_eq!(
@@ -822,16 +1082,22 @@ fn rejudge_metrics_stripped_rp6_is_9_pass_with_one_warn() {
             .iter()
             .filter(|line| line.starts_with("PASS  "))
             .count(),
-        9
+        total
     );
     assert!(!result.stdout.contains("NEW-FAIL  "));
-    assert!(lines.last().expect("counts").contains("PASS=9"));
+    assert!(
+        lines
+            .last()
+            .expect("counts")
+            .contains(&format!("PASS={}", total))
+    );
     assert_eq!(result.stderr, "");
 }
 
 #[test]
 fn compare_metrics_stripped_rp6_against_baseline() {
     let repo = repo_root();
+    let total = load_scenarios_default(&repo).len();
     let temp = TempDir::new("legacy-compare");
     let path = temp.path().join("release-report.json");
     let report = legacy_report(&repo);
@@ -844,15 +1110,16 @@ fn compare_metrics_stripped_rp6_against_baseline() {
         path_string(&baseline_path),
     ]);
     assert_eq!(result.code, 0, "{}", result.stderr);
-    let expected = legacy_expected_warning(9, 9);
+    let expected = legacy_expected_warning(total, total);
     assert_eq!(result.stdout.matches(&expected).count(), 1);
-    assert_eq!(result.stdout.matches("PASS  ").count(), 9);
+    assert_eq!(result.stdout.matches("PASS  ").count(), total);
     assert!(!result.stdout.contains("NEW-FAIL  "));
 }
 
 #[test]
 fn legacy_json_output_keeps_warn_on_stderr() {
     let repo = repo_root();
+    let total = load_scenarios_default(&repo).len();
     let temp = TempDir::new("legacy-json");
     let path = temp.path().join("release-report.json");
     let report = legacy_report(&repo);
@@ -861,15 +1128,16 @@ fn legacy_json_output_keeps_warn_on_stderr() {
     assert_eq!(result.code, 0);
     let data: Value = serde_json::from_str(&result.stdout).expect("json");
     let items = data.as_array().expect("list");
-    assert_eq!(items.len(), 9);
+    assert_eq!(items.len(), total);
     assert!(items.iter().all(|item| item["verdict"] == "PASS"));
-    let expected = legacy_expected_warning(9, 9);
+    let expected = legacy_expected_warning(total, total);
     assert_eq!(result.stderr.matches(&expected).count(), 1);
 }
 
 #[test]
 fn one_legacy_result_skips_its_budgets_only() {
     let repo = repo_root();
+    let total = load_scenarios_default(&repo).len();
     let temp = TempDir::new("legacy-one");
     let mut report = rp6(&repo);
     row_mut(&mut report, "mem.leak_10k")
@@ -880,10 +1148,10 @@ fn one_legacy_result_skips_its_budgets_only() {
     write_json(&path, report.value());
     let result = run_cli(&["rejudge".into(), path_string(&path)]);
     assert_eq!(result.code, 0, "{}", result.stderr);
-    let expected = legacy_expected_warning(1, 9);
+    let expected = legacy_expected_warning(1, total);
     assert_eq!(result.stdout.matches(&expected).count(), 1);
     assert!(result.stdout.contains("PASS  mem.leak_10k"));
-    assert_eq!(result.stdout.matches("PASS  ").count(), 9);
+    assert_eq!(result.stdout.matches("PASS  ").count(), total);
 }
 
 #[test]
@@ -905,6 +1173,7 @@ fn metrics_object_missing_budget_key_stays_new_fail() {
 fn legacy_repeat_keeps_metrics_absent_and_warns_once() {
     let repo = repo_root();
     let scenarios = load_scenarios_default(&repo);
+    let total = scenarios.len();
     let reports = vec![
         legacy_report(&repo),
         legacy_report(&repo),
@@ -926,7 +1195,7 @@ fn legacy_repeat_keeps_metrics_absent_and_warns_once() {
     );
     assert_eq!(
         warnings.deferred().to_vec(),
-        vec![legacy_expected_warning(9, 9)]
+        vec![legacy_expected_warning(total, total)]
     );
     assert!(verdicts.iter().all(|row| row.verdict == "PASS"));
     assert_eq!(exit_code(&verdicts), 0);

@@ -11,6 +11,11 @@ use crate::value::{as_number, quote_str};
 
 pub const SCENARIOS_SCHEMA: &str = "peanuts-testlab-scenarios/1";
 
+/// Default upper bound for a tracked-metric regression tolerance widened by
+/// the baseline's repeat spread. A tracked rule can override it with
+/// `spread_cap_pct` in scenarios.toml.
+pub const DEFAULT_SPREAD_CAP_PCT: f64 = 30.0;
+
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub raw: Value,
@@ -35,6 +40,17 @@ impl Rule {
 
     pub fn better(&self) -> Option<&str> {
         self.raw.get("better").and_then(Value::as_str)
+    }
+
+    pub fn regress_pct(&self) -> Option<f64> {
+        as_number(self.raw.get("regress_pct"))
+    }
+
+    pub fn spread_cap_pct(&self) -> f64 {
+        self.raw
+            .get("spread_cap_pct")
+            .and_then(|value| as_number(Some(value)))
+            .unwrap_or(DEFAULT_SPREAD_CAP_PCT)
     }
 }
 
@@ -192,11 +208,34 @@ fn validate_rule(rule: &Value, where_: &str, tracked: bool) -> Result<(), InputE
                 quote_str(metric)
             )));
         }
-        if as_number(table.get("regress_pct")).is_none() {
+        let Some(regress_pct) = as_number(table.get("regress_pct")) else {
             return Err(InputError::new(format!(
                 "{}: tracked rule {} needs numeric 'regress_pct'",
                 where_,
                 quote_str(metric)
+            )));
+        };
+        let cap_pct = if let Some(cap) = table.get("spread_cap_pct") {
+            match as_number(Some(cap)) {
+                Some(value) if value > 0.0 => value,
+                _ => {
+                    return Err(InputError::new(format!(
+                        "{}: tracked rule {} has invalid 'spread_cap_pct' (must be a positive number)",
+                        where_,
+                        quote_str(metric)
+                    )));
+                }
+            }
+        } else {
+            DEFAULT_SPREAD_CAP_PCT
+        };
+        if cap_pct < regress_pct {
+            return Err(InputError::new(format!(
+                "{}: tracked rule {} has spread_cap_pct {} below regress_pct {}",
+                where_,
+                quote_str(metric),
+                cap_pct,
+                regress_pct
             )));
         }
         return Ok(());

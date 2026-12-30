@@ -2,6 +2,7 @@
 
 Usage:
   testlab.py doctor
+  testlab.py coverage [--json] [--root <dir>]
   testlab.py run --level {0,1}
   testlab.py run --device [<serial>] [--sim-mali] [--save-baseline] [--filter <prefix>]
                      [--repeat N (default 3)] [--match-baseline-state] [--inject <name>]
@@ -18,7 +19,9 @@ Per scenario, the first matching verdict wins:
   FIXED       listed in known as FAIL/SKIP but now passes
   NEW-SKIP    SKIP now, baseline had PASS/PASS-FALLBACK, not listed as SKIP in known
   REGRESSION  passes but a tracked metric is worse than baseline by more than regress_pct
-              (or max(regress_pct, 2 x baseline spread) when the baseline has a spread block)
+              (or min(max(regress_pct, 2 x baseline spread), spread_cap_pct) when the
+              baseline has a spread block; spread_cap_pct defaults to 30 and the reason
+              says "tolerance capped at X%" when the cap lowers the tolerance)
   REGRESSION? same as REGRESSION, but a performance_mode mismatch with the baseline,
               thermal throttling, or a single run (--repeat 1) leaves it unconfirmed:
               rerun in the same performance_mode or with --repeat 3, or re-baseline
@@ -43,6 +46,7 @@ import sys
 
 from .device import cmd_run_device
 from .doctor import cmd_doctor
+from .coverage import cmd_coverage
 from .errors import EnvironmentProblem, InputError
 from .host import cmd_run_level
 from .judge_client import cmd_compare, cmd_rejudge
@@ -106,6 +110,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor", help="report available tools and devices")
 
+    coverage = sub.add_parser(
+        "coverage", help="static NVN coverage numbers and switch-to-profile census"
+    )
+    coverage.add_argument("--json", action="store_true", help="emit the report as JSON")
+    coverage.add_argument(
+        "--root",
+        metavar="DIR",
+        help="checkout to inspect (default: this repository)",
+    )
+
     run = sub.add_parser("run", help="run host levels or the on-device conformance suite")
     group = run.add_mutually_exclusive_group(required=True)
     group.add_argument("--level", type=int, choices=(0, 1), help="host test level (0 fast, 1 full)")
@@ -142,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--inject",
         default="",
         metavar="NAME",
-        help="build with a compile-time TESTLAB_INJECT_<NAME> regression injection (leak, slow, bcn)",
+        help="build with a compile-time TESTLAB_INJECT_<NAME> regression injection (leak, slow, bcn, clear)",
     )
     return parser
 
@@ -158,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_doctor(args)
         if args.command == "matrix":
             return cmd_matrix(args)
+        if args.command == "coverage":
+            return cmd_coverage(args)
         return cmd_run(args)
     except (InputError, EnvironmentProblem) as exc:
         print(f"testlab: {exc}", file=sys.stderr)

@@ -1,11 +1,14 @@
 // nxhost_vk_conformance: standalone synthetic Multi-GPU & runtime conformance runner (no game data required).
-// Runs a modular scenario registry (hal.probe, hal.adaptive, mem.alias, mem.leak_10k, tex.rgba_bcn, tex.rt_linger, rg.coalesce, perf.soak, fg.chain_smoke)
+// Runs a modular scenario registry (hal.probe, hal.adaptive, mem.alias, mem.leak_10k, tex.rgba_bcn, tex.rt_linger, rg.coalesce, perf.soak, fg.chain_smoke, gfx.clear.readback)
 // and emits a privacy-safe "peanuts-conformance/2" JSON report embedding hal.probe's driver_profile and memory/thermal context.
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vk_android.h"
 #include "vka_hal.h"
 #include "vka_selftest_spv.h"
+#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
+#include "../../include/pn_gpu_hal.h"
+#endif
 #ifdef NX_LSFG
 #include "lsfg/lsfg.h"
 #endif
@@ -63,6 +66,9 @@ typedef enum {
 #define CM_SLABS             (1ull << 29)
 #define CM_PCACHE_HITS       (1ull << 30)
 #define CM_REBUILD_FAIL      (1ull << 31)
+#define CM_FULL_PX_DIFF      (1ull << 32)
+#define CM_SCISSOR_PX_DIFF   (1ull << 33)
+#define CM_READBACK_OK       (1ull << 34)
 
 typedef struct {
     uint64_t rp_delta;
@@ -103,6 +109,9 @@ typedef struct {
     int slabs;
     int pcache_hits;
     int rebuild_fail;
+    int full_px_diff;
+    int scissor_px_diff;
+    int readback_ok;
     char path[32];
     char detail[256];
 } conf_res_t;
@@ -926,6 +935,81 @@ static conf_status_t run_tex_rgba_bcn(ANativeWindow *w, conf_res_t *out) {
     return CONF_PASS;
 }
 
+static conf_status_t run_gfx_clear_readback(ANativeWindow *w, conf_res_t *out) {
+    (void)w;
+    if (!ensure_vka(out)) return CONF_SKIP;
+#if !(defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL)
+    snprintf(out->detail, sizeof out->detail, "rt-gpu-hal Rust library not linked");
+    return CONF_SKIP;
+#else
+    conf_pool_t pool;
+    const size_t sz = 16u << 20;
+    if (!conf_pool_create(&pool, sz, "conformance gfx.clear.readback")) {
+        snprintf(out->detail, sizeof out->detail, "pool alloc failed");
+        return CONF_FAIL;
+    }
+    uint8_t *rt_mem = pool.base;
+    uint8_t *rb = pool.base + (4u << 20);
+    tex_t rt;
+    conf_make_tex2d(&rt, rt_mem, 1280, 720, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 0);
+    // The self-test's clear/readback check: clear the target, clear a scissored square white, and read one texel from each clear.
+    const float clear_rgba[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    const float white_rgba[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    p_set_rt srt = {0}; srt.n = 1; srt.color[0] = &rt;
+    p_scissor all = {0, 0, 1 << 16, 1 << 16}, sq = {64, 64, 128, 128};
+    p_clear_color cc = {0, 0xf, {clear_rgba[0], clear_rgba[1], clear_rgba[2], clear_rgba[3]}};
+    p_clear_color cw = {0, 0xf, {white_rgba[0], white_rgba[1], white_rgba[2], white_rgba[3]}};
+    p_copy_b2t r_full = {0};
+    r_full.src = (uintptr_t)rb; r_full.tex = &rt; r_full.r = (NVNcopyRegion){1200, 650, 0, 1, 1, 1};
+    p_copy_b2t r_scissor = r_full;
+    r_scissor.src = (uintptr_t)rb + 16; r_scissor.r.xoffset = 100; r_scissor.r.yoffset = 100;
+    uint8_t cmd[4096];
+    const uint8_t *cmd_end = cmd + sizeof cmd;
+    uint8_t *p = cmd;
+    p = conf_rec(p, cmd_end, OP_SET_RT, &srt, sizeof srt);
+    p = conf_rec(p, cmd_end, OP_SCISSOR, &all, sizeof all);
+    p = conf_rec(p, cmd_end, OP_CLEAR_COLOR, &cc, sizeof cc);
+    p = conf_rec(p, cmd_end, OP_SCISSOR, &sq, sizeof sq);
+    p = conf_rec(p, cmd_end, OP_CLEAR_COLOR, &cw, sizeof cw);
+    p = conf_rec(p, cmd_end, OP_SCISSOR, &all, sizeof all);
+    p = conf_rec(p, cmd_end, OP_COPY_T2B, &r_full, sizeof r_full);
+    p = conf_rec(p, cmd_end, OP_COPY_T2B, &r_scissor, sizeof r_scissor);
+    p = conf_rec(p, cmd_end, OP_END, NULL, 0);
+    if (!p) {
+        mtl_tex_release(&rt);
+        conf_pool_destroy(&pool);
+        snprintf(out->detail, sizeof out->detail, "command buffer overflow");
+        return CONF_FAIL;
+    }
+    uint64_t q = nvn_new_serial();
+    mtl_queue_activate(q);
+    mtl_sub_begin(); mtl_exec(cmd);
+    uint64_t fence = mtl_sub_commit();
+    int ok = mtl_wait(fence, 2000000000ull);
+    uint32_t px_full = 0, px_scissor = 0;
+    memcpy(&px_full, rb, 4);
+    memcpy(&px_scissor, rb + 16, 4);
+    uint32_t want_full = rgba8_of(clear_rgba), want_scissor = rgba8_of(white_rgba);
+    int32_t full_diff = 0, scissor_diff = 0;
+    int readback_ok = pn_gfx_clear_readback_check(px_full, px_scissor, want_full, want_scissor, 1, &full_diff, &scissor_diff) ? 1 : 0;
+    out->full_px_diff = (int)full_diff;
+    out->scissor_px_diff = (int)scissor_diff;
+    out->readback_ok = (ok && readback_ok) ? 1 : 0;
+    if (ok) out->metrics_mask |= CM_FULL_PX_DIFF | CM_SCISSOR_PX_DIFF | CM_READBACK_OK;
+    mtl_queue_forget(q);
+    mtl_tex_release(&rt);
+    conf_pool_destroy(&pool);
+    snprintf(out->detail, sizeof out->detail,
+             "clear/readback full=%08x(want %08x diff=%d) scissor=%08x(want %08x diff=%d) fence=%s",
+             px_full, want_full, out->full_px_diff, px_scissor, want_scissor, out->scissor_px_diff,
+             ok ? "done" : "timed out");
+    if (!ok || !readback_ok || out->full_px_diff > 1 || out->scissor_px_diff > 1) {
+        return CONF_FAIL;
+    }
+    return CONF_PASS;
+#endif
+}
+
 static conf_status_t run_tex_rt_linger(ANativeWindow *w, conf_res_t *out) {
     (void)w;
     if (!ensure_vka(out)) return CONF_SKIP;
@@ -1248,47 +1332,51 @@ static conf_status_t run_perf_soak(ANativeWindow *w, conf_res_t *out) {
     mtl_queue_activate(q);
 
     enum { WARMUP_FRAMES = 32 };
+    const uint64_t WARMUP_MIN_NS = 1500000000ull;
+    uint64_t t_warmup0 = conf_mono_ns();
     uint64_t t_start = 0, t_pw = 0, ops0 = 0, subs0 = 0, rec0 = 0;
     double rss_pre = conf_rss_mb(), rss0 = 0.0, rss_mid = 0.0, temp0 = conf_temp_c(), pw_sum = 0.0;
-    int frames = 0, timed_out = 0, pw_n = 0, mid_taken = 0;
+    int frames = 0, warmup_frames = 0, timed_out = 0, pw_n = 0, mid_taken = 0;
     for (;;) {
         mtl_set_frame((uint64_t)(frames + 1));
-        if (frames == WARMUP_FRAMES) {
-            t_start = conf_mono_ns();
-            vka_exec_counts(&ops0, &subs0, &rec0);
-            rss0 = conf_rss_mb();
-            double pw = conf_power_w();
-            if (pw > 0.0) { pw_sum += pw; pw_n++; }
-            t_pw = t_start;
-        }
         mtl_sub_begin(); mtl_exec(cmd);
         uint64_t f = mtl_sub_commit();
         if (!mtl_wait(f, 5000000000ull)) { timed_out = 1; break; }
         frames++;
-        if (frames >= WARMUP_FRAMES && t_start) {
-            uint64_t now = conf_mono_ns();
-            if (now - t_pw >= 200000000ull) {
+        uint64_t now = conf_mono_ns();
+        if (!t_start) {
+            if (frames >= WARMUP_FRAMES && (now - t_warmup0) >= WARMUP_MIN_NS) {
+                t_start = now;
+                warmup_frames = frames;
+                vka_exec_counts(&ops0, &subs0, &rec0);
+                rss0 = conf_rss_mb();
                 double pw = conf_power_w();
                 if (pw > 0.0) { pw_sum += pw; pw_n++; }
-                t_pw = now;
+                t_pw = t_start;
             }
-            double el = (double)(now - t_start) / 1e9;
-            if (!mid_taken && el >= target_sec * 0.5) {
-                rss_mid = conf_rss_mb();
-                mid_taken = 1;
-            }
-            if (frames >= min_frames + WARMUP_FRAMES && el >= target_sec) break;
+            continue;
         }
+        if (now - t_pw >= 200000000ull) {
+            double pw = conf_power_w();
+            if (pw > 0.0) { pw_sum += pw; pw_n++; }
+            t_pw = now;
+        }
+        double el = (double)(now - t_start) / 1e9;
+        if (!mid_taken && el >= target_sec * 0.5) {
+            rss_mid = conf_rss_mb();
+            mid_taken = 1;
+        }
+        if ((frames - warmup_frames) >= min_frames && el >= target_sec) break;
     }
     mtl_finish();
-    if (frames >= WARMUP_FRAMES) {
+    if (t_start) {
         double pw = conf_power_w();
         if (pw > 0.0) { pw_sum += pw; pw_n++; }
     }
     uint64_t ops1 = 0, subs1 = 0, rec1 = 0;
     vka_exec_counts(&ops1, &subs1, &rec1);
     double elapsed_s = t_start ? (double)(conf_mono_ns() - t_start) / 1e9 : 0.001;
-    int measured_frames = frames > WARMUP_FRAMES ? frames - WARMUP_FRAMES : frames;
+    int measured_frames = t_start ? (frames - warmup_frames) : frames;
     double rss1 = conf_rss_mb(), temp1 = conf_temp_c();
     double base_rss = rss0 > 0.0 ? rss0 : rss_pre;
     if (!mid_taken) rss_mid = base_rss;
@@ -1308,7 +1396,7 @@ static conf_status_t run_perf_soak(ANativeWindow *w, conf_res_t *out) {
     out->plateau_rss_mb = plateau_rss;
     out->slope_rss_mb = slope_rss;
     out->timed_out = timed_out ? 1 : 0;
-    int measured_phase = frames > WARMUP_FRAMES && t_start != 0;
+    int measured_phase = t_start != 0 && measured_frames > 0;
     int base_rss_sampled = base_rss > 0.0;
     int rss1_sampled = rss1 > 0.0;
     int mid_sampled = mid_taken && rss_mid > 0.0;
@@ -1737,6 +1825,7 @@ static const conf_scenario_t k_scenarios[] = {
     {"rg.coalesce",   1, "rendergraph", "Single RenderPass coalescing across 4 draws + 3 in-pass barriers via vka_rp_stats()",   run_rg_coalesce},
     {"perf.soak",     1, "perf",        "Synthetic 1,000-draw-call/frame loop measuring frame ms, FPS, RSS drift, temp delta",   run_perf_soak},
     {"fg.chain_smoke",1, "perf",        "LSFG chain dummy-descriptor 1x1 fallback, slab pooling, pcache reuse & rebuild RSS",    run_fg_chain_smoke},
+    {"gfx.clear.readback", 1, "textures", "Full and scissored RGBA8 colour clear with texel readback (self-test clear/readback check)", run_gfx_clear_readback},
 };
 
 static int filter_matches(const char *filter, const char *id) {
@@ -1804,6 +1893,10 @@ static void jmetrics(jbuf_t *b, const char *id, const conf_res_t *r) {
         if (m & CM_ITERATIONS) JM_ITEM(b, first, "\"iterations\": %d", r->iterations);
         if (m & CM_BAD_COUNT) JM_ITEM(b, first, "\"bad_count\": %d", r->bad_count);
         if (m & CM_RSS_DELTA_MB) JM_ITEM(b, first, "\"rss_delta_mb\": %.3f", r->rss_delta_mb);
+    } else if (!strcmp(id, "gfx.clear.readback")) {
+        if (m & CM_FULL_PX_DIFF) JM_ITEM(b, first, "\"full_px_diff\": %d", r->full_px_diff);
+        if (m & CM_SCISSOR_PX_DIFF) JM_ITEM(b, first, "\"scissor_px_diff\": %d", r->scissor_px_diff);
+        if (m & CM_READBACK_OK) JM_ITEM(b, first, "\"readback_ok\": %d", r->readback_ok);
     } else if (!strcmp(id, "rg.coalesce")) {
         if (m & CM_RP_DELTA) JM_ITEM(b, first, "\"rp_delta\": %llu", (unsigned long long)r->rp_delta);
         if (m & CM_BAR_FULL_DELTA) JM_ITEM(b, first, "\"bar_full_delta\": %llu", (unsigned long long)r->bar_full_delta);

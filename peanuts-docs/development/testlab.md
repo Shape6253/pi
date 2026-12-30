@@ -23,6 +23,20 @@ environment problem, and `doctor` reports the missing interpreter. Known failure
 `build/testlab/host-known.local.tsv` with the same four columns; the two files are merged at run time. An entry
 that now passes is reported as `FIXED` and removed from the list.
 
+## Coverage
+
+`python3 scripts/testlab.py coverage [--json]` prints, without a phone or GPU, the static NVN entry-point
+coverage (`engine/gfx/nvn/names.txt` known names; `NVN` / `NVN_NOPROTO` definitions in
+`engine/gfx/nvn/hle_nvn.c` implemented; its `g_nops` table deliberate no-ops; the rest unimplemented) and the
+switch-to-profile census. The census lists the `DM_*` / `DMSH_VK_*` env switches named by each profile's
+`game.tsv` rows (`option`, `option_patch`, `fastboot_env`, `game_env`) and the profile keys set away from
+their `games/game.py` defaults, with the profiles that use each. The text output puts the summary counts
+first; every list is sorted, and `--json` emits the same data plus the sorted NVN name lists. `--root DIR`
+inspects another checkout. "Implemented" means a non-stub `NVN` / `NVN_NOPROTO` definition exists; its body
+may be empty or return a constant, so it does not guarantee the feature works. The counts describe the source
+files statically: two NVN definitions are under `#if defined(__ANDROID__)` and the runtime reports semantic
+implementations plus the empty `g_nops` together. Tests: `tests/test_testlab_coverage.py`.
+
 ## Conformance reports
 
 `python3 scripts/testlab.py compare <report.json> [--baseline <report.json>]` judges a saved
@@ -47,8 +61,9 @@ default is 3, and `--repeat 1` is a quick check whose tracked-metric regression 
 `injected=<name>` into the report sidecar and labels verdicts `[injected=<name>]`; an injected report cannot be used
 as a baseline and `--save-baseline` with `--inject` is refused. `--match-baseline-state` sets the device `performance_mode` to
 the value in the baseline sidecar for the run and restores the original value afterwards. `--save-baseline` copies
-the report and its state sidecar to `tests/conformance/baselines/<device_key>.json` only when the run exits 0.
-Reports are written under `build/testlab/reports/` and logs under `build/testlab/logs/`.
+the report and its state sidecar to `tests/conformance/baselines/<device_key>.json` only when the run exits 0, and
+warns when a tracked metric's spread would derive a tolerance above `spread_cap_pct` so the baseline can be
+recaptured. Reports are written under `build/testlab/reports/` and logs under `build/testlab/logs/`.
 
 The device runner compares a report with `tests/conformance/baselines/<device_key>.json` when that file exists. A
 run whose scenario or device matches a known failure in `tests/conformance/known/` is reported as `KNOWN`; charging

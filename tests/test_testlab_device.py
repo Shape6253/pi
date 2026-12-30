@@ -222,6 +222,23 @@ class DeviceRunRepeatTests(unittest.TestCase):
         self.assertNotIn("SER1", json.dumps(state))
         self.assertIsNotNone(report_state)
 
+    def test_save_baseline_warns_when_spread_would_be_capped(self):
+        reports = []
+        for fps in (100.0, 150.0, 300.0):
+            report = rp6()
+            row(report, "perf.soak")["metrics"]["fps_avg"] = fps
+            reports.append(report)
+        rc, out, err, _events, saved, _state, _report_state = self._run_device(
+            reports, extra_args=("--repeat", "3", "--save-baseline")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn(
+            "testlab: warning: baseline spread perf.soak fps_avg", err
+        )
+        self.assertIn("tolerance will be capped at 30%", err)
+        self.assertIn("warning: baseline spread perf.soak fps_avg", out)
+        self.assertIsNotNone(saved)
+
     def test_repeat_one_still_writes_state_sidecar_without_spread(self):
         rc, out, err, _events, _saved, _state, report_state = self._run_device(
             [rp6()], extra_args=("--repeat", "1")
@@ -542,27 +559,33 @@ class LegacyReportTests(unittest.TestCase):
             rc = testlab.main(argv)
         return rc, stdout.getvalue(), stderr.getvalue()
 
-    def test_rejudge_metrics_stripped_rp6_is_9_pass_with_one_warn(self):
+    def test_rejudge_metrics_stripped_rp6_is_all_pass_with_one_warn(self):
         with tempfile.TemporaryDirectory() as td:
-            path = write_json(Path(td) / "release-report.json", legacy_report())
+            report = legacy_report()
+            total = len(report["results"])
+            path = write_json(Path(td) / "release-report.json", report)
             rc, out, err = self._run_main(["rejudge", str(path)])
             self.assertEqual(rc, 0, err)
             lines = out.splitlines()
             warns = [line for line in lines if "legacy report" in line]
             expected = (
-                "WARN legacy report: 9/9 results have no metrics; "
+                f"WARN legacy report: {total}/{total} results have no metrics; "
                 "budgets and tracked metrics not checked for them"
             )
             self.assertEqual(warns, [expected])
             self.assertEqual(out.count("WARN legacy report:"), 1)
-            self.assertEqual(len([line for line in lines if line.startswith("PASS  ")]), 9)
+            self.assertEqual(
+                len([line for line in lines if line.startswith("PASS  ")]), total
+            )
             self.assertNotIn("NEW-FAIL  ", out)
-            self.assertIn("PASS=9", lines[-1])
+            self.assertIn(f"PASS={total}", lines[-1])
             self.assertEqual(err, "")
 
     def test_compare_metrics_stripped_rp6_against_baseline(self):
         with tempfile.TemporaryDirectory() as td:
-            path = write_json(Path(td) / "release-report.json", legacy_report())
+            report = legacy_report()
+            total = len(report["results"])
+            path = write_json(Path(td) / "release-report.json", report)
             rc, out, err = self._run_main(
                 [
                     "compare",
@@ -573,41 +596,44 @@ class LegacyReportTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0, err)
             expected = (
-                "WARN legacy report: 9/9 results have no metrics; "
+                f"WARN legacy report: {total}/{total} results have no metrics; "
                 "budgets and tracked metrics not checked for them"
             )
             self.assertEqual(out.count(expected), 1)
-            self.assertEqual(out.count("PASS  "), 9)
+            self.assertEqual(out.count("PASS  "), total)
             self.assertNotIn("NEW-FAIL  ", out)
 
     def test_legacy_json_output_keeps_warn_on_stderr(self):
         with tempfile.TemporaryDirectory() as td:
-            path = write_json(Path(td) / "release-report.json", legacy_report())
+            report = legacy_report()
+            total = len(report["results"])
+            path = write_json(Path(td) / "release-report.json", report)
             rc, out, err = self._run_main(["rejudge", str(path), "--json"])
             self.assertEqual(rc, 0)
             data = json.loads(out)
-            self.assertEqual(len(data), 9)
+            self.assertEqual(len(data), total)
             self.assertTrue(all(item["verdict"] == "PASS" for item in data))
             expected = (
-                "WARN legacy report: 9/9 results have no metrics; "
+                f"WARN legacy report: {total}/{total} results have no metrics; "
                 "budgets and tracked metrics not checked for them"
             )
             self.assertEqual(err.count(expected), 1)
 
     def test_one_legacy_result_skips_its_budgets_only(self):
         report = rp6()
+        total = len(report["results"])
         row(report, "mem.leak_10k").pop("metrics", None)
         with tempfile.TemporaryDirectory() as td:
             path = write_json(Path(td) / "partial-legacy.json", report)
             rc, out, err = self._run_main(["rejudge", str(path)])
             self.assertEqual(rc, 0, err)
             expected = (
-                "WARN legacy report: 1/9 results have no metrics; "
+                f"WARN legacy report: 1/{total} results have no metrics; "
                 "budgets and tracked metrics not checked for them"
             )
             self.assertEqual(out.count(expected), 1)
             self.assertIn("PASS  mem.leak_10k", out)
-            self.assertEqual(out.count("PASS  "), 9)
+            self.assertEqual(out.count("PASS  "), total)
 
     def test_metrics_object_missing_budget_key_stays_new_fail(self):
         report = rp6()
@@ -653,7 +679,7 @@ class CertifiedTests(unittest.TestCase):
         self.assertIn("powervr", by_key)
         self.assertIn("powervr-sim", by_key)
         summary = testlab.validate_conformance_inputs()
-        self.assertIn("9 scenarios", summary)
+        self.assertIn(f"{len(SCENARIOS)} scenarios", summary)
         self.assertIn("30 host-known", summary)
         self.assertIn(f"{len(entries)} certified device(s) valid", summary)
 
@@ -1023,7 +1049,7 @@ class BaselineVariantTests(unittest.TestCase):
             sim_path = write("sim.json", rp6_sim())
             rc, out, err = self._run(["rejudge", str(sim_path)])
             self.assertEqual(rc, 0, err)
-            self.assertEqual(out.count("PASS  "), 9)
+            self.assertEqual(out.count("PASS  "), len(SCENARIOS))
             self.assertEqual(testlab.report_info(sim_path)["device_key"], "qualcommstock-sim")
 
             legacy = rp6()
