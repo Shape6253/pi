@@ -134,7 +134,8 @@ pub struct PnVkbRcEntry {
 
 /// Addresses kept at most: a condition on a report at one past them reads memory.
 const REPORTS: usize = 1 << 20;
-const RC_CACHE_SIZE: usize = 4096;
+/// Direct-mapped front cache size: 1024 entries keeps `cache` at 24 KiB inside a mobile L1d.
+const RC_CACHE_SIZE: usize = 1024;
 
 #[derive(Clone, Copy, Default)]
 struct RcCacheSlot {
@@ -186,7 +187,7 @@ impl ReportState {
 
     #[inline]
     fn find_rc(&self, addr: u64) -> Option<PnVkbRcEntry> {
-        if addr == 0 {
+        if addr == 0 || self.map.is_empty() {
             return None;
         }
         let slot = self.cache[rc_cache_slot(addr)];
@@ -210,8 +211,17 @@ impl ReportState {
 }
 
 #[inline]
-fn rc_gpu_enabled() -> bool {
-    crate::exec::host().is_some_and(|h| h.cfg().is_some_and(|c| c.dev.rc_gpu))
+pub(crate) fn rc_gpu_enabled() -> bool {
+    static RC_GPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&v) = RC_GPU.get() {
+        return v;
+    }
+    let Some(h) = crate::exec::host() else {
+        return false;
+    };
+    let v = h.cfg().is_some_and(|c| c.dev.rc_gpu);
+    let _ = RC_GPU.set(v);
+    v
 }
 
 fn stage_oq_report_inner(
@@ -321,26 +331,32 @@ fn rc_note_inner(state: &mut ReportState, addr: u64, sub: u64, kind: u32, rc_gpu
     let slot_idx = rc_cache_slot(addr);
     let slot = &mut state.cache[slot_idx];
     if slot.addr == addr && slot.entry == entry {
-        if rc_gpu && (oq_update.is_some() || !state.oq_map.is_empty()) {
+        // Invariant: an address is in `oq_map` only while its `map` entry has `kind == PN_VKB_RC_COUNTED`.
+        if rc_gpu && kind == PN_VKB_RC_COUNTED && (oq_update.is_some() || !state.oq_map.is_empty())
+        {
             update_oq_map(&mut state.oq_cache, &mut state.oq_map, addr, sub, oq_update);
         }
         return true;
     }
     let full = state.map.len() >= REPORTS;
-    let ok = match state.map.entry(addr) {
+    let (ok, prev_kind) = match state.map.entry(addr) {
         Entry::Occupied(mut e) => {
+            let prev = e.get().kind;
             e.insert(entry);
-            true
+            (true, Some(prev))
         }
         Entry::Vacant(e) if !full => {
             e.insert(entry);
-            true
+            (true, None)
         }
-        Entry::Vacant(_) => false,
+        Entry::Vacant(_) => (false, None),
     };
     if ok {
         *slot = RcCacheSlot { addr, entry };
-        if rc_gpu && (oq_update.is_some() || !state.oq_map.is_empty()) {
+        if rc_gpu
+            && (oq_update.is_some()
+                || (prev_kind == Some(PN_VKB_RC_COUNTED) && !state.oq_map.is_empty()))
+        {
             update_oq_map(&mut state.oq_cache, &mut state.oq_map, addr, sub, oq_update);
         }
     }
@@ -607,7 +623,13 @@ mod tests {
         let collide = addr + ((RC_CACHE_SIZE as u64) << 16);
         assert_eq!(rc_cache_slot(addr), rc_cache_slot(collide));
         stage_oq_report_inner(&mut state, collide, 99, 1, 0, true, true);
-        assert!(rc_note_inner(&mut state, collide, 9, PN_VKB_RC_COUNTED, true));
+        assert!(rc_note_inner(
+            &mut state,
+            collide,
+            9,
+            PN_VKB_RC_COUNTED,
+            true
+        ));
         assert_eq!(state.find_oq(addr).map(|r| r.q0), Some(43));
         assert_eq!(state.find_oq(collide).map(|r| r.q0), Some(99));
         // Same-sub unstaged counted note invalidates even on cache hit.
@@ -622,10 +644,34 @@ mod tests {
         stage_oq_report_inner(&mut state, addr, 45, 1, 0, true, true);
         assert!(rc_note_inner(&mut state, addr, 11, PN_VKB_RC_COUNTED, true));
         assert!(state.find_oq(addr).is_some());
-        assert!(rc_note_inner(&mut state, addr, 12, PN_VKB_RC_TIMESTAMP, true));
+        assert!(rc_note_inner(
+            &mut state,
+            addr,
+            12,
+            PN_VKB_RC_TIMESTAMP,
+            true
+        ));
         assert_eq!(state.find_oq(addr), None);
-        assert!(state.oq_map.len() == 1);
+        assert_eq!(state.oq_map.len(), 1);
         assert!(state.find_rc(addr).is_some());
+        // Timestamp report on an address that was never counted leaves existing `oq_map` entries intact.
+        let ts_addr = addr + 0x40;
+        assert!(rc_note_inner(
+            &mut state,
+            ts_addr,
+            13,
+            PN_VKB_RC_TIMESTAMP,
+            true
+        ));
+        assert!(rc_note_inner(
+            &mut state,
+            ts_addr,
+            13,
+            PN_VKB_RC_TIMESTAMP,
+            true
+        ));
+        assert_eq!(state.oq_map.len(), 1);
+        assert_eq!(state.find_oq(collide).map(|r| r.q0), Some(99));
         state.clear();
         assert!(state.oq_map.is_empty());
         assert_eq!(state.oq_cache[rc_cache_slot(collide)].addr, 0);
