@@ -102,7 +102,7 @@ Every crate, C bridge, Java module, and pull request must uphold six engineering
 | `pnk` | `davdxpx/pnk-crates` | Unified loader (`pnk::load`, `PnkKit`), high-level operations (`pnk::ops`), and standalone `pnk-check` CLI | Powers `PnkNative` and catalog CI |
 | `archives` | `crates/archives` | Bounded O(1)-RSS streaming readers (`Yaz0Reader`, `Pfs0Reader`, `RomFsReader`, `NupReader`, `SarcReader`, `UePakReader`, `ShaderCodeArchiveV2Reader`, `UnityFsReader`, `BoundedReader`) | Eliminates Python heap buffering and OOMs |
 | `shader-split` | `crates/shader-split` | `ShaderCollector`, `extract_bnsh`, `extract_bahs`, `extract_glslc`, `extract_mshd`, `extract_spirv_modules`, streaming UE `.pak` / `UnityFS`, writes `shader_*.tsv` + `BTCDBTCD` | Replaces `packer/shader_split.py` |
-| `spv-passes` | `crates/spv-passes` | All 39 SPIR-V post-passes (`P_STRIP_UNUSED_CAPS = 1` .. `P_IO_LOCATIONS = 39`), cycle guards, `spvn_*` C ABI (`catch_unwind`) | Replaces `packer/vk_android_spv.py` + `spvn.c` |
+| `spv-passes` | `crates/spv-passes` | All 39 SPIR-V post-passes (`P_STRIP_UNUSED_CAPS = 1` .. `P_IO_LOCATIONS = 39`), cycle guards, `spvn_*` C ABI (`catch_unwind`) | Replaced `spvn.c` (removed); `packer/vk_android_spv.py` stays as the fallback |
 | `rewriter` | `crates/rewriter` | Parallel Rayon ARM64 NSO/NRO rewriter (`rewrite_module`), `apply_patch_ops` with `ExpectMismatch`, `FrameStepProgram` | Replaces `packer/patch_nso.py` + `rwspin.c` |
 | `golden` | `crates/golden` | Byte-for-byte SHA-256 parity and microbenchmark suite comparing Rust crates against reference Python tools | Hard parity gate before retiring Python code |
 | `peanuts-pack` | `crates/peanuts-pack` | Native host CLI (`split-shaders`, `extract-archive`, `rewrite-nso`, `probe-kit`, `compile-profile`, `diff-kit`, `spv-pass`, `inspect-uepak`, `inspect-unityfs`) | Desktop & CI native packer entry point |
@@ -128,7 +128,9 @@ One topic per crate, and dependencies point one way (`scripts/check_crate_layers
 | build | `archives`, `shader-split`, `spv-passes`, `rewriter`, `android-pack-jni`, `peanuts-pack`, `golden` | build crates and `rt-config` |
 | tool | `nvn-ir-gen`, `conformance` | base crates only |
 
-A new crate takes its layer in the script's table, or the check fails; dev-dependencies are no layers (tests may use any crate). A runtime part that needs another one (a draw or pipeline crate on `rt-memory`, say) moves the shared piece down into a base crate instead. Every C header cbindgen writes into `engine/include/` has a test in its crate that compares it with cbindgen's output; `pn_scheduler.h` (`crates/rt-scheduler`) has none yet and is listed in the script as the one gap.
+A new crate takes its layer in the script's table, or the check fails; dev-dependencies are no layers (tests may use any crate). A runtime part that needs another one (a draw or pipeline crate on `rt-memory`, say) moves the shared piece down into a base crate instead. Every C header cbindgen writes into `engine/include/` has a test in its crate that compares it with cbindgen's output.
+| `rt-memory` | `crates/rt-memory` | Image and view lifetime by generation-checked handles retired after their last fence (`Lifetimes`), the texture cache's limit and eviction rules (`texlimit`, the replay's only copy: `vka_tex.c` calls `pn_mem_tl_*`), the guest memory strategy from the startup probes (`PnMemChoice`, incl. the AHardwareBuffer alias), C ABI `engine/include/pn_memory.h` | Linked into every host (`PN_HAS_RT_MEMORY`); `DM_VK_MEM_SHADOW` follows `vka_tex.c`'s image and view lifetime beside it |
+| `rt-pso` | `crates/rt-pso` | The SPIR-V rewrites the Vulkan replay makes when it creates a shader module, each writing the same bytes as its C function in `vka_spvpatch.c` (`spec_freeze`, `dual_src`; C ABI `pn_pso_*`); kept out of `spv-passes`, whose source hash is part of every game's shader library | Replaces `vka_spvpatch.c` one rewrite at a time (parity: `tests/test_pso_parity.py`) |
 
 ## Build and runtime pipelines end-to-end
 
@@ -185,7 +187,7 @@ For full telemetry and `perf.soak` measurements, see [thermals-and-efficiency.md
 Peanuts Native enforces **one unified shader chain** rather than maintaining parallel shader compilers per GPU vendor:
 
 - `packer/dmsh_chain.lock` and `engine/gfx/nvn/dmsh_chain.h` (`DMSH_CHAIN`) fingerprint the translator front half, while `engine/gfx/nvn/dmsh_chain_vk.h` (`DMSH_VK_CHAIN`, `DMSH_VK_ABI`) covers Android Vulkan lowering and SPIR-V post-passes.
-- `crates/spv-passes` replaces Python `packer/vk_android_spv.py` and C `spvn.c` with pure Rust implementing all **39 SPIR-V post-passes** (`P_STRIP_UNUSED_CAPS = 1` through `P_IO_LOCATIONS = 39`, depth-256 cycle guards, `SPIRV_MAGIC = 0x0723_0203`, `MAX_MODULE_BYTES = 256 MiB`) behind the `catch_unwind`-guarded `spvn_*` C ABI (`SPVN_ABI_VERSION = 1`).
+- `crates/spv-passes` replaced C `spvn.c` (removed) and stands beside Python `packer/vk_android_spv.py` (the fallback for what the library leaves to it), in pure Rust implementing all **39 SPIR-V post-passes** (`P_STRIP_UNUSED_CAPS = 1` through `P_IO_LOCATIONS = 39`, depth-256 cycle guards, `SPIRV_MAGIC = 0x0723_0203`, `MAX_MODULE_BYTES = 256 MiB`) behind the `catch_unwind`-guarded `spvn_*` C ABI (`SPVN_ABI_VERSION = 1`).
 - Driver-specific behavior (such as subgroup constraints, scaled vertex conversion `PN_QUIRK_SCALED_VERTEX_CVT`, or missing native BCn formats) is parameterized via `PnHalProfile` and `PnShaderConfig` instead of forking the translator.
 - When `DMSH_VK_ABI` stays compatible, `vk_delta.tsv` lets devices reuse unchanged translated shaders across app updates so shader refreshes complete in seconds rather than triggering full cold rebuilds.
 

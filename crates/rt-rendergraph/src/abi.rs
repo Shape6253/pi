@@ -84,6 +84,11 @@ pub const PN_RG_END_CAUSE_MASK: u32 = 0xff;
 pub const PN_RG_FB_CLASSIC_MISS: u32 = 1 << 8;
 /// The render area was cropped to the scissor (`DM_VK_RP_AREA`).
 pub const PN_RG_FB_AREA_CROP: u32 = 1 << 9;
+/// The barrier at the pass's end waited for depth/stencil tests (the pass had a depth or
+/// stencil attachment). Since ABI 1.2, as the next flag.
+pub const PN_RG_FB_BAR_DEPTH: u32 = 1 << 10;
+/// The barrier at the pass's end waited for shader writes (a draw of the pass stored).
+pub const PN_RG_FB_BAR_SHADER: u32 = 1 << 11;
 
 /// Modes of `pn_rg_cb_switch`.
 /// The next command buffer is submitted to the same queue after the old one, in submission
@@ -309,6 +314,13 @@ pub(crate) struct Inner {
     scratch_att: Vec<PnRgRangeUse>,
     stats: PnRgStatsV1,
     pub(crate) shadow: crate::shadow::ShadowState,
+}
+
+impl Inner {
+    /// The backend's split policy, as the replay's side filled it from the HAL.
+    pub(crate) fn policy(&self) -> PnSubmitPolicy {
+        self.config.policy
+    }
 }
 
 impl PnRenderGraph {

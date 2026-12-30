@@ -10,6 +10,7 @@
 #include "vka.h"
 #include "vka_bindprog.h"
 #include "vka_cmdhandle.h"
+#include "vka_hal.h"
 #include "vka_tf.h"
 #include "../../include/pn_rendergraph.h"
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
@@ -134,7 +135,7 @@ int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n) {
     if (!on || g_rg_refused) return 0;
     if (g_rg && !was) { pn_rg_destroy(g_rg); g_rg = NULL; }   // on again: what it knew of the queues before the gap is stale
     if (!g_rg) {
-        PnRgConfig c = {.abi_version = (uint32_t)PN_RG_ABI_MAJOR << 16 | PN_RG_ABI_MINOR};
+        PnRgConfig c = {.abi_version = (uint32_t)PN_RG_ABI_MAJOR << 16 | PN_RG_ABI_MINOR, .policy = {.split_inside_pass = !vka_hal_no_midpass_split()}};   // (the HAL's split policy)
         if (!(g_rg = pn_rg_create(&c))) { g_rg_refused = 1; VRED("render graph comparison: the render graph refused this build's header (ABI %u.%u): off", PN_RG_ABI_MAJOR, PN_RG_ABI_MINOR); return 0; }
     }
     PnRgShadowSwitches sw;
@@ -150,9 +151,9 @@ void vka_rg_leave(int parked) {
     vka_rg_n = NULL;
     if (parked) return;
     pn_rg_shadow_done(g_rg, g_sub);
-    if (++g_ndone != 500 && g_ndone % 2000) return;
-    char b[1024]; if (pn_rg_shadow_summary(g_rg, b, sizeof b)) VLOG("render graph comparison: %s", b);
+    if (++g_ndone == 500 || !(g_ndone % 2000)) vka_rg_log_summary();
 }
+void vka_rg_log_summary(void) { char b[1024]; if (g_rg && RG_LIVE_ON() && pn_rg_shadow_summary(g_rg, b, sizeof b)) VLOG("render graph comparison: %s", b); }   // also at a replay's end (vka_replay.c)
 void vka_rg_end(uint32_t bits) { if (vka_rg_n) pn_rg_shadow_end(g_rg, g_sub, vka_rg_at, bits); }
 void vka_rg_cond(uint32_t outcome) { if (vka_rg_n) pn_rg_shadow_cond(g_rg, g_sub, outcome); }
 void vka_rg_flush_wait(VkCommandBuffer cb) { PnRgBarrier b; if (vka_rg_n && g_rg && cb && !pn_rg_cb_switch(g_rg, PN_RG_CB_FLUSH_WAIT, &b) && b.emit) vka_barrier_stages(cb, b.src_stage, b.src_access, b.dst_stage, b.dst_access); }   // (the tracker is not fed in the comparison: no barrier until passes are planned)
@@ -160,7 +161,7 @@ void vka_rg_flush_wait(VkCommandBuffer cb) { PnRgBarrier b; if (vka_rg_n && g_rg
 int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n) { (void)queue; (void)sub; (void)h; (void)n; return 0; }
 void vka_rg_enter(uint64_t sub, uint32_t *count) { (void)sub; (void)count; }
 void vka_rg_commit(int parked) { (void)parked; }
-void vka_rg_leave(int parked) { (void)parked; }
+void vka_rg_leave(int parked) { (void)parked; } void vka_rg_log_summary(void) {}
 void vka_rg_end(uint32_t bits) { (void)bits; }
 void vka_rg_cond(uint32_t outcome) { (void)outcome; }
 void vka_rg_flush_wait(VkCommandBuffer cb) { (void)cb; }

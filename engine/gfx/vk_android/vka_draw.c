@@ -661,7 +661,7 @@ static uint64_t g_end_n[32], g_end_fb[2]; static void rp_end(void);
 #define RP_CNT(x, v) __atomic_fetch_add(&(x), (v), __ATOMIC_RELAXED)
 void vka_rp_end_why(uint32_t why) {
     if (R.on) {
-        uint32_t c = why & PN_RG_END_CAUSE_MASK, fb = (vka_classic_rp() && !R.classic ? PN_RG_FB_CLASSIC_MISS : 0) | (R.area_cut ? PN_RG_FB_AREA_CROP : 0);
+        uint32_t c = why & PN_RG_END_CAUSE_MASK, fb = (vka_classic_rp() && !R.classic ? PN_RG_FB_CLASSIC_MISS : 0) | (R.area_cut ? PN_RG_FB_AREA_CROP : 0) | (R.df || R.sf ? PN_RG_FB_BAR_DEPTH : 0) | (R.swrite ? PN_RG_FB_BAR_SHADER : 0);   // (the barrier rp_end records)
         RP_CNT(g_end_n[c < 32 ? c : PN_RG_END_UNKNOWN], 1); if (fb & PN_RG_FB_CLASSIC_MISS) RP_CNT(g_end_fb[0], 1); if (fb & PN_RG_FB_AREA_CROP) RP_CNT(g_end_fb[1], 1);
         if (vka_rg_n) vka_rg_end(c | fb);   // PEANUTS: DM_VK_RG_SHADOW: this submission is compared (vka_rg_facts.c); the bits are PnRgPassEnd.fallback_bits
     }
@@ -2408,12 +2408,12 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                     VLOG("rt log draw %u texture (logged at descriptor update; the draw line that follows is this draw unless it was cut): shader %016llx stage %d binding %u texture ID %d sampler ID %d (%s) view %s: %s",
                          g_rtl_d, (unsigned long long)sh->key, st, r[i].binding, r[i].tid, r[i].sid, sw, v ? "made" : "none", why);
                 }
-                // A 2D texture in a 3D or cube slot: what the game leaves bound where a shader's branch does not sample (DKB's materials keep a 1x1 2D texture in their volume slot 12).
-                // It reads as unbound, zeros, as nvn_mtl.m's zero 3D / zero cube fallback does; noted once. Other mismatches are reported
+                // A texture of another shape in a 3D slot, or a 2D one in a cube slot: what the game leaves bound where a shader's branch does not sample (DKB's materials keep a 1x1 2D
+                // texture in their volume slot 12; Sonic X Shadow a 2D array seen as a cube array). It reads as unbound, zeros, as nvn_mtl.m's zero 3D / zero cube fallback does; noted once. Other mismatches are reported
                 int dd = r[i].dim & DMSH_VK_DIM_MASK, tt = tid && !v ? vka_tex_id_target(tid) : -1;
-                if (tid && !v && (dd == 2 || dd == 3) && (tt == NVN_TEXTURE_TARGET_2D || tt == NVN_TEXTURE_TARGET_2D_ARRAY)) {
+                if (tid && !v && ((dd == 2 && tt >= 0 && tt != NVN_TEXTURE_TARGET_3D && tt != NVN_TEXTURE_TARGET_BUFFER) || (dd == 3 && (tt == NVN_TEXTURE_TARGET_2D || tt == NVN_TEXTURE_TARGET_2D_ARRAY)))) {   // (tt: the view's target when the texture has one)
                     static _Atomic int noted; if (!atomic_exchange(&noted, 1)) { char why[320]; vka_tex_id_desc(tid, why, sizeof why);
-                        VLOG("%s binding fallback: shader %016llx binding %u, texture ID %d is a 2D texture (%s): it reads as zeros (the shader may leave it unused)", dd == 2 ? "3D" : "cube", (unsigned long long)sh->key, r[i].binding, tid, why); }
+                        VLOG("%s binding fallback: shader %016llx binding %u, texture ID %d is no %s texture (%s): it reads as zeros (the shader may leave it unused)", dd == 2 ? "3D" : "cube", (unsigned long long)sh->key, r[i].binding, tid, dd == 2 ? "3D" : "cube", why); }
                 } else if (tid && !v) { static _Atomic int nm; if (atomic_fetch_add(&nm, 1) < 8) { char why[320]; vka_tex_id_desc(tid, why, sizeof why);
                     VRED("shader %016llx binding %u: texture ID %d has no view of shape %#x%s: it reads as unbound (%s)", (unsigned long long)sh->key, r[i].binding, tid, r[i].dim, storage ? " (storage)" : "", why); } }
                 if (!v) sid = 0;   // PEANUTS: a zero placeholder (here or in set_no_nulls) uses nearest/clamp, not the guest's filters or border color
@@ -4721,11 +4721,10 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     // replace is reported to the launcher (nxhost_ndsr_status), which shows the panel's Upscaler rows only then
     { static int fmt_ok = -1, noted, last = -1; int mode = (int)DRAW_LIVE_U32(ndsr_mode, 4u), on = mode > 0;
       // Every variant of Donkey Kong Bananza's network: the exact 2x one (14a8aaf3e0a9edbd) and the others the game picks at other ratios (9e5597e2fcfc3c2f at 1.833: 27 ms of
-      // the GPU at 1080p, a hitch at every step of the dynamic resolution, 2026-11-05), known by their shape: 128-wide workgroups in x, 8-12 KB of shared memory, flags 0x84
-      // (seen: 14a8aaf3e0a9edbd 2x, 9e5597e2fcfc3c2f, a9fed0568668bf97, 7629d857a0a93833 at 67 %, 3b716012fcd10575 at 60 %: 9.6-10.9 KB of shared memory)
+      // the GPU at 1080p, a hitch at every step of the dynamic resolution, 2026-11-05), known by their shape alone: 128-wide workgroups in x, 8-12 KB of shared memory, flags
+      // 0x84 (seen: 14a8aaf3e0a9edbd 2x, 9e5597e2fcfc3c2f, a9fed0568668bf97, 7629d857a0a93833 at 67 %, 3b716012fcd10575 at 60 %: 9.6-10.9 KB of shared memory, all of that shape)
       const dmsh_vk_entry *ce = sh[5]->e;
-      int known = sh[5]->key == 0x14a8aaf3e0a9edbdull || sh[5]->key == 0x9e5597e2fcfc3c2full || sh[5]->key == 0x7629d857a0a93833ull || sh[5]->key == 0x3b716012fcd10575ull
-                  || (ce->local[0] == 128 && ce->local[1] == 1 && ce->local[2] == 1 && ce->shared >= 8000 && ce->shared <= 12000 && (ce->flags & 0x84) == 0x84);
+      int known = ce->local[0] == 128 && ce->local[1] == 1 && ce->local[2] == 1 && ce->shared >= 8000 && ce->shared <= 12000 && (ce->flags & 0x84) == 0x84;
       // Other games' networks (Ocarina of Time's agl_ndsr_vr_light: fa3033d05c0a41d6, 7c511cc23ff85d14, 5.6 and 5.0 KB of shared memory) by their interface (ndsr_iface), when
       // their input says what it holds: B10G11R11, the colour (agl_ndsr.pck); E5B9G9R9, sqrt(colour) (agl_ndsr_vr_light: its pre-pass a335c1db6270c355 packs sqrt into
       // RGB9E5, and its network writes the colour). Another input (Splatoon Raiders' encoded colour) or output format: the network runs. DM_VK_NDSR_INPUT (live) = linear | sqrt

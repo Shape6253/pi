@@ -5,8 +5,10 @@
 // and per command buffer switch.
 
 pub mod abi;
+pub mod gbar;
 pub mod graph;
 pub mod lower;
+pub mod overwrite;
 pub mod plan;
 pub mod shadow;
 pub mod vk_bits;
