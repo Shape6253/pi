@@ -391,13 +391,33 @@
  */
 #define PN_RG_END_RUNTIME_FIRST 16
 
+/**
+ * `vkCmdCopyImage`: same size, no mirror, same block size and sample count.
+ */
+#define PN_RG_T2T_COPY 1
+
+/**
+ * `vkCmdBlitImage`: scaled or mirrored, between formats of one kind.
+ */
+#define PN_RG_T2T_BLIT 2
+
+/**
+ * Full-viewport draw that samples the source and writes `gl_FragDepth`.
+ */
+#define PN_RG_T2T_DEPTH_DRAW 3
+
+/**
+ * Needs a draw the replay does not have: not done.
+ */
+#define PN_RG_T2T_NONE 4
+
 #define PN_RG_UB_MAX 256
 
 #define PN_RG_UBM_N 512
 
 #define PN_RG_UBM_SCAN 8
 
-#define PN_RG_UBL_N 128
+#define PN_RG_UBL_N 512
 
 #define PN_RG_STAGE_DRAW_INDIRECT 2
 
@@ -1070,6 +1090,7 @@ typedef struct PnRgUbQueue {
     int32_t m_next;
     int32_t m_hash;
     uint64_t m_epoch;
+    uint64_t bloom[8];
     struct PnRgUbEntry e[PN_RG_UB_MAX];
 } PnRgUbQueue;
 
@@ -1768,6 +1789,46 @@ void pn_rg_format_bar_stats(uint64_t bar_in,
                             size_t cap);
 
 /**
+ * Select the Vulkan execution path for a texture-to-texture copy.
+ *
+ * `exact`: a plain copy is possible.
+ * `skind`, `dkind`: `vka_fmt.kind` of source and destination
+ * (0 float/unorm/snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil).
+ * `compressed`: either format is block-compressed.
+ * `ms`: either image is multisampled.
+ * `blit_dst`: the destination `VkFormat` has `VK_FORMAT_FEATURE_BLIT_DST_BIT` (optimal tiling).
+ */
+int32_t pn_rg_t2t_path(bool exact,
+                       int32_t skind,
+                       int32_t dkind,
+                       bool compressed,
+                       bool ms,
+                       bool blit_dst);
+
+/**
+ * Clamp plain `vkCmdCopyImage` extents to both source and destination mip dimensions.
+ *
+ * NVN clips `CopyTextureToTexture` to the subresource extents; passing an oversized region
+ * to `vkCmdCopyImage` is undefined in Vulkan and overflows out of the destination image on
+ * Adreno. Returns `true` when a positive region remains, `false` otherwise.
+ *
+ * # Safety
+ * Each non-null output pointer (`out_w`, `out_h`) must be valid for a `u32` write.
+ */
+bool pn_rg_t2t_clamp_extent(int32_t sx,
+                            int32_t sy,
+                            int32_t dx,
+                            int32_t dy,
+                            int32_t w,
+                            int32_t h,
+                            uint32_t sw,
+                            uint32_t sh,
+                            uint32_t dw,
+                            uint32_t dh,
+                            uint32_t *out_w,
+                            uint32_t *out_h);
+
+/**
  * Invalidate all shadow memo slots by advancing the epoch.
  *
  * # Safety
@@ -1802,14 +1863,12 @@ bool pn_rg_ub_touched_since(const struct PnRgUbQueue *q,
 
 /**
  * Return the memo slot holding a current shadow of `[addr, addr + size)` for `other`, or -1.
+ * On a clean hit, advances the slot's `seq` to `q.seq` so repeated hits stay inside the log window.
  *
  * # Safety
- * `q` must be null or a valid `PnRgUbQueue`.
+ * `q` must be null or a valid, exclusively borrowed `PnRgUbQueue`.
  */
-int32_t pn_rg_ub_memo_find(const struct PnRgUbQueue *q,
-                           uint64_t addr,
-                           uint64_t size,
-                           uint64_t other);
+int32_t pn_rg_ub_memo_find(struct PnRgUbQueue *q, uint64_t addr, uint64_t size, uint64_t other);
 
 /**
  * Allocate and mark current a memo slot for `(addr, size, other)`, returning its index.
@@ -1945,7 +2004,8 @@ uint32_t pn_rg_ubtrk_prebar(struct PnRgUbTracker *t,
 uint64_t pn_rg_ub_reach(const struct PnRgUbEntry *q, uint32_t n, uint64_t from);
 
 /**
- * Maxwell sizes constant buffers in 256-byte units. Keep the zero-size fallback.
+ * Maxwell sizes constant buffers in 256-byte units, capped at Maxwell's 64 KiB maximum.
+ * Keeps the zero-size fallback and respects smaller device limits.
  */
 uint64_t pn_rg_ub_bind_size(uint64_t size, uint64_t limit, bool round);
 

@@ -10,7 +10,6 @@
 #include "vka_present_rot.h"
 #include "vka_depthcopy_spv.h"
 #include "vka_mclear_spv.h"
-#include "vka_t2tpath.h"
 #include "vka_qsched.h"
 #include "vka_cmdhandle.h"
 #include "vka_skipwarn.h"
@@ -681,7 +680,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     // N's GPU work (Breath of the Wild) leaves it idle that long every frame; the GPU then also ran under the clock governor's step-up (81 % busy at 550-615 MHz). Breath of
     // the Wild's field on the Thor (Turnip): 47.2 -> 52.5 fps, head 3.4 -> 1.9 ms, GPU clock 615 -> 680 MHz; 64 for the in-pass split was worse (39 fps), 100 and 250 a
     // little worse than 150 (2026-11-21)
-    g_chunk_draws = EXEC_LIVE_I32(chunk_draws, 150);   // live: from the next submission
+    int cd_set = EXEC_LIVE_I32(chunk_draws, -1);
+    g_chunk_draws = cd_set >= 0 ? cd_set : (int)vka_hal_defaults()->chunk_draws_default;   // live: from the next submission (-1: HAL default)
     g_chunk_first = EXEC_LIVE_I32(chunk_first_draws, 0);   // DM_VK_CHUNK_FIRST (live, 0 = off): a small first part, so the GPU starts on the first passes sooner (pn_rg_part_draws)
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
@@ -724,7 +724,7 @@ static void parts_peek(unsigned k) {
         g_part_seen++;
     }
 }
-static uint64_t g_cur_fence;   // (below)
+static _Atomic uint64_t g_cur_fence;   // the fence of the submission being replayed, reserved before it (vka_worker.c); 0 = reserved at its commit
 static void chunk(void) {
     if (!g_cb) return;
     unsigned k = (g_slot_i - 1) % NSLOT;
@@ -748,11 +748,11 @@ static void chunk(void) {
     vka_shadow_sync_pre();
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
     vka_tex_gw_part();   // PEANUTS(upstream-candidate): the part's GPU writes are on the queue from here (vka_tex.c gw_src_overwritten)
-    vka_shadow_mark_pending(g_cur_fence);
+    vka_shadow_mark_pending(atomic_load_explicit(&g_cur_fence, memory_order_acquire));
     // With the encoder the part's end, its submit and the next part's reset and begin are made on its thread, in order with the calls before: the replay thread goes on
     if (vka_enc_call(part_submit, &pe, sizeof pe)) { vka_enc_call(part_begin, &pb, sizeof pb); vka_enc_switch(next); }
     else { part_submit(&pe); part_begin(&pb); }
-    vka_qtrace(QT_PART, S.serial, g_cur_fence, 0, part, 0, 0, 0, NULL);
+    vka_qtrace(QT_PART, S.serial, atomic_load_explicit(&g_cur_fence, memory_order_acquire), 0, part, 0, 0, 0, NULL);
     g_cb = next; vka_gbar_cb(g_cb);
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
@@ -799,17 +799,16 @@ int vka_rp_flush_wait(void) {
     g_n_fw += (uint64_t)submitted;   // a command buffer switch for the wait (the statistics' flush waits)
     return (submitted && !r) ? 1 : 0;
 }
-// PEANUTS: DM_VK_CHUNK_PASS's default, on its own line to change after a wider comparison: 150 since 2026-11-21 (was 600), measured only on Breath of the Wild with
-// Turnip (see DM_VK_CHUNK above). Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler, in every game
-#define VKA_CHUNK_PASS_DEFAULT 150   // PEANUTS: DM_VK_CHUNK_PASS default
-static int chunk_pass_eff(int set) { return set >= 0 ? set : vka_hal_no_midpass_split() ? 0 : VKA_CHUNK_PASS_DEFAULT; }   // PEANUTS: DM_VK_CHUNK_PASS as set (-1: the HAL decides, 0 on TBDR Mali/PowerVR)
+// DM_VK_CHUNK_PASS defaults come from the HAL (600 on Turnip/generic; 0 on TBDR Mali, PanVK, Qualcomm stock, and PowerVR).
+// Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler.
+static int chunk_pass_eff(int set) { return set >= 0 ? set : vka_hal_no_midpass_split() ? 0 : (int)vka_hal_defaults()->chunk_pass_default; }   // PEANUTS: DM_VK_CHUNK_PASS as set (-1: the HAL decides, 0 on TBDR Mali/PowerVR)
 // PEANUTS: DM_VK_RG_SHADOW: the part and pass switches this submission is replayed with, for the render graph to plan with (vka_rg_facts.c)
 int vka_rg_switches(struct PnRgShadowSwitches *s) {
     *s = (struct PnRgShadowSwitches){.chunk_draws = g_chunk_draws > 0 ? (uint32_t)g_chunk_draws : 0, .chunk_first_draws = (uint32_t)g_chunk_first, .chunk_pass_draws = (uint32_t)chunk_pass_eff(EXEC_LIVE_I32(chunk_pass_draws, -1)), .max_parts = NCHUNK,
                                      .pass_keep = vka_pass_keep(), .bar_keep = EXEC_LIVE_BOOL(bar_keep, 1), .pass_clears = EXEC_LIVE_BOOL(pass_clears, 1), .mdi_kinds = (uint32_t)(vka_mdi_gpu(0, NVN_DRAW_PRIMITIVE_TRIANGLES, 1, 16) | vka_mdi_gpu(1, NVN_DRAW_PRIMITIVE_TRIANGLES, 1, 20) << 1), .mdi_max_draws = V.props.limits.maxDrawIndirectCount};
     return g_cb != VK_NULL_HANDLE;
 }
-// DM_VK_CHUNK_PASS=n (live; default VKA_CHUNK_PASS_DEFAULT, 0 = off): a pass that has had n draws in the part in progress is also ended there and the part submitted; the next draw opens it again over the
+// DM_VK_CHUNK_PASS=n (live; default from HAL, 0 = off): a pass that has had n draws in the part in progress is also ended there and the part submitted; the next draw opens it again over the
 // same targets (loadOp LOAD, after the pass end's barrier), so its contents and the draws' order are kept. A pass of 1,700 draws whose GPU work (14-18 ms) only began after
 // all of it was recorded then starts on the GPU while the rest is recorded. Donkey Kong Bananza's level (Adreno 840, DM_VK_GPUPROF): the extra splits cost no measurable GPU
 // time (20.2-20.5 ms a frame with them, 20.8-21.0 without); with the GPU clock floor the GPU finished 6-10 ms after recording instead of 10-33
@@ -839,8 +838,7 @@ static inline void chunk_check(void) {
         vka_rp_end_why(PN_RG_END_SPLIT_IN_PASS); chunk();
     }
 }
-static uint64_t g_cur_fence;   // the fence of the submission being replayed, reserved before it (vka_worker.c); 0 = reserved at its commit
-uint64_t vka_retire_fence(void) { return pn_rg_retire_at(g_cur_fence, vka_fence_last()); }   // (vka.h)
+uint64_t vka_retire_fence(void) { return pn_rg_retire_at(atomic_load_explicit(&g_cur_fence, memory_order_acquire), vka_fence_last()); }   // (vka.h)
 // Commits without a signal (vka_qsched.h qs_commit: a part cut at a wait, or a submission replayed while a lower fence is parked): their completion effects wait here, in
 // the order they were recorded, and go with the first signal that covers their fence, so they land only after their GPU work
 typedef struct { uint64_t fence; pop *ops; int n; } carry_t;
@@ -873,7 +871,7 @@ uint64_t vka_rp_sub_commit(uint64_t reserved) { uint64_t t0 = now_ns(), f = sub_
 // The worker's commit with qs_commit's timeline value (0: no signal: its effects wait for the commit that signals past its fence)
 uint64_t vka_rp_sub_commit_sig(uint64_t reserved, uint64_t signal) { uint64_t t0 = now_ns(), f = sub_commit(reserved, 1, signal); g_t_commit += now_ns() - t0; return f; }
 static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
-    uint64_t fence = reserved ? reserved : vka_fence_next(); g_cur_fence = 0;
+    uint64_t fence = reserved ? reserved : vka_fence_next(); atomic_store_explicit(&g_cur_fence, 0, memory_order_release);
     {   // (diagnostic) g_post and g_carry have no lock: one thread commits
         static _Atomic(void *) tp; void *me = __builtin_thread_pointer(), *was = NULL;
         if (!atomic_compare_exchange_strong(&tp, &was, me) && was != me) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("submission commit on another thread than the first (fence %llu, signal %llu)", (unsigned long long)fence, (unsigned long long)signal); atomic_store(&tp, me); }
@@ -1911,7 +1909,7 @@ static void copy_t2t(const p_copy_t2t *c) {
         // destination image on Adreno.
         uint32_t sw, sh, dw, dh; level_size(s, sl, &sw, &sh); level_size(d, dl, &dw, &dh);
         uint32_t rw = 0, rh = 0;
-        if (!t2t_clamp_extent(c->sr.xoffset, c->sr.yoffset, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height, sw, sh, dw, dh, &rw, &rh)) {
+        if (!pn_rg_t2t_clamp_extent(c->sr.xoffset, c->sr.yoffset, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height, sw, sh, dw, dh, &rw, &rh)) {
             VRED_ONCE("texture copy with no region inside both textures: not done"); return;
         }
         uint32_t sd = s3 ? (s->depth >> sl ? s->depth >> sl : 1) : 1, dd = d3 ? (d->depth >> dl ? d->depth >> dl : 1) : 1;
@@ -1929,19 +1927,19 @@ static void copy_t2t(const p_copy_t2t *c) {
         p_copy_t2t c_cl = *c; c_cl.sr.width = c_cl.dr.width = (int)rw; c_cl.sr.height = c_cl.dr.height = (int)rh;
         // a copy mirrored into storage is not a GPU-only write to the destination.
         if (vka_tex_mirror_mip(&c_cl, s, d)) { g_stat_ops++; vka_barrier(g_cb); return; }
-    } else {   // a scaled, mirrored or format-changing copy: a blit (filtered with LINEAR_FILTER), or a draw into a depth format that is no blit destination (vka_t2tpath.h)
+    } else {   // a scaled, mirrored or format-changing copy: a blit (filtered with LINEAR_FILTER), or a draw into a depth format that is no blit destination (pn_rendergraph.h)
         // the format the blit writes, which is asked for BLIT_DST: the destination's image, or the scratch image of the destination texture's format the copy
         // goes through below (a texture whose image has another format, or an sRGB destination of a linear source: sconv_image, one layer of a 2D colour texture)
         VkFormat bdf = d->f.vk;
         if (sa == VK_IMAGE_ASPECT_COLOR_BIT && !s3 && !d3 && nz == 1 && (fd || (tsf.srgb != tdf.srgb && tdf.srgb))) bdf = tdf.srgb ? tdf.view : tdf.vk;
         VkFormatProperties dp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, bdf, &dp);   // bdf (upstream: d->f.vk)
-        int path = t2t_path(0, tsf.kind, tdf.kind, tsf.bw > 1 || tdf.bw > 1, s->samples > 1 || d->samples > 1, (dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0);   // tsf / tdf (above), the textures' formats where upstream asks the images'
-        if (path == T2T_NONE) {
+        int path = pn_rg_t2t_path(false, tsf.kind, tdf.kind, tsf.bw > 1 || tdf.bw > 1, s->samples > 1 || d->samples > 1, (dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0);   // tsf / tdf (above), the textures' formats where upstream asks the images'
+        if (path == PN_RG_T2T_NONE) {
             VRED_ONCE("texture copy %#x → %#x needs a draw (integer, compressed, multisampled, stencil, or into a format that is no blit destination, VkFormat %d)", c->src->d.format, c->dst->d.format, bdf); return; }   // bdf
         int x0 = c->sr.xoffset, x1 = x0 + c->sr.width, y0 = c->sr.yoffset, y1 = y0 + c->sr.height, t;
         if (c->flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { t = x0; x0 = x1; x1 = t; }
         if (c->flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { t = y0; y0 = y1; y1 = t; }
-        if (path == T2T_DEPTH_DRAW) {
+        if (path == PN_RG_T2T_DEPTH_DRAW) {
             if (!t2t_depth_draw(s, d, ss, ds, x0, y0, x1, y1, (VkRect2D){{c->dr.xoffset, c->dr.yoffset}, {(uint32_t)c->dr.width, (uint32_t)c->dr.height}})) return;
             vka_img_written(d); g_stat_ops++; vka_barrier(g_cb); return;
         }
@@ -2505,20 +2503,20 @@ void vka_rp_gate(uint64_t g, VkEvent ev) {
     }
 }
 void vka_rp_exec(const uint8_t *handle, uint64_t fence) {
-    if (fence) g_cur_fence = fence;
+    if (fence) atomic_store_explicit(&g_cur_fence, fence, memory_order_release);
     if (handle && vka_cmd_bad(handle)) { VRED_ONCE("replay: command handle %p names no record: not replayed", (const void *)handle); return; }   // inline replay (vka_cmdhandle.h)
     if (handle) { g_pk = NULL; g_nxret = 0; exec(handle, 0); }
 }
 // The worker's replay of one handle of a submission: 1 when it stopped at a wait that does not hold yet (out: where it goes on)
 int vka_rp_exec_pk(const uint8_t *handle, uint64_t fence, qs_cont *out) {
-    if (fence) g_cur_fence = fence;
+    if (fence) atomic_store_explicit(&g_cur_fence, fence, memory_order_release);
     if (!handle) return 0;
     g_pk = out; g_nxret = 0; int r = exec(handle, 0); g_pk = NULL; g_nxret = 0;
     return r;
 }
 // Goes on where a park stopped (c): the rest of the innermost list, then each caller's rest, outermost last
 int vka_rp_resume(const qs_cont *c, uint64_t fence, qs_cont *out) {
-    if (fence) g_cur_fence = fence;
+    if (fence) atomic_store_explicit(&g_cur_fence, fence, memory_order_release);
     qs_cont k = *c; int r = 0;
     g_pk = out; g_nxret = k.nret; memcpy(g_xret, k.ret, sizeof(g_xret[0]) * (size_t)k.nret);
     if (exec(k.p, k.nret)) r = 1;

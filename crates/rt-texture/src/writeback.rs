@@ -25,17 +25,43 @@ const NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS: u32 = 0x1;
 const NVN_MEMORY_POOL_FLAGS_VIRTUAL: u32 = 0x200;
 
 const LINEAR_FLAGS: u32 = NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
-const TILED_DISALLOWED_FLAGS: u32 = NVN_TEXTURE_FLAGS_LINEAR
-    | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET
-    | NVN_TEXTURE_FLAGS_SPARSE
-    | NVN_TEXTURE_FLAGS_COMPRESSIBLE
-    | NVN_TEXTURE_FLAGS_IMAGE;
+const SAMPLE_EXCLUDED: u32 = LINEAR_FLAGS | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_IMAGE;
+const TILED_DISALLOWED_FLAGS: u32 = SAMPLE_EXCLUDED | NVN_TEXTURE_FLAGS_COMPRESSIBLE;
 const MIRROR_MIP_DISALLOWED_FLAGS: u32 = NVN_TEXTURE_FLAGS_IMAGE
     | NVN_TEXTURE_FLAGS_COMPRESSIBLE
     | NVN_TEXTURE_FLAGS_LINEAR
     | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
 const POOL_DISALLOWED_FLAGS: u32 =
     NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL;
+
+/// NVN2 tracks coherent storage even when empty. On NVN1 only nonzero data
+/// establishes CPU ownership, including in a compressible pool.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_sampled_content(
+    nvn2: i32,
+    flags: u32,
+    pool: u32,
+    layout: i32,
+    compressed: i32,
+    kind: i32,
+    sampled: i32,
+    has_data: i32,
+) -> i32 {
+    if sampled == 0
+        || layout != 0
+        || compressed != 0
+        || kind >= 3
+        || pool & POOL_DISALLOWED_FLAGS != 0
+        || flags & SAMPLE_EXCLUDED != 0
+    {
+        return 0;
+    }
+    if nvn2 != 0 {
+        i32::from(flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE == 0)
+    } else {
+        has_data
+    }
+}
 
 #[derive(Debug, Default)]
 struct WbInner {
@@ -828,4 +854,111 @@ pub fn mirror_mip_ok(input: &PnMirrorMipIn) -> Option<(u32, u32)> {
         return None;
     }
     Some((la0, nz))
+}
+
+/// Storage-image view flag for `pn_tex_wbf_view_of_binding` and `pn_tex_wbf_view_writes`.
+pub const PN_TEX_VIEW_STORAGE: i32 = 1;
+/// Read-only storage-image view flag for `pn_tex_wbf_view_of_binding` and `pn_tex_wbf_view_writes`.
+pub const PN_TEX_VIEW_RO: i32 = 2;
+
+/// Whether a tracked texture's CPU-written storage is uploaded into its image again.
+///
+/// An image the GPU never wrote always follows its storage. A GPU-written linear texture follows
+/// once its copy-back has run on the GPU (`!wb_pending && wb_fence != 0 && done >= wb_fence`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_wbf_follows(
+    gpu_owned: bool,
+    linear_wb: bool,
+    wb_pending: bool,
+    wb_fence: u64,
+    done: u64,
+) -> bool {
+    if !gpu_owned {
+        return true;
+    }
+    linear_wb && !wb_pending && wb_fence != 0 && done >= wb_fence
+}
+
+/// Whether the prepare scan visits a live image: full scans visit all images; wait-only scans
+/// visit only images waiting for a copy-back.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_wbf_visit(full_scan: bool, waiting: bool) -> bool {
+    full_scan || waiting
+}
+
+/// Converts a draw's image binding into the `PN_TEX_VIEW_*` storage argument.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_wbf_view_of_binding(storage_desc: bool, flags: u32, rw: u32) -> i32 {
+    if !storage_desc {
+        0
+    } else if (flags & rw) != 0 {
+        PN_TEX_VIEW_STORAGE
+    } else {
+        PN_TEX_VIEW_STORAGE | PN_TEX_VIEW_RO
+    }
+}
+
+/// Whether a `PN_TEX_VIEW_*` argument marks its image GPU-written (a writable storage view).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_wbf_view_writes(view: i32) -> bool {
+    (view & PN_TEX_VIEW_STORAGE) != 0 && (view & PN_TEX_VIEW_RO) == 0
+}
+
+#[test]
+fn first_sample_storage() {
+    for flags in 0..128 {
+        let eligible = flags & SAMPLE_EXCLUDED == 0;
+        assert_eq!(pn_tex_sampled_content(0, flags, 0, 0, 0, 1, 1, 0), 0);
+        assert_eq!(
+            pn_tex_sampled_content(0, flags, 0, 0, 0, 1, 1, 1) != 0,
+            eligible
+        );
+        assert_eq!(
+            pn_tex_sampled_content(1, flags, 0, 0, 0, 1, 1, 0) != 0,
+            eligible && flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE == 0
+        );
+    }
+}
+
+#[test]
+fn wbf_follow_visit_and_view_rules() {
+    assert!(pn_tex_wbf_follows(false, false, false, 0, 0));
+    assert!(pn_tex_wbf_follows(false, true, true, 0, 5));
+    assert!(pn_tex_wbf_follows(true, true, false, 10, 10));
+    assert!(pn_tex_wbf_follows(true, true, false, 10, 12));
+    assert!(!pn_tex_wbf_follows(true, true, false, 10, 9));
+    assert!(!pn_tex_wbf_follows(true, true, true, 10, 12));
+    assert!(!pn_tex_wbf_follows(true, true, false, 0, 12));
+    assert!(!pn_tex_wbf_follows(true, false, false, 10, 12));
+
+    assert!(pn_tex_wbf_visit(true, false));
+    assert!(pn_tex_wbf_visit(true, true));
+    assert!(pn_tex_wbf_visit(false, true));
+    assert!(!pn_tex_wbf_visit(false, false));
+
+    const RW: u32 = 1;
+    const ATOMIC: u32 = 2;
+    assert_eq!(pn_tex_wbf_view_of_binding(false, 0, RW), 0);
+    assert_eq!(pn_tex_wbf_view_of_binding(false, RW, RW), 0);
+    assert_eq!(
+        pn_tex_wbf_view_of_binding(true, 0, RW),
+        PN_TEX_VIEW_STORAGE | PN_TEX_VIEW_RO
+    );
+    assert_eq!(
+        pn_tex_wbf_view_of_binding(true, ATOMIC, RW),
+        PN_TEX_VIEW_STORAGE | PN_TEX_VIEW_RO
+    );
+    assert_eq!(
+        pn_tex_wbf_view_of_binding(true, RW, RW),
+        PN_TEX_VIEW_STORAGE
+    );
+    assert_eq!(
+        pn_tex_wbf_view_of_binding(true, RW | ATOMIC, RW),
+        PN_TEX_VIEW_STORAGE
+    );
+
+    assert!(!pn_tex_wbf_view_writes(0));
+    assert!(!pn_tex_wbf_view_writes(PN_TEX_VIEW_RO));
+    assert!(!pn_tex_wbf_view_writes(PN_TEX_VIEW_STORAGE | PN_TEX_VIEW_RO));
+    assert!(pn_tex_wbf_view_writes(PN_TEX_VIEW_STORAGE));
 }

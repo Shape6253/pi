@@ -11,7 +11,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include "vka_psogate.h"
 #include "../../include/pn_gpu_hal.h"
 
 // PEANUTS: the Qualcomm driver version as Qualcomm writes it (512.676.53), for the log. Whether a version is "before 512.800" is the HAL's (qcom_driver_before_512_800)
@@ -28,8 +27,8 @@ typedef struct {
     int prof_one_lane;          // the profile's subgroup_one_lane keys (DM_GAME_NSUBGROUP_ONE_LANE)
     int prof_prepass_cut;       // the profile's mesh_prepass_cut rows (DM_GAME_NMESH_PREPASS_CUT)
     int prof_push_desc_off;     // the profile's push_desc_qcom_old off (DM_GAME_PUSH_DESC_QCOM_OLD_OFF); PEANUTS
+    int scaled_missing;         // USCALED/SSCALED vertex formats reported without VERTEX_BUFFER (vka_dev.c)
 } vka_auto_in;
-
 typedef struct { const char *key, *why; char val[8]; } vka_auto_rule;   // why: NULL or what else the rule keys on, besides the driver
 
 // The rules that hold for in, in a fixed order; returns how many (at most max). The fourth argument names the driver the default is for (test_auto_defaults.py)
@@ -44,7 +43,7 @@ static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int ma
     VKA_AUTO_ADD(!d->dyn_filter, "DM_VK_DYN_FILTER", 0, "Qualcomm", in->driver_id == 8 ? "driver version before 512.800" : NULL);   // vka_draw.c; PEANUTS(upstream-candidate)
     VKA_AUTO_ADD(d->depth_only_blend, "DM_VK_DEPTH_ONLY_BLEND", 1, "Qualcomm", "driver version before 512.800");        // vka_pso.c pstate_fill, vka_zonly.h (PEANUTS)
     VKA_AUTO_ADD(d->desc_lock, "DM_VK_DESC_LOCK", 1, "Qualcomm", "driver version before 512.800");                      // vka_dev.c desc_lock_install (PEANUTS)
-    VKA_AUTO_ADD(d->pso_single_slot, "DM_VK_PSO_SLOTS", vkpg_cap_default(1), "Turnip", NULL);                            // vka_pso.c gate_cap
+    VKA_AUTO_ADD(d->pso_single_slot, "DM_VK_PSO_SLOTS", 1, "Turnip", NULL);                            // vka_pso.c gate_cap
     VKA_AUTO_ADD(d->present_gate_wait_ms > 0, "DM_VK_PRESENT_GATE_WAIT", d->present_gate_wait_ms, "Turnip", NULL);      // vka_present.c
     VKA_AUTO_ADD(d->zshare_big_color, "DM_VK_ZSHARE_MAX_MB", 0, "Turnip", NULL);                                          // vka_tex.c, vka_zshare.h vkz_max
     VKA_AUTO_ADD(d->fsr3_wave, "DM_VK_FSR3_WAVE", 1, "Turnip", NULL);                                                     // vka_fsr3.c
@@ -55,9 +54,9 @@ static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int ma
     VKA_AUTO_ADD(d->push_delta, "DM_VK_PUSH_DELTA", 1, "Turnip", NULL);                                                   // vka_draw.c partial pushes (PEANUTS: #503); Qualcomm too
     VKA_AUTO_ADD(d->one_lane_profile && in->prof_one_lane, "DM_VK_ONE_LANE", 1, "Qualcomm", "the profile's subgroup_one_lane");   // vka_shader.c one_lane_env
     VKA_AUTO_ADD(d->gs_fill, "DM_VK_GS_FILL", 1, "Qualcomm", NULL);                                                       // vka_shader.c gs_fill
-    VKA_AUTO_ADD(!d->img_decl, "DM_VK_IMG_DECL", 0, "Qualcomm", NULL);                                                    // vka_shader.c, vka_imgdecl.h (PEANUTS)
-    VKA_AUTO_ADD(d->scaled_formats_missing, "DM_VK_VIN_SCALED_CVT", 1, "Qualcomm", NULL);                                 // vka_dev.c, vka_draw.c vin_format (PEANUTS)
-    VKA_AUTO_ADD(!d->subgroup_pin, "DM_VK_SUBGROUP_PIN", 0, "Qualcomm", NULL);                                            // vka_shader.c sg_plan (PEANUTS)
+    VKA_AUTO_ADD(!d->img_decl, "DM_VK_IMG_DECL", 0, "Qualcomm", "driver version before 512.800");                         // vka_shader.c, vka_imgdecl.h (PEANUTS)
+    VKA_AUTO_ADD(d->vin_scaled_cvt || in->scaled_missing > 0, "DM_VK_VIN_SCALED_CVT", 1, "Qualcomm", in->scaled_missing > 0 ? "scaled vertex formats missing VERTEX_BUFFER" : "driver version before 512.800");   // vka_dev.c, vka_draw.c vin_format (PEANUTS)
+    VKA_AUTO_ADD(!d->subgroup_pin, "DM_VK_SUBGROUP_PIN", 0, "Qualcomm", "driver version before 512.800");                 // vka_shader.c sg_plan (PEANUTS)
     VKA_AUTO_ADD(d->mesh_prepass_skip && !in->memu && in->prof_prepass_cut, "DM_VK_MESH_PREPASS_SKIP", 1, "Qualcomm", "the profile's mesh_prepass_cut, mesh shaders on");   // vka_draw.c mesh_cut
     VKA_AUTO_ADD(d->push_desc_profile_off && in->prof_push_desc_off, "DM_VK_PUSH_DESC", 0, "Qualcomm", "driver version before 512.800, the profile's push_desc_qcom_old off");   // vka_pso.c layout_slow; PEANUTS
 #undef VKA_AUTO_ADD

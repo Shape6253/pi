@@ -113,6 +113,16 @@
 #define PN_TEX_VL_IMAGE_FULL -1
 
 /**
+ * Storage-image view flag for `pn_tex_wbf_view_of_binding` and `pn_tex_wbf_view_writes`.
+ */
+#define PN_TEX_VIEW_STORAGE 1
+
+/**
+ * Read-only storage-image view flag for `pn_tex_wbf_view_of_binding` and `pn_tex_wbf_view_writes`.
+ */
+#define PN_TEX_VIEW_RO 2
+
+/**
  * How the texels reach the image.
  */
 enum PnTexDecode
@@ -200,6 +210,13 @@ typedef enum PnB2tSkipReason {
  * GPU-write ledger with lock-free atomic mirrors and caller-locked mutable state.
  */
 typedef struct PnTexGw PnTexGw;
+
+/**
+ * Opaque map from texture serial to the owning guest object address.
+ *
+ * The caller must serialize all access externally (under `g_tmu` in `vka_tex.c`).
+ */
+typedef struct PnTexOwnMap PnTexOwnMap;
 
 /**
  * Queue of pending `WriteTexels` region writes plus prepare-time texel-overlap tracker.
@@ -708,6 +725,12 @@ typedef struct PnMirrorMipIn {
     bool sp_all;
     bool astc_transcode;
 } PnMirrorMipIn;
+
+/**
+ * Fault-safe callback checking whether the guest object at `obj` still holds texture magic
+ * and `serial` (returns non-zero if still held, 0 otherwise).
+ */
+typedef int32_t (*PnTexHoldsFn)(size_t obj, uint64_t serial);
 
 #ifdef __cplusplus
 extern "C" {
@@ -1526,6 +1549,69 @@ int32_t pn_tex_linear_wb_split(uint64_t mem,
  */
 bool pn_tex_mirror_mip_ok(const struct PnMirrorMipIn *input, uint32_t *out_la0, uint32_t *out_nz);
 
+/**
+ * Allocates a new opaque [`PnTexOwnMap`], returning null on allocation panic.
+ */
+struct PnTexOwnMap *pn_tex_own_new(void);
+
+/**
+ * Frees a [`PnTexOwnMap`] returned by [`pn_tex_own_new`] (null-safe).
+ *
+ * # Safety
+ * `m` must be null or a live pointer returned by [`pn_tex_own_new`] not yet freed.
+ */
+void pn_tex_own_free(struct PnTexOwnMap *m);
+
+/**
+ * Records `obj` as the owning texture object for `serial` (null-safe; ignores `0` inputs).
+ *
+ * # Safety
+ * `m` must be null or a valid pointer to [`PnTexOwnMap`] serialized externally.
+ */
+void pn_tex_own_set(struct PnTexOwnMap *m, uint64_t serial, size_t obj);
+
+/**
+ * Returns the recorded owning object address for `serial`, or `0` when absent or `m` is null.
+ *
+ * # Safety
+ * `m` must be null or a valid pointer to [`PnTexOwnMap`] serialized externally.
+ */
+size_t pn_tex_own_get(const struct PnTexOwnMap *m, uint64_t serial);
+
+/**
+ * Handles Finalize or re-Initialize of `obj` for `serial` (null-safe).
+ *
+ * Returns `true` when the texture ends (dropping its owner entry), or `false` when `obj` is a
+ * copy and another recorded owner still holds the texture.
+ *
+ * # Safety
+ * `m` must be null or a valid pointer to [`PnTexOwnMap`] serialized externally; `holds`, if
+ * non-null, must safely inspect guest memory without faulting.
+ */
+bool pn_tex_own_release(struct PnTexOwnMap *m, uint64_t serial, size_t obj, PnTexHoldsFn holds);
+
+/**
+ * Fence required before retiring an image: covers both its last explicit use and any submission
+ * that has begun recording (a parked queue can resume an older fence).
+ */
+uint64_t pn_tex_retire_fence(uint64_t last_use, uint64_t recorded);
+
+/**
+ * Vulkan format feature required by the final view and NVN sampler.
+ * Min/max reduction falls back to weighted averaging without device support.
+ */
+uint32_t pn_tex_filter_feature(uint8_t min,
+                               uint8_t mag,
+                               float aniso,
+                               uint8_t reduction,
+                               uint8_t compare,
+                               int32_t device_minmax);
+
+/**
+ * Keep mip access when falling back to nearest sampling.
+ */
+uint8_t pn_tex_nearest_min(uint8_t min);
+
 int32_t pn_tex_target_view(int32_t target, uint32_t layers);
 
 int32_t pn_tex_dimension_view(uint8_t dim);
@@ -1585,6 +1671,47 @@ int32_t pn_tex_cube_range(int32_t set,
                           uint32_t faces,
                           uint32_t *base,
                           uint32_t *layers);
+
+/**
+ * NVN2 tracks coherent storage even when empty. On NVN1 only nonzero data
+ * establishes CPU ownership, including in a compressible pool.
+ */
+int32_t pn_tex_sampled_content(int32_t nvn2,
+                               uint32_t flags,
+                               uint32_t pool,
+                               int32_t layout,
+                               int32_t compressed,
+                               int32_t kind,
+                               int32_t sampled,
+                               int32_t has_data);
+
+/**
+ * Whether a tracked texture's CPU-written storage is uploaded into its image again.
+ *
+ * An image the GPU never wrote always follows its storage. A GPU-written linear texture follows
+ * once its copy-back has run on the GPU (`!wb_pending && wb_fence != 0 && done >= wb_fence`).
+ */
+bool pn_tex_wbf_follows(bool gpu_owned,
+                        bool linear_wb,
+                        bool wb_pending,
+                        uint64_t wb_fence,
+                        uint64_t done);
+
+/**
+ * Whether the prepare scan visits a live image: full scans visit all images; wait-only scans
+ * visit only images waiting for a copy-back.
+ */
+bool pn_tex_wbf_visit(bool full_scan, bool waiting);
+
+/**
+ * Converts a draw's image binding into the `PN_TEX_VIEW_*` storage argument.
+ */
+int32_t pn_tex_wbf_view_of_binding(bool storage_desc, uint32_t flags, uint32_t rw);
+
+/**
+ * Whether a `PN_TEX_VIEW_*` argument marks its image GPU-written (a writable storage view).
+ */
+bool pn_tex_wbf_view_writes(int32_t view);
 
 #ifdef __cplusplus
 }  // extern "C"

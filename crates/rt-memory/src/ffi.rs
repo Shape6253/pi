@@ -16,7 +16,7 @@ use crate::gml_coalesce::{self, PnAliasFlushIn, PnFlushDecision, PnGmlCoalesceCf
 use crate::guest::{self, Found, GuestMap, PnHoles, PnMemRange, ReleasePlan, Segment};
 use crate::lifetime::{Lifetimes, PnResHandle, ReleaseError};
 use crate::pool_policy::{self, PnPoolKind, PnPoolPlan, PnPoolPolicyCfg, PnPoolState, PnRamTier};
-use crate::seg_linger::{PnSegLingerCfg, PnSegLingerDecision, SegLinger};
+use crate::seg_linger::{self, PnSegLingerCfg, PnSegLingerDecision, SegLinger};
 use crate::shadow::{MemShadow, PnMemShadowStats};
 use crate::strategy::{self, PnMemChoice, PnMemProbe};
 use crate::tex_defer::{PnTexDeferRange, TexDefer};
@@ -1577,6 +1577,16 @@ pub extern "C" fn pn_mem_join_floor_mb(tier: PnRamTier) -> u64 {
     pool_policy::low_mem_join_floor_mb(tier)
 }
 
+/// Effective Unreal `r.Streaming.PoolSize` target in MiB scaled for device RAM.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_ue_texture_pool_mb(
+    configured_mb: u32,
+    env_explicit: bool,
+    total_ram_mb: u64,
+) -> u32 {
+    pool_policy::effective_ue_texture_pool_mb(configured_mb, env_explicit, total_ram_mb)
+}
+
 /// Returns whether any shader has bound `gmem_map` in this session.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_mem_pool_gmem_active() -> bool {
@@ -2265,6 +2275,18 @@ pub unsafe extern "C" fn pn_mem_linger_on_release(
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_mem_linger_claim(lo: u64) -> bool {
     seg_linger_mut(false, |l| l.claim(lo))
+}
+
+/// Returns `true` when a lingering (`refs == 0`) segment `[seg_lo, seg_hi)` overlaps
+/// `[req_lo, req_hi)` and does not match it exactly.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_mem_linger_evict_for_cover(
+    seg_lo: u64,
+    seg_hi: u64,
+    req_lo: u64,
+    req_hi: u64,
+) -> bool {
+    seg_linger::should_evict_for_cover(seg_lo, seg_hi, req_lo, req_hi)
 }
 
 /// Removes all lingering entries overlapping `[lo, hi)`. Returns how many were removed.
