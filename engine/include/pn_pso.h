@@ -1395,6 +1395,11 @@ uint64_t pn_pso_memu_vs_locs(const struct PnMemuLayout *layout);
 void pn_pso_memu_record(const struct PnMemuLayout *layout, uint32_t *rec);
 
 /**
+ * Records `VkPhysicalDeviceLimits::maxCombinedClipAndCullDistances` before `pn_module_open`.
+ */
+void pn_module_set_max_clip_cull(uint32_t limit);
+
+/**
  * Hands over the device (once, before any module is made; later calls change nothing).
  *
  * # Safety

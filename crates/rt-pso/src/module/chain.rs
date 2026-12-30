@@ -263,6 +263,12 @@ impl Maker {
 
     fn adapted(&self, sh: &Shader, mut w: Vec<u32>) -> Loaded {
         let h = &self.host;
+        if sh.entry.stage <= GS
+            && h.max_combined_clip_cull == 8
+            && let Some(trimmed) = trim_cull(&w)
+        {
+            w = trimmed;
+        }
         let images = self.images_of(sh.lib, sh.entry);
         // SAFETY: a plan's `own` is an entry of the library `sh` is in, which stays mapped while it is played.
         let entry = images.map_or(sh.entry, |p| unsafe { &*(p.own as *const Entry) });
