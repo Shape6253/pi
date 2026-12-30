@@ -26,22 +26,13 @@
 #include <time.h>
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
 #include "../../include/pn_engine_config.h"
-#define WRK_CFG_BOOL(field, def) \
-    ({ const struct PnEngineConfig *c_ = vka_rt_cfg(); c_ ? (c_->field ? 1 : 0) : (def); })
-#define WRK_CFG_I32(field, def) \
+#define WRK_CFG(field, def) \
     ({ const struct PnEngineConfig *c_ = vka_rt_cfg(); c_ ? c_->field : (def); })
-#define WRK_CFG_U32(field, def) \
-    ({ const struct PnEngineConfig *c_ = vka_rt_cfg(); c_ ? c_->field : (def); })
-#define WRK_LIVE_BOOL(field, def) \
-    ({ struct PnLiveControls *l_ = vka_rt_live(); l_ ? (atomic_load_explicit(&l_->field, memory_order_relaxed) ? 1 : 0) : (def); })
-#define WRK_LIVE_U32(field, def) \
+#define WRK_LIVE(field, def) \
     ({ struct PnLiveControls *l_ = vka_rt_live(); l_ ? atomic_load_explicit(&l_->field, memory_order_relaxed) : (def); })
 #else
-#define WRK_CFG_BOOL(field, def) (def)
-#define WRK_CFG_I32(field, def) (def)
-#define WRK_CFG_U32(field, def) (def)
-#define WRK_LIVE_BOOL(field, def) (def)
-#define WRK_LIVE_U32(field, def) (def)
+#define WRK_CFG(field, def) (def)
+#define WRK_LIVE(field, def) (def)
 #endif
 uint64_t vka_frame(void);
 void vka_exec_sub_frame(uint64_t f);
@@ -72,7 +63,7 @@ static int g_on = -1, g_frames = 1, g_up;
 static job_t g_cur; static int g_cur_cap, g_in_sub; static uint64_t g_pend_serial; static int g_pend_origin;
 
 int vka_worker_on(void) {
-    if (g_on < 0) { g_on = WRK_CFG_BOOL(dev.worker_enabled, 1); int wf = (int)WRK_CFG_U32(dev.worker_frames, 1u); g_frames = wf > 0 ? wf : 1; }
+    if (g_on < 0) { g_on = WRK_CFG(dev.worker_enabled, 1); int wf = (int)WRK_CFG(dev.worker_frames, 1u); g_frames = wf > 0 ? wf : 1; }
     return g_on;
 }
 // Core placement experiments (live, CPU masks as decimal numbers, 0 = leave as is: 192 = cpus 6-7): DM_VK_AFF_REPLAY for this thread, DM_VK_AFF_ALL for every thread of the process (read at each job)
@@ -85,7 +76,7 @@ static void aff_set(pid_t tid, unsigned mask) {
 }
 static void aff_check(void) {
     static unsigned r_was, a_was;
-    unsigned r = WRK_LIVE_U32(aff_replay, 0u), a = WRK_LIVE_U32(aff_all, 0u);
+    unsigned r = WRK_LIVE(aff_replay, 0u), a = WRK_LIVE(aff_all, 0u);
     if (a != a_was) { a_was = a; if (a) { DIR *d = opendir("/proc/self/task"); struct dirent *e; int n = 0;
             while (d && (e = readdir(d))) if (e->d_name[0] != '.') { aff_set((pid_t)atoi(e->d_name), a); n++; }
             if (d) closedir(d); VLOG("DM_VK_AFF_ALL=%#x: %d threads", a, n); } }
@@ -122,7 +113,7 @@ static void qs_publish(void) { atomic_store(&g_park_min, qs_park_min(&g_qs)); }
 typedef struct { uint64_t t, q, f, x; uint32_t a, b, c, d; const volatile void *w; uint8_t kind; } qt_t;
 static qt_t *g_qt; static uint32_t g_qtn; static uint64_t g_qti; static pthread_mutex_t g_qtmu = PTHREAD_MUTEX_INITIALIZER; static pthread_once_t g_qt_once = PTHREAD_ONCE_INIT;
 static void qt_init(void) {
-    uint32_t n = WRK_CFG_U32(dev.qs_trace, 512u);
+    uint32_t n = WRK_CFG(dev.qs_trace, 512u);
     if (n > 65536u) n = 65536u;
     if (n > 0u && (g_qt = calloc((size_t)n, sizeof *g_qt))) g_qtn = n;
 }
@@ -204,9 +195,11 @@ static void qs_note_cb(void *c, int what, const qs_sub *s) {
 }
 static int qs_run_cb(void *c, qs_sub *s) {
     (void)c;
+    if (!s->resumed && !s->hi)   // DM_NVN_RECORD_TWIN: copies of the command records, which the handles then name (crates/rt-nvn record_twin.rs)
+        s->twins = pn_nvn_twin_begin(vka_cmd_bad, WRK_LIVE(nvn_record_twin, 0), V.guest_type < 32 ? V.memp.memoryTypes[V.guest_type].propertyFlags : 0, s->frame, s->h, s->nh);
     vka_rp_queue_activate(s->serial); vka_rp_set_queue_origin(s->origin_ll);
     vka_gp_sub_frame(s->frame); vka_exec_sub_frame(s->frame); vka_rp_sub_cont(s->resumed || s->hi > 0); vka_rp_sub_begin(s->fence);   // PEANUTS: the texture prepare's GPU work belongs to this fence
-    if (s->nh && !(s->resumed || s->hi > 0)) s->rg_on = vka_rg_begin(s->serial, s->fence, (const uint64_t *)s->h, (uint32_t)s->nh);   // PEANUTS: DM_VK_RG_SHADOW (vka_rg_facts.c)
+    if (s->nh && !(s->resumed || s->hi > 0)) s->rg_on = vka_rg_begin(s->serial, s->fence, (const uint64_t *)s->h, (uint32_t)s->nh, s->twins);   // PEANUTS: DM_VK_RG_SHADOW (vka_rg_facts.c)
     if (s->rg_on) vka_rg_enter(s->fence, &s->rg_seq);
     int parked = 0;
     while (s->hi < s->nh) {
@@ -214,6 +207,7 @@ static int qs_run_cb(void *c, qs_sub *s) {
         if (r) { s->resumed = 1; parked = 1; break; }
         s->resumed = 0; s->hi++;
     }
+    if (!parked) pn_nvn_twin_end(s->twins);
     uint64_t sig = qs_commit(&g_qs, s->fence, !parked);
     if (s->rg_on) vka_rg_commit(parked);
     vka_rp_sub_commit_sig(s->fence, sig);
@@ -236,10 +230,10 @@ static int qs_gate_cb(void *c, qs_sub *s, volatile uint32_t *w, uint32_t mode, u
 }
 static int qs_on(void) {
     if (g_qs_on < 0) {
-        int ew = WRK_CFG_I32(dev.event_wait, 1);
+        int ew = WRK_CFG(dev.event_wait, 1);
         g_qs_on = ew != 0;   // on unless DM_VK_EVENT_WAIT=0
         g_qs.run = qs_run_cb; g_qs.done = qs_done_cb; g_qs.now = qs_now_cb; g_qs.timeout = qs_timeout_cb; g_qs.park_ns = 200ull * 1000000ull;
-        g_evlog = WRK_CFG_I32(dev.event_log, 0); if (g_evlog > 0 || vka_qtrace_on()) g_qs.note = qs_note_cb;
+        g_evlog = WRK_CFG(dev.event_log, 0); if (g_evlog > 0 || vka_qtrace_on()) g_qs.note = qs_note_cb;
         g_gate_on = (ew != 2);
         // DM_VK_EVENT_GATE=0: the old name of DM_VK_EVENT_WAIT=2
         if (g_gate_on) g_qs.gate = qs_gate_cb;
@@ -252,7 +246,7 @@ static int qs_on(void) {
 int vka_wait_pass(uint32_t op, const void *a, const uint8_t *rec) {
     if (!t_worker || !g_qs.cur) return 1;
     if (op == OP_WAIT_EVENT) { p_wait_event w; memcpy(&w, a, sizeof w); return !w.val || qs_wait_event(&g_qs, w.val, w.mode, w.value); }
-    return qs_wait_sync(&g_qs, rec);
+    return qs_wait_sync(&g_qs, pn_nvn_twin_original(g_qs.cur->twins, rec));
 }
 void vka_event_replayed(volatile uint32_t *w, uint32_t mode, uint32_t v) {
     if (!t_worker || !g_qs.cur || !w) return;
@@ -344,7 +338,7 @@ static void *worker_main(void *arg) {
         } else if (j.kind == J_SUB) {
             vka_rp_queue_activate(j.serial); vka_rp_set_queue_origin(j.origin_ll);
             vka_gp_sub_frame(j.frame); vka_exec_sub_frame(j.frame); vka_rp_sub_begin(j.fence);   // PEANUTS: pass the reserved fence before any commands are recorded
-            uint32_t rg_seq = 0; int rg_on = j.nh && vka_rg_begin(j.serial, j.fence, (const uint64_t *)j.h, (uint32_t)j.nh);   // PEANUTS: DM_VK_RG_SHADOW (vka_rg_facts.c)
+            uint32_t rg_seq = 0; int rg_on = j.nh && vka_rg_begin(j.serial, j.fence, (const uint64_t *)j.h, (uint32_t)j.nh, NULL);   // PEANUTS: DM_VK_RG_SHADOW (vka_rg_facts.c)
             if (rg_on) vka_rg_enter(j.fence, &rg_seq);
             for (int i = 0; i < j.nh; i++) vka_rp_exec(j.h[i], j.fence);
             if (rg_on) vka_rg_commit(0);
@@ -411,11 +405,11 @@ static void fence_syncs(const uint8_t *p, uint64_t fence, int depth, job_t *j, i
         if (h.op == OP_CALL) { uint64_t t; memcpy(&t, a, 8);
             if (vka_cmd_bad((const void *)(uintptr_t)t)) VRED_ONCE("submit: a CALL to %p, which names no record: not followed", (const void *)(uintptr_t)t);
             else if (depth < 16) fence_syncs((const uint8_t *)(uintptr_t)t, fence, depth + 1, j, cap); }
-        if (h.op == OP_FENCE_SYNC) { sync_t *s; memcpy(&s, a, 8); s->fence = fence; s->fenced = 1; }
+        if (h.op == OP_FENCE_SYNC) { sync_t *s; memcpy(&s, a, 8); pn_nvn_sync_submitted(s, fence); }
         if (h.op == OP_WAIT_SYNC && j) {
             const sync_t *s; memcpy(&s, a, 8);
             if (j->nws == *cap) { *cap = *cap ? 2 * *cap : 8; j->ws = realloc(j->ws, (size_t)*cap * sizeof *j->ws); }
-            j->ws[j->nws++] = (qs_wsnap){p, s && s->fenced ? s->fence : 0};
+            j->ws[j->nws++] = (qs_wsnap){p, pn_nvn_sync_known(s)};
             if (!j->w0done) { j->w0done = 1; j->w0kind = 2; j->w0fence = j->ws[j->nws - 1].fence; }
         }
         if (h.op == OP_WAIT_EVENT && j && !j->w0done) { p_wait_event w; memcpy(&w, a, sizeof w); j->w0done = 1; if (w.val) { j->w0kind = 1; j->w0word = w.val; j->w0mode = w.mode; j->w0value = w.value; } }
@@ -468,7 +462,7 @@ void gpb_event_cpu_signal(void) { if (g_up <= 0) return; vka_gate_poll(); pthrea
 uint64_t gpb_present(const tex_t *t, double period_s, const int crop[4]) {
     if (!up()) { uint64_t f = vka_fp_host(NULL), r = vka_present_inline(t, period_s, crop); vka_fp_back(f); return r; }
     job_t j = {J_PRESENT}; j.ticket = vka_present_reserve(); j.t = *t; j.period = period_s; j.has_crop = crop != NULL; if (crop) memcpy(j.crop, crop, sizeof j.crop);
-    j.pin = WRK_LIVE_BOOL(present_by_storage, 1) ? vka_tex_acquire_tex(t) : NULL;   // PEANUTS(upstream-candidate): the window texture held from the game's present to its copy (a game that finalizes it right after presenting: AO Tennis 2)
+    j.pin = WRK_LIVE(present_by_storage, 1) ? vka_tex_acquire_tex(t) : NULL;   // PEANUTS(upstream-candidate): the window texture held from the game's present to its copy (a game that finalizes it right after presenting: AO Tennis 2)
     push(&j);
     return j.ticket;
 }

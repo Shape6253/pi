@@ -46,7 +46,7 @@ pub struct PnLiveControls {
     /// `DM_VK_TEX_STATS`: up to 8 fragment shader keys to inspect sampled textures.
     pub tex_stats_keys: [AtomicU64; 8],
 
-    // ---- 32-bit atomic controls (144 fields: generation + 24 quick-menu + 119 Vulkan live controls) ----
+    // ---- 32-bit atomic controls (145 fields: generation + 24 quick-menu + 120 Vulkan live controls) ----
     /// Monotonic generation bumped when any control updates, replacing `vka_env_gen`.
     pub generation: AtomicU32,
 
@@ -349,8 +349,14 @@ pub struct PnLiveControls {
     pub readback_log: AtomicI32,
     /// `DM_NVN_OVERLAP_STATS`: frames between two reports of what an early `nvnSyncWait` could save (`<= 0` = off, default `0`).
     pub nvn_overlap_stats: AtomicI32,
-    /// `DM_NVN_TAIL_RELEASE`: `nvnSyncWait` returns at the frame's tail (`0` = off, `1` = on, `2` = on and checked, default `0`).
+    /// `DM_NVN_TAIL_RELEASE`: `nvnSyncWait` returns at the frame's tail (`-1` = not set, as the game's profile says
+    /// (`PnDrawConfig::tail_release`), `0` = off, `1` = on, `2` = on and checked, `3` = on with poison, default `-1`).
     pub nvn_tail_release: AtomicI32,
+    /// `DM_NVN_RECORD_TWIN`: the replay reads copies of a submission's command records (`0` = off, `1` = on, `2` = on and compared with
+    /// the records before the commit, `-1` = on where the CPU does not cache the GPU's memory, default `0`).
+    pub nvn_record_twin: AtomicI32,
+    /// `DM_VK_TF_PASS`: transform feedback captures share a pass (`0` = off, `1` = on, `2` = on and checked, default `0`).
+    pub tf_pass: AtomicI32,
 
     // ---- Boolean atomic controls (104 fields: 17 quick-menu + 87 Vulkan live controls) ----
     /// `DM_FPS_HOLD`: allow late frames to raise hold above vsync target.
@@ -776,7 +782,9 @@ impl PnLiveControls {
             pso_miss_budget_ms: AtomicI32::new(-1),
             readback_log: AtomicI32::new(0),
             nvn_overlap_stats: AtomicI32::new(0),
-            nvn_tail_release: AtomicI32::new(0),
+            nvn_tail_release: AtomicI32::new(-1),
+            nvn_record_twin: AtomicI32::new(0),
+            tf_pass: AtomicI32::new(0),
 
             lsfg_gen_prewait: AtomicBool::new(true),
             present_frame_rate: AtomicBool::new(true),
@@ -1563,8 +1571,14 @@ impl PnLiveControls {
             "DM_NVN_OVERLAP_STATS" => {
                 self.nvn_overlap_stats.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
             }
+            "DM_VK_TF_PASS" => {
+                self.tf_pass.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
+            }
             "DM_NVN_TAIL_RELEASE" => {
-                self.nvn_tail_release.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
+                self.nvn_tail_release.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
+            "DM_NVN_RECORD_TWIN" => {
+                self.nvn_record_twin.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
             }
             "DM_VK_GAR_MEMO" => {
                 self.gar_memo.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
@@ -2169,6 +2183,8 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_READBACK_LOG",
     "DM_NVN_OVERLAP_STATS",
     "DM_NVN_TAIL_RELEASE",
+    "DM_NVN_RECORD_TWIN",
+    "DM_VK_TF_PASS",
     "DM_VK_DEPTH_OFF_OP",
     "DM_VK_DEPTH_EQ_RELAX",
 ];

@@ -37,7 +37,7 @@ fn extract_tsv_env_pairs(tsv: &str) -> HashMap<String, String> {
 
 /// Profiles whose `game.tsv` uses a key the pinned `pnk-profile` converter does not know yet (game id, key).
 /// Each entry must still be refused; once the converter learns the key, the entry has to go.
-const KNOWN_CONVERT_GAPS: &[(&str, &str)] = &[];
+const KNOWN_CONVERT_GAPS: &[(&str, &str)] = &[("0100B99019412000", "tail_release")];
 
 #[test]
 fn all_271_game_tsvs_convert_serialize_and_load_into_rt_config() {
@@ -160,17 +160,22 @@ fn all_271_game_tsvs_convert_serialize_and_load_into_rt_config() {
     let _ = simulated_tsv_env_games;
 }
 
-/// What the converter will write for `tail_declared_sizes on` reaches the engine's configuration, through a `runtime.toml` that is
-/// read and written again.
+/// What the converter will write for `tail_declared_sizes on` and `tail_release on` reaches the engine's configuration, through a
+/// `runtime.toml` that is read and written again.
 #[test]
-fn a_kits_trust_in_declared_sizes_reaches_the_configuration() {
+fn a_kits_tail_keys_reach_the_configuration() {
     let tsv = "title_id\t010000000000BEEF\nprogram_id\t010000000000BEEF\nname\tSynthetic Game\n";
     let mut runtime = convert_game_tsv("010000000000BEEF", tsv.as_bytes()).unwrap().runtime;
-    let load = |toml: &str| PnEngineConfig::from_runtime_toml(toml).unwrap().draw.tail_declared_sizes;
-    assert!(!load(&serialize_runtime_toml(&runtime).unwrap()));
-    runtime.policies.gpu.extra.insert("tail_declared_sizes".into(), true.into());
-    let toml = serialize_runtime_toml(&runtime).unwrap();
-    assert!(toml.contains("tail_declared_sizes = true"), "{toml}");
-    let again = pnk_profile::parse_runtime_toml(toml.as_bytes()).unwrap();
-    assert!(load(&serialize_runtime_toml(&again).unwrap()));
+    let load = |toml: &str| {
+        let draw = PnEngineConfig::from_runtime_toml(toml).unwrap().draw;
+        (draw.tail_declared_sizes, draw.tail_release)
+    };
+    assert_eq!(load(&serialize_runtime_toml(&runtime).unwrap()), (false, false));
+    for (key, want) in [("tail_declared_sizes", (true, false)), ("tail_release", (true, true))] {
+        runtime.policies.gpu.extra.insert(key.into(), true.into());
+        let toml = serialize_runtime_toml(&runtime).unwrap();
+        assert!(toml.contains(&format!("{key} = true")), "{toml}");
+        let again = pnk_profile::parse_runtime_toml(toml.as_bytes()).unwrap();
+        assert_eq!(load(&serialize_runtime_toml(&again).unwrap()), want);
+    }
 }

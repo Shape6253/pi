@@ -35,7 +35,7 @@
     },
     "engine/gfx/nvn/nvn_hmap.h": 78,
     "engine/gfx/nvn/nvn_internal.h": 105,
-    "engine/gfx/nvn/nvn_obj.h": 172,
+    "engine/gfx/nvn/nvn_obj.h": 171,
     "engine/gfx/nvn/nvn_pool.c": {
       "ceiling": 132,
       "exception": "upstream/dev intake ba5eb6f58a; weak stubs and bounded non-virtual buffer bounds hooks"
@@ -57,7 +57,7 @@
     },
     "engine/gfx/nvn/nvn_slots.c": 30,
     "engine/gfx/nvn/nvn_sync.c": {
-      "ceiling": 139,
+      "ceiling": 33,
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/gfx/nvn/nvn_tex.h": {
@@ -88,7 +88,7 @@
     },
     "engine/gfx/tests/t_present_rescue_focus.c": 8,
     "engine/gfx/tests/t_thermal.c": 100,
-    "engine/gfx/tex/nvn_deswizzle.h": 15,
+    "engine/gfx/tex/nvn_deswizzle.h": 12,
     "engine/gfx/tex/tests/t_tex.c": {
       "ceiling": 535,
       "exception": "upstream/dev intake ba5eb6f58a"
@@ -189,7 +189,7 @@
     "engine/gfx/vk_android/vka_imgdecl.h": 74,
     "engine/gfx/vk_android/vka_imgmem.c": 302,
     "engine/gfx/vk_android/vka_mclear_spv.h": 44,
-    "engine/gfx/vk_android/vka_mem.c": 2841,
+    "engine/gfx/vk_android/vka_mem.c": 2839,
     "engine/gfx/vk_android/vka_memu.c": 220,
     "engine/gfx/vk_android/vka_memu.h": 34,
     "engine/gfx/vk_android/vka_memu_abi.h": 57,
@@ -216,7 +216,7 @@
     "engine/gfx/vk_android/vka_present_rot.h": 132,
     "engine/gfx/vk_android/vka_present_sgsr.h": 844,
     "engine/gfx/vk_android/vka_presentpin.h": 9,
-    "engine/gfx/vk_android/vka_pso.c": 2657,
+    "engine/gfx/vk_android/vka_pso.c": 2138,
     "engine/gfx/vk_android/vka_pwquiesce.h": 92,
     "engine/gfx/vk_android/vka_qsched.h": 331,
     "engine/gfx/vk_android/vka_rcgpu.c": 84,
@@ -240,7 +240,7 @@
       "exception": "PR #65 DrawTexture and UBO rounding via Rust; closing #endif for __ANDROID__"
     },
     "engine/gfx/vk_android/vka_selftest_spv.h": 444,
-    "engine/gfx/vk_android/vka_shader.c": 558,
+    "engine/gfx/vk_android/vka_shader.c": 548,
     "engine/gfx/vk_android/vka_shadow.c": 990,
     "engine/gfx/vk_android/vka_shlib.h": 38,
     "engine/gfx/vk_android/vka_skipwarn.h": 46,
@@ -255,7 +255,7 @@
       "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/gfx/vk_android/vka_warmnote.h": 29,
-    "engine/gfx/vk_android/vka_worker.c": 474,
+    "engine/gfx/vk_android/vka_worker.c": 468,
     "engine/gfx/vk_android/zerofg/zerofg_c.cc": {
       "ceiling": 70,
       "exception": "upstream/dev intake ba5eb6f58a"
@@ -472,7 +472,6 @@
     "engine/host/tests/t_android_ppcover.c": 42,
     "engine/host/tests/t_android_prepass.c": 50,
     "engine/host/tests/t_android_presentpin.c": 33,
-    "engine/host/tests/t_android_psogate.c": 162,
     "engine/host/tests/t_android_psoguard.c": 17,
     "engine/host/tests/t_android_psosync.c": 61,
     "engine/host/tests/t_android_pwquiesce.c": 178,

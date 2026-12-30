@@ -124,7 +124,7 @@ typedef struct {
     int minmax;      // samplerFilterMinmax (Vulkan 1.2): NVN's min / max sampler reduction (rt-vk-backend texture/samplers.rs)
     int draw_count;                                 // drawIndirectCount (Vulkan 1.2): an indirect-count multi-draw's count read by the GPU (vka_draw.c vka_mdi_gpu)
     int push_desc, vin_dyn, null_desc, idx8, divisor, logic_op, dual_src, geom, tess, depth_clamp, fill_lines, depth_bias_clamp, multi_vp, a2c, clip_dist;
-    int demote;      // shaderDemoteToHelperInvocation (Vulkan 1.3): early OpKill lowering (vka_shader.c)
+    int demote;      // shaderDemoteToHelperInvocation (Vulkan 1.3): early OpKill lowering (rt-vk-backend pipeline/driver.rs)
     int vin_scaled_cvt;   // integers read as float (NVN *_UI2F / *_I2F) fetched as integers and converted in the vertex shader, not through USCALED / SSCALED (DM_VK_VIN_SCALED_CVT)
     int vstores, fstores;   // vertexPipelineStoresAndAtomics, fragmentStoresAndAtomics: texture-use feedback of the pool (vka_tex.c "Texture pool reads") writes from those stages
     // NVN2 task and mesh programs (VK_EXT_mesh_shader: mesh = meshShader, task = taskShader too; DM_VK_MESH=0 leaves it off): their shaders are refused without it (rt-pso/src/played.rs)
@@ -139,8 +139,8 @@ typedef struct {
     int gl_ahb;                                     // VK_ANDROID_external_memory_android_hardware_buffer is on: a game that imports EGL shares GL textures with NVN (vka_gl.c)
     int cond_render;                                // VK_EXT_conditional_rendering is on (only with DM_VK_RC_GPU=1, restart): the GPU decides render conditions on memory (vka_exec.c, vka_rcgpu.h)
     int xfb;                                        // VK_EXT_transform_feedback is on (DM_VK_XFB=0 leaves it off): NVN transform feedback is captured (vka_tf.c)
-    int cache_ctl;                                  // pipelineCreationCacheControl (core 1.3): a pipeline may be asked for with FAIL_ON_PIPELINE_COMPILE_REQUIRED (vka_pso.c cs_obtain's cache-only try)
-    int gpl;                                        // graphics pipeline libraries with fast linking (VK_EXT_graphics_pipeline_library): a pipeline the cache lacks is linked from stage libraries at once, the optimized one made in the background (vka_pso.c)
+    int cache_ctl;                                  // pipelineCreationCacheControl (core 1.3): a pipeline may be asked for with FAIL_ON_PIPELINE_COMPILE_REQUIRED (rt-vk-backend pipeline/make.rs: the cache-only tries)
+    int gpl;                                        // graphics pipeline libraries with fast linking (VK_EXT_graphics_pipeline_library): a pipeline the cache lacks is linked from stage libraries at once, the optimized one made in the background (rt-vk-backend pipeline/parts.rs, workers.rs)
     uint32_t max_push, max_vin_bindings, subgroup_size, subgroup_min, subgroup_max, subgroup_stages;   // subgroup_stages: VkShaderStageFlags with subgroup operations
     uint32_t subgroup_req_stages;                   // VkShaderStageFlags a pipeline may pin the subgroup size in (requiredSubgroupSizeStages; 0 without subgroupSizeControl)
     int subgroup_quad;                              // PEANUTS: VK_SUBGROUP_FEATURE_QUAD_BIT (quad operations; in the fragment stage wherever it has subgroup operations)
@@ -430,7 +430,7 @@ int vka_tex_b2t_mirror(VkCommandBuffer cb, const vka_img *im, const tex_t *t, un
 #define VKA_POOL_FB_BINDING 0
 static inline VkDescriptorSetLayout vka_pfb_layout(void) { return (VkDescriptorSetLayout)(uintptr_t)pn_vkb_pool_reads_layout(); }   // the bitmap's set layout (set VKA_POOL_FB_SET of every pipeline layout), VK_NULL_HANDLE when pool reads are not reported
 static inline VkDescriptorSet vka_pfb_set(void) { return (VkDescriptorSet)(uintptr_t)pn_vkb_pool_reads_set(); }            // the bitmap's set, bound with the pool's set (vka_draw.c sets_push)
-static inline unsigned vka_tex_pfb_flags(void) { return pn_vkb_pool_reads_flags(); }              // 0: off; else the VKA_PFB_* flags of pn_pso_pool_fb_alloc for every module made (vka_shader.c's vkCreateShaderModule hook)
+static inline unsigned vka_tex_pfb_flags(void) { return pn_vkb_pool_reads_flags(); }              // 0: off; else the VKA_PFB_* flags of pn_pso_pool_fb_alloc for every module made (rt-vk-backend pipeline/driver.rs)
 static inline void vka_tex_pfb_draw(void) { pn_vkb_pool_reads_draw(); }                   // the draw or dispatch being recorded reads the pool (vka_draw.c): this submission copies the bitmap out
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence);   // the submission's end (vka_exec.c): the bitmap copied to a host slot and cleared
 VkImageView vka_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAspectFlags aspect, uint32_t level, uint32_t nlevels, uint32_t layer, uint32_t nlayers, const VkComponentMapping *swz);
@@ -546,7 +546,7 @@ typedef struct vka_shader {
     int bad;                            // refused: no module, an unknown binding, an NV-only capability (logged once with its key)
     struct vka_memu_sh *memu_d;         // a task / mesh shader drawn through compute: its layout and compute / vertex forms (vka_memu.c), made at its first draw
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)
-    uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
+    uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (rt-vk-backend pipeline/cache.rs); 0 = not in the library
     vkrs_fb rs_fb;                      // the 2D textures it fetches from or sizes by pixel (vkrs_spv_scan, #703): the ones rs_fetch_fix brings to one scale
     vkid_tab idecl;                     // its set 0 shader images that declare a format (vka_imgdecl.h): viewed in that format (vka_draw.c)
     uint8_t idecl_views;                // its idecl formats are also the views of those images (DM_VK_IMG_DECL); without, idecl only tells img_retype what each access is
@@ -561,12 +561,12 @@ int vka_prog_shaders_peek(const prog_t *p, vka_progsh *out);   // PEANUTS: as vk
 void vka_pso_prefetch(const uint8_t md[6][8], unsigned n);   // PEANUTS: a program's shader parts made from now (vka_pso.c pf_main), from nvnProgramSetShaders
 int vka_shaders_by_keys(const uint8_t md[6][8], unsigned n, vka_shader *sh[VKA_NSTAGE]);   // PEANUTS: (vka_shader.c)
 void vka_pso_prefetch_line(char *out, size_t n);   // PEANUTS
-static inline void vka_tex_bindless_ready(void) { pn_vkb_pool_ready(); }   // PEANUTS: (vka_tex.c) before a pipeline layout is made
+static inline void vka_tex_bindless_ready(void) { pn_vkb_pool_ready(); }   // PEANUTS: (rt-vk-backend texture/pool.rs) before a pipeline layout is made
 size_t vka_shader_drop_modules(void);   // PEANUTS: (vka_shader.c) the end of the preparing step
 void vka_prog_put(uint64_t serial, const vka_progsh *ps);   // a program made by the host itself (the selftest), by serial
 vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key);
 const char *vka_shader_lib_path(void);   // the library file loaded ("" before or without one): this version's, or an older one of the same ABI or of a compatible older one (vka_abi_compat.h)
-uint64_t vka_shader_lib_id(void);        // the library played, as a hash of its header (loaded first if needed); 0 = none (the pipeline cache file's stamp, vka_pso.c)
+uint64_t vka_shader_lib_id(void);        // the library played, as a hash of its header (loaded first if needed); 0 = none (the pipeline cache file's stamp, rt-vk-backend pipeline/cache.rs)
 #include "../../include/pn_pso.h"
 PnStampEntry *vka_shader_made(size_t *n);             // the game library's shaders this run made, with their entry hashes (malloc'd; the cache stamp)
 unsigned vka_shader_lib_differs(void);   // what the loaded library's modules do otherwise than this host's ABI (vka_abi_compat.h VKA_ABI_*; 0 = nothing, or none loaded yet)
@@ -584,9 +584,7 @@ int vka_shader_has_dual(vka_shader *s);
 vka_shader *vka_shader_remap(vka_shader *s, uint64_t map);   // a pixel shader with its inputs moved / made constant for another mesh module (vka_spv_input_remap), NULL = refused
 void vka_shader_open(int has_int64);          // vka_dev.c, before any module is made: what the modules depend on, and the module functions over the table's
 void vka_shader_free(vka_shader *s);          // a shader another thread made meanwhile
-int vka_is_ndve_key(uint64_t key);   // vka_draw.c   // the profile's centroid_input location of this pixel shader, -1 for none
-VkShaderModule vka_shader_cs_module(vka_shader *s);  // a compute shader's module: its DMSH_VK_MOD_SHUFFLE_LDS one where the device takes it (rt-pso module/subgroups.rs) and the shader does not run as one-invocation subgroups, else the base
-VkShaderModule vka_shader_img_module(vka_shader *s, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // a compute module with the float storage images at bindings umask / smask as uint / int (vka_spv_img_retype); VK_NULL_HANDLE = cannot   // fmask / h4mask / h2mask (vka_spv_img_floatize)
+int vka_is_ndve_key(uint64_t key);   // vka_draw.c
 #define VKA_GS_CLAIM_BINDING (DMSH_VK_STAGE_GS * DMSH_VK_STAGE_BINDINGS + DMSH_VK_STAGE_BINDINGS - 1)   // set 0: the claim words of such a shader (the stage's last binding)
 VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t smask);
 typedef struct { int variant; uint32_t vin_u, vin_s, fout_u, fout_s; int frz; uint64_t tex_u, tex_s; } vka_texmod_key;   // variant: DMSH_VK_MOD_*; frz: -1 or the folded GL depth
@@ -607,13 +605,11 @@ VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay);
 int vka_pso_last_pending(void);   // the frame path's last lookup returned no pipeline because a background thread is to make it (DM_VK_PSO_ASYNC), not a refusal
 int vka_pso_waiting(void);        // pipelines the asynchronous threads have queued or are making
 VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
-VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)   // fmask / h4mask / h2mask (vka_spv_img_floatize)
+VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t fmask, uint64_t h4mask, uint64_t h2mask);   // with that module (rt-vk-backend pipeline/describe.rs); VK_NULL_HANDLE = none (then the base one)   // fmask / h4mask / h2mask (vka_spv_img_floatize)
 void vka_pso_save(int force);         // the VkPipelineCache and the prewarm list to the app's files (DM_TEMP): due DM_VK_PCACHE_SAVE_S after the last save, on the saver thread; force 1 = now, on the caller's; 2 = after a slow pipeline (due 3 s after the last save)
 void vka_pso_waits(uint64_t *save_ns, uint64_t *pw_wait_ns);   // cumulative: time saving the cache (saver thread), the frame path's waits for a prewarm thread making the same pipeline
 VkPipelineCache vka_pso_cache(void);
 void vka_pso_cache_note_made(uint64_t build_ns);
-int vka_pso_compile_enter(int frame, const _Atomic int *abort);
-void vka_pso_compile_leave(int tok);
 double vka_gpu_span_ms(uint64_t f);   // frame f's submissions from first part's start to last part's end (vka_exec.c); -1 = not in yet
 
 // ---------- Draws and dispatches (vka_draw.c) ----------
@@ -644,6 +640,11 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a);   // 1 = a state re
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot);    // the slot's per-draw descriptor sets are free again (its last fence is done)
 void vka_rp_end(void);   // a pass end whose cause is not named yet (PN_RG_END_UNKNOWN)
 void vka_rp_end_why(uint32_t why);   // a pass end with its cause, PN_RG_END_* (pn_rendergraph.h): see vka_draw.c
+uint64_t vka_rp_bytes(void);   // what one more pass over the last pass's targets would load and store
+// Transform feedback captures that share a pass (vka_tf.c)
+extern PnRgTfQueue vka_tf_q;   // the copies that wait for the pass's end; .ended: the pass was kept open past an End (DM_VK_TF_PASS)
+int vka_tf_blocked(const vka_dstate *d, const vka_res *r, int n, int pool, const p_draw_idx *di);   // this capture reads or writes a range whose copy waits, or may: the pass ends first
+void vka_tf_check(uint64_t addr, uint64_t size);   // DM_VK_TF_PASS=2: a draw binds this range
 void vka_rp_end_stats(char *b, size_t n, uint64_t *ends);   // the pass ends since the last call, by cause (one caller: vka_perf.c's statistics)
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
 void vka_draw_cb_switch(VkCommandBuffer cb);
@@ -652,7 +653,7 @@ void vka_dyn_invalidate(void);                       // the draws' dynamic state
 extern uint32_t *vka_rg_n;   // the record count of the submission being replayed (its qs_sub.rg_seq) when it is compared; NULL: it is not
 extern uint32_t vka_rg_at;   // the index of the record being replayed (exec), the count after the submission's last at its final commit
 static inline void vka_rg_rec(uint32_t op) { if (vka_rg_n && op != OP_JUMP && op != OP_CALL && op != OP_END) vka_rg_at = (*vka_rg_n)++; }   // (the render graph counts no JUMP, CALL or END)
-int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n);   // the submission's first run, after vka_rp_sub_begin: 1 = compared
+int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n, void *twins);   // the submission's first run, after vka_rp_sub_begin: 1 = compared
 void vka_rg_enter(uint64_t sub, uint32_t *count);   // each run of a compared submission (the first and each resume): its record count
 void vka_rg_commit(int parked);                    // before its commit
 void vka_rg_leave(int parked);                     // after its commit: the final one compares
@@ -667,7 +668,6 @@ int vka_rp_ub_defer(uint64_t dst, uint64_t n, const void *data);   // OP_UPDATE_
 void vka_ub_flush(void);   // PEANUTS: flush deferred inline uniform updates when no pass is open
 void vka_ub_flush_before(uint32_t op, const void *a);   // the same before GPU work outside a pass (record op, payload a), but rule B2 keeps them for a draw
 int vka_rp_open_for(const p_set_rt *rt, int has_rt);   // a pass is open over these targets
-int vka_rp_on(void);                                 // a pass is open
 int vka_mesh_on(void);                               // VK_EXT_mesh_shader is on (and its draws are not drawn through compute)
 int vka_cpu_read(uint64_t addr, void *out, size_t n);   // guest bytes as the CPU sees them now (1 = read)
 int vka_mdi_gpu(int indexed, int prim, uint32_t n, uint32_t stride);   // 1 = this indirect-count draw can issue all n records as one native multi-draw   // bounded draw ranges

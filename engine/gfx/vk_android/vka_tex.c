@@ -2731,7 +2731,7 @@ void gpb_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
     tf_img_untracked(im);
     im->wt = 1;
     if (owner->cpu_dirty) {
-        // PEANUTS(upstream-candidate): a whole-image re-upload from guest storage is already scheduled, and write_region_bl already wrote the pixels there
+        // PEANUTS(upstream-candidate): a whole-image re-upload from guest storage is already scheduled, and WriteTexels already wrote the pixels there
         if (owner->rw_pend) rw_cancel_locked(owner, 1);
         if (im != owner && im->rw_pend) rw_cancel_locked(im, 1);
         pthread_mutex_unlock(&g_tmu);
@@ -2829,12 +2829,12 @@ static int read_submit(void *cmd, uint64_t fence) {
 }
 static int tex_compile(const void *info, bool in_frame, const int *stop, uint64_t *pipe, uint64_t *ns) {
     VkPipelineCache cache = vka_pso_cache();
-    int tok = stop ? vka_pso_compile_enter(in_frame, (const _Atomic int *)stop) : -1;   // (-1: not gated)
+    int tok = stop ? pn_vkb_gate_enter(in_frame, false, stop) : -1;   // (-1: not gated)
     if (tok == -2) return -1;
     uint64_t t0 = now_ns();
     VkResult r = vk.vkCreateComputePipelines(V.dev, cache, 1, info, NULL, (VkPipeline *)pipe);
     *ns = now_ns() - t0;
-    vka_pso_compile_leave(tok);
+    pn_vkb_gate_leave(tok);
     if (!r) vka_pso_cache_note_made(*ns);
     return r;
 }
@@ -2902,7 +2902,7 @@ void vka_tex_init(void) {   // vka_dev.c, once every wrapper of a Vulkan functio
         .astc = V.astc_4x4 != 0, .compression_control = V.comp_ctl != 0, .raw_views = rawview_on() != 0, .families = ifam_on() != 0, .max_allocations = l->maxMemoryAllocationCount,
         .update_after_bind = V.uab != 0, .pool_images = LIMIT(SampledImages), .pool_samplers = LIMIT(Samplers), .pool_storage_images = LIMIT(StorageImages), .pool_buffers = LIMIT(StorageBuffers),
         .sampler_slots = TEX_CFG_U32(tex.samp_slots, 4096u * 8u), .max_sets = l->maxBoundDescriptorSets, .pool_reads = TEX_CFG_BOOL(tex.pool_fb, 1) != 0, .fragment_stores = V.fstores != 0,
-        .vertex_stores = V.vstores != 0,
+        .vertex_stores = V.vstores != 0, .plain_d16 = vka_hal_defaults()->d16_array_uncompressed,
         .fns = {
             .format_properties = FN(vkGetPhysicalDeviceFormatProperties), .image_format_properties = FN(vkGetPhysicalDeviceImageFormatProperties),
             .sparse_format_properties = FN(vkGetPhysicalDeviceSparseImageFormatProperties), .create_sampler = FN(vkCreateSampler), .create_buffer_view = FN(vkCreateBufferView),
@@ -2935,7 +2935,6 @@ void vka_tex_init(void) {   // vka_dev.c, once every wrapper of a Vulkan functio
 // ---------- Descriptor tables ----------
 // One update-after-bind set: binding 0 the texture pool (sampled images, up to 2^20), 1 the sampler pool (up to 4096), 2 images (storage). A registration writes its slot at the next
 // submission. Nothing draws yet, so no command buffer holds the set while it is written
-static VkImageView g_null_view;
 
 // ---------- Texture pool reads (DM_VK_POOL_FB) ----------
 // The tables, the bitmap the GPU reports the read IDs in and its way to the host: rt-vk-backend texture/pool.rs, rt-texture pool.rs
@@ -3280,7 +3279,7 @@ static int treg_dead(int id, const treg_ent *e) {
     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
     return dead;
 }
-static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, uint64_t *serial) {   // caller holds g_tmu; it is let go while the image is made. serial: the image's (0: the null view)
+static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, uint64_t *serial) {   // caller holds g_tmu; it is let go while the image is made. serial: the image's (0: a placeholder)
     treg_ent ent = *treg_lookup(id), *e = &ent;   // PEANUTS(upstream-candidate)
     if (e->img && TEX_LIVE_BOOL(img_upgrade, 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // an image registration is image intent (nvn_mtl.m image_prepare), with or without the texture's IMAGE flag
     // DM_VK_EAGER_TEX=1: the slot's image is made here (and uploaded) when it is not made yet. A texture a shader reads only through the pool (a bindless handle from a record in a storage buffer, as agl / gsys lit materials read their lightmaps) has no other first use, and a slot written while its image is not made stays the null view (reads 0) until something rewrites it (Ocarina of Time's lightmaps: black walls in Link's house). Default 0, only an image already made is named: making one for every registered texture made an image of every texture the game holds in its pools, kept while the pool lives (vka_tex_prune_locked), on top of the pools themselves: Ocarina of Time 6,000 images and 3.1-3.6 GiB of them in Link's house instead of 1,400 and 1.6 GiB, up to 4.5 GiB on a roam, and Android's low-memory killer closed it (peanuts-docs/reference/rendering.md "Textures read only through the pool were never made", issue #97). Open: make such a texture at its first read through the pool A slot the GPU read through the pool while it held the null view (pn_vkb_pool_reads_wanted) is made here as a first use: the image the read asked for
@@ -3312,10 +3311,11 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
     VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL, NULL) : VK_NULL_HANDLE;   // PEANUTS
-    if (!view) view = g_null_view;
-    *serial = view != g_null_view && im ? im->serial : 0;
+    int null = !view; const view_t *v = &e->v; VkImageView vka_placeholder_made(uint8_t dim);   // null: no image (evicted, not made yet, its pool finalized). Zeros of the registration's shape, so that the slot stops naming an evicted image's view (rendering.md)
+    if (null) view = vka_placeholder_made(pn_tex_pool_placeholder_dim(e->img, e->has_v && v->set_target ? v->target : e->t.d.target, e->has_v && v->set_format ? v->format : e->t.d.format, e->has_v && v->set_layers ? v->nlayers : 0, (uint32_t)e->t.d.depth));
+    *serial = !null && im ? im->serial : 0;
     pthread_mutex_lock(&g_tmu);
-    if (!e->img) pn_vkb_pool_reads_slot((uint32_t)id, view == g_null_view, want && im ? (int64_t)im->bytes : -1);   // (whether the slot holds the null view: a pool read of it asks for its image)
+    if (!e->img) pn_vkb_pool_reads_slot((uint32_t)id, null, want && im ? (int64_t)im->bytes : -1);   // (whether the slot holds the null view: a pool read of it asks for its image)
     im_unhold_locked(im);
     // PEANUTS: t_no_wr_stamp: the slot is written whenever it is made or dirtied again (redirty_ids after an eviction), not when a shader writes the image, so it counts no redraw
     if (im && e->img) { pthread_mutex_unlock(&g_tmu); t_no_wr_stamp = 1; vka_img_written(im); t_no_wr_stamp = 0; pthread_mutex_lock(&g_tmu); }   // an image registration: shaders write it (vka_tex_id_view)
@@ -3333,7 +3333,7 @@ static void pool_write(uint32_t n, const VkWriteDescriptorSet *w, pthread_mutex_
 // Slot id of binding b will hold v: 1 = write it (another view than it holds, or not known yet), 0 = it holds v already. why: 1 a binding, 2 a submission's start
 static int slot_put_locked(int b, int id, VkImageView v, uint64_t serial, int why) {
     if (b < 0 || b > 2 || id <= 0 || !v) return v != VK_NULL_HANDLE;
-    uint64_t old = 0; MEM_SH(if (v != g_null_view && !pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_retire_fence()) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime) && g_null_view) v = g_null_view);   // (a released image's view: the null view)
+    uint64_t old = 0; MEM_SH(pn_mem_sh_use((uint64_t)(uintptr_t)v, vka_retire_fence()));   // (a released image's view is counted)
     if (!pn_vkb_pool_slot_put(b == 2, (uint32_t)id, (uint64_t)(uintptr_t)v, serial, &old)) return 0;
     if (old) vka_qtrace(QT_SLOT, (uint64_t)why, 0, old, (uint32_t)b, (uint32_t)id, 0, 0, (const volatile void *)v);
     return 1;
@@ -3519,7 +3519,7 @@ int vka_tex_id_tbuf_rec(int id, int want, int storage, uint64_t *addr, uint64_t 
 }
 // PEANUTS end
 // The numeric class of the format texture ID id is viewed in (its texture view's, else its own): 1 uint, 2 sint, 0 float / normalized / depth / none. A compute shader's float
-// storage image bound to an integer one is retyped (vka_draw.c img_masks, vka_shader_img_module) instead of reading it through a float view of the same size (class_twin)
+// storage image bound to an integer one is retyped (vka_draw.c img_masks, rt-vk-backend pipeline/describe.rs) instead of reading it through a float view of the same size (class_twin)
 int vka_tex_id_class(int id) {
     pthread_mutex_lock(&g_tmu);
     int r = 0;

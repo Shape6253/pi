@@ -6,14 +6,16 @@
 use super::driver::{log, red};
 use super::layouts::PnVkbLayout;
 use super::make::Host;
-use super::modules::{Owner, module};
+use super::modules::{Owner, compute, module};
 use super::vk::{self, *};
 use crate::facts::PnVkbShader;
 use rt_pso::description::{dynamic_states, retyped_outputs, unwritten_targets};
+use rt_pso::heavy::pn_heavy_has;
 use rt_pso::module::host::Few;
 use rt_pso::module::kept::Kept;
-use rt_pso::module::library::{BASE, CENTROID_INPUT, Entry, F_SUBGROUP, UINT_MIXED};
+use rt_pso::module::library::{BASE, CENTROID_INPUT, Entry, F_SUBGROUP, UINT_MIXED, base_size};
 use rt_pso::module::*;
+use rt_pso::pipeline_queue::{LONG, UNKNOWN};
 use rt_pso::pn_pso_stages_pick;
 use rt_pso::prewarm::record::Key;
 use std::ffi::c_void;
@@ -21,13 +23,13 @@ use std::ptr::{from_ref, null};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire};
 
 /// The replay's stages (`VKA_NSTAGE`).
-pub const VERTEX: usize = 0;
-pub const PIXEL: usize = 1;
-pub const GEOMETRY: usize = 2;
-pub const CONTROL: usize = 3;
-pub const EVALUATION: usize = 4;
-pub const TASK: usize = 6;
-pub const MESH: usize = 7;
+pub(super) const VERTEX: usize = 0;
+pub(super) const PIXEL: usize = 1;
+pub(super) const GEOMETRY: usize = 2;
+pub(super) const CONTROL: usize = 3;
+pub(super) const EVALUATION: usize = 4;
+pub(super) const TASK: usize = 6;
+pub(super) const MESH: usize = 7;
 
 /// `DMSH_VK_F_GL_DEPTH`, `DMSH_VK_F_ALPHA_TEST`; the constants they stand for (`DMSH_VK_SPEC_*`).
 const F_GL_DEPTH: u16 = 1024;
@@ -44,10 +46,13 @@ pub struct PnVkbPipelineShader {
     /// Of [`pn_vkb_modules_new`](super::modules::pn_vkb_modules_new).
     pub modules: *const c_void,
     /// The bindings its module's texel atomics were moved out of; changed atomically.
-    pub atomics: u64,
+    pub atomics: AtomicU64,
     /// Above 0: a geometry shader whose memory writes are made under a claim.
     pub claims: i32,
 }
+
+// SAFETY: addresses of what lives as long as the process.
+unsafe impl Sync for PnVkbPipelineShader {}
 
 impl PnVkbPipelineShader {
     pub fn key(&self) -> u64 {
@@ -66,7 +71,7 @@ impl PnVkbPipelineShader {
                 lib: self.shader.lib,
                 entry: self.shader.entry.cast(),
                 key: self.shader.key,
-                atomics: AtomicU64::from_ptr((&raw const self.atomics).cast_mut()).load(Acquire),
+                atomics: self.atomics.load(Acquire),
             };
             let kept = self.modules.cast::<Kept>().as_ref()?;
             let shader = shader.read()?;
@@ -84,6 +89,37 @@ impl PnVkbPipelineShader {
             variant,
             ..Default::default()
         })
+    }
+
+    /// Not the library's own shader but one made from it.
+    pub fn is_variant(&self) -> bool {
+        self.key() != self.entry().key
+    }
+
+    /// The module of a compute pipeline whose images at these bindings are retyped (uint, sint, float, raw RGBA16F, raw
+    /// RG16F).
+    pub fn compute_module(&self, [u, s, f, h4, h2]: [u64; 5]) -> u64 {
+        if u | s | f != 0 {
+            return self.module(PnModuleRecipe {
+                kind: PN_MODULE_IMAGES,
+                u,
+                s,
+                f,
+                h4,
+                h2,
+                ..Default::default()
+            });
+        }
+        // SAFETY: null or its modules, which live as long as it does.
+        let known = unsafe { self.modules.cast::<Kept>().as_ref() }.and_then(Kept::compute);
+        known.unwrap_or_else(|| self.owner().map_or(0, |o| compute(&o)))
+    }
+
+    /// The bytes of its base module, and more for one known to compile long ([`rt_pso::pipeline_queue`]).
+    pub fn cost(&self) -> u64 {
+        // SAFETY: its library, open for the life of the process, or null.
+        let size = unsafe { base_size(self.shader.lib, self.entry()) };
+        size.map_or(UNKNOWN, u64::from) + if pn_heavy_has(self.key()) { LONG } else { 0 }
     }
 
     fn claimed(&self) -> u64 {

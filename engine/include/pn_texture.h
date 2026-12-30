@@ -1592,12 +1592,16 @@ bool pn_tex_sparse_filled(int32_t target,
                           uint8_t kind);
 
 /**
- * Where byte `x` of row `y` in slice `z` is, from the start of the level.
+ * For the test of the addresses (`engine/gfx/tex/tests/t_tex.c`) alone: where byte `x` of row `y` in slice `z` is, from the
+ * start of the level.
  *
  * # Safety
  * `l` must point to a level.
  */
-uint64_t nvn_bl_offset(const struct PnTiledLevel *l, uint32_t x, uint32_t y, uint32_t z);
+uint64_t nvn_bl_offset(const struct PnTiledLevel *l,
+                       uint32_t x,
+                       uint32_t y,
+                       uint32_t z);
 
 /**
  * Copy only the requested rows in each slice. Small levels favor a row walk;
@@ -3024,6 +3028,19 @@ uint32_t pn_tex_filter_feature(uint8_t min,
 uint8_t pn_tex_nearest_min(uint8_t min);
 
 int32_t pn_tex_target_view(int32_t target, uint32_t layers);
+
+/**
+ * The shape and numeric class (`DMSH_VK_DIM_*`) of the zero placeholder a texture pool slot takes while its texture has no
+ * image (evicted, or not made yet): `target` and `format` (NVN) are the registration's, `layers` its view's (0: the
+ * texture's own, `depth`). 0: none, the slot
+ * is left as it is: a storage image's (`storage`: shaders may write it, and the placeholders are shared) or a
+ * multisampled one's.
+ */
+uint8_t pn_tex_pool_placeholder_dim(bool storage,
+                                    int32_t target,
+                                    int32_t format,
+                                    uint32_t layers,
+                                    uint32_t depth);
 
 int32_t pn_tex_dimension_view(uint8_t dim);
 

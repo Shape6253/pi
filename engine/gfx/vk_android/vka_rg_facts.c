@@ -36,10 +36,10 @@ static uint64_t g_sub;     // the submission being replayed, while vka_rg_n is s
 static uint64_t g_ndone;   // compared submissions, for the summary line
 
 // ---------- Callbacks (inside pn_rg_shadow_submit only) ----------
-// A command segment at addr, NULL for a record the replay would not read (the render graph then plans nothing for the submission). *len stays 0: the render
-// graph walks the segment itself to its END or JUMP, with the replay's bounds
+// A command segment at addr, NULL for a record the replay would not read (the render graph then plans nothing for the submission). *len: that of a copy
+// (ctx: the submission's, rt-nvn record_twin.rs); 0: the render graph walks the segment itself to its END or JUMP, with the replay's bounds
 static const uint8_t *seg_cb(void *ctx, uint64_t addr, size_t *len) {
-    (void)ctx; (void)len;
+    *len = pn_nvn_twin_len(ctx, addr);
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
     return p && !vka_cmd_bad(p) ? p : NULL;
 }
@@ -109,19 +109,19 @@ static uint32_t bind_cb(void *ctx, uint64_t prog, uint32_t stages, PnRgProgramFa
 }
 
 // ---------- The replay's side ----------
-int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n) {
+int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n, void *twins) {
     uint32_t rules = RG_RULES(); int on = RG_LIVE_ON() || rules, was = g_rg_was_on;   // (a rule applied plans as the comparison does)
     g_rg_was_on = on;
     if (!on || g_rg_refused) return 0;
     if (g_rg && (!was || rules != g_rules)) { pn_rg_destroy(g_rg); g_rg = NULL; }   // on again: what it knew of the queues before the gap is stale; other rules: made again
     if (!g_rg) {
-        PnRgConfig c = {.abi_version = (uint32_t)PN_RG_ABI_MAJOR << 16 | PN_RG_ABI_MINOR, .rule_mask = rules | (RG_LIVE_ON() ? 0u : (PN_RG_RULE_NO_COMPARE | PN_RG_RULE_MARKS_ONLY)), .policy = {.split_inside_pass = !vka_hal_no_midpass_split()}};   // B3 and L7 read the marks. L2 and shadow comparison still need the passes.
+        PnRgConfig c = {.abi_version = (uint32_t)PN_RG_ABI_MAJOR << 16 | PN_RG_ABI_MINOR, .rule_mask = rules | (RG_LIVE_ON() ? 0u : (PN_RG_RULE_NO_COMPARE | PN_RG_RULE_MARKS_ONLY)), .policy = {.split_inside_pass = !vka_hal_no_midpass_split() && vka_hal_defaults()->chunk_pass_default}};   // B3 and L7 read the marks. L2 and shadow comparison still need the passes.
         g_rules = rules;
         if (!(g_rg = pn_rg_create(&c))) { g_rg_refused = 1; VRED("render graph comparison: the render graph refused this build's header (ABI %u.%u): off", PN_RG_ABI_MAJOR, PN_RG_ABI_MINOR); return 0; }
     }
     PnRgShadowSwitches sw;
     if (!vka_rg_switches(&sw)) return 0;   // (no command buffer: the replay opens no pass in this submission)
-    PnRgShadowHooks k = {.ctx = NULL, .segment = seg_cb, .targets = targets_cb, .bind = bind_cb};
+    PnRgShadowHooks k = {.ctx = twins, .segment = seg_cb, .targets = targets_cb, .bind = bind_cb};
     pn_rg_shadow_submit(g_rg, queue, sub, h, n, &k, &sw);   // (one it could not plan is counted failed there; its ends and done are absorbed)
     return 1;
 }
@@ -166,7 +166,7 @@ void vka_rg_pass_ops(VkRenderingAttachmentInfo *ca, int n, VkRenderingAttachment
 }
 void vka_rg_flush_wait(VkCommandBuffer cb) { PnRgBarrier b; if (vka_rg_n && g_rg && cb && !pn_rg_cb_switch(g_rg, PN_RG_CB_FLUSH_WAIT, &b) && b.emit) vka_barrier_stages(cb, b.src_stage, b.src_access, b.dst_stage, b.dst_access); }   // (the tracker is not fed in the comparison: no barrier until passes are planned)
 #else
-int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n) { (void)queue; (void)sub; (void)h; (void)n; return 0; }
+int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n, void *twins __attribute__((unused))) { (void)queue; (void)sub; (void)h; (void)n; return 0; }
 void vka_rg_enter(uint64_t sub, uint32_t *count) { (void)sub; (void)count; }
 void vka_rg_commit(int parked) { (void)parked; }
 void vka_rg_leave(int parked) { (void)parked; }

@@ -14,11 +14,14 @@
 //! - [`memory_pools`]: the census of the memory pools and their alignment, for the log (`nvn_pool.c`).
 //! - [`programs`]: a stage's shader key, the keys kept by a program's serial, and the copy of a program a bind names
 //!   (`nvn_program.c`).
+//! - [`queues`]: queue builders, and what a queue answers (`nvn_sync.c`).
 //! - [`record`]: what a command buffer records, command by command (`nvn_record.c`).
+//! - [`record_twin`]: copies of a submission's records for the replay to read (`DM_NVN_RECORD_TWIN`).
 //! - [`samplers`]: sampler builders and samplers (`nvn_texture.c`).
 //! - [`slots`]: NVN's names, and what a game that asks for one gets (`nvn_slots.c`).
 //! - [`state_objects`]: blend, colour, depth-stencil state and the others, packed in the game's memory (`nvn_record.c`).
 //! - [`shader_pools`]: which uses of a shader-code pool the GPU needs its memory for (`nvn_shpool.c`).
+//! - [`syncs`]: syncs and events, and which wait a sync gets (`nvn_sync.c`).
 //! - [`textures`]: texture builders and views, and what a game asks a texture (`nvn_texture.c`).
 //!
 //! The two NVN generations share all of it. What sets them apart is described in `generation`, one file each.
@@ -38,9 +41,12 @@ pub mod frame_stats;
 mod generation;
 pub mod memory_pools;
 pub mod programs;
+mod queues;
 pub mod record;
+pub mod record_twin;
 mod samplers;
 pub mod shader_pools;
 pub mod slots;
 mod state_objects;
+pub mod syncs;
 mod textures;

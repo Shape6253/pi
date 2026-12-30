@@ -4,7 +4,8 @@
 // files the run before left: the first ones twice, the next ones three times, shorter, with the files or the shader library changed in between,
 // and the last ones with the pipelines of the lists made ahead and what the runs before used (Smoother next start), some of it damaged or of
 // another driver. The ones after those link their pipelines from parts (VK_EXT_graphics_pipeline_library), some on the asynchronous threads, over a driver that ends
-// the process on some shaders, so that the runs after leave those out; the last ones draw the same shaders again with one thing of the state changed. The threads run one after another where the replay waits (stubs.c): what they do at once has
+// the process on some shaders, so that the runs after leave those out; the next ones draw the same shaders again with one thing of the state changed, and in the last ones compiles take time and
+// the driver ends the process on a shader only once. The threads run one after another where the replay waits (stubs.c): what they do at once has
 // no one order to compare.
 static int keep_pct = 50;
 static uint64_t by_stage[8][1024];
@@ -101,7 +102,7 @@ static void said_layout(const char *what, int ok, const vka_layout *l) {
 static void said_files(const char *dir) {
     static const char *const names[] = {"own.bin", "own.bin.lib", "own.bin.keys", "vk_pipelines.bin", "vk_pipelines.bin.lib", "vk_pipelines-fp0.bin.tmp", "vk_pipelines-fp0.bin.lib.tmp", "vk_pipelines-fp0.bin", "vk_pipelines-fp0.bin.lib", "vk_pipelines-turnip-fp0.bin", "vk_pipelines-turnip-fp0.bin.lib", "vk_pipelines.keys", "vk_pipelines.keys.system.hot", "vk_pipelines.keys.system.tf",
         "vk_pipelines.keys.turnip.hot", "vk_pipelines.keys.turnip.tf", "vk_pipelines-fp0.bin.parts", "vk_pipelines-fp0.bin.parts.done", "vk_pipelines-fp0.bin.parts.delta",
-        "vk_pipelines.keys.programs2"};
+        "vk_pipelines.keys.programs2", "vk_pipelines-fp0.bin.heavy", "vk_pipelines-fp0.bin.skip"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         char path[256];
         snprintf(path, sizeof path, "%s/%s", dir, names[i]);
@@ -110,7 +111,13 @@ static void said_files(const char *dir) {
         static uint8_t all[1 << 22];
         size_t n = fread(all, 1, sizeof all, f);
         fclose(f);
-        said("file %s: %zu bytes %016llx", names[i], n, (unsigned long long)of(all, n));
+#ifndef NEW
+        // The one wanted difference: a pipeline suspected once, whose parts the driver refused and which was then made whole, stayed a suspect with the old C.
+        // Set 513 has one (another library makes it another set): from its second run on the list is to be empty
+        if (at_ == 513 && run_ && strstr(names[i], ".skip")) { if (n != 80) abort(); n = 16; }
+#endif
+        size_t from = strstr(names[i], ".skip") ? 16 : 0;   // (after its stamp, which names the build)
+        said("file %s: %zu bytes %016llx", names[i], n, (unsigned long long)of(all + from, n > from ? n - from : 0));
     }
 }
 // What another run finds: the files as they are or damaged, and the same shader library, another version of it or a mod's
@@ -197,6 +204,7 @@ static void linking(uint32_t at) {
     live.gpl_opt = !one_in(5); live.gpl_probe = below(2); live.gpl_giveup = (int)below(5); live.pso_slots = switched() * 2; live.cs_async = !one_in(4); live.cs_async_retype = below(2);
     live.pso_prefetch_mode = 0; live.prewarm_keep = 16384;
     deadly = at % 4 == 1; refuses_pre = at % 5 == 2 ? 1 + (int)below(2) : 0;
+    if (at >= 510) { timed = 1; deadly = at % 2 ? 2 : 0; }
     pn_compile_lock_install(below(2), (void **)&vk.vkCreateGraphicsPipelines, (void **)&vk.vkCreateComputePipelines, (void **)&vk.vkCreatePipelineCache, (void **)&vk.vkGetPipelineCacheData,
                             (void **)&vk.vkMergePipelineCaches);
 }
@@ -226,6 +234,8 @@ static void draws(uint32_t at, const char *dir, int asked_) {
         has_cfg = 1;
     }
     opened();
+    char line[4096] = "";
+    vka_pso_cache(); gpb_pso_line(line, sizeof line);   // the cache and the asynchronous threads: a first draw begins them too, but the old C and today's not at the same place in it
     if (at >= 210) {
         watched();
         if (!one_in(4)) vka_pso_prepare_launch();
@@ -248,6 +258,10 @@ static void draws(uint32_t at, const char *dir, int asked_) {
             if (at >= 330) said("dispatched first %llu, pending %d", (unsigned long long)(uintptr_t)vka_cs_pipeline_frame(c, &l), vka_pso_last_pending());
             said("compute %llu", (unsigned long long)(uintptr_t)vka_cs_pipeline(c, &l));
             uint64_t u = some(0x3ff), s = some(0x3ff) & ~u, f = some(0x3ff) & ~u & ~s;
+            if (at >= 450) {   // one or two of the shader's own images, which can be retyped
+                u = s = f = 0;
+                for (unsigned b = 0; b < c->e->bind_count; b++) if (c->b[b].desc == 3 && !one_in(3)) *(uint64_t *[]){&u, &s, &f}[below(3)] |= 1ull << (c->b[b].binding & 63);
+            }
             said("retyped %llu", (unsigned long long)(uintptr_t)vka_cs_pipeline_img(c, &l, u, s, f, f & some(0x3ff), 0));
             said("dispatched %llu, pending %d", (unsigned long long)(uintptr_t)vka_cs_pipeline_frame(c, &l), vka_pso_last_pending());
             continue;
@@ -279,16 +293,35 @@ static void draws(uint32_t at, const char *dir, int asked_) {
         if (at >= 330 && one_in(4)) run_threads();
         if (i == 40) vka_pso_save(1);
     }
+#ifdef NEW
+    if (unbound) {   // every pipeline comes, and every draw then has it or none for good
+        for (int t = 0; pn_vkb_missing() || pn_vkb_twins(); t++) { if (t > 60000) { printf("%u.%u stuck: %d missing, %llu twins\n", at_, run_, pn_vkb_missing(), (unsigned long long)pn_vkb_twins()); return; } struct timespec ms = {0, 1000000}; nanosleep(&ms, NULL); }
+        for (int i = 0; i < n && i < 32; i++) {
+            vka_layout l;
+            if (!vka_layout_of(drawn[i].sh, 0, &l)) continue;
+            VkPipeline p = vka_gfx_pipeline(drawn[i].sh, &l, &drawn[i].k);
+            if (vka_pso_last_pending() || p != vka_gfx_pipeline(drawn[i].sh, &l, &drawn[i].k)) { printf("%u.%u a draw's pipeline never came\n", at_, run_); return; }
+        }
+        printf("%u.%u ended\n", at_, run_);
+        return;
+    }
+#endif
     run_threads();
     vka_pso_save(1);
     said_files(dir);
     if (at >= 210) watched();
-    char line[4096] = "";
     gpb_pso_line(line, sizeof line);
     said("%s", line);
     uint64_t lib, made_;
     gpb_create_stats(&lib, &made_);
     said("%llu on the frame path", (unsigned long long)made_);
+    if (!timed) return;
+    said("saves %016llx", (unsigned long long)saves);
+    uint64_t none, frame, kept, skips, fill, save, wait, hybrid, linked;
+    gpb_create_ns(&none, &frame); vka_pso_frame_waits(&kept, &skips, &fill); vka_pso_waits(&save, &wait); gpb_hybrid_stats(&hybrid, &linked, &none);
+    said("the frame path waited %llu, %llu for draws not skipped, %llu for states, %llu saving, %llu for the prewarm; %llu skipped, %llu drawn with %llu linked ones",
+         (unsigned long long)frame, (unsigned long long)kept, (unsigned long long)fill, (unsigned long long)save, (unsigned long long)wait, (unsigned long long)skips, (unsigned long long)hybrid,
+         (unsigned long long)linked);
 }
 
 int main(int argc, char **argv) {
@@ -300,7 +333,7 @@ int main(int argc, char **argv) {
     }
     str_lib = argv[1];
     snprintf(g_profile.id, sizeof g_profile.id, "%s", "HARNESS");
-    trace = getenv("TRACE") != NULL;
+    trace = getenv("TRACE") != NULL; unbound = getenv("UNBOUND") != NULL;
     for (uint32_t at = (uint32_t)atoi(argv[4]); at < (uint32_t)atoi(argv[5]); at++) {
         char dir[64];
         snprintf(dir, sizeof dir, "files-%u", at);
@@ -313,8 +346,9 @@ int main(int argc, char **argv) {
             fflush(stdout);
             pid_t child = fork();
             if (!child) {
+                if (unbound) alarm(20);   // (a run that hangs)
                 draws(at, dir, at < 120 ? 80 : at < 330 ? 24 : 40);
-                printf("%u.%d %lu %016llx\n", at, run, events, (unsigned long long)sum);
+                if (!unbound) printf("%u.%d %lu %016llx\n", at, run, events, (unsigned long long)sum);
                 fflush(stdout);
                 _exit(0);
             }
