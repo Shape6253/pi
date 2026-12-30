@@ -2,12 +2,39 @@
 // Copyright (C) 2026 davdxpx
 //! Stage-level descriptor reuse cache and push-descriptor diff state for the Vulkan replay.
 //!
-//! Each graphics stage keeps a small 4-way LRU table keyed by the shader key, binding stamps,
-//! buffer/image/registry/sampler epochs, pass ID, submission ID, pool flags, draw flags, and the
-//! exact walked resource list. A hit restores the stage's packed descriptor write entries without
-//! re-running `stage_writes`. When every active stage of a push-descriptor draw hits and the
-//! `(layout, stage_entry_gens)` tuple matches the previous push, `sets_push` skips both
-//! `push_diff` and `vkCmdPushDescriptorSetKHR` in O(1).
+//! Each graphics stage keeps a 64-bucket x 2-way (128-slot) hash-indexed LRU table keyed by the
+//! shader key, binding stamps, buffer/image/registry/sampler epochs, submission ID, pool flags,
+//! draw flags (including resolution-scale support state), and the exact walked resource list.
+//! `pass_id` is omitted because every `stage_writes` output for a cacheable stage is invariant
+//! across render passes when those key fields match:
+//! - Buffer descriptors (`ubo_desc` / `ssbo_desc`): depend on `UB.q.n == 0` (bypassed when
+//!   non-zero), `mem_seg_gen`, `mem_sparse_gen`, `trk_epoch`, and `submission_id` (scratch).
+//!   Writable SSBOs are rejected by `is_stage_cacheable`.
+//! - Support buffer (`VKA_R_SUPPORT`): depends on `alpha_on`, `alpha_ref_bits`, `submission_id`
+//!   (scratch spans in `g_sm_ref` / `g_sm_rs`), and `rs_support` state (`vka_rs_q`,
+//!   `st == 1 && R.on && R.rsc`, `g_rsx[st].tx`, `g_rsx[st].w == R.full_w && g_rsx[st].h == R.full_h`),
+//!   all folded into `draw_flags`.
+//! - Driver segments (`VKA_R_DRV`): depend on `s_ssbo`, `s_tex`, `s_push`, `base_instance`,
+//!   `samples`, `pool_flags`, and `submission_id`.
+//! - Image/sampler descriptors: the only pass-dependent path is `view_of` (`vka_tex.c`), which
+//!   cuts mip levels and sets `t_fb_loop` when a non-storage `VKA_R_TEX`/`VKA_R_IMG` binding's
+//!   `vka_img*` is in the open pass's feedback attachment list (`g_fb_im`). `rp_begin` / `rp_end`
+//!   publish the open pass's `vka_img*` pointers via `pn_vkb_bind_reuse_set_fb_imgs` once per
+//!   render pass. On cache miss/store, `stage_writes` captures each sampled binding's resolved
+//!   `vka_img*` pointer (and buffer/unresolved flag) into a recording-thread scratch array with no
+//!   extra `g_tmu` locks and passes it straight to `store_vk` (exact even when `same_shape` or
+//!   `level_child` aliases multiple `t.serial` values onto one `vka_img*`). On cache hit, `lookup`
+//!   checks those pointers against `fb_imgs[..fb_count]` with zero locks and zero C callbacks; a
+//!   match increments `bypass` and returns `PN_VKB_LOOKUP_IN_PASS` without unpacking or overwriting
+//!   the slot.
+//! - Volatile resources (global memory maps/logs, shared spill, texel buffers, writable/atomic
+//!   images, writable SSBOs, buffer textures) are rejected by `is_stage_cacheable`.
+//!
+//! `reset()` bumps a generation `epoch` in O(1), clearing slot epochs only on `u64` wrap.
+//! A hit restores the stage's packed descriptor write entries without re-running `stage_writes`.
+//! When every active stage of a push-descriptor draw hits and the `(layout, stage_entry_gens)`
+//! tuple matches the previous push, `sets_push` skips both `push_diff` and
+//! `vkCmdPushDescriptorSetKHR` in O(1).
 //!
 //! Only the single recording thread calls the `extern "C"` entry points, matching `g_w` and
 //! `g_pd` in `vka_draw.c`.
@@ -17,6 +44,8 @@ use std::ffi::c_char;
 
 /// Vulkan descriptor constants verified against `vulkan_core.h` and `vka_bind.h` via `_Static_assert`.
 const VK_STYPE_WRITE_DESC: u32 = 35;
+const VK_DESC_COMBINED_IMAGE_SAMPLER: u8 = 1;
+const VK_DESC_SAMPLED_IMAGE: u8 = 2;
 const VK_DESC_UNIFORM_TEXEL_BUFFER: u8 = 4;
 const VK_DESC_STORAGE_TEXEL_BUFFER: u8 = 5;
 const VK_DESC_STORAGE_BUFFER: u8 = 7;
@@ -64,6 +93,17 @@ pub struct PnVkbVkWrite {
     pub p_image_info: *const PnVkbVkImgInfo,
     pub p_buffer_info: *const PnVkbVkBufInfo,
     pub p_texel_buffer_view: *const u64,
+}
+
+/// Returns `true` when `r` is a non-storage image/texture binding whose view `view_of` (`vka_tex.c`)
+/// checks against the open pass's feedback attachment list (`g_fb_im`).
+#[inline]
+fn is_sampled_tex_res(r: &PnVkbStageRes) -> bool {
+    matches!(
+        r.desc,
+        VK_DESC_COMBINED_IMAGE_SAMPLER | VK_DESC_SAMPLED_IMAGE
+    ) && matches!(r.what, VKA_R_TEX | VKA_R_IMG)
+        && r.tid > 0
 }
 
 /// Returns `true` when every walked resource in a stage is safe to cache across draws.
@@ -199,8 +239,29 @@ unsafe fn unpack_to_vk(
 
 /// Number of NVN shader stages tracked by the replay (`VKA_NSTAGE`).
 pub const PN_VKB_REUSE_STAGES: usize = 8;
-/// Ways per stage (small LRU to survive alternating materials/shadows).
-pub const PN_VKB_REUSE_WAYS: usize = 4;
+/// Hash buckets per stage (power of two).
+pub const PN_VKB_REUSE_BUCKETS: usize = 64;
+/// Ways per bucket (2-way LRU -> 128 slots per stage).
+pub const PN_VKB_REUSE_WAYS: usize = 2;
+
+/// Maximum number of attachments in `vka_tex_feedback` (`g_fb_im[9]`).
+pub const PN_VKB_REUSE_MAX_FB: usize = 9;
+/// Maximum number of pre-collected sampled `vka_img*` pointers accepted per stage on `store_vk`.
+pub const PN_VKB_REUSE_MAX_IMGS: usize = 256;
+
+/// Return values for [`pn_vkb_bind_reuse_lookup_vk`].
+pub const PN_VKB_LOOKUP_MISS: i32 = 0;
+pub const PN_VKB_LOOKUP_HIT: i32 = 1;
+pub const PN_VKB_LOOKUP_IN_PASS: i32 = -1;
+
+/// `PnVkbStageKey.draw_flags` bits.
+pub const PN_VKB_DF_HAS_NULL: u32 = 1 << 0;
+pub const PN_VKB_DF_ALPHA_TEST: u32 = 1 << 1;
+/// Resolution-scale support state (`rs_support` in `vka_draw.c`).
+pub const PN_VKB_DF_RS_TARGET: u32 = 1 << 2;
+pub const PN_VKB_DF_RS_TX: u32 = 1 << 3;
+pub const PN_VKB_DF_RS_SAME_SZ: u32 = 1 << 4;
+pub const PN_VKB_DF_RS_Q_SHIFT: u32 = 8;
 
 /// Payload kind stored in [`PnVkbDescEntry`].
 pub const PN_VKB_DESC_BUF: u8 = 0;
@@ -265,9 +326,14 @@ pub struct PnVkbStageRes {
 
 /// Cache key for one shader stage.
 ///
-/// The C caller populates the shader, binding-stamp, buffer-epoch, pass, submission, and draw-state
-/// fields; `pn_vkb_bind_reuse_lookup` / `pn_vkb_bind_reuse_store` fill `image_epoch`, `reg_epoch`,
-/// and `samp_epoch` directly from the Rust atomics so C makes no extra FFI calls per stage.
+/// The C caller populates the shader, binding-stamp, buffer-epoch, submission, and draw-state
+/// fields (including resolution-scale support flags in `draw_flags`); `pn_vkb_bind_reuse_lookup` /
+/// `pn_vkb_bind_reuse_store` fill `image_epoch`, `reg_epoch`, and `samp_epoch` directly from the
+/// Rust atomics so C makes no extra FFI calls per stage.
+///
+/// `pass_id` is intentionally omitted; `rp_begin`/`rp_end` register the open pass's `vka_img*`
+/// pointers via `pn_vkb_bind_reuse_set_fb_imgs` and cache hits sampling any of them return
+/// `PN_VKB_LOOKUP_IN_PASS` without locks or C callbacks.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PnVkbStageKey {
@@ -284,7 +350,6 @@ pub struct PnVkbStageKey {
     pub trk_epoch: u64,
     pub ub_flush_epoch: u64,
     pub submission_id: u64,
-    pub pass_id: u64,
     pub draw_flags: u32,
     pub alpha_ref_bits: u32,
     pub base_instance: u32,
@@ -293,14 +358,55 @@ pub struct PnVkbStageKey {
     pub res_count: u32,
 }
 
+#[inline]
+fn hash_mix(mut h: u64, x: u64) -> u64 {
+    h ^= x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = h.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h
+}
+
+/// Maps `(key, res)` to one of [`PN_VKB_REUSE_BUCKETS`] buckets in bounded O(1) time.
+#[inline]
+fn bucket_index(key: &PnVkbStageKey, res: &[PnVkbStageRes]) -> usize {
+    let mut h = hash_mix(key.shader_key, key.s_ssbo);
+    h = hash_mix(h, key.s_tex);
+    h = hash_mix(h, key.s_push);
+    h = hash_mix(
+        h,
+        (u64::from(key.base_instance) << 32) | u64::from(key.samples),
+    );
+    h = hash_mix(
+        h,
+        (u64::from(key.draw_flags) << 32) | u64::from(key.res_count),
+    );
+    let n = res.len();
+    if n > 0 {
+        let step = n.div_ceil(8);
+        let mut i = 0;
+        while i < n {
+            let r = &res[i];
+            let id = r.addr
+                ^ (u64::from(r.tid as u32) << 32)
+                ^ u64::from(r.sid as u32)
+                ^ (u64::from(r.binding) << 16);
+            h = hash_mix(h, id);
+            i += step;
+        }
+    }
+    h ^= h >> 32;
+    (h as usize) & (PN_VKB_REUSE_BUCKETS - 1)
+}
+
 #[derive(Default)]
 struct StageSlot {
-    valid: bool,
+    epoch: u64,
     entry_gen: u64,
     last_use: u64,
     key: PnVkbStageKey,
     res: Vec<PnVkbStageRes>,
     entries: Vec<PnVkbDescEntry>,
+    /// Mapped `vka_img*` pointers (as `u64`) for non-storage sampled bindings in `res`.
+    tex_imgs: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -340,10 +446,26 @@ pub struct BindReuseStats {
     pub push_push_win: u64,
 }
 
+/// Result of looking up a stage entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookupOutcome {
+    Hit(usize, u64),
+    Miss,
+    InPassBypass,
+}
+
 /// Per-stage descriptor reuse cache paired with last-pushed descriptor state.
 pub struct BindReuseCache {
-    stages: [[StageSlot; PN_VKB_REUSE_WAYS]; PN_VKB_REUSE_STAGES],
+    stages: [[[StageSlot; PN_VKB_REUSE_WAYS]; PN_VKB_REUSE_BUCKETS]; PN_VKB_REUSE_STAGES],
     push: [PushState; 2],
+    /// Open render pass's attachment `vka_img*` pointers (from `rp_begin` / cleared in `rp_end`).
+    fb_imgs: [u64; PN_VKB_REUSE_MAX_FB],
+    fb_count: usize,
+    /// Reusable scratch buffer for `store_with_imgs` so pass-cut entries are rejected before any
+    /// slot is touched or evicted (zero heap allocation once warmed).
+    scratch_imgs: Vec<u64>,
+    /// Generation stamp; `0` means no store/reset has occurred yet (keeps static instance in `.bss`).
+    epoch: u64,
     tick: u64,
     next_gen: u64,
     stats: BindReuseStats,
@@ -358,7 +480,7 @@ impl Default for BindReuseCache {
 impl BindReuseCache {
     pub const fn new() -> Self {
         const EMPTY_SLOT: StageSlot = StageSlot {
-            valid: false,
+            epoch: 0,
             entry_gen: 0,
             last_use: 0,
             key: PnVkbStageKey {
@@ -375,7 +497,6 @@ impl BindReuseCache {
                 trk_epoch: 0,
                 ub_flush_epoch: 0,
                 submission_id: 0,
-                pass_id: 0,
                 draw_flags: 0,
                 alpha_ref_bits: 0,
                 base_instance: 0,
@@ -385,8 +506,12 @@ impl BindReuseCache {
             },
             res: Vec::new(),
             entries: Vec::new(),
+            tex_imgs: Vec::new(),
         };
-        const EMPTY_STAGE: [StageSlot; PN_VKB_REUSE_WAYS] = [EMPTY_SLOT; PN_VKB_REUSE_WAYS];
+        const EMPTY_BUCKET: [StageSlot; PN_VKB_REUSE_WAYS] = [EMPTY_SLOT; PN_VKB_REUSE_WAYS];
+        #[allow(clippy::large_const_arrays)]
+        const EMPTY_STAGE: [[StageSlot; PN_VKB_REUSE_WAYS]; PN_VKB_REUSE_BUCKETS] =
+            [EMPTY_BUCKET; PN_VKB_REUSE_BUCKETS];
         const EMPTY_PUSH: PushState = PushState {
             layout: 0,
             count: 0,
@@ -398,6 +523,10 @@ impl BindReuseCache {
         Self {
             stages: [EMPTY_STAGE; PN_VKB_REUSE_STAGES],
             push: [EMPTY_PUSH; 2],
+            fb_imgs: [0; PN_VKB_REUSE_MAX_FB],
+            fb_count: 0,
+            scratch_imgs: Vec::new(),
+            epoch: 0,
             tick: 0,
             next_gen: 1,
             stats: BindReuseStats {
@@ -416,20 +545,55 @@ impl BindReuseCache {
         }
     }
 
-    /// Invalidates all stage cache entries and push-descriptor fast-skip state (submission reset).
-    pub fn reset(&mut self) {
-        for stage in &mut self.stages {
-            for slot in stage {
-                slot.valid = false;
-                slot.entry_gen = 0;
+    /// Sets the open render pass's attachment `vka_img*` pointers (`count == 0` outside a pass).
+    pub fn set_fb_imgs(&mut self, imgs: &[u64]) {
+        let mut n = 0usize;
+        for &p in imgs {
+            if p == 0 {
+                continue;
+            }
+            if n >= PN_VKB_REUSE_MAX_FB {
+                break;
+            }
+            self.fb_imgs[n] = p;
+            n += 1;
+        }
+        self.fb_count = n;
+    }
+
+    #[inline]
+    fn slot_hits_fb(fb_imgs: &[u64], tex_imgs: &[u64]) -> bool {
+        for &img in tex_imgs {
+            if fb_imgs.contains(&img) {
+                return true;
             }
         }
+        false
+    }
+
+    /// Invalidates all stage cache entries in O(1) via generation bump (clearing only on `u64`
+    /// wrap) and resets push-descriptor fast-skip state (submission reset).
+    pub fn reset(&mut self) {
+        if let Some(next) = self.epoch.checked_add(1) {
+            self.epoch = next;
+        } else {
+            self.epoch = 1;
+            for stage in &mut self.stages {
+                for bucket in stage {
+                    for slot in bucket {
+                        slot.epoch = 0;
+                        slot.entry_gen = 0;
+                    }
+                }
+            }
+        }
+        self.fb_count = 0;
         self.invalidate_push(-1);
     }
 
     /// Invalidates last-pushed descriptor state (`-1` = both, `0` = graphics, `1` = compute).
     pub fn invalidate_push(&mut self, which: i32) {
-        if which < 0 || which == 0 {
+        if which <= 0 {
             self.push[0].invalidate();
         }
         if which < 0 || which == 1 {
@@ -445,8 +609,9 @@ impl BindReuseCache {
         self.stats
     }
 
-    /// Looks up `stage` by exact `key` and `res` list. When `enabled` is `false`, records a bypass
-    /// and returns `None`.
+    /// Looks up `stage` by exact `key` and `res` list within its hashed 2-way bucket.
+    /// When `enabled` is `false` or a sampled image overlaps `fb_imgs`, records a bypass and
+    /// returns `None`.
     pub fn lookup(
         &mut self,
         enabled: bool,
@@ -455,26 +620,57 @@ impl BindReuseCache {
         res: &[PnVkbStageRes],
         out: &mut [PnVkbDescEntry],
     ) -> Option<(usize, u64)> {
+        match self.lookup_with(enabled, stage, key, res, out.len(), |entries| {
+            out[..entries.len()].copy_from_slice(entries);
+        }) {
+            LookupOutcome::Hit(n, entry_gen) => Some((n, entry_gen)),
+            LookupOutcome::Miss | LookupOutcome::InPassBypass => None,
+        }
+    }
+
+    /// Looks up `stage` in its hashed 2-way bucket and invokes `on_hit` directly on the slot's
+    /// entries slice, avoiding an intermediate copy on hot Vulkan hits.
+    fn lookup_with(
+        &mut self,
+        enabled: bool,
+        stage: usize,
+        key: &PnVkbStageKey,
+        res: &[PnVkbStageRes],
+        out_cap: usize,
+        on_hit: impl FnOnce(&[PnVkbDescEntry]),
+    ) -> LookupOutcome {
         if !enabled || stage >= PN_VKB_REUSE_STAGES {
             self.stats.bypass += 1;
-            return None;
+            return LookupOutcome::Miss;
         }
-        for slot in &mut self.stages[stage] {
-            if slot.valid && slot.key == *key && slot.res.as_slice() == res {
-                let n = slot.entries.len();
-                if n > out.len() {
-                    self.stats.misses += 1;
-                    return None;
+        let cur = self.epoch;
+        if cur == 0 {
+            self.stats.misses += 1;
+            return LookupOutcome::Miss;
+        }
+        let bucket = bucket_index(key, res);
+        let fb_count = self.fb_count;
+        let fb = &self.fb_imgs[..fb_count];
+        for slot in &mut self.stages[stage][bucket] {
+            if slot.epoch == cur && slot.key == *key && slot.res.as_slice() == res {
+                if fb_count > 0 && Self::slot_hits_fb(fb, &slot.tex_imgs) {
+                    self.stats.bypass += 1;
+                    return LookupOutcome::InPassBypass;
                 }
-                out[..n].copy_from_slice(&slot.entries);
-                self.tick += 1;
+                let n = slot.entries.len();
+                if n > out_cap {
+                    self.stats.misses += 1;
+                    return LookupOutcome::Miss;
+                }
+                on_hit(&slot.entries);
+                self.tick = self.tick.wrapping_add(1);
                 slot.last_use = self.tick;
                 self.stats.hits += 1;
-                return Some((n, slot.entry_gen));
+                return LookupOutcome::Hit(n, slot.entry_gen);
             }
         }
         self.stats.misses += 1;
-        None
+        LookupOutcome::Miss
     }
 
     /// Stores only if the host epoch snapshot captured in `key` still equals `now_epochs`.
@@ -492,7 +688,8 @@ impl BindReuseCache {
         self.store(stage, key, res, entries)
     }
 
-    /// Inserts or replaces a stage entry using 4-way LRU replacement and returns its entry generation.
+    /// Inserts or replaces a stage entry using 2-way bucket LRU replacement and returns its entry
+    /// generation. Reuses existing slot `Vec` capacities in place (zero allocation once warmed).
     pub fn store(
         &mut self,
         stage: usize,
@@ -500,20 +697,87 @@ impl BindReuseCache {
         res: &[PnVkbStageRes],
         entries: &[PnVkbDescEntry],
     ) -> u64 {
+        self.store_with_imgs(stage, key, res, entries, |out| out.clear())
+    }
+
+    /// Stores a stage entry using pre-collected sampled `vka_img*` pointers (zero `g_tmu` locks).
+    ///
+    /// Refuses cleanly (returns `0`, before picking or evicting any bucket victim) when:
+    /// - `has_buf_tex` is `true` (buffer texture, unresolved/null/placeholder view, or alias row
+    ///   image path),
+    /// - `raw_imgs.len() > PN_VKB_REUSE_MAX_IMGS`,
+    /// - `raw_imgs` contains a null (`0`) pointer,
+    /// - `res` contains a non-storage sampled binding (`tid > 0`) while `raw_imgs` is empty,
+    /// - `res` fails [`is_stage_cacheable`], or
+    /// - any unique image pointer overlaps the open render pass's `fb_imgs`.
+    fn store_precollected(
+        &mut self,
+        stage: usize,
+        key: &PnVkbStageKey,
+        res: &[PnVkbStageRes],
+        entries: &[PnVkbDescEntry],
+        raw_imgs: &[u64],
+        has_buf_tex: bool,
+    ) -> u64 {
+        if has_buf_tex
+            || raw_imgs.len() > PN_VKB_REUSE_MAX_IMGS
+            || !is_stage_cacheable(res, |_| false)
+        {
+            return 0;
+        }
+        if raw_imgs.is_empty() && res.iter().any(is_sampled_tex_res) {
+            return 0;
+        }
+        if raw_imgs.contains(&0) {
+            return 0;
+        }
+        self.store_with_imgs(stage, key, res, entries, |out| {
+            out.clear();
+            for &p in raw_imgs {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        })
+    }
+
+    fn store_with_imgs(
+        &mut self,
+        stage: usize,
+        key: &PnVkbStageKey,
+        res: &[PnVkbStageRes],
+        entries: &[PnVkbDescEntry],
+        fill_imgs: impl FnOnce(&mut Vec<u64>),
+    ) -> u64 {
         if stage >= PN_VKB_REUSE_STAGES {
             return 0;
         }
-        let slots = &mut self.stages[stage];
+        fill_imgs(&mut self.scratch_imgs);
+        // Never cache a stage while any sampled image is attached to the open pass: `view_of`
+        // may have cut its mip levels cleanly (`t_fb_loop == 0`), so caching would leak a
+        // pass-cut view into later passes. Refuse before picking/evicting a slot (the miss was
+        // already counted in `lookup`).
+        if self.fb_count > 0
+            && Self::slot_hits_fb(&self.fb_imgs[..self.fb_count], &self.scratch_imgs)
+        {
+            return 0;
+        }
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        let cur = self.epoch;
+        let bucket = bucket_index(key, res);
+        let slots = &mut self.stages[stage][bucket];
         let mut victim = 0;
         let mut oldest = u64::MAX;
         let mut found_match = false;
         for (i, slot) in slots.iter().enumerate() {
-            if slot.valid && slot.key == *key && slot.res.as_slice() == res {
+            if slot.epoch == cur && slot.key == *key && slot.res.as_slice() == res {
                 victim = i;
                 found_match = true;
                 break;
             }
-            if !slot.valid {
+            if slot.epoch != cur {
                 victim = i;
                 found_match = true;
                 break;
@@ -523,14 +787,14 @@ impl BindReuseCache {
                 victim = i;
             }
         }
-        if !found_match && slots[victim].valid {
+        if !found_match && slots[victim].epoch == cur {
             self.stats.evicts += 1;
         }
-        self.tick += 1;
+        self.tick = self.tick.wrapping_add(1);
         let entry_gen = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let slot = &mut slots[victim];
-        slot.valid = true;
+        slot.epoch = cur;
         slot.entry_gen = entry_gen;
         slot.last_use = self.tick;
         slot.key = *key;
@@ -538,6 +802,8 @@ impl BindReuseCache {
         slot.res.extend_from_slice(res);
         slot.entries.clear();
         slot.entries.extend_from_slice(entries);
+        slot.tex_imgs.clear();
+        slot.tex_imgs.extend_from_slice(&self.scratch_imgs);
         entry_gen
     }
 
@@ -912,7 +1178,59 @@ pub unsafe extern "C" fn pn_vkb_push_counters(out: *mut u64) {
     }
 }
 
+/// Packs resolution-scale support flags into the `PnVkbStageKey.draw_flags` bit layout.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_vkb_bind_reuse_rs_flags(
+    rs_target: bool,
+    rs_tx: bool,
+    rs_same_sz: bool,
+    rs_q: u32,
+) -> u32 {
+    let mut fl = rs_q << PN_VKB_DF_RS_Q_SHIFT;
+    if rs_target {
+        fl |= PN_VKB_DF_RS_TARGET;
+    }
+    if rs_tx {
+        fl |= PN_VKB_DF_RS_TX;
+    }
+    if rs_target && rs_tx && rs_same_sz {
+        fl |= PN_VKB_DF_RS_SAME_SZ;
+    }
+    fl
+}
+
+/// Sets the open render pass's attachment `vka_img*` pointers (`count == 0` outside a pass).
+///
+/// Called once per render pass from `rp_begin` / `rp_end` beside `vka_tex_feedback`.
+///
+/// # Safety
+/// Called on the recording thread only; `imgs` must be null or valid for `count` pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_bind_reuse_set_fb_imgs(
+    imgs: *const *const std::ffi::c_void,
+    count: u32,
+) {
+    // SAFETY: single recording thread and caller contract.
+    let c = unsafe { cache() };
+    if imgs.is_null() || count == 0 {
+        c.set_fb_imgs(&[]);
+        return;
+    }
+    let n = (count as usize).min(PN_VKB_REUSE_MAX_FB);
+    let mut buf = [0u64; PN_VKB_REUSE_MAX_FB];
+    // SAFETY: caller guarantees `imgs` holds at least `count` pointers.
+    let slice = unsafe { std::slice::from_raw_parts(imgs, n) };
+    for (dst, &p) in buf[..n].iter_mut().zip(slice.iter()) {
+        *dst = p as u64;
+    }
+    c.set_fb_imgs(&buf[..n]);
+}
+
 /// Looks up a stage in the cache and unpacks hits straight into `g_w` arrays and `entries_buf`.
+///
+/// Returns [`PN_VKB_LOOKUP_HIT`] (`1`) on hit, [`PN_VKB_LOOKUP_MISS`] (`0`) on miss, or
+/// [`PN_VKB_LOOKUP_IN_PASS`] (`-1`) when a cached entry matches an attachment of the open render
+/// pass (in which case callers run `stage_writes` and skip `store_vk` so the slot is preserved).
 ///
 /// # Safety
 /// Called on the recording thread only; buffers must be valid for `cap` entries from index `start`.
@@ -934,37 +1252,58 @@ pub unsafe extern "C" fn pn_vkb_bind_reuse_lookup_vk(
     entries_buf: *mut PnVkbDescEntry,
     out_count: *mut u32,
     out_gen: *mut u64,
-) -> bool {
-    let ok = unsafe {
-        pn_vkb_bind_reuse_lookup(
-            enabled,
-            stage,
-            key,
-            res,
-            res_count,
-            entries_buf.add(start as usize),
-            cap.saturating_sub(start),
-            out_count,
-            out_gen,
-        )
-    };
-    if ok {
-        // SAFETY: `lookup` guarantees `*out_count <= cap - start`.
-        unsafe {
-            let n = *out_count as usize;
-            let es = std::slice::from_raw_parts(entries_buf.add(start as usize), n);
-            unpack_to_vk(es, start as usize, w_arr, bi_arr, ii_arr, bv_arr, dim_arr);
+) -> i32 {
+    if key.is_null() || out_count.is_null() || out_gen.is_null() {
+        return PN_VKB_LOOKUP_MISS;
+    }
+    if (res_count > 0 && res.is_null()) || (cap > 0 && entries_buf.is_null()) {
+        return PN_VKB_LOOKUP_MISS;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        fill_host_epochs(&mut *key);
+        let k = *key;
+        let rslice = if res_count > 0 {
+            std::slice::from_raw_parts(res, res_count as usize)
+        } else {
+            &[]
+        };
+        let s = start as usize;
+        let out_cap = cap.saturating_sub(start) as usize;
+        match cache().lookup_with(enabled, stage as usize, &k, rslice, out_cap, |es| {
+            let dst = std::slice::from_raw_parts_mut(entries_buf.add(s), es.len());
+            dst.copy_from_slice(es);
+            unpack_to_vk(es, s, w_arr, bi_arr, ii_arr, bv_arr, dim_arr);
+        }) {
+            LookupOutcome::Hit(n, entry_gen) => {
+                *out_count = n as u32;
+                *out_gen = entry_gen;
+                PN_VKB_LOOKUP_HIT
+            }
+            LookupOutcome::Miss => {
+                *out_count = 0;
+                *out_gen = 0;
+                PN_VKB_LOOKUP_MISS
+            }
+            LookupOutcome::InPassBypass => {
+                *out_count = 0;
+                *out_gen = 0;
+                PN_VKB_LOOKUP_IN_PASS
+            }
         }
     }
-    ok
 }
 
-/// Checks stage cacheability, packs `g_w[start..end]` into `entries_buf`, and stores the entry.
+/// Checks stage cacheability, packs `g_w[start..end]` into `entries_buf`, and stores the entry
+/// using pre-collected sampled `vka_img*` pointers from `stage_writes` (zero `g_tmu` locks).
 ///
-/// Returns `0` when the stage contains volatile/side-effecting resources and must not be cached.
+/// Returns `0` when host epochs changed since lookup, when `has_buf_tex` is true, when
+/// `nimgs > PN_VKB_REUSE_MAX_IMGS`, when any sampled pointer is null, when a sampled binding has
+/// no captured image, when the stage contains volatile/side-effecting resources, or when any
+/// sampled image belongs to the open render pass.
 ///
 /// # Safety
-/// Called on the recording thread only; buffers must be valid for `start..end`.
+/// Called on the recording thread only; buffers must be valid for `start..end` and `nimgs`.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn pn_vkb_bind_reuse_store_vk(
@@ -977,18 +1316,43 @@ pub unsafe extern "C" fn pn_vkb_bind_reuse_store_vk(
     w_arr: *const PnVkbVkWrite,
     dim_arr: *const u8,
     entries_buf: *mut PnVkbDescEntry,
+    imgs: *const *const std::ffi::c_void,
+    nimgs: u32,
+    has_buf_tex: bool,
 ) -> u64 {
-    if key.is_null() || end < start || (res_count > 0 && res.is_null()) {
+    if key.is_null()
+        || end < start
+        || (res_count > 0 && res.is_null())
+        || (nimgs > 0 && imgs.is_null())
+        || has_buf_tex
+        || nimgs as usize > PN_VKB_REUSE_MAX_IMGS
+    {
         return 0;
     }
     // SAFETY: caller contract.
     unsafe {
+        let k = *key;
+        let now = read_host_epochs();
+        if !host_epochs_match(&k, now) {
+            return 0;
+        }
         let rslice = if res_count > 0 {
             std::slice::from_raw_parts(res, res_count as usize)
         } else {
             &[]
         };
-        if !is_stage_cacheable(rslice, |tid| crate::texture::pn_vkb_reg_is_buffer(tid)) {
+        if !is_stage_cacheable(rslice, |_| false) {
+            return 0;
+        }
+        let mut raw_buf = [0u64; PN_VKB_REUSE_MAX_IMGS];
+        let ni = nimgs as usize;
+        if ni > 0 {
+            let pslice = std::slice::from_raw_parts(imgs, ni);
+            for (dst, &p) in raw_buf[..ni].iter_mut().zip(pslice.iter()) {
+                *dst = p as u64;
+            }
+        }
+        if (ni == 0 && rslice.iter().any(is_sampled_tex_res)) || raw_buf[..ni].contains(&0) {
             return 0;
         }
         let s = start as usize;
@@ -997,7 +1361,12 @@ pub unsafe extern "C" fn pn_vkb_bind_reuse_store_vk(
         for i in s..e {
             *entries_buf.add(i) = pack_one_vk(&*w_arr.add(i), *dim_arr.add(i));
         }
-        pn_vkb_bind_reuse_store(stage, key, res, res_count, entries_buf.add(s), n as u32)
+        let eslice = if n > 0 {
+            std::slice::from_raw_parts(entries_buf.add(s), n)
+        } else {
+            &[]
+        };
+        cache().store_precollected(stage as usize, &k, rslice, eslice, &raw_buf[..ni], false)
     }
 }
 
@@ -1126,14 +1495,17 @@ mod tests {
             trk_epoch: 70,
             ub_flush_epoch: 80,
             submission_id: 1,
-            pass_id: 5,
-            draw_flags: 0x1,
+            draw_flags: PN_VKB_DF_HAS_NULL,
             alpha_ref_bits: 0,
             base_instance: 0,
             samples: 1,
             pool_flags: 0,
             res_count: 2,
         }
+    }
+
+    fn new_cache() -> Box<BindReuseCache> {
+        Box::new(BindReuseCache::new())
     }
 
     fn sample_res() -> [PnVkbStageRes; 2] {
@@ -1185,7 +1557,7 @@ mod tests {
 
     #[test]
     fn hit_on_repeated_draw_with_identical_key() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let k = sample_key(0x1111);
         let r = sample_res();
         let e = sample_entries(1);
@@ -1204,7 +1576,7 @@ mod tests {
 
     #[test]
     fn shader_switch_invalidates_only_changed_stage() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let r = sample_res();
         let vs_k = sample_key(0x1000);
         let fs_k = sample_key(0x2000);
@@ -1226,7 +1598,7 @@ mod tests {
 
     #[test]
     fn bind_gen_and_ubo_res_bumps_invalidate() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let k = sample_key(0x1234);
         let r = sample_res();
         let e = sample_entries(1);
@@ -1265,7 +1637,7 @@ mod tests {
 
     #[test]
     fn image_and_buffer_epoch_bumps_invalidate() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let k = sample_key(0x5555);
         let r = sample_res();
         let e = sample_entries(3);
@@ -1273,7 +1645,7 @@ mod tests {
 
         c.store(1, &k, &r, &e);
 
-        let bumps: [fn(&mut PnVkbStageKey); 12] = [
+        let bumps: [fn(&mut PnVkbStageKey); 11] = [
             |k| k.image_epoch += 1,
             |k| k.reg_epoch += 1,
             |k| k.samp_epoch += 1,
@@ -1281,8 +1653,7 @@ mod tests {
             |k| k.mem_sparse_gen += 1,
             |k| k.gw_seq += 1,
             |k| k.trk_epoch += 1,
-            |k| k.pass_id += 1,
-            |k| k.draw_flags ^= 2,
+            |k| k.draw_flags ^= PN_VKB_DF_ALPHA_TEST,
             |k| k.alpha_ref_bits = 0x3f00_0000,
             |k| k.pool_flags |= 1,
             |k| k.samples = 4,
@@ -1297,7 +1668,7 @@ mod tests {
 
     #[test]
     fn deferred_ub_and_submission_reset_invalidate() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let k = sample_key(0x7777);
         let r = sample_res();
         let e = sample_entries(4);
@@ -1319,7 +1690,7 @@ mod tests {
 
     #[test]
     fn disabled_switch_bypasses_cache() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let k = sample_key(0x8888);
         let r = sample_res();
         let e = sample_entries(5);
@@ -1332,27 +1703,199 @@ mod tests {
     }
 
     #[test]
-    fn lru_evicts_oldest_way() {
-        let mut c = BindReuseCache::new();
+    fn lru_evicts_oldest_way_within_same_bucket() {
+        let mut c = new_cache();
         let r = sample_res();
         let mut out = [PnVkbDescEntry::default(); 4];
 
-        let keys: [PnVkbStageKey; 5] = std::array::from_fn(|i| sample_key(0x9000 + i as u64));
-        for (i, k) in keys[..4].iter().enumerate() {
-            c.store(0, k, &r, &sample_entries(i as u64));
+        // Pick 3 distinct keys that deliberately collide into the same bucket.
+        let k0 = sample_key(0x9000);
+        let target = bucket_index(&k0, &r);
+        let mut colliding = vec![k0];
+        let mut probe = 0x9001u64;
+        while colliding.len() < 3 {
+            let cand = sample_key(probe);
+            if bucket_index(&cand, &r) == target {
+                colliding.push(cand);
+            }
+            probe += 1;
         }
-        // Touch key 0 so key 1 becomes the oldest.
-        assert!(c.lookup(true, 0, &keys[0], &r, &mut out).is_some());
-        c.store(0, &keys[4], &r, &sample_entries(4));
+        c.store(0, &colliding[0], &r, &sample_entries(0));
+        c.store(0, &colliding[1], &r, &sample_entries(1));
+        // Touch key 0 so key 1 becomes the oldest in the 2-way bucket.
+        assert!(c.lookup(true, 0, &colliding[0], &r, &mut out).is_some());
+        c.store(0, &colliding[2], &r, &sample_entries(2));
         assert_eq!(c.stats().evicts, 1);
-        assert!(c.lookup(true, 0, &keys[0], &r, &mut out).is_some());
-        assert!(c.lookup(true, 0, &keys[1], &r, &mut out).is_none());
-        assert!(c.lookup(true, 0, &keys[4], &r, &mut out).is_some());
+        assert!(c.lookup(true, 0, &colliding[0], &r, &mut out).is_some());
+        assert!(c.lookup(true, 0, &colliding[1], &r, &mut out).is_none());
+        assert!(c.lookup(true, 0, &colliding[2], &r, &mut out).is_some());
+    }
+
+    #[test]
+    fn working_set_of_32_shaders_hits_without_eviction_thrash() {
+        let mut c = new_cache();
+        let r = sample_res();
+        let mut out = [PnVkbDescEntry::default(); 4];
+        let keys: Vec<PnVkbStageKey> = (0..32u64).map(|i| sample_key(0x10_0000 + i * 37)).collect();
+
+        for (i, k) in keys.iter().enumerate() {
+            assert!(c.lookup(true, 1, k, &r, &mut out).is_none());
+            assert!(c.store(1, k, &r, &sample_entries(i as u64)) > 0);
+        }
+        // Re-walk the whole 32-shader working set across 4 iterations (simulating passes).
+        let mut hits = 0usize;
+        for _ in 0..4 {
+            for k in &keys {
+                if c.lookup(true, 1, k, &r, &mut out).is_some() {
+                    hits += 1;
+                }
+            }
+        }
+        // With 64 buckets x 2 ways (128 slots), virtually all 32 keys stay resident.
+        assert!(
+            hits >= 120,
+            "expected >=120/128 hits on 32-shader working set, got {hits} (evicts={})",
+            c.stats().evicts
+        );
+        assert!(
+            c.stats().evicts <= 2,
+            "unexpected thrashing: {} evicts",
+            c.stats().evicts
+        );
+    }
+
+    #[test]
+    fn hash_distributes_same_shader_across_buckets() {
+        let mut seen = [false; PN_VKB_REUSE_BUCKETS];
+        for i in 0..256u64 {
+            let mut k = sample_key(0x4242);
+            let mut r = sample_res();
+            r[0].addr = 0x10_0000 + i * 0x100;
+            r[1].tid = 10 + (i as i32);
+            k.s_tex = i;
+            seen[bucket_index(&k, &r)] = true;
+        }
+        let used = seen.iter().filter(|&&b| b).count();
+        assert!(used >= 56, "expected strong bucket spread, got {used}/64");
+    }
+
+    #[test]
+    fn rs_support_flags_differentiate_entries() {
+        let mut c = new_cache();
+        let r = sample_res();
+        let mut out = [PnVkbDescEntry::default(); 4];
+        let base = sample_key(0x7000);
+        let rs_flags = [
+            0u32,
+            3u32 << PN_VKB_DF_RS_Q_SHIFT,
+            PN_VKB_DF_RS_TARGET | (3u32 << PN_VKB_DF_RS_Q_SHIFT),
+            PN_VKB_DF_RS_TX | (3u32 << PN_VKB_DF_RS_Q_SHIFT),
+            PN_VKB_DF_RS_TARGET | PN_VKB_DF_RS_TX | (3u32 << PN_VKB_DF_RS_Q_SHIFT),
+            PN_VKB_DF_RS_TARGET
+                | PN_VKB_DF_RS_TX
+                | PN_VKB_DF_RS_SAME_SZ
+                | (3u32 << PN_VKB_DF_RS_Q_SHIFT),
+            PN_VKB_DF_RS_TARGET | (2u32 << PN_VKB_DF_RS_Q_SHIFT),
+        ];
+
+        for (i, fl) in rs_flags.iter().enumerate() {
+            let mut k = base;
+            k.draw_flags = PN_VKB_DF_HAS_NULL | *fl;
+            assert!(c.lookup(true, 1, &k, &r, &mut out).is_none());
+            assert!(c.store(1, &k, &r, &sample_entries(100 + i as u64)) > 0);
+        }
+        for (i, fl) in rs_flags.iter().enumerate() {
+            let mut k = base;
+            k.draw_flags = PN_VKB_DF_HAS_NULL | *fl;
+            let hit = c.lookup(true, 1, &k, &r, &mut out).expect("rs entry hit");
+            assert_eq!(hit.0, 2);
+            assert_eq!(&out[..2], &sample_entries(100 + i as u64));
+        }
+    }
+
+    #[test]
+    fn cross_pass_key_has_no_pass_id_and_reuses_same_layout() {
+        // Compile-time check: PnVkbStageKey holds 13 u64 + 6 u32 = 128 bytes (no pass_id).
+        assert_eq!(std::mem::size_of::<PnVkbStageKey>(), 128);
+        let mut c = new_cache();
+        let k = sample_key(0x5050);
+        let r = sample_res();
+        let e = sample_entries(9);
+        let mut out = [PnVkbDescEntry::default(); 4];
+        let g = c.store(1, &k, &r, &e);
+        assert!(g > 0);
+        // Same stage key across passes (when stage_in_pass is false) hits immediately.
+        assert_eq!(c.lookup(true, 1, &k, &r, &mut out), Some((2, g)));
+    }
+
+    #[test]
+    fn o1_reset_invalidates_and_handles_epoch_wrap() {
+        let mut c = new_cache();
+        let k = sample_key(0x2222);
+        let r = sample_res();
+        let e = sample_entries(2);
+        let mut out = [PnVkbDescEntry::default(); 4];
+
+        // Cold cache before any store/reset misses cleanly.
+        assert_eq!(c.epoch, 0);
+        assert!(c.lookup(true, 0, &k, &r, &mut out).is_none());
+
+        c.store(0, &k, &r, &e);
+        assert_eq!(c.epoch, 1);
+        assert!(c.lookup(true, 0, &k, &r, &mut out).is_some());
+
+        // O(1) reset bumps epoch and invalidates without clearing slot Vec capacities.
+        let b = bucket_index(&k, &r);
+        let cap_before = c.stages[0][b][0].res.capacity();
+        c.reset();
+        assert_eq!(c.epoch, 2);
+        assert_eq!(c.stages[0][b][0].res.capacity(), cap_before);
+        assert!(c.lookup(true, 0, &k, &r, &mut out).is_none());
+
+        // Re-storing reuses the exact same heap buffers (zero re-allocation).
+        let res_ptr = c.stages[0][b][0].res.as_ptr();
+        let ent_ptr = c.stages[0][b][0].entries.as_ptr();
+        c.store(0, &k, &r, &e);
+        assert_eq!(c.stages[0][b][0].res.as_ptr(), res_ptr);
+        assert_eq!(c.stages[0][b][0].entries.as_ptr(), ent_ptr);
+        assert!(c.lookup(true, 0, &k, &r, &mut out).is_some());
+
+        // Epoch wrap safety: u64::MAX resets cleanly to 1 and invalidates stale slots.
+        c.epoch = u64::MAX;
+        c.store(0, &k, &r, &e);
+        assert_eq!(c.stages[0][b][0].epoch, u64::MAX);
+        c.reset();
+        assert_eq!(c.epoch, 1);
+        assert_eq!(c.stages[0][b][0].epoch, 0);
+        assert!(c.lookup(true, 0, &k, &r, &mut out).is_none());
+        c.store(0, &k, &r, &e);
+        assert!(c.lookup(true, 0, &k, &r, &mut out).is_some());
+    }
+
+    #[test]
+    fn slot_buffers_keep_capacity_across_overwrite() {
+        let mut c = new_cache();
+        let r = sample_res();
+        let e = sample_entries(1);
+        let k = sample_key(0x3333);
+        c.store(0, &k, &r, &e);
+        let b = bucket_index(&k, &r);
+        let res_ptr = c.stages[0][b][0].res.as_ptr();
+        let res_cap = c.stages[0][b][0].res.capacity();
+        let ent_ptr = c.stages[0][b][0].entries.as_ptr();
+        let ent_cap = c.stages[0][b][0].entries.capacity();
+        for tag in 2..20u64 {
+            c.store(0, &k, &r, &sample_entries(tag));
+        }
+        assert_eq!(c.stages[0][b][0].res.as_ptr(), res_ptr);
+        assert_eq!(c.stages[0][b][0].res.capacity(), res_cap);
+        assert_eq!(c.stages[0][b][0].entries.as_ptr(), ent_ptr);
+        assert_eq!(c.stages[0][b][0].entries.capacity(), ent_cap);
     }
 
     #[test]
     fn push_diff_and_fast_skip_semantics() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let e0 = sample_entries(1);
         let mut e1 = e0;
         e1[1].b += 0x10;
@@ -1381,7 +1924,7 @@ mod tests {
 
     #[test]
     fn stats_formatting_includes_all_counters() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let k = sample_key(0xabcd);
         let r = sample_res();
         let e = sample_entries(1);
@@ -1403,6 +1946,158 @@ mod tests {
             line,
             "bind reuse: 1 hits / 1 misses (50.0%), 1 bypass, 0 evicts, 1 fast-push skips"
         );
+    }
+
+    #[test]
+    fn fb_imgs_bypass_preserves_slot_and_counts_bypass() {
+        let mut c = new_cache();
+        let k = sample_key(0x5151);
+        let r = sample_res();
+        let e = sample_entries(12);
+        let mut out = [PnVkbDescEntry::default(); 4];
+        const IMG_A: u64 = 0xdead_0001;
+        const IMG_B: u64 = 0xdead_0002;
+        const IMG_C: u64 = 0xdead_0003;
+
+        let g = c.store_with_imgs(1, &k, &r, &e, |imgs| {
+            imgs.clear();
+            imgs.push(IMG_A);
+        });
+        assert!(g > 0);
+
+        // Outside a pass (fb_count == 0): fast-path hit.
+        assert_eq!(c.fb_count, 0);
+        assert_eq!(
+            c.lookup_with(true, 1, &k, &r, out.len(), |es| out[..es.len()]
+                .copy_from_slice(es)),
+            LookupOutcome::Hit(2, g)
+        );
+        assert_eq!(c.stats().hits, 1);
+        assert_eq!(c.stats().bypass, 0);
+
+        // Open pass whose attachments do not overlap IMG_A: cross-pass hit.
+        c.set_fb_imgs(&[0, IMG_B, IMG_C]);
+        assert_eq!(c.fb_count, 2);
+        assert_eq!(
+            c.lookup_with(true, 1, &k, &r, out.len(), |_| {}),
+            LookupOutcome::Hit(2, g)
+        );
+        assert_eq!(c.stats().hits, 2);
+        assert_eq!(c.stats().bypass, 0);
+
+        // Open pass attaching IMG_A (including child/alias sharing IMG_A): bypass, slot preserved.
+        c.set_fb_imgs(&[IMG_B, IMG_A]);
+        assert_eq!(
+            c.lookup_with(true, 1, &k, &r, out.len(), |_| panic!(
+                "must not unpack on bypass"
+            )),
+            LookupOutcome::InPassBypass
+        );
+        assert_eq!(c.stats().hits, 2);
+        assert_eq!(c.stats().misses, 0);
+        assert_eq!(c.stats().bypass, 1);
+
+        // Closing the pass restores the preserved slot immediately with no re-store.
+        c.set_fb_imgs(&[]);
+        assert_eq!(c.fb_count, 0);
+        assert_eq!(
+            c.lookup_with(true, 1, &k, &r, out.len(), |es| out[..es.len()]
+                .copy_from_slice(es)),
+            LookupOutcome::Hit(2, g)
+        );
+        assert_eq!(c.stats().hits, 3);
+        assert_eq!(&out[..2], &e);
+
+        // Reset clears fb_count as well as slot epoch.
+        c.set_fb_imgs(&[IMG_A]);
+        c.reset();
+        assert_eq!(c.fb_count, 0);
+    }
+
+    #[test]
+    fn cold_miss_store_in_pass_is_refused_without_eviction_or_poisoning() {
+        let mut c = new_cache();
+        let r = sample_res();
+        let e = sample_entries(99);
+        const IMG_TARGET: u64 = 0xfeed_0001;
+        const IMG_OTHER: u64 = 0xfeed_0002;
+
+        // Fill both ways of one bucket with clean entries.
+        let k0 = sample_key(0x6100);
+        let target_bucket = bucket_index(&k0, &r);
+        let mut colliding = vec![k0];
+        let mut probe = 0x6101u64;
+        while colliding.len() < 3 {
+            let cand = sample_key(probe);
+            if bucket_index(&cand, &r) == target_bucket {
+                colliding.push(cand);
+            }
+            probe += 1;
+        }
+        assert!(
+            c.store_with_imgs(1, &colliding[0], &r, &sample_entries(0), |v| {
+                v.clear();
+                v.push(IMG_OTHER);
+            }) > 0
+        );
+        assert!(
+            c.store_with_imgs(1, &colliding[1], &r, &sample_entries(1), |v| {
+                v.clear();
+                v.push(IMG_OTHER);
+            }) > 0
+        );
+
+        // Pass 1 attaches IMG_TARGET. Cold miss on colliding[2] sampling IMG_TARGET must NOT store
+        // (even though t_fb_loop == 0) and must NOT evict colliding[0] or colliding[1].
+        c.set_fb_imgs(&[IMG_TARGET]);
+        assert_eq!(
+            c.lookup_with(true, 1, &colliding[2], &r, 4, |_| {}),
+            LookupOutcome::Miss
+        );
+        assert_eq!(
+            c.store_with_imgs(1, &colliding[2], &r, &e, |v| {
+                v.clear();
+                v.push(IMG_TARGET);
+            }),
+            0
+        );
+        assert_eq!(c.stats().evicts, 0);
+
+        // Pass 2 closes the pass: colliding[2] must still MISS (no poisoned pass-cut view),
+        // and both pre-existing entries must still HIT.
+        c.set_fb_imgs(&[]);
+        assert_eq!(
+            c.lookup_with(true, 1, &colliding[2], &r, 4, |_| {}),
+            LookupOutcome::Miss
+        );
+        assert!(matches!(
+            c.lookup_with(true, 1, &colliding[0], &r, 4, |_| {}),
+            LookupOutcome::Hit(2, _)
+        ));
+        assert!(matches!(
+            c.lookup_with(true, 1, &colliding[1], &r, 4, |_| {}),
+            LookupOutcome::Hit(2, _)
+        ));
+    }
+
+    #[test]
+    fn sampled_tex_res_detects_only_non_storage_image_bindings() {
+        let mut r = sample_res();
+        assert!(is_sampled_tex_res(&r[1]));
+        // Storage images skip `g_fb_im` level cuts in `view_of`.
+        r[1].what = VKA_R_IMG;
+        r[1].desc = 3; // VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        assert!(!is_sampled_tex_res(&r[1]));
+        // Non-storage sampled image binding using VKA_R_IMG is still checked.
+        r[1].desc = VK_DESC_SAMPLED_IMAGE;
+        assert!(is_sampled_tex_res(&r[1]));
+        // Sampler-only descriptor does not resolve an image view.
+        r[1].desc = 0; // VK_DESCRIPTOR_TYPE_SAMPLER
+        assert!(!is_sampled_tex_res(&r[1]));
+        // Unbound / zero tid is ignored.
+        r[1].desc = VK_DESC_COMBINED_IMAGE_SAMPLER;
+        r[1].tid = 0;
+        assert!(!is_sampled_tex_res(&r[1]));
     }
 
     #[test]
@@ -1455,7 +2150,7 @@ mod tests {
 
     #[test]
     fn toctou_epoch_change_skips_stale_store() {
-        let mut c = BindReuseCache::new();
+        let mut c = new_cache();
         let snap = sample_key(0xcafe);
         let r = sample_res();
         let e = sample_entries(7);
@@ -1570,5 +2265,167 @@ mod tests {
         assert_eq!(ow[0].dst_binding, 2);
         assert_eq!(ow[1].dst_binding, 5);
         assert_eq!(ow[2].dst_binding, 8);
+    }
+
+    #[test]
+    fn precollected_imgs_dedup_and_guards() {
+        let mut c = new_cache();
+        let k = sample_key(0xa001);
+        let r = sample_res();
+        let e = sample_entries(21);
+        let mut out = [PnVkbDescEntry::default(); 4];
+        const IMG_A: u64 = 0xbeef_0001;
+        const IMG_B: u64 = 0xbeef_0002;
+
+        // Buffer texture flag refuses to cache.
+        assert_eq!(c.store_precollected(1, &k, &r, &e, &[IMG_A], true), 0);
+        // Overflow (> PN_VKB_REUSE_MAX_IMGS) refuses to cache cleanly.
+        let too_many = [IMG_A; PN_VKB_REUSE_MAX_IMGS + 1];
+        assert_eq!(c.store_precollected(1, &k, &r, &e, &too_many, false), 0);
+        // Null image pointer refuses to cache cleanly.
+        assert_eq!(c.store_precollected(1, &k, &r, &e, &[IMG_A, 0], false), 0);
+        // Sampled binding present with empty imgs refuses to cache cleanly.
+        assert_eq!(c.store_precollected(1, &k, &r, &e, &[], false), 0);
+
+        // Cold-miss fb_imgs overlap refuses BEFORE evicting any bucket victim.
+        let target_bucket = bucket_index(&k, &r);
+        let mut colliding = vec![k];
+        let mut probe = 0xa002u64;
+        while colliding.len() < 3 {
+            let cand = sample_key(probe);
+            if bucket_index(&cand, &r) == target_bucket {
+                colliding.push(cand);
+            }
+            probe += 1;
+        }
+        assert!(
+            c.store_precollected(1, &colliding[0], &r, &sample_entries(1), &[IMG_B], false) > 0
+        );
+        assert!(
+            c.store_precollected(1, &colliding[1], &r, &sample_entries(2), &[IMG_B], false) > 0
+        );
+        c.set_fb_imgs(&[IMG_A]);
+        assert_eq!(
+            c.store_precollected(1, &colliding[2], &r, &e, &[IMG_A], false),
+            0
+        );
+        assert_eq!(c.stats().evicts, 0);
+        c.set_fb_imgs(&[]);
+
+        // Deduplication stores each unique pointer once and still triggers hit-path fb_imgs bypass.
+        let g = c.store_precollected(1, &colliding[0], &r, &e, &[IMG_A, IMG_B, IMG_A], false);
+        assert!(g > 0);
+        let slot = &c.stages[1][target_bucket]
+            .iter()
+            .find(|s| s.key == colliding[0])
+            .expect("slot present");
+        assert_eq!(slot.tex_imgs, vec![IMG_A, IMG_B]);
+        c.set_fb_imgs(&[IMG_A]);
+        assert_eq!(
+            c.lookup_with(true, 1, &colliding[0], &r, out.len(), |_| panic!(
+                "must bypass when pre-collected image matches fb_imgs"
+            )),
+            LookupOutcome::InPassBypass
+        );
+        c.set_fb_imgs(&[]);
+        assert_eq!(
+            c.lookup_with(true, 1, &colliding[0], &r, out.len(), |es| out[..es.len()]
+                .copy_from_slice(es)),
+            LookupOutcome::Hit(2, g)
+        );
+    }
+
+    #[test]
+    fn store_vk_uses_zero_g_tmu_locks_even_for_far_tex_ids() {
+        // An ID >= PN_TEX_GPU_IDS (1 << 20) would previously fall back to g_tmu inside
+        // pn_vkb_reg_is_buffer, and collect_image_ptrs always acquired g_tmu.
+        // With pre-collected imgs, pn_vkb_bind_reuse_store_vk succeeds with no texture host init.
+        let mut r = sample_res();
+        r[1].tid = (1 << 20) + 123;
+        let mut k = sample_key(0xd00d);
+        let (ie, re, se) = read_host_epochs();
+        k.image_epoch = ie;
+        k.reg_epoch = re;
+        k.samp_epoch = se;
+        let bi = PnVkbVkBufInfo {
+            buffer: 0x1000,
+            offset: 0,
+            range: 0x100,
+        };
+        let ii = PnVkbVkImgInfo {
+            sampler: 0x2000,
+            image_view: 0x3000,
+            image_layout: 1,
+            _pad: 0,
+        };
+        let writes = [
+            PnVkbVkWrite {
+                s_type: VK_STYPE_WRITE_DESC,
+                _pad: 0,
+                p_next: 0,
+                dst_set: 0,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: 6,
+                p_image_info: std::ptr::null(),
+                p_buffer_info: &bi,
+                p_texel_buffer_view: std::ptr::null(),
+            },
+            PnVkbVkWrite {
+                s_type: VK_STYPE_WRITE_DESC,
+                _pad: 0,
+                p_next: 0,
+                dst_set: 0,
+                dst_binding: 16,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: 1,
+                p_image_info: &ii,
+                p_buffer_info: std::ptr::null(),
+                p_texel_buffer_view: std::ptr::null(),
+            },
+        ];
+        let dims = [0u8, 1u8];
+        let mut entries = [PnVkbDescEntry::default(); 2];
+        let img_ptr = 0xfeed_cafeusize as *const std::ffi::c_void;
+        let imgs = [img_ptr];
+
+        // SAFETY: local valid stack arrays and single-threaded test using stage 7.
+        let g = unsafe {
+            pn_vkb_bind_reuse_store_vk(
+                7,
+                &k,
+                r.as_ptr(),
+                r.len() as u32,
+                0,
+                writes.len() as u32,
+                writes.as_ptr(),
+                dims.as_ptr(),
+                entries.as_mut_ptr(),
+                imgs.as_ptr(),
+                imgs.len() as u32,
+                false,
+            )
+        };
+        assert!(g > 0);
+        // has_buf_tex = true refuses cleanly with zero locks.
+        let g_buf = unsafe {
+            pn_vkb_bind_reuse_store_vk(
+                7,
+                &k,
+                r.as_ptr(),
+                r.len() as u32,
+                0,
+                writes.len() as u32,
+                writes.as_ptr(),
+                dims.as_ptr(),
+                entries.as_mut_ptr(),
+                imgs.as_ptr(),
+                imgs.len() as u32,
+                true,
+            )
+        };
+        assert_eq!(g_buf, 0);
     }
 }

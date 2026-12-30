@@ -26,9 +26,51 @@ extern int g_vattr_clear;
 #define PN_VKB_REUSE_STAGES 8
 
 /**
- * Ways per stage (small LRU to survive alternating materials/shadows).
+ * Hash buckets per stage (power of two).
  */
-#define PN_VKB_REUSE_WAYS 4
+#define PN_VKB_REUSE_BUCKETS 64
+
+/**
+ * Ways per bucket (2-way LRU -> 128 slots per stage).
+ */
+#define PN_VKB_REUSE_WAYS 2
+
+/**
+ * Maximum number of attachments in `vka_tex_feedback` (`g_fb_im[9]`).
+ */
+#define PN_VKB_REUSE_MAX_FB 9
+
+/**
+ * Maximum number of pre-collected sampled `vka_img*` pointers accepted per stage on `store_vk`.
+ */
+#define PN_VKB_REUSE_MAX_IMGS 256
+
+/**
+ * Return values for [`pn_vkb_bind_reuse_lookup_vk`].
+ */
+#define PN_VKB_LOOKUP_MISS 0
+
+#define PN_VKB_LOOKUP_HIT 1
+
+#define PN_VKB_LOOKUP_IN_PASS -1
+
+/**
+ * `PnVkbStageKey.draw_flags` bits.
+ */
+#define PN_VKB_DF_HAS_NULL (1 << 0)
+
+#define PN_VKB_DF_ALPHA_TEST (1 << 1)
+
+/**
+ * Resolution-scale support state (`rs_support` in `vka_draw.c`).
+ */
+#define PN_VKB_DF_RS_TARGET (1 << 2)
+
+#define PN_VKB_DF_RS_TX (1 << 3)
+
+#define PN_VKB_DF_RS_SAME_SZ (1 << 4)
+
+#define PN_VKB_DF_RS_Q_SHIFT 8
 
 /**
  * Payload kind stored in [`PnVkbDescEntry`].
@@ -797,6 +839,16 @@ extern int g_vattr_clear;
 #define PN_VKB_EFFECT_DONE 10
 
 /**
+ * Android `ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN`.
+ */
+#define PN_VKB_TRIM_UI_HIDDEN 20
+
+/**
+ * Android `ComponentCallbacks2.TRIM_MEMORY_BACKGROUND`.
+ */
+#define PN_VKB_TRIM_BACKGROUND 40
+
+/**
  * The bindings one stage has of the direct set (`DMSH_VK_STAGE_BINDINGS`), and those of the five graphics stages.
  */
 #define PN_VKB_STAGE_BINDINGS 64
@@ -872,9 +924,14 @@ typedef struct PnVkbPresent PnVkbPresent;
 /**
  * Cache key for one shader stage.
  *
- * The C caller populates the shader, binding-stamp, buffer-epoch, pass, submission, and draw-state
- * fields; `pn_vkb_bind_reuse_lookup` / `pn_vkb_bind_reuse_store` fill `image_epoch`, `reg_epoch`,
- * and `samp_epoch` directly from the Rust atomics so C makes no extra FFI calls per stage.
+ * The C caller populates the shader, binding-stamp, buffer-epoch, submission, and draw-state
+ * fields (including resolution-scale support flags in `draw_flags`); `pn_vkb_bind_reuse_lookup` /
+ * `pn_vkb_bind_reuse_store` fill `image_epoch`, `reg_epoch`, and `samp_epoch` directly from the
+ * Rust atomics so C makes no extra FFI calls per stage.
+ *
+ * `pass_id` is intentionally omitted; `rp_begin`/`rp_end` register the open pass's `vka_img*`
+ * pointers via `pn_vkb_bind_reuse_set_fb_imgs` and cache hits sampling any of them return
+ * `PN_VKB_LOOKUP_IN_PASS` without locks or C callbacks.
  */
 typedef struct PnVkbStageKey {
     uint64_t shader_key;
@@ -890,7 +947,6 @@ typedef struct PnVkbStageKey {
     uint64_t trk_epoch;
     uint64_t ub_flush_epoch;
     uint64_t submission_id;
-    uint64_t pass_id;
     uint32_t draw_flags;
     uint32_t alpha_ref_bits;
     uint32_t base_instance;
@@ -3060,6 +3116,14 @@ typedef struct PnVkbAlias {
      * -1 = none.
      */
     int fd;
+    /**
+     * Where it starts in the file.
+     */
+    uint64_t offset;
+    /**
+     * The memory and the file are a block's, and only the buffer is its own.
+     */
+    bool piece;
 } PnVkbAlias;
 
 /**
@@ -4220,6 +4284,15 @@ typedef struct PnVkbLimitHost {
      * The default of a rule that newer games have.
      */
     int (*gate)(PnEpochGateId gate);
+    /**
+     * Non-blocking try-lock for the cache's mutex, null = unavailable.
+     * Returns non-zero if acquired; caller releases with `write_back.lock(0)`.
+     */
+    int (*try_lock)(void);
+    /**
+     * Returns empty image memory blocks to Vulkan after background trim, null = none.
+     */
+    void (*trim_blocks)(int drop_all_empty);
 } PnVkbLimitHost;
 
 /**
@@ -4544,10 +4617,19 @@ typedef struct PnVkbAstcDispatch {
 } PnVkbAstcDispatch;
 
 /**
+ * Result of one background trim pass.
+ */
+typedef struct PnVkbBgTrimStats {
+    uint64_t evicted;
+    uint64_t freed_bytes;
+    uint32_t reregistered;
+} PnVkbBgTrimStats;
+
+/**
  * `WriteTexels` wrote a region of a texture, and no other bytes of its storage.
  */
 typedef struct PnVkbRegionWrite {
-    uint64_t serial;
+    const PnNvnTexture *tex;
     uint32_t level;
     uint32_t layer;
     /**
@@ -4949,34 +5031,57 @@ int32_t pn_vkb_push_diff(bool compute,
 void pn_vkb_push_counters(uint64_t *out);
 
 /**
+ * Packs resolution-scale support flags into the `PnVkbStageKey.draw_flags` bit layout.
+ */
+uint32_t pn_vkb_bind_reuse_rs_flags(bool rs_target, bool rs_tx, bool rs_same_sz, uint32_t rs_q);
+
+/**
+ * Sets the open render pass's attachment `vka_img*` pointers (`count == 0` outside a pass).
+ *
+ * Called once per render pass from `rp_begin` / `rp_end` beside `vka_tex_feedback`.
+ *
+ * # Safety
+ * Called on the recording thread only; `imgs` must be null or valid for `count` pointers.
+ */
+void pn_vkb_bind_reuse_set_fb_imgs(const void *const *imgs, uint32_t count);
+
+/**
  * Looks up a stage in the cache and unpacks hits straight into `g_w` arrays and `entries_buf`.
+ *
+ * Returns [`PN_VKB_LOOKUP_HIT`] (`1`) on hit, [`PN_VKB_LOOKUP_MISS`] (`0`) on miss, or
+ * [`PN_VKB_LOOKUP_IN_PASS`] (`-1`) when a cached entry matches an attachment of the open render
+ * pass (in which case callers run `stage_writes` and skip `store_vk` so the slot is preserved).
  *
  * # Safety
  * Called on the recording thread only; buffers must be valid for `cap` entries from index `start`.
  */
-bool pn_vkb_bind_reuse_lookup_vk(bool enabled,
-                                 uint32_t stage,
-                                 struct PnVkbStageKey *key,
-                                 const struct PnVkbStageRes *res,
-                                 uint32_t res_count,
-                                 uint32_t start,
-                                 uint32_t cap,
-                                 struct PnVkbVkWrite *w_arr,
-                                 struct PnVkbVkBufInfo *bi_arr,
-                                 struct PnVkbVkImgInfo *ii_arr,
-                                 uint64_t *bv_arr,
-                                 uint8_t *dim_arr,
-                                 struct PnVkbDescEntry *entries_buf,
-                                 uint32_t *out_count,
-                                 uint64_t *out_gen);
+int32_t pn_vkb_bind_reuse_lookup_vk(bool enabled,
+                                    uint32_t stage,
+                                    struct PnVkbStageKey *key,
+                                    const struct PnVkbStageRes *res,
+                                    uint32_t res_count,
+                                    uint32_t start,
+                                    uint32_t cap,
+                                    struct PnVkbVkWrite *w_arr,
+                                    struct PnVkbVkBufInfo *bi_arr,
+                                    struct PnVkbVkImgInfo *ii_arr,
+                                    uint64_t *bv_arr,
+                                    uint8_t *dim_arr,
+                                    struct PnVkbDescEntry *entries_buf,
+                                    uint32_t *out_count,
+                                    uint64_t *out_gen);
 
 /**
- * Checks stage cacheability, packs `g_w[start..end]` into `entries_buf`, and stores the entry.
+ * Checks stage cacheability, packs `g_w[start..end]` into `entries_buf`, and stores the entry
+ * using pre-collected sampled `vka_img*` pointers from `stage_writes` (zero `g_tmu` locks).
  *
- * Returns `0` when the stage contains volatile/side-effecting resources and must not be cached.
+ * Returns `0` when host epochs changed since lookup, when `has_buf_tex` is true, when
+ * `nimgs > PN_VKB_REUSE_MAX_IMGS`, when any sampled pointer is null, when a sampled binding has
+ * no captured image, when the stage contains volatile/side-effecting resources, or when any
+ * sampled image belongs to the open render pass.
  *
  * # Safety
- * Called on the recording thread only; buffers must be valid for `start..end`.
+ * Called on the recording thread only; buffers must be valid for `start..end` and `nimgs`.
  */
 uint64_t pn_vkb_bind_reuse_store_vk(uint32_t stage,
                                     const struct PnVkbStageKey *key,
@@ -4986,7 +5091,10 @@ uint64_t pn_vkb_bind_reuse_store_vk(uint32_t stage,
                                     uint32_t end,
                                     const struct PnVkbVkWrite *w_arr,
                                     const uint8_t *dim_arr,
-                                    struct PnVkbDescEntry *entries_buf);
+                                    struct PnVkbDescEntry *entries_buf,
+                                    const void *const *imgs,
+                                    uint32_t nimgs,
+                                    bool has_buf_tex);
 
 /**
  * Packs (unless `prepacked`), diffs against the last push, and copies changed `VkWriteDescriptorSet`s.
@@ -6529,13 +6637,15 @@ bool pn_vkb_fill_split_install(PnVkbFn *fill_at,
 
 /**
  * Makes memory with a file, or takes some that a segment of that size has left ([`pn_vkb_seg_spare`]), with the bytes it had; the
- * `VkResult` when it cannot be, with nothing left behind.
+ * `VkResult` when it cannot be, with nothing left behind. `block`: small ones are pieces of blocks of so many bytes where that
+ * works (0: none are), with the bytes of whoever had the piece before.
  *
  * # Safety
  * `dev` is a device as its type says, and `out` writable.
  */
 int32_t pn_vkb_alias_new(const struct PnVkbSegDevice *dev,
                          uint64_t len,
+                         uint64_t block,
                          struct PnVkbAlias *out);
 
 /**
@@ -6569,7 +6679,7 @@ bool pn_vkb_alias_works(const struct PnVkbSegDevice *dev,
 
 /**
  * Whether the GPU and the CPU see each other's writes in exported memory: 1 = both do, 0 = not, -1 = could not be asked. Asked
- * once and logged. [`pn_vkb_alias_works`] tells only that the CPU sees the same bytes through both maps: Kirby and the Forgotten
+ * once and logged. `pieces`: small segments may be pieces of blocks, if the same holds in one. [`pn_vkb_alias_works`] tells only that the CPU sees the same bytes through both maps: Kirby and the Forgotten
  * Land on the Adreno 740's system driver never builds its title background (954 pipelines and 11 compute on Turnip at the title,
  * 140 and 0 there), as if a value the GPU writes and the game polls for never arrives (2026-11-13; open).
  *
@@ -6578,7 +6688,8 @@ bool pn_vkb_alias_works(const struct PnVkbSegDevice *dev,
  */
 int pn_vkb_alias_gpu_works(const struct PnVkbSegDevice *dev,
                            uint32_t family,
-                           PnVkbSubmit submit);
+                           PnVkbSubmit submit,
+                           bool pieces);
 
 /**
  * Makes a buffer of `len` bytes over its own memory of the guest's type. `fits`: the memory will be mapped over exactly those
@@ -7764,6 +7875,30 @@ void pn_vkb_astc_destroy(void);
  * `cmd` is being recorded by this thread; `d` names buffers and a view of this device.
  */
 bool pn_vkb_astc_dispatch(void *cmd, const struct PnVkbAstcDispatch *d);
+
+/**
+ * Updates whether the app is in background (`in_bg != 0`).
+ *
+ * Called by the Android lifecycle shim after `dm_gfx_suspend(1)` completes on `onStop`
+ * (`in_bg = 1`), and before resuming on `onStart` (`in_bg = 0`). If a qualifying trim
+ * hint arrived while `onStop` was still draining, spawns the background trim worker.
+ */
+void pn_vkb_tex_bg_set(int in_bg);
+
+/**
+ * Schedules a non-blocking background image trim for Android `onTrimMemory(level)`.
+ *
+ * Safe to call from the Android UI thread: never waits for the GPU or the texture lock.
+ */
+void pn_vkb_tex_bg_trim_async(int level);
+
+/**
+ * Runs one background trim pass synchronously on the caller's thread.
+ *
+ * Returns zero stats if not in background, `level < TRIM_MEMORY_UI_HIDDEN`,
+ * `DM_VK_BG_TRIM=0`, the GPU queue is not idle, or the texture lock is busy.
+ */
+struct PnVkbBgTrimStats pn_vkb_tex_bg_trim(int level);
 
 /**
  * The `VkBufferView` of buffer texture `id` over its guest memory; 0 = none (logged). `writes`: a storage texel buffer, whose

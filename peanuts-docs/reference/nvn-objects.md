@@ -402,6 +402,14 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** a record (`OP_FENCE_SYNC`) fences the sync at replay with the fence value of the submission segment being encoded, so it signals once everything before it has completed (the replay fences the sync with the submission that reaches it).
 - **Found on:** [Pokémon Legends: Z-A](../../games/0100F43008C44000/README.md) (19.3.11; one boot); [Octopath Traveler 0](../../games/01005270232F2000/README.md) (new with Unreal).
 
+### A sync fenced in a command buffer that is not submitted yet
+
+- **Symptom:** torn geometry, broken menus and black frames when the game runs ahead of the GPU (Kingdom Come: Deliverance, seen on nxnative).
+- **Cause:** the game records `nvnCommandBufferFenceSync` on the sync of a ring of buffers and asks `nvnSyncWait` in the same frame, before it submits. The sync had no fence yet, so the answer was `ALREADY_SIGNALED`, and the game wrote over buffers the GPU still read.
+- **Fix:** recording the fence marks the sync (`PnNvnSync::RECORDED`, `crates/rt-nvn/src/syncs.rs`), and `nvnSyncWait` answers `FAILED` until a submission fences it. The idea is nxnative's (`94043e4b3`). `nvnQueueWaitSync` and a recorded wait still take the fence the sync had before. The replay fences the sync only where the submission did not (no worker thread): it runs later, when the game may have recorded the next fence.
+- **Check:** `cargo test -p rt-nvn record::sync`. No game was run with it here.
+- **Found on:** Kingdom Come: Deliverance (no profile here), nxnative issue 4278.
+
 ### A dependency scan only after recording a fence or wait
 
 - **Symptom:** an NVN title that never records fences or waits still spends submit-thread time walking every command list on Android.
@@ -581,6 +589,14 @@ Games read this count as a position in their own command memory and size their h
 - **Cause:** `write_texels()` marked the texture CPU-written with `gpb_tex_cpu_written(t)`, which added it to `g_redo`. At submission begin, `vka_tex_prepare()` re-uploaded the entire texture across all mip levels (85.3 MB for an 8192×8192 atlas, 4–5 times per frame = 340–425 MB/frame) with CPU deswizzling, even though only a small 64×64 or 128×128 region was written. Furthermore, if marked `ST_TRACK`, write-protecting the 85.3 MB pool range caused a storm of over 1,400 `SIGSEGV` page faults per frame when command buffers were allocated in the shared memory pool.
 - **Fix:** `write_texels()` calls `gpb_tex_write_region()` on 2D textures, which queues only the modified subregion and copies it directly into the image via `vkCmdCopyBufferToImage` in `vka_tex_prepare()`. A texture that `gpb_tex_write_region()` sees is no longer tracked (`vka_img.wt`: it stops following its pages, its protected pages fault once each and are not protected again, and it is never tracked again): its content comes from the `WriteTexels` copies. This replaced a rule on large compressed textures (`> 16 MB` to `ST_FILL`), which applied to every game; without any rule the atlas faulted 57,045 times against 5,871 and `texture prepare` took 65–79 ms against 1 ms (AYN Thor, Turnip). Open: a game that also fills such a texture with plain CPU stores is not followed after its first `WriteTexels`. A region that falls outside the image, or a texture the upload converts (depth/stencil, video), is left to the whole-image re-upload. `nvnCommandBufferAddCommandMemory` also calls `dm_guest_write_prepare` before handing granted memory to the guest.
 - **Found on:** [Splatoon Raiders](../../games/0400380020056000/README.md).
+
+### A whole `WriteTexels` over a picture the GPU drew was dropped (Vulkan replay)
+
+- **Symptom:** a movie stays black while its sound and subtitles go on (Skyward Sword HD), or sprites show an older picture of the same memory (FINAL FANTASY TACTICS).
+- **Cause:** an image the GPU wrote takes nothing from its storage, which a partial write relies on. It held for a write of every texel as well. One game clears its movie pictures on the GPU before the decoder writes them. The other makes a texture over memory it drew into before and fills it, and the texture took the old image over with the drawn picture.
+- **Fix:** a write of all texels of a plain texture (one level, one layer, one sample, block-linear) makes the images over exactly that storage the CPU's again, whichever texture object they were made for (`crates/rt-vk-backend/src/texture/cpu_writes.rs` `storage_filled`). The next draw into one makes it the GPU's again. Left as they were: partial writes, views into another image, scaled images, sparse pools, depth, and an image whose copy into the storage has not run yet. The log says `written whole over what the GPU drew into its storage`.
+- **Check:** `crates/rt-vk-backend/tests/c_writes/writes.c` `whole_writes`.
+- **Found on:** igawa6/peanuts-native PRs 3531 (Skyward Sword HD 1.0.1) and 3713 (FINAL FANTASY TACTICS); no game run with this change yet.
 
 <!-- bounded WriteTexels dirty prep, nvn_dirty fast path, and Vulkan region-write coalescing -->
 ### High-frequency small `WriteTexels` storms (bounded dirty prep and region-write coalescing)
@@ -958,5 +974,14 @@ Games read this count as a position in their own command memory and size their h
 <!-- an entry of this fork. -->
 - **Symptom:** game render thread spins indefinitely on an `NVNsync` wait before its first `nvnWindowAcquireTexture` instead of proceeding with frame submission.
 - **Cause:** `nvnSyncWait()` (`engine/gfx/nvn/nvn_sync.c`, today `crates/rt-nvn/src/syncs.rs`) returned `NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED` when called on a sync object that had never been fenced (`!o->fenced`), inconsistent with `nvnQueueWaitSync()` and real NVN semantics where an unfenced/initialized sync is already signaled.
-- **Fix:** return `NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED` when `!o->fenced` in `nvnSyncWait()`. Checked in `tests/test_nvn_old_c.py` (`test_sync`).
+- **Fix:** return `NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED` when `!o->fenced` in `nvnSyncWait()`. Checked in `tests/test_nvn_old_c.py` (`test_sync`). A poll (timeout 0) is answered as not reached yet, see the next entry.
 - **Found on:** DOOM (2016) (1.4.1, profile pending).
+
+### A poll of a sync never fenced reads as done
+
+- **Symptom:** a null read in the game's render thread when it locks the staging buffer of a GPU readback. Little Nightmares II 1.4 stops at `main+0x4110634` as the room with the TV loads.
+- **Cause:** the game asks `nvnSyncWait(sync, 0)` from one thread while another still has to submit the copy, give the staging buffer its memory and fence the sync. Every sync never fenced was answered with `ALREADY_SIGNALED`.
+- **Fix:** `pn_nvn_sync_wait` (`crates/rt-nvn/src/syncs.rs`) answers `TIMEOUT_EXPIRED` for such a sync when the timeout is 0. A real wait is signaled at once, as before. After igawa6/peanuts-native PR 3685.
+- **Check:** `cargo test -p rt-nvn --test sync_threads`. No game was run with it here.
+- **Open:** what the console answers is concluded from the two games, not known. The timeout of DOOM's early wait is not known either: if it is 0, DOOM spins there again.
+- **Found on:** Little Nightmares II (1.4, no profile here), upstream issue 2503.

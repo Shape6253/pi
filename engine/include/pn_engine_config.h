@@ -1673,7 +1673,7 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) drv_stamp;
     /**
-     * `DM_VK_BIND_REUSE`: stage-level descriptor reuse cache (default `true`).
+     * `DM_VK_BIND_REUSE`: stage-level descriptor reuse cache (default `false`).
      */
     PN_ATOMIC(bool) bind_reuse;
     /**
@@ -1901,6 +1901,10 @@ typedef struct PnLiveControls {
      * `DM_VK_GAR_MEMO`: memoize the replay thread's GPU address range translations (default `true`).
      */
     PN_ATOMIC(bool) gar_memo;
+    /**
+     * `DM_VK_BG_TRIM`: evict safe non-pinned idle GPU images when the app goes to background on `TRIM_MEMORY_UI_HIDDEN` / `TRIM_MEMORY_BACKGROUND` (default `true`).
+     */
+    PN_ATOMIC(bool) bg_trim;
     /**
      * `DM_VK_IMG_COLD`: images from storage that nothing used for 600 frames go although the cache is under its limit (default `false`).
      */
@@ -2710,6 +2714,10 @@ typedef struct PnMemConfig {
      * `DM_VK_FD_ALIAS`: allow exported-fd CPU alias fallback when placed maps unavailable (default `true`).
      */
     bool fd_alias;
+    /**
+     * `DM_VK_POOL_BLOCKS`: small pools share blocks where their memory is an AHardwareBuffer's (default `true`).
+     */
+    bool pool_blocks;
 } PnMemConfig;
 
 /**

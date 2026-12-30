@@ -664,6 +664,7 @@ static void rp_end(void) {
         pn_mem_vw_invalidate_gathered();
     }
     R.on = 0; R.dloop = 0; vka_tex_feedback(NULL, NULL, 0);   // PEANUTS: R.dloop
+    pn_vkb_bind_reuse_set_fb_imgs(NULL, 0);
     if (g_cb && vka_nan_on()) vka_nan_pass(g_cb, R.cim, R.clv, R.cl0, R.nci);
 }
 static void rt_peek(const char *what, int i, const tex_t *t, const vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl);   // DM_VK_TEX_PEEK
@@ -1060,6 +1061,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     R.dwrote = (dp && dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (sp && sp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     for (int k = 0; k < nlate; k++) R.dwrote |= (int)(late[k]->asp & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
     vka_tex_feedback(fb_im, fb_lv, nfb);
+    pn_vkb_bind_reuse_set_fb_imgs((const void *const *)fb_im, (uint32_t)nfb);
     fbl_pass_begin();   // PEANUTS: the feedback loop state set again at the pass's first draw: Turnip takes a pass out of tile memory when the state is set inside it
     const void *depth = pn_vkb_scratch_depth(g_cb, (PnVkbPass *)&R.area, dp, sp || vka_classic_rp());   // DM_VK_SCRATCH_DEPTH: dp, or one of ours
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = R.area, .layerCount = layers, .colorAttachmentCount = (uint32_t)n, .pColorAttachments = ca,
@@ -1890,6 +1892,8 @@ static int rs_support(const vka_dstate *d, int st, const vka_shader *sh, VkDescr
 }
 // PEANUTS end
 static uint64_t g_bs_frame, g_bs_fence;   // PEANUTS: fetched once per bind_sets for vka_tex_img_samp_rec
+static const void *g_bs_imgs[VKA_DESC_MAX];
+static uint32_t g_bs_nimgs, g_bs_buf_tex;
 // PEANUTS begin: a declared-format view that cannot be made (another texel size, or a format the device takes no storage view of): the binding gets the view it had
 // before DM_VK_IMG_DECL (the texture's own format) rather than none; counted for ctl stats, the first few logged
 static _Atomic uint64_t g_idecl_fb;
@@ -1933,6 +1937,8 @@ static int tbuf_ssbo_desc(const vka_shader *sh, const vka_res *r, VkDescriptorBu
 }
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
     int tbuf_gw = vka_tex_gw_tbuf_has();   // PEANUTS(upstream-candidate)
+    g_bs_nimgs = 0;
+    g_bs_buf_tex = 0;
     for (int i = 0; i < n; i++) {
         if (g_w.n == VKA_DESC_MAX) { VRED_ONCE("more than %d descriptors in one draw", (int)VKA_DESC_MAX); return 0; }   // PEANUTS: VKA_DESC_MAX
         uint32_t k = g_w.n;
@@ -1985,7 +1991,9 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             case VKA_R_GMEM_MAP: ok = gmem_map(bi); if (ok) vka_ub_trk_mark_all(); break;
             case VKA_R_GMEM_LOG: ok = gmem_log(bi); break;
             case VKA_R_SHARED_SPILL: ok = st == 5 && g_spill_range && g_spill.buf; if (ok) *bi = (VkDescriptorBufferInfo){g_spill.buf, g_spill.off, g_spill_range}; break;
-            case VKA_R_IMG: case VKA_R_TBUF: ok = storage && tbuf_ssbo_desc(sh, &r[i], bi); break;
+            case VKA_R_IMG: case VKA_R_TBUF: ok = storage && tbuf_ssbo_desc(sh, &r[i], bi);
+                g_bs_buf_tex = 1;
+                break;
             default: ok = 0; break;
             }
             int has_null = V.null_desc && !(vka_hal_get()->quirks & PN_QUIRK_NO_NULL_DESCRIPTOR);
@@ -1996,22 +2004,27 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; uint64_t ti_ = g_prof ? cntvct() : 0;
             VkImageView v = VK_NULL_HANDLE; VkSampler s = VK_NULL_HANDLE; VkImageLayout lay = VK_IMAGE_LAYOUT_GENERAL;
             // PEANUTS begin: combined image+sampler descriptor memo fast path
+            vka_img *im = NULL;
             if (r[i].desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) && r[i].tid > 0 && !g_rtl_pass && !DRAW_DBG(PN_DBG_TEX_PEEK)
-                && vka_tex_img_samp_rec(r[i].tid, r[i].sid, g_cb, r[i].dim, g_bs_frame, g_bs_fence, &v, &s)) {
+                && vka_tex_img_samp_rec(r[i].tid, r[i].sid, g_cb, r[i].dim, g_bs_frame, g_bs_fence, &v, &s, &im)) {
+                if (im) g_bs_imgs[g_bs_nimgs++] = im;
+                else g_bs_buf_tex = 1;
                 if (g_class_nlog < 64) class_note(sh, st, &r[i], r[i].tid, 0);
                 *ii = (VkDescriptorImageInfo){s, v, lay};
                 w->pImageInfo = ii; if (g_prof) { g_ps[4] += cntvct() - ti_; g_ps[5]++; }
                 break;
             }
             // PEANUTS end
-            VkFormat fmt = VK_FORMAT_UNDEFINED, dcl; int sid = r[i].sid;   // PEANUTS: choose the sampler for the final view (including class retypes), not the texture ID's format
+            VkFormat fmt = VK_FORMAT_UNDEFINED, dcl; int sid = r[i].sid, is_buf = 0;   // PEANUTS: choose the sampler for the final view (including class retypes), not the texture ID's format
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG ? r[i].tid : 0;
                 // PEANUTS begin: a buffer texture read as an image is this fork's row image, by the texture's ID as any other texture's (below), and upstream's copy on the
                 // GPU (rt-vk-backend texture/buffers.rs, made in make_images) only where tbuf_img_gpu said so for this draw and the copy is current (g_tig). As a storage image it is the
                 // row image too, as before Banana Native v0.3.22 (upstream binds nothing there): the shader's stores go into that image, which later reads of the
                 // texture through an image see, and not into the texture's memory, which is said once
-                if (tid && storage && vka_tex_id_is_buffer(tid)) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
+                if (tid && storage && vka_tex_id_is_buffer(tid)) {
+                    g_bs_buf_tex = 1;
+                    static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
                     VRED("shader %016llx binding %u: buffer texture ID %d bound as a storage image: its stores go into its image of rows, not into the texture's memory (a read of that memory, or through a texel buffer, does not see them)", (unsigned long long)sh->key, r[i].binding, tid); }
                 if (tid && !storage && tbuf_gw && vka_tex_id_is_buffer(tid) && tbuf_img_gpu(tid, r[i].dim) && pn_tex_tbuf_memo_bind_gpu(&g_tig, tid, r[i].dim) && (v = vka_tbuf_image_view(tid, r[i].dim, &fmt))) tid = 0;   // PEANUTS: sampler chosen by the view format
                 // PEANUTS end
@@ -2021,7 +2034,11 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 // PEANUTS end
                 else if (tid && storage && sh->idecl_views && (dcl = (VkFormat)pn_pso_img_decl_find(&sh->idecl, r[i].binding)) && !idecl_floatized(&r[i], dcl) && ((v = vka_tex_id_view_decl(tid, g_cb, r[i].dim, pn_tex_wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW), dcl, &fmt))
                          || (idecl_fallback(sh, r[i].binding, tid, dcl), 0))) {}   // PEANUTS: in the format the shader declares (rt-pso/src/img_decl.rs); no such view: the texture's own view below
-                else if (tid) v = vka_tex_id_view_samp_rec(tid, storage ? 0 : r[i].sid, g_cb, r[i].dim, pn_tex_wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW), &fmt);   // (a shader image only read: not a GPU write)   // PEANUTS(upstream-candidate): with the binding's sampler (vka_tex.c fb_view_levels); PEANUTS: report the final view format
+                else if (tid) v = vka_tex_id_view_samp_rec(tid, storage ? 0 : r[i].sid, g_cb, r[i].dim, pn_tex_wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW), &fmt, &im, &is_buf);   // (a shader image only read: not a GPU write)   // PEANUTS(upstream-candidate): with the binding's sampler (vka_tex.c fb_view_levels); PEANUTS: report the final view format
+                if (!storage && r[i].tid > 0 && (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG)) {
+                    if (v && im && !is_buf) g_bs_imgs[g_bs_nimgs++] = im;
+                    else g_bs_buf_tex = 1;
+                }
                 if (tid && v) class_note(sh, st, &r[i], tid, storage);
                 if (tid && (g_diag & PN_VKB_DIAG_TEX_PEEK)) pn_vkb_diag_binding(g_diag, sh->key, (uint32_t)st, (const PnVkbRes *)&r[i], storage, (uint64_t)(uintptr_t)v);
                 if (tid && g_rtl_pass && rtl_room()) {   // PEANUTS: DM_VK_RT_LOG: each draw's textures, in order with its draw lines (the tex peek line is logged once per texture)
@@ -2041,6 +2058,8 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 int has_null = V.null_desc && !(vka_hal_get()->quirks & PN_QUIRK_NO_NULL_DESCRIPTOR);
                 if (!v && !has_null) v = placeholder(r[i].dim, storage);
                 if (!v && !has_null) { VRED_ONCE("an unbound image of shape %#x and no null descriptors: the draw is skipped", r[i].dim); g_skip_dev[PN_VKB_SKIP_FEATURE]++; return 0; }
+            } else if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) && r[i].tid > 0) {
+                g_bs_buf_tex = 1;
             }
             if (r[i].desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || r[i].desc == VK_DESCRIPTOR_TYPE_SAMPLER) {
                 s = sid ? vka_samp_id_rec(sid, fmt) : VK_NULL_HANDLE;   // PEANUTS: a separate sampler has no associated view (fmt remains UNDEFINED)
@@ -2185,6 +2204,7 @@ static void tex_masks(vka_shader *const sh[VKA_NSTAGE], uint64_t tu[5], uint64_t
 _Static_assert(sizeof(PnVkbStageRes) == sizeof(vka_res) && offsetof(PnVkbStageRes, tid) == offsetof(vka_res, tid) && offsetof(PnVkbStageRes, addr) == offsetof(vka_res, addr) && sizeof(PnVkbVkWrite) == sizeof(VkWriteDescriptorSet) && offsetof(PnVkbVkWrite, p_buffer_info) == offsetof(VkWriteDescriptorSet, pBufferInfo), "bind_reuse ABI 1");
 _Static_assert(offsetof(PnVkbVkWrite, p_image_info) == offsetof(VkWriteDescriptorSet, pImageInfo) && offsetof(PnVkbVkWrite, p_texel_buffer_view) == offsetof(VkWriteDescriptorSet, pTexelBufferView) && sizeof(PnVkbVkBufInfo) == sizeof(VkDescriptorBufferInfo) && sizeof(PnVkbVkImgInfo) == sizeof(VkDescriptorImageInfo), "bind_reuse ABI 2");
 _Static_assert(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET == 35 && VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER == 4 && VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER == 5 && VK_DESCRIPTOR_TYPE_STORAGE_BUFFER == 7 && DMSH_VK_BF_RW == 1 && DMSH_VK_BF_ATOMIC == 2 && VKA_R_BUF == 1 && VKA_R_TEX == 5 && VKA_R_IMG == 6 && VKA_R_TBUF == 7 && VKA_R_GMEM_MAP == 8 && VKA_R_GMEM_LOG == 9 && VKA_R_SHARED_SPILL == 10, "bind_reuse ABI 3");
+_Static_assert(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER == 1 && VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE == 2, "bind_reuse ABI 4");
 static PnVkbDescEntry g_we[VKA_DESC_MAX];
 static uint32_t g_dw_idx[VKA_DESC_MAX], g_dwn, g_bs_fbl;
 static VkWriteDescriptorSet g_dw[VKA_DESC_MAX];
@@ -2257,8 +2277,8 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     g_bs_fbl = g_bs_fast = 0;
     memset(g_bs_gens, 0, sizeof g_bs_gens);
     int any_pool = 0;
-    int reuse_on = bp == VK_PIPELINE_BIND_POINT_GRAPHICS && DRAW_LIVE_BOOL(bind_reuse, 1)
-        && !g_diag && !g_rtl_pass && !g_tbuf_disp && !UB.q.n && !vka_rs_on() && !vka_nan_on();
+    int reuse_on = bp == VK_PIPELINE_BIND_POINT_GRAPHICS && DRAW_LIVE_BOOL(bind_reuse, 0)
+        && !g_diag && !g_rtl_pass && !g_tbuf_disp && !UB.q.n && !vka_nan_on();
     if (!reuse_on) pn_vkb_bind_reuse_note_bypass();
     int all_cached = reuse_on && !(sh[2] && sh[2]->gs_fx > 0) && !(sh[0] && sh[0]->memu == 2);
     int has_null = V.null_desc && !(vka_hal_get()->quirks & PN_QUIRK_NO_NULL_DESCRIPTOR);
@@ -2275,16 +2295,17 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
             uint32_t aref = 0, cnt = 0; if (alpha_on) memcpy(&aref, &d->alpha_ref, 4);
             PnVkbStageKey sk = {.shader_key = s->key, .s_ssbo = d->s_ssbo[st], .s_tex = d->s_tex[st], .s_push = d->s_push,
                 .mem_seg_gen = mg.seg, .mem_sparse_gen = mg.sparse, .gw_seq = gw, .trk_epoch = g_ub_trk_epoch, .ub_flush_epoch = g_ub_flush_epoch,
-                .submission_id = g_tbc_sub, .pass_id = R.on ? vka_n_rp : 0, .draw_flags = (uint32_t)has_null | (alpha_on << 1),
+                .submission_id = g_tbc_sub, .draw_flags = (uint32_t)has_null | (alpha_on << 1) | (vka_rs_on() ? pn_vkb_bind_reuse_rs_flags(st == 1 && R.on && R.rsc, g_rsx[st].tx != 0, g_rsx[st].w == R.full_w && g_rsx[st].h == R.full_h, vka_rs_q) : 0u),
                 .alpha_ref_bits = aref, .base_instance = d->b.base_instance, .samples = d->b.samples, .pool_flags = (uint32_t)g_wk.pool[st], .res_count = (uint32_t)n};
-            if (pn_vkb_bind_reuse_lookup_vk(true, (uint32_t)st, &sk, (const PnVkbStageRes *)g_wk.r[st], (uint32_t)n, g_w.n, VKA_DESC_MAX,
-                (PnVkbVkWrite *)g_w.w, (PnVkbVkBufInfo *)g_w.bi, (PnVkbVkImgInfo *)g_w.ii, (uint64_t *)g_w.bv, g_w.dim, g_we, &cnt, &g_bs_gens[st])) {
+            int lr = pn_vkb_bind_reuse_lookup_vk(true, (uint32_t)st, &sk, (const PnVkbStageRes *)g_wk.r[st], (uint32_t)n, g_w.n, VKA_DESC_MAX,
+                (PnVkbVkWrite *)g_w.w, (PnVkbVkBufInfo *)g_w.bi, (PnVkbVkImgInfo *)g_w.ii, (uint64_t *)g_w.bv, g_w.dim, g_we, &cnt, &g_bs_gens[st]);
+            if (lr > 0) {
                 g_w.n += cnt; continue;
             }
             uint32_t start = g_w.n;
             if (!stage_writes(d, st, s, g_wk.r[st], n, g_wk.pool[st], NULL)) return 0;
             uint32_t fbl_st = vka_tex_fb_loop_take(); g_bs_fbl |= fbl_st;
-            uint64_t g = fbl_st ? 0 : pn_vkb_bind_reuse_store_vk((uint32_t)st, &sk, (const PnVkbStageRes *)g_wk.r[st], (uint32_t)n, start, g_w.n, (const PnVkbVkWrite *)g_w.w, g_w.dim, g_we);
+            uint64_t g = (fbl_st || lr < 0) ? 0 : pn_vkb_bind_reuse_store_vk((uint32_t)st, &sk, (const PnVkbStageRes *)g_wk.r[st], (uint32_t)n, start, g_w.n, (const PnVkbVkWrite *)g_w.w, g_w.dim, g_we, g_bs_imgs, g_bs_nimgs, g_bs_buf_tex != 0);
             if (g) g_bs_gens[st] = g;
             else all_cached = 0;
         } else {
