@@ -187,6 +187,7 @@ int vka_ok(void);
 struct AHardwareBuffer *vka_gl_ahb(uint64_t serial);   // the AHardwareBuffer of an NVN texture made from a GL texture, acquired (the caller releases it); NULL for others (vka_gl.c)
 uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal);
+VkResult vka_submit_part(VkCommandBuffer cb, uint64_t gate, uint64_t cut);   // (vka_exec.c: a part of a submission; cut: the value it signals on the cuts' timeline, 0 = none)
 VkResult vka_submit_fence(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate);   // (vka_exec.c: an unsignalled commit's own fence; gate: the gate value it waits for, 0 = none)
 // Gates (vka_dev.c, vka_qsched.h): event wait gate for fence; returns semaphore value (0: park instead).
 // vka_gate_poll opens ready gates; vka_gate_cpu_wait opens gates before fence; vka_gate_banned marks timed-out words.
@@ -223,10 +224,13 @@ uint64_t vka_present_inline(const tex_t *t, double period_s, const int crop[4]);
 uint64_t vka_hang_ns(void);                         // how long a fence may make no progress before it is a hang (DM_VK_HANG_S, default 6 s)
 int vka_hung(void);
 int vka_queue_idle(void);                           // vkQueueWaitIdle bounded by the hang time (0 = not idle: hung or timed out)                                 // 1 = a GPU hang was declared (vka_dev.c): nothing more is submitted, waits return at once
-void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *ops, int n));   // effects run by the completion thread when fence completes
+void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *ops, int n), uint64_t cut);   // effects run by the completion thread when fence completes; cut: its cut's value, 0 = none
 uint64_t vka_done(void);
 void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *ops, int n));   // no GPU behind it (no device, a failed submit): the effects run now and fence is done
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns);
+int vka_wait_released(uint64_t fence, uint64_t timeout_ns);   // for the game's own waits: also done at the frame's tail (DM_NVN_TAIL_RELEASE)
+uint64_t vka_released(void);                // the fence they are done up to; not before vka_done()
+void vka_tail_settle(pthread_mutex_t *held);   // waits for the end of a released submission, and lets go of held (NULL: none) meanwhile
 int vka_worker_cpu_wait(uint64_t fence);    // vka_worker.c: a CPU thread is about to block on fence (parked queues and gates that hold it back go on once the worker is stuck)
 void vka_worker_cpu_wait_end(int was);      // ... and is no longer blocked (was: what vka_worker_cpu_wait returned)
 uint64_t vka_worker_cpu_blocked(void);       // the highest fence CPU threads block on now (0: none)
@@ -234,7 +238,6 @@ uint64_t vka_worker_cpu_blocked(void);       // the highest fence CPU threads bl
 enum { QT_SUB = 1, QT_PARK, QT_PASS, QT_RELEASE, QT_GATE, QT_FORCE, QT_SIGNAL, QT_COMMIT, QT_PART, QT_LAND, QT_PRESENT, QT_CPU_WAIT, QT_SUBMIT_ERR, QT_SLOT };
 static inline void vka_tex_slot_counts(uint64_t *writes, uint64_t *changes) { pn_vkb_pool_slot_counts(writes, changes); }   // vka_tex.c: pool table slot writes, and of them changes of a slot's view
 void vka_qtrace(int kind, uint64_t q, uint64_t fence, uint64_t x, uint32_t a, uint32_t b, uint32_t c, uint32_t d, const volatile void *w);
-int vka_qtrace_on(void);
 void vka_qtrace_dump(void);
 void vka_after(uint64_t fence, void (*fn)(void *), void *arg);   // deferred destruction: fn(arg) once fence is done
 void vka_after_drain(void);                                      // drain ready g_after entries outside g_fmu (vka_dev.c)
@@ -282,7 +285,6 @@ VkDescriptorSet vka_aux_desc_alloc(VkDescriptorSetLayout dsl);   // per-slot des
 // One "memory" line each time the replay's own memory (placed pools, images, scratch) has taken DM_VK_MEMLOG MiB more (allocations counted, frees not) (default 512, 0: none; the option img=<s> is the image cache pressure line, vka_tex.c) since the last one: where the memory
 // went in a game that the system stops before its first frame (Mario Kart World 1.8.0 on a 16 GB phone). Values read without the owners' locks (a log line, called under them)
 void vka_mem_grew(uint64_t bytes);
-uint64_t vka_scratch_bytes(uint32_t *blocks);
 uint64_t vka_mem_placed_nolock(void);
 uint64_t vka_tex_mem_nolock(int *n);
 
@@ -313,7 +315,9 @@ int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) b
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // bytes from addr (at most len) in the segment that holds addr, 0 = none
 // GPU-only lookups also resolve NVN virtual pools; their virtual addresses are still inaccessible to the CPU.
 uint64_t vka_gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);
-int vka_gpu_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);
+static inline int vka_gpu_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
+    return len != 0 && vka_gpu_addr_run(addr, len, buf, off) == len;
+}
 int vka_cpu_read_gpu(uint64_t addr, uint64_t n, void *out);   // CPU read through placed guest RAM or NVN virtual-pool mappings
 // pair generation (placed segments + NVN virtual-pool mappings) for gmem_map and vertex rebind cache
 typedef struct { uint64_t seg, sparse; } vka_gmem_gen_t;
@@ -429,6 +433,7 @@ void vka_tex_soft_stats(char *b, size_t n);          // soft textures now: how m
 void vka_tex_big_stats(char *b, size_t n);           // the largest images the GPU has not written, with what sampled them and what lies over their storage (DM_VK_BIGIMG_MB)
 void vka_tex_kind_log(void);                          // log lines: the live images by content and by why the cache keeps them, and the largest (the ctl stats)
 int vka_rp_is_open(void);                            // a render pass is open in the replay's command buffer (vka_draw.c)
+bool vka_tex_writeback_due(void);
 void vka_tex_writeback(VkCommandBuffer cb);   // gpb_sub_commit, after the last pass
 // a buffer -> texture copy's bytes into the texture's block-linear storage, in queue order (vka_tex_sync.c; LEGO CITY UNDERCOVER's GPU defragmenter copies that storage); DM_VK_B2T_MIRROR
 int vka_tex_b2t_mirror(VkCommandBuffer cb, const vka_img *im, const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, VkBuffer sbuf, VkDeviceSize soff, size_t row, size_t span);
@@ -652,7 +657,6 @@ typedef struct {
     const prog_t *bst[VKA_NSTAGE], *cprog;   // the program bound per graphics stage (NVN stage bits; [5] unused, [6] / [7] NVN2's task and mesh bits), the compute program
     prog_snap_t pown[VKA_NSTAGE + 2];   // the copies bst / cprog name: a BindProgram record's copy lives in the game's command memory (nvn_progsnap.h nvn_prog_own)
 } vka_dstate;
-void vka_dstate_reset(vka_dstate *d);
 void vka_dstate_moved(vka_dstate *to, const vka_dstate *from);   // after a struct copy: the bindings name the copy's own program copies (vka_dstate.c)
 int vka_classic_rp(void);   // DM_VK_CLASSIC_RP: the game's passes as VkRenderPasses with imageless framebuffers (vka_draw.c)
 VkRenderPass vka_rp_compat(const VkFormat *cf, uint32_t n, VkFormat df, VkFormat sf, uint32_t samples);   // a render pass pipelines of those targets are made against
@@ -725,7 +729,6 @@ void vka_gbar_settle(VkCommandBuffer cb);   // before it ends: what is pending, 
 int vka_gbar_game(VkCommandBuffer cb, uint32_t bits);   // a game barrier outside a draw pass: 1 = taken, 0 = record the full barrier
 void vka_gbar_stats(char *b, size_t n, double frames);
 void vka_gbar_pass_end(VkCommandBuffer cb, uint32_t src, uint32_t src_acc, uint32_t dst, uint32_t dst_acc, int rules);   // rp_end: a pass's end barrier, or rule B3 leaves it pending
-void vka_gbar_clear_only(int on);
 void vka_gbar_try_clear_only(VkCommandBuffer cb, const vka_img *im);
 void vka_gbar_pass_end_imgs(VkCommandBuffer cb, uint32_t src, uint32_t src_acc, uint32_t dst, uint32_t dst_acc, int rules, vka_img *const *ims, int n);
 void vka_gbar_clear_end(VkCommandBuffer cb, uint32_t src, uint32_t src_acc, uint32_t dst, uint32_t dst_acc, const vka_img *im);
@@ -769,7 +772,7 @@ int vka_tex_gw_tbuf_has(void);   // any tracked storage texel buffer stores. For
 uint64_t vka_tex_gw_seq(void);   // the newest GPU write's sequence number
 int vka_tex_gw_since(uint64_t addr, uint64_t n, uint64_t seq);   // a GPU write recorded after seq overlaps the range
 int vka_tex_gw_tbuf_pending(uint64_t addr, uint64_t n);   // 1 = such a write over [addr, addr + n) is not done yet: the CPU does not have its bytes
-int vka_tex_gw_overlay(uint64_t addr, uint64_t n, void *out);   // apply pending gw_t writes over guest bytes already read into out (vka_tex_gw.c)
+int vka_tex_gw_overlay(uint64_t addr, uint64_t n, void *out, uint64_t done);   // apply pending gw_t writes over guest bytes already read into out (vka_tex_gw.c)
 int vka_tex_gw_read(uint64_t addr, uint64_t n, void *out);   // [addr, addr + n) as the GPU sees it now (guest RAM + pending gw_t writes); out NULL = only whether known (no opaque write)
 int vka_tex_gml_take(VkDescriptorBufferInfo *bi);  // a raw global memory write log for one draw or dispatch, read when its submission is done (0 = none free)
 void vka_tex_gw_commit(uint64_t fence);

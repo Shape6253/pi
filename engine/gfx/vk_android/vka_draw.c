@@ -150,7 +150,7 @@ _Static_assert(STATE_AT(blend) && STATE_AT(color) && STATE_AT(chmask) && STATE_A
                && STATE_AT(b.tex_first) && STATE_AT(b.samp_first) && STATE_AT(b.base_instance) && STATE_AT(b.dispatch) && STATE_AT(b.nvn2) && STATE_AT(b.samples)
                && sizeof(PnVkbState) == offsetof(vka_dstate, bst), "PnVkbState is a vka_dstate up to its programs");
 #undef STATE_AT
-void vka_dstate_reset(vka_dstate *d) {
+static void vka_dstate_reset(vka_dstate *d) {
     memset(d, 0, sizeof *d);
     pn_vkb_state_defaults((PnVkbState *)d);
 }
@@ -240,9 +240,13 @@ void vka_ub_trk_clear(VkCommandBuffer cb) {
     if (cb && cb == atomic_load_explicit(&g_ub_trk_cb, memory_order_acquire)) ub_trk_reset_local();
 }
 void vka_ub_trk_mark_all(void) { pn_rg_ubtrk_mark_all(&g_ub_trk); }
-static void ub_trk_add(uint64_t addr, uint64_t size) { pn_rg_ubtrk_add(&g_ub_trk, addr, size); }
 static uint32_t g_draw_caps;   // the PN_VKB_DRAW_* that are the device's or the submission's
-static uint32_t g_diag;   // the diagnostics that are on (PN_VKB_DIAG_*), from each submission's begin; 0 = none: nothing is called for a draw, a descriptor or a pass
+uint32_t g_diag;   // the diagnostics that are on (PN_VKB_DIAG_*), from each submission's begin; 0 = none: nothing is called for a draw, a descriptor or a pass
+static void ovl_read(uint32_t cls, uint64_t addr, uint64_t size) { if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_read(cls, addr, size); }   // DM_NVN_OVERLAP_STATS, DM_NVN_TAIL_RELEASE
+static void ub_trk_add(uint32_t cls, uint64_t addr, uint64_t size) {   // cls: PN_VKB_READ_*
+    pn_rg_ubtrk_add(&g_ub_trk, addr, size);
+    ovl_read(cls, addr, size);
+}
 static void diag_begin(void);
 static void facts_begin(void);
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
@@ -322,6 +326,7 @@ static struct {
     vka_span m_span[PN_RG_UBM_N];   // PEANUTS: the scratch shadow of each memo slot of q.m (rt-rendergraph ub_defer.rs)
     PnRgUbQueue q;   // PEANUTS: coalesced inline uniform buffer updates (rt-rendergraph ub_defer.rs)
 } UB;
+static int tail_live(void) { return (g_diag & PN_VKB_DIAG_TAIL) && pn_vkb_tail_live(); }   // DM_NVN_TAIL_RELEASE: the frame's tail is recorded: the updates stay in UB (rt-vk-backend tail.rs)
 static int ub_overlaps(uint64_t addr, uint64_t size) { return pn_rg_ub_overlaps(&UB.q, addr, size); }   // PEANUTS
 static void ub_apply(uint64_t addr, void *out, size_t size) { pn_rg_ub_apply(&UB.q, addr, (uint8_t *)out, size); }   // PEANUTS
 int nvn_sparse_has(void);
@@ -331,6 +336,7 @@ void vka_vwin_flush_dirty(VkCommandBuffer cb);
 void pn_mem_vw_invalidate_gathered(void);
 static void ub_flush(void) {
     if (!UB.q.n) return;
+    if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_op(PN_VKB_OP_UPDATE);
     // PEANUTS: deferred uniform updates keep several shadows (rt-rendergraph ub_defer.rs)
     uint32_t pre = pn_rg_ubtrk_prebar(&g_ub_trk, vka_bar_scoped(), UB.q.e, (uint32_t)UB.q.n, UB.q.lo, UB.q.hi);   // (ubtrk.rs) bit 0: a barrier first
     static _Atomic int nbo;
@@ -389,6 +395,7 @@ void vka_ub_flush_before(uint32_t op, const void *a) {
     int draw = op == OP_DRAW_IDX || (op == OP_DRAW && ((const p_draw *)a)->prim != NVN_PRIM_MESH);
     if (draw && !V.mesh && !V.memu && pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP))
         return;
+    if ((draw || op == OP_CLEAR_COLOR || op == OP_CLEAR_DS || op == OP_BARRIER) && tail_live()) return;   // (none of them reads them)
     vka_ub_flush();
 }
 int vka_rp_ub_defer(uint64_t dst, uint64_t n, const void *data) {
@@ -536,7 +543,7 @@ static void bcrt_flush(void);   // block-compressed render targets (below)
 // depth pass of at least DM_VK_ZLOG min=<pixels> (default 4096) pixels a side and each such pass's begin and end (up to DM_VK_LOG_LINES lines, default 30000). For the Turnip LRZ hang
 // (peanuts-docs/reference/rendering.md "Turnip hangs in the first 3D frame of a cold run"): Turnip's LRZ is invalidated for the rest of a pass by a depth compare direction change
 // and by depth writes with ALWAYS / NOT_EQUAL, and is affected by clears inside the pass, stencil, depth bias and discard
-static struct { uint32_t nd, nt, nw, op[8], flips, naw, ns, nb, nrd, ncl, npb, nlc, nbk, nts; } g_zs;
+static PnVkbDepthStats g_zs;
 static int g_zdir, g_zlog_pass; static uint32_t g_zlog_n, g_zpart_d;
 // DM_VK_RT_LOG=<w>x<h> (diagnostic, live): every render pass whose render area is that size logs its begin (`rt log pass`: targets, load ops, clear values) and each
 // draw in it (`rt log draw`: shaders, primitive, counts, indirect, raster / depth / stencil state, colour masks, blend, alpha test, viewport, scissor); draws a render
@@ -580,6 +587,7 @@ int vka_rp_on(void) { return R.on; }
 // statistics (vka_rp_end_stats), hence relaxed atomics.
 static uint64_t g_end_n[32], g_end_fb[2];
 static void rp_end(void);
+static int g_ub_draw_end;   // B2: the pass end at hand is a draw's own (rp_begin: other targets, area or colour stores), which leaves deferred updates deferred; 2: so does the tail's
 void vka_rp_end_why(uint32_t why) {
     if (R.on) {
         uint32_t c = why & PN_RG_END_CAUSE_MASK;
@@ -589,6 +597,7 @@ void vka_rp_end_why(uint32_t why) {
         if (fb & PN_RG_FB_AREA_CROP) __atomic_fetch_add(&g_end_fb[1], 1, __ATOMIC_RELAXED);
         if (vka_rg_n) vka_rg_end(c | fb);   // PEANUTS: DM_VK_RG_SHADOW: this submission is compared (vka_rg_facts.c); the bits are PnRgPassEnd.fallback_bits
     } else if (PC.n && pn_rg_clear_keep(why, vka_vwin_any_dirty(), DRAW_LIVE_I32(rg_rules, -1))) { vka_rcg_close(); PC.bar = 1; return; }   // the clears go on waiting for their pass, the caller records the barrier before them
+    if ((g_diag & PN_VKB_DIAG_TAIL) && pn_vkb_tail_keeps_updates(why)) g_ub_draw_end = 2;
     rp_end();
 }
 void vka_rp_end(void) { vka_rp_end_why(PN_RG_END_UNKNOWN); }
@@ -604,17 +613,13 @@ static void att_count(const VkRenderingAttachmentInfo *ca, int n, const VkRender
         int lo = a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 0 : a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 1 : 2;
         int st = a->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
         uint64_t b = k == 2 && dp ? 0 : px * m->f.bpb / ((uint64_t)(m->f.bw ? m->f.bw : 1) * (m->f.bh ? m->f.bh : 1));
-        __atomic_fetch_add(&g_att[k][lo], 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_att[k][st ? 3 : 4], 1, __ATOMIC_RELAXED);
-        if (!lo) __atomic_fetch_add(&g_att_b[k][0], b, __ATOMIC_RELAXED);
-        if (st) __atomic_fetch_add(&g_att_b[k][1], b, __ATOMIC_RELAXED);
+        pn_rg_count_attachment(&g_att[k][0], &g_att_b[k][0], (uint32_t)lo, st != 0, b);
     }
 }
 void vka_rp_end_stats(char *b, size_t n, uint64_t *ends) {
     pn_rg_format_end_stats(g_end_n, g_end_fb, &g_att[0][0], &g_att_b[0][0], b, n, ends);
 }
 _Static_assert(PN_RG_STAGE_COMPUTE_SHADER == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && PN_RG_STAGE_ALL_COMMANDS == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && PN_RG_ACC_SHADER_WRITE == VK_ACCESS_SHADER_WRITE_BIT && PN_RG_ACC_MEM_READ == VK_ACCESS_MEMORY_READ_BIT && PN_RG_ACC_MEM_WRITE == VK_ACCESS_MEMORY_WRITE_BIT, "the render graph's barrier bits are Vulkan's (rp_end, vka_gbar.c)");
-static int g_ub_draw_end;   // B2: the pass end at hand is a draw's own (rp_begin: other targets, area or colour stores), which leaves deferred updates deferred
 static void rp_end(void) {
     int draw_end = g_ub_draw_end;
     g_ub_draw_end = 0;
@@ -627,7 +632,7 @@ static void rp_end(void) {
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
     // PEANUTS: the pass end's barrier, scoped to what wrote in the pass (crates/rt-rendergraph pn_rg_end_barrier). With DM_VK_RG_RULES B1 and inline updates
     // to copy next, it waits for every stage: nothing before it is left unordered, and ub_flush records no barrier before the copy
-    int ub_keep = draw_end && pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP);   // B2: past a draw's pass end the deferred updates stay, nothing is copied here
+    int ub_keep = draw_end == 2 || (draw_end && pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP));   // B2: past a draw's pass end the deferred updates stay, nothing is copied here
     int ub_bar = UB.q.n && !ub_keep && pn_rg_ubtrk_reset_skips(&g_ub_trk, vka_bar_scoped(), (const PnRgUbEntry *)UB.q.e, (uint32_t)UB.q.n, UB.q.lo, UB.q.hi);   // ub_flush's barrier, which this one can take
     PnRgBarrier eb = pn_rg_end_barrier(R.df || R.sf, R.swrite, ub_bar, DRAW_LIVE_I32(rg_rules, -1));
     vka_img *t[9];
@@ -651,6 +656,7 @@ static void rp_end(void) {
         if (vka_vwin_any_dirty()) vka_vwin_flush_dirty(g_cb);
         if (!ub_keep)
             ub_flush();          // inline uniform updates deferred during the pass: copied into placed guest RAM
+        if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_op(PN_VKB_OP_CAPTURE);
         vka_tf_flush(g_cb);  // PEANUTS: what the pass's draws captured by transform feedback: copied into the game's buffers (vka_tf.c)
         pn_mem_vw_invalidate_gathered();
     }
@@ -1108,6 +1114,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     }
     if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri);
     att_count(ca, n, dp, sp, s_im, (uint64_t)R.area.extent.width * R.area.extent.height * layers * R.samples);   // its load and store ops (vka_rp_end_stats)
+    if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_op(PN_VKB_OP_PASS);
     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
     else if (DRAW_LIVE_BOOL(ds_pass, 1)) ds_forget();   // PEANUTS(upstream-candidate): the depth / stencil state set again in each pass (ds_forget)
     g_zdir = 0;
@@ -1239,8 +1246,9 @@ static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as th
 static int rd_cb(void *ctx, uint64_t addr, void *out, size_t n) {
     (void)ctx;
     // PEANUTS: skip double vka_cpu_read_gpu and skip g_tmu entirely when no pending GPU writes exist
+    uint64_t done = vka_released();   // (before the bytes: what is done by then is in them)
     if (n && DRAW_LIVE_BOOL(rd_gw, 1) && vka_tex_gw_has() && vka_cpu_read_gpu(addr, n, out)) {
-        if (vka_tex_gw_overlay(addr, n, out)) { if (UB.q.n) ub_apply(addr, out, n); return 1; }
+        if (vka_tex_gw_overlay(addr, n, out, done)) { if (UB.q.n) ub_apply(addr, out, n); return 1; }
     }
     return cpu_read(addr, out, n);
 }
@@ -1253,8 +1261,8 @@ _Static_assert(sizeof(PnVkbRes) == sizeof(vka_res) && RES_AT(what) && RES_AT(des
                && RES_AT(tid) && RES_AT(sid) && RES_AT(addr) && RES_AT(size), "PnVkbRes reads a vka_res in place");
 #undef RES_AT
 _Static_assert(PN_VKB_RES_BUF == VKA_R_BUF && PN_VKB_RES_DRV == VKA_R_DRV && PN_VKB_RES_WRITE == DMSH_VK_BF_RW && PN_VKB_STAGES == VKA_NSTAGE
-               && PN_VKB_DESC_STORAGE_BUFFER == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, "the binding walker's values");
-_Static_assert(PN_VKB_GMEM_ENTRIES == DMSH_GMEM_MAP_ENTRIES && PN_VKB_GMEM_HINT_SHIFT == DMSH_GMEM_HINT_SHIFT, "the global memory table's shape");
+               && PN_VKB_DESC_STORAGE_BUFFER == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && PN_VKB_TIMESTAMP == NVN_COUNTER_TYPE_TIMESTAMP, "the binding walker's and NVN's values");
+_Static_assert(PN_VKB_GMEM_ENTRIES == DMSH_GMEM_MAP_ENTRIES && PN_VKB_GMEM_HINT_SHIFT == DMSH_GMEM_HINT_SHIFT && PN_VKB_TIMESTAMP_TOP == NVN_COUNTER_TYPE_TIMESTAMP_TOP, "the global memory table's shape, NVN's value");
 static vka_span g_watch_mem[PN_VKB_WATCH_SETS];   // DM_VK_RANGE_WATCH: the watched bytes after each step of a submission
 static void diag_log(const char *line) { VLOG("%s", line); }
 static void diag_red(const char *line) { VRED("%s", line); }
@@ -1286,12 +1294,17 @@ static int diag_segment_word(const void *state, int bank, int word, uint32_t *ou
     return 1;
 }
 int vka_mod_off(uint64_t addr, const char **name, uint64_t *off);   // vka_mem.c
+uint64_t now_ns(void), vka_sub_frame(void), nvn_sparse_run(uint64_t addr, uint64_t len, uint64_t *physical), pn_mem_pool_at(uint64_t a, uint64_t *lo, uint32_t *fl);
+uint32_t vka_tail_never(void); int vka_tail_copy(uint64_t addr, uint64_t len, uint64_t align, PnVkbCopy *out); void vka_tail_wait(uint64_t fence);   // vka_dev.c
+static PnRgUbQueue *tail_updates(void) { return &UB.q; }
 static void diag_begin(void) {
     static const PnVkbDiagHost host = {
         .cfg = vka_rt_cfg, .live = vka_rt_live, .frame = vka_frame, .read = vka_cpu_read, .log = diag_log, .red = diag_red, .red_repeat = diag_red_repeat, .chunks = vka_mem_chunks, .buffer_at = diag_buffer_at,
         .watch_memory = diag_watch_memory, .module_at = vka_mod_off, .texture_peek = vka_tex_id_peek, .texture_desc = vka_tex_id_desc, .sampler_peek = pn_vkb_samp_describe,
         .texture_image = diag_texture_image, .texstats_room = vka_texstats_room, .texstats_new = vka_texstats_table_new, .texstats_desc_new = vka_texstats_desc_new,
         .segment_word = diag_segment_word,
+        .sub_frame = vka_sub_frame, .shadow_on = vka_shadow_on, .sparse_run = nvn_sparse_run, .pool_at = pn_mem_pool_at,
+        .done = vka_done, .tail_never = vka_tail_never, .tail_copy = vka_tail_copy, .released = vka_released, .tail_wait = vka_tail_wait, .updates = tail_updates,
     };
     static int init;
     if (!init) pn_vkb_diag_init(&host);
@@ -1344,10 +1357,8 @@ int vka_mesh_on(void) { return V.mesh && !V.memu; }
 // PEANUTS: DM_VK_UB_STATS=<ms> (diagnostic, live; default 0 = off): every that many ms one line with the uniform buffers ubo_desc bound as a scratch shadow because an
 // inline update is deferred over them in the open pass (count, MB, sizes by bucket, the memo's reuses), the in-place binds, and the pending GPU write list the overlay
 // scans for them (calls, entries looked at). On the replay thread
-static uint64_t g_ubs_n, g_ubs_bytes, g_ubs_memo, g_ubs_place, g_ubs_copy, g_ubs_b[6], g_ubs_inc, g_ubs_hz_skip;
+static PnVkbUbStats g_ubs;
 uint64_t g_ubs_ov_calls, g_ubs_ov_scan;   // (vka_tex.c vka_tex_gw_overlay)
-static void ubs_note(uint64_t sz) { g_ubs_n++; g_ubs_bytes += sz; g_ubs_b[sz <= 256 ? 0 : sz <= 1024 ? 1 : sz <= 4096 ? 2 : sz <= 16384 ? 3 : sz <= 65536 ? 4 : 5]++; }
-uint64_t now_ns(void); uint64_t vka_frame(void);
 // PEANUTS: DM_VK_UB_INC (live, default 1 behind a default gate, env_switches.tsv): unset, a game whose baseline is below the gate's epoch keeps 0
 static int ub_inc_on(void) {
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
@@ -1357,19 +1368,17 @@ static int ub_inc_on(void) {
     return 1;
 #endif
 }
-static void ubs_tick(void) {
-    int ms = DRAW_LIVE_I32(ub_stats_ms, 0); if (ms <= 0) return;
-    static uint64_t t0, f0; uint64_t now = now_ns(), f = vka_frame(); if (!t0) { t0 = now; f0 = f; return; }
-    if (now - t0 < (uint64_t)ms * 1000000ull) return;
-    double nf = f > f0 ? (double)(f - f0) : 1;
-    VLOG("ub stats (DM_VK_UB_STATS, a frame over %.0f frames): shadows %.0f, %.2f MB (<=256 B %.0f, <=1 KiB %.0f, <=4 KiB %.0f, <=16 KiB %.0f, <=64 KiB %.0f, more %.0f), memo reuses %.0f, built from the previous shadow %.0f, hazard checks skipped %.0f; in place %.0f, copies %.0f; overlay calls %.0f, entries scanned %.0f",
-         nf, g_ubs_n / nf, g_ubs_bytes / nf / 1e6, g_ubs_b[0] / nf, g_ubs_b[1] / nf, g_ubs_b[2] / nf, g_ubs_b[3] / nf, g_ubs_b[4] / nf, g_ubs_b[5] / nf, g_ubs_memo / nf, g_ubs_inc / nf, g_ubs_hz_skip / nf, g_ubs_place / nf, g_ubs_copy / nf,
-         g_ubs_ov_calls / nf, g_ubs_ov_scan / nf);
-    g_ubs_n = g_ubs_bytes = g_ubs_memo = g_ubs_place = g_ubs_copy = g_ubs_ov_calls = g_ubs_ov_scan = g_ubs_inc = g_ubs_hz_skip = 0; memset(g_ubs_b, 0, sizeof g_ubs_b); t0 = now; f0 = f;
-}
 // Descriptors and inline-update hazards must cover the same Maxwell constant buffer range.
 static uint64_t ub_bind_size(uint64_t size) {
     return pn_rg_ub_bind_size(size, V.ub_range, DRAW_LIVE_BOOL(ub_round, 0));
+}
+// DM_NVN_TAIL_RELEASE (rt-vk-backend tail.rs): in the frame's tail a small range is bound as a copy, so that the game may write over it while the GPU still runs the tail
+static int tail_bind(uint32_t cls, uint64_t addr, uint64_t *len, uint64_t declared, uint64_t align, VkBuffer *b, VkDeviceSize *o) {   // 1: *b, *o and *len are the copy's
+    PnVkbCopy s;
+    if (!(g_diag & PN_VKB_DIAG_TAIL) || !pn_vkb_tail_bind(cls, addr, *len, declared, align, &s)) return 0;
+    *b = (VkBuffer)(uintptr_t)s.buffer; *o = s.offset;
+    *len = s.size;
+    return 1;
 }
 static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     uint64_t asked = size;
@@ -1382,14 +1391,15 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         uint64_t oth = vka_tex_gw_other();
         UB.q.m_hash = DRAW_LIVE_BOOL(ubm_hash, 1);   // (live: a slot made either way is checked whole by its key)
         int mi = pn_rg_ub_memo_find(&UB.q, addr, sz, oth);
-        if (mi >= 0) { g_ubs_memo++; *bi = (VkDescriptorBufferInfo){UB.m_span[mi].buf, UB.m_span[mi].off, sz}; return 1; }
-        ubs_note(sz);   // PEANUTS: DM_VK_UB_STATS
+        if (mi >= 0) { g_ubs.memo++; *bi = (VkDescriptorBufferInfo){UB.m_span[mi].buf, UB.m_span[mi].off, sz}; return 1; }
+        pn_vkb_ub_shadow(&g_ubs, sz);   // PEANUTS: DM_VK_UB_STATS
+        ovl_read(PN_VKB_READ_UNIFORM_COPY, addr, sz);
         vka_span s; if (!vka_scratch(sz, V.ub_align, &s)) return 0;
         // PEANUTS: DM_VK_UB_INC (live, default 1): from the newest clean shadow of the same range in this pass, with the queue's updates over it (vka_ub_memo_prev), instead of
         // guest memory with every pending write over it applied in order (vka_tex_gw_read walks the whole pending list: Batman: Arkham Asylum, 2,500 shadows a frame over
         // a list of 130-300 entries, about a third of the replay's frame on the Retroid, 2026-12-03)
         int pi = ub_inc_on() ? pn_rg_ub_memo_prev(&UB.q, addr, sz, oth) : -1, clean;
-        if (pi >= 0) { memcpy(s.ptr, UB.m_span[pi].ptr, (size_t)sz); ub_apply(addr, s.ptr, (size_t)sz); clean = 1; g_ubs_inc++; }
+        if (pi >= 0) { memcpy(s.ptr, UB.m_span[pi].ptr, (size_t)sz); ub_apply(addr, s.ptr, (size_t)sz); clean = 1; g_ubs.from_previous++; }
         else {
             clean = vka_tex_gw_read(addr, sz, s.ptr);
             if (!clean && !cpu_read(addr, s.ptr, (size_t)sz)) {
@@ -1404,8 +1414,12 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         mi = pn_rg_ub_memo_put(&UB.q, addr, sz, oth); UB.m_span[mi] = s; UB.q.m[mi].clean = clean;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; return 1;
     }
-    if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { g_ubs_place++; ub_trk_add(addr, run); *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
-    g_ubs_copy++;   // PEANUTS: DM_VK_UB_STATS
+    if (run && !(o % V.ub_align) && !(addr % V.ub_align)) {
+        if (!tail_bind(PN_VKB_READ_UNIFORM, addr, &run, 0, V.ub_align, &b, &o)) { g_ubs.in_place++; ub_trk_add(PN_VKB_READ_UNIFORM, addr, run); }
+        *bi = (VkDescriptorBufferInfo){b, o, run}; return 1;
+    }
+    g_ubs.copies++;   // PEANUTS: DM_VK_UB_STATS
+    ovl_read(PN_VKB_READ_UNIFORM_COPY, addr, size);
     vka_span s; if (!vka_scratch(size, V.ub_align, &s)) return 0;
     int rd = cpu_read(addr, s.ptr, size);
     if (!rd && asked && size > asked) { memset(s.ptr, 0, size); rd = cpu_read(addr, s.ptr, asked); }   // the rounded range unreadable: the game's bytes, zeros after
@@ -1414,7 +1428,6 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     else { UNPLACED(UNP_UNIFORM, addr); VRED_ONCE("uniform buffer at %#llx is not in placed guest RAM: bound as a copy of the CPU's bytes", (unsigned long long)addr); }   // PEANUTS: counted
     *bi = (VkDescriptorBufferInfo){s.buf, s.off, size}; return 1;
 }
-uint64_t nvn_sparse_run(uint64_t addr, uint64_t len, uint64_t *physical);
 void vka_mem_buf_join(uint64_t addr, uint64_t len);
 static int vwin_prep_all(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d, VkCommandBuffer cb, int *has_gm);
 static uint64_t sb_sparse_run(uint64_t addr, uint64_t want, int is_rw, uint64_t run, VkBuffer *b, VkDeviceSize *o) {
@@ -1441,7 +1454,8 @@ static int ssbo_desc(uint64_t addr, uint64_t size, int is_rw, VkDescriptorBuffer
     if (want && run && run < want && nvn_sparse_run(addr, 1, &ph) <= 0) vka_mem_buf_join(addr, want);
     if (!run) { UNPLACED(UNP_STORAGE, addr); VRED_ONCE("storage buffer at %#llx is not in placed guest RAM: it is not bound", (unsigned long long)addr); return 0; }   // PEANUTS: counted
     if (run > V.sb_range) run = V.sb_range;
-    ub_trk_add(addr, run);
+    if (!tail_bind(is_rw ? PN_VKB_READ_STORAGE_RW : PN_VKB_READ_STORAGE, addr, &run, DM_GAME_TAIL_DECLARED_SIZES ? want : 0, V.sb_align, &b, &o))
+        pn_rg_ubtrk_add(&g_ub_trk, addr, run);   // (DM_NVN_OVERLAP_STATS: pn_vkb_diag_binding has the declared size)
     *bi = (VkDescriptorBufferInfo){b, o, run}; return 1;
 }
 typedef struct { VkBuffer buf; VkDeviceSize off; } c0_at;
@@ -1499,6 +1513,7 @@ static int drv_seg(const vka_dstate *d, int st, int bank, int pool, VkDescriptor
 // (kept while no segment comes or goes: vka_mem_gen, and DM_VK_DRV_MEMO)
 uint64_t vka_mem_gen(void);
 static int gmem_map(VkDescriptorBufferInfo *bi) {
+    if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_mark(PN_VKB_BARRIER_GMEM);
     static _Atomic int g_gmem_marked;
     if (!atomic_load_explicit(&g_gmem_marked, memory_order_relaxed)) {
         atomic_store_explicit(&g_gmem_marked, 1, memory_order_relaxed);
@@ -1773,7 +1788,8 @@ static VkBufferView tbuf_view(const vka_shader *sh, int tid, const vka_res *r, i
     int gw = !storage && bytes && bytes <= VKTB_COPY_MAX && (copy_sw || !viewable || g_tbuf_disp) && DRAW_LIVE_BOOL(tbuf_gw, 1) && vka_tex_gw_tbuf_pending(addr, bytes);
     int path = vka_tbuf_path(storage, bytes, run >= bytes, !(o % al), copy_sw, gw, !g_tbuf_disp);
     if (path == VKTB_CPU && !gw && viewable && copy_sw && g_tbs_on && tbuf_static(addr, bytes)) path = VKTB_PLACE;   // PEANUTS: a static texel buffer (tbuf_static)
-    if (path == VKTB_PLACE && viewable) ub_trk_add(addr, bytes);
+    if (path == VKTB_PLACE && viewable) ub_trk_add(storage ? PN_VKB_READ_TEXEL_RW : PN_VKB_READ_TEXEL, addr, bytes);
+    if (path == VKTB_GPU) ovl_read(PN_VKB_READ_COPY, addr, bytes);
     if (gw) tbuf_gw_note(sh, r, addr, bytes, path, (uint32_t)(o % al), al);
     if (gw && path == VKTB_PLACE && g_tbuf_disp) vka_disp_settle(g_cb);   // (a dispatch reading what a dispatch before it stored: the barrier the replay leaves pending after a dispatch is needed here, unless the game's own came since)
     if (path == VKTB_GPU) {
@@ -1906,7 +1922,7 @@ static int tbuf_ssbo_desc(const vka_shader *sh, const vka_res *r, VkDescriptorBu
         return 0;
     }
     uint64_t range = bytes > V.sb_range ? V.sb_range : bytes;
-    ub_trk_add(addr, range);
+    ub_trk_add(PN_VKB_READ_TEXEL, addr, range);
     if (r->flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC)) {
         if (DRAW_LIVE_BOOL(tbuf_gw, 1)) vka_tex_gw_tbuf(addr, range);
         else vka_tex_gw_opaque(addr, range);
@@ -2521,7 +2537,7 @@ static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int 
                 uint64_t sz = ub_bind_size(r[i].size);   // the size ubo_desc binds
                 if (ub_overlaps(r[i].addr, sz)) {
                     // PEANUTS: DM_VK_UB_INC: a clean shadow of this range made in the pass with no other write since says no pending opaque write or copy is over it
-                    if (ub_inc_on() && pn_rg_ub_memo_prev(&UB.q, r[i].addr, sz, vka_tex_gw_other()) >= 0) { g_ubs_hz_skip++; continue; }
+                    if (ub_inc_on() && pn_rg_ub_memo_prev(&UB.q, r[i].addr, sz, vka_tex_gw_other()) >= 0) { g_ubs.checks_skipped++; continue; }
                     if (!vka_tex_gw_read(r[i].addr, sz, NULL)) return 1;
                 }
             }
@@ -2588,12 +2604,12 @@ static void vtx_set(uint32_t m) {
         vk.vkCmdBindVertexBuffers2(g_cb, VX.runs[i].first, VX.runs[i].count, (const VkBuffer *)&VX.bufs[n], &VX.offsets[n], &VX.sizes[n], NULL);
 }
 
-// The guest indices of an indexed draw as 32-bit values (the CPU's view): for primitives Vulkan has no topology for and 8-bit indices on a device without them
-static uint32_t *read_indices(uint64_t addr, int itype, uint32_t count) {
-    size_t isz = itype == 0 ? 1 : itype == 1 ? 2 : 4; uint8_t *raw = malloc(isz * count + 4); uint32_t *o = malloc(4 * (size_t)count + 4);
-    if (!raw || !o || !cpu_read(addr, raw, isz * count)) { free(raw); free(o); return NULL; }
-    for (uint32_t i = 0; i < count; i++) o[i] = isz == 1 ? raw[i] : isz == 2 ? ((uint16_t *)raw)[i] : ((uint32_t *)raw)[i];
-    free(raw); return o;
+// The guest indices of an indexed draw (the CPU's view): for primitives Vulkan has no topology for and 8-bit indices on a device without them. NULL: not readable
+static uint8_t *read_indices(uint64_t addr, int itype, uint32_t count) {
+    size_t n = (itype == 0 ? 1 : itype == 1 ? 2 : 4) * (size_t)count;
+    uint8_t *raw = malloc(n + 4);
+    if (raw && cpu_read(addr, raw, n)) return raw;
+    free(raw); return NULL;
 }
 
 // The dynamic state the command buffer holds (crates/rt-vk-backend, dynamic.rs: when it is valid, and what a draw sets again)
@@ -2697,7 +2713,7 @@ static void ds_forget(void) {
 }
 void vka_dyn_invalidate(void) { DY.valid = 0; VX.valid = 0; IB.valid = 0; g_pd[0].n = g_pd[1].n = 0; }
 #define PT(i) do { if (g_prof) { uint64_t t_ = cntvct(); if ((i) > 0 && g_pt_ph == (i) - 1) g_pt[(i) > 0 ? (i) - 1 : 0] += t_ - g_pt_last; g_pt_last = t_; g_pt_ph = (i); } } while (0)
-typedef struct { uint64_t pt[9], ps[6], n, tot; } dprof;
+typedef PnVkbDrawTimes dprof;
 static void dprof_take(dprof *last, dprof *d) {   // the timed draws since the reader's last reading
     dprof c; memcpy(c.pt, g_pt, sizeof c.pt); memcpy(c.ps, g_ps, sizeof c.ps); c.n = g_pt_n; c.tot = g_pt_tot;
     for (int i = 0; i < 9; i++) d->pt[i] = c.pt[i] - last->pt[i];
@@ -2709,29 +2725,20 @@ static double tick_us(void) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" 
 #else
 static double tick_us(void) { return 1e6 / 1e9; }   // cntvct() counts nanoseconds
 #endif
-static const char *g_pt_nm[8] = {"resolve", "layout", "images+pass+key", "vertex input", "pipeline", "sets", "vertex buffers+dynamic", "draw"};
 void vka_draw_prof(char *b, size_t n, double draws) {
     static dprof last; dprof d; dprof_take(&last, &d);
     if (!g_prof_all || draws <= 0 || !d.n) { if (n) b[0] = 0; return; }
-    double us = tick_us() / (double)d.n;
-    const char **nm = g_pt_nm;
-    size_t o = 0; for (int i = 0; i < 8 && o < n; i++) o += snprintf(b + o, n - o, "%s%s %.2f", i ? ", " : "", nm[i], d.pt[i] * us);
-    if (o < n) o += snprintf(b + o, n - o, "; pushes %.0f%% skipped as the last one", g_pd_skip + g_pd_push ? 100.0 * g_pd_skip / (double)(g_pd_skip + g_pd_push) : 0.0);
+    PnVkbDrawProfile p = {.times = d, .tick_us = tick_us(), .pushes_skipped = g_pd_skip, .pushes = g_pd_push};
+    pn_vkb_draw_profile(&p, b, n);
     g_pd_skip = g_pd_push = 0;
-    if (o < n) o += snprintf(b + o, n - o, "; sets: walk %.2f, writes %.2f (driver segments %.2f, %.1f images %.2f), push %.2f", d.ps[0] * us, d.ps[1] * us, d.ps[3] * us, d.ps[5] / (double)d.n, d.ps[4] * us, d.ps[2] * us);
 }
 // The pace line's view of the draw path (vka_perf.c pace_tick, on the recording thread): the timed draws' mean per draw (us) and by phase, and the shortcuts' shares.
 // *draw_us: the mean whole time of a draw (0: none timed)
 void vka_draw_pace(char *b, size_t n, double *draw_us) {
-    static dprof last; static uint64_t vk0, vb0, vk1, vb1, dh0, dm0, ds0;
+    static dprof last; static uint64_t was[7];
     dprof d; dprof_take(&last, &d);
-    uint64_t c[7] = {VX.description_kept - vk0, VX.described - vb0, VX.bound_kept - vk1, VX.bound - vb1, g_dm_hit - dh0, g_dm_miss - dm0, g_dm_stamp - ds0};
-    vk0 = VX.description_kept; vb0 = VX.described; vk1 = VX.bound_kept; vb1 = VX.bound; dh0 = g_dm_hit; dm0 = g_dm_miss; ds0 = g_dm_stamp;
-    double us = d.n ? tick_us() / (double)d.n : 0.0, pt[8] = {0}, ps[6] = {0};
-    if (d.n) for (int i = 0; i < 8; i++) pt[i] = d.pt[i] * us;
-    if (d.n) for (int i = 0; i < 6; i++) ps[i] = i == 5 ? d.ps[5] / (double)d.n : d.ps[i] * us;
-    *draw_us = d.n ? d.tot * us : 0.0;
-    pn_rg_format_draw_pace(*draw_us, g_prof_all ? 1 : g_prof_every, pt, ps, c, b, n);
+    uint64_t now[7] = {VX.description_kept, VX.described, VX.bound_kept, VX.bound, g_dm_hit, g_dm_miss, g_dm_stamp};
+    *draw_us = pn_vkb_draw_pace(&d, tick_us(), g_prof_all ? 1 : g_prof_every, now, was, b, n);
 }
 #include "vka_memu_draw.inc"
 // The state a draw is recorded with, for its lines in the logs of DM_VK_RT_LOG and DM_VK_ZLOG
@@ -3183,8 +3190,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     // PEANUTS(upstream-candidate) begin: reuse the attachment comparison and depth scan if the pass stays open
     int same_targets = R.on && rt_same(rt, has_rt, &R.rt, R.has_rt);
     if (same_targets && ((R.bar_pending && bar_hazard(sh, d)) || (R.clr_bar && att_read(sh, d, 0)))) { g_bar_late++; vka_rp_end_why(PN_RG_END_BAR_HAZARD); same_targets = 0; if (!g_cb) { g_skipped++; return; } }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
-    ubs_tick();   // PEANUTS: DM_VK_UB_STATS
-    int ub_keep = UB.q.n && pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP);   // B2: updates deferred past a pass end meet a draw of another pass too
+    if (DRAW_LIVE_I32(ub_stats_ms, 0) > 0) pn_vkb_ub_stats(&g_ubs, &g_ubs_ov_calls, &g_ubs_ov_scan);   // PEANUTS: DM_VK_UB_STATS
+    int ub_keep = UB.q.n && (pn_rg_rule_on(DRAW_LIVE_I32(rg_rules, -1), PN_RG_RULE_B2_UB_KEEP) || tail_live());   // B2: updates deferred past a pass end meet a draw of another pass too
     if ((same_targets || ub_keep) && UB.q.n && ub_hazard(d, sh, mesh, dw, di, mdi_n, mdi_st)) {   // PEANUTS: bounded draw ranges
         if (R.on) vka_rp_end_why(same_targets ? PN_RG_END_UB_HAZARD : PN_RG_END_TARGETS);
         same_targets = 0;
@@ -3323,7 +3330,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     uint32_t dyn = pn_vkb_dyn_draw(&DY, &VX, &DF);
     if (!mesh) {
         vtx_set(dyn);
-        for (uint32_t st = 0; st < 16; st++) if ((VX.used >> st & 1) && d->vbuf[st].address && d->vbuf[st].size) ub_trk_add(d->vbuf[st].address, d->vbuf[st].size);
+        for (uint32_t st = 0; st < 16; st++) if ((VX.used >> st & 1) && d->vbuf[st].address && d->vbuf[st].size) ub_trk_add(PN_VKB_READ_VERTEX, d->vbuf[st].address, d->vbuf[st].size);
     }
     if (dyn & PN_VKB_DYN_CALLS) dyn_set(dyn);
     if (dyn & PN_VKB_DYN_NOTHING) {   // an empty scissor: nothing drawn
@@ -3340,15 +3347,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         vka_vertex_hook(sh[0]->key, d->vbuf[0].address, d->stream[0].stride, di ? di->ibuf : 0, di ? (int)di->itype : -1, di ? di->base_vertex : 0, dw ? (int32_t)dw->first : 0,
                         dw ? (int32_t)dw->count : (int32_t)di->count, DY.vp[2], DY.vp[3] < 0 ? -DY.vp[3] : DY.vp[3]);
     if (vka_vp_adjust.on) {   // the hook's viewport for this draw; the next draw sets its own (DY.vp holds what the GPU has)
-        VkViewport v2; memcpy(&v2, DY.vp, sizeof v2);
-        float w = v2.width, h = v2.height;
-        float left = w < 0 ? v2.x + w : v2.x, top = h < 0 ? v2.y + h : v2.y, cx = left + vka_vp_adjust.fx * fabsf(w), cy = top + vka_vp_adjust.fy * fabsf(h);
-        v2.x = cx + (v2.x - cx) * vka_vp_adjust.kx; v2.width = w * vka_vp_adjust.kx;
-        v2.y = cy + (v2.y - cy) * vka_vp_adjust.ky; v2.height = h * vka_vp_adjust.ky;
-        if (!g_dyn_filter || memcmp(DY.vp, &v2, sizeof v2) != 0) {
-            memcpy(DY.vp, &v2, sizeof v2);
-            vk.vkCmdSetViewport(g_cb, 0, 1, &v2);
-        }
+        if (pn_vkb_dyn_scale_viewport(&DY, vka_vp_adjust.fx, vka_vp_adjust.fy, vka_vp_adjust.kx, vka_vp_adjust.ky) || !g_dyn_filter)
+            vk.vkCmdSetViewport(g_cb, 0, 1, (const VkViewport *)DY.vp);
         vka_vp_adjust.on = 0;
     }
     if (g_rtl_pass && rtl_room()) {   // DM_VK_RT_LOG: the draw's state, its position attribute and its vertices
@@ -3358,11 +3358,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         pn_vkb_diag_rt_draw(&s);
     }
     if (R.df != VK_FORMAT_UNDEFINED) {   // DM_VK_PARTLOG / DM_VK_ZLOG: the draw's depth state (vka_rp_zstats)
-        int zt = (int)DY.dt, zw = (int)DY.dw, op = (int)DY.dc & 7, dir = !zt ? 0 : op == VK_COMPARE_OP_LESS || op == VK_COMPARE_OP_LESS_OR_EQUAL ? 1 : op == VK_COMPARE_OP_GREATER || op == VK_COMPARE_OP_GREATER_OR_EQUAL ? 2 : 0;
-        g_zs.nd++; g_zs.nt += zt; g_zs.nw += zw; if (zt) g_zs.op[op]++;
-        int flip = dir && g_zdir && dir != g_zdir; if (flip) g_zs.flips++; if (dir) g_zdir = dir;
-        if (zw && (op == VK_COMPARE_OP_ALWAYS || op == VK_COMPARE_OP_NOT_EQUAL)) g_zs.naw++;
-        g_zs.ns += DY.stt != 0; g_zs.nb += DY.dbe != 0; g_zs.nrd += DY.rd != 0;
+        bool flip = pn_vkb_dyn_note_depth(&DY, &g_zs, &g_zdir);
         if (g_zlog_pass && zlog_room()) {
             PnVkbDrawState s;
             draw_state(&s, d, &k, sh, fs, mesh, ind, dw, di);
@@ -3378,6 +3374,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     uint32_t binst = d->b.base_instance;   // PEANUTS: bounded draw ranges
     if (vka_gp_active) vka_gp_note(mesh ? 'm' : 'v', mesh ? sh[7]->key : sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, mesh ? (ind ? 0 : (uint64_t)dw->count) : (uint64_t)(dw ? dw->count : di->count) * inst);
     if (memu_e || ind || mdi_n) vka_ub_trk_mark_all();
+    if (memu_e && (g_diag & PN_VKB_DIAG_ACCESS)) pn_vkb_overlap_mark(PN_VKB_BARRIER_MESH);
+    if (ind && (g_diag & PN_VKB_DIAG_ACCESS)) pn_vkb_overlap_args(ind, mdi, mdi_n, mdi_st);
     vka_rcg_begin();   // PEANUTS: DM_VK_RC_GPU: under the render condition the GPU decides (ended after the draw by vka_exec.c, or at the pass end)
     if (memu_e) {   // through compute: the record's arguments, which the batch's passes wrote (vka_memu_draw.inc)
         VkDeviceSize ro = MB.rec.off + ((VkDeviceSize)memu_e->rec * VKA_MEMU_REC_WORDS + VKA_MEMU_R_DRAW) * 4;
@@ -3396,17 +3394,14 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             vk.vkCmdDrawMeshTasksEXT(g_cb, (uint32_t)dw->count, 1, 1);
         }
     } else if (expand) {   // quads or a line loop: the indices made here, 32-bit, in scratch memory
-        uint32_t count = (uint32_t)(dw ? dw->count : di->count), *src = NULL;
+        uint32_t count = (uint32_t)(dw ? dw->count : di->count);
+        uint8_t *src = NULL;
         uint32_t nout = pn_rg_expanded_count(expand, count);   // PEANUTS: bounded draw ranges
         if (!nout) { if (expand == 1 && count < 4) return; SKIP("expanded draw of %u elements exceeds the Vulkan index count", count); }
         if (di && !(src = read_indices(di->ibuf, di->itype, count))) SKIP("indices at %#llx are not readable: the draw is skipped", (unsigned long long)di->ibuf);
         vka_span s;   // PEANUTS: bounded draw ranges
         if (!vka_scratch(4 * (VkDeviceSize)nout, 4, &s)) { free(src); return; }
-        uint32_t *o = (uint32_t *)s.ptr, base = dw ? (uint32_t)dw->first : 0;
-        #define IX(i) (src ? src[i] : base + (i))
-        if (expand == 1) for (uint32_t q = 0; q < count / 4; q++) { static const uint8_t t[6] = {0, 1, 2, 0, 2, 3}; for (int j = 0; j < 6; j++) o[6 * q + j] = IX(4 * q + t[j]); }
-        else { for (uint32_t i = 0; i < count; i++) o[i] = IX(i); o[count] = IX(0); }
-        #undef IX
+        pn_rg_expand_indices(expand, src, di ? 1u << di->itype : 0, dw ? (uint32_t)dw->first : 0, count, (uint32_t *)s.ptr);
         free(src);
         ib_bind(s.buf, s.off, 4 * (VkDeviceSize)nout, VK_INDEX_TYPE_UINT32);   // PEANUTS: bounded draw ranges
         int q = l6 == 1 ? vka_oq_l6(0, 0) : -1;
@@ -3429,7 +3424,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         VkDeviceSize ibytes;   // PEANUTS: bounded draw ranges
         if (di->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE && !V.idx8) {   // 8-bit indices on a device without them: widened on the CPU
             if (ind) SKIPD(VKS_FEATURE, "an indirect draw of 8-bit indices on a device without them: skipped");
-            uint32_t *src = read_indices(di->ibuf, 0, (uint32_t)di->count); vka_span s;
+            uint8_t *src = read_indices(di->ibuf, 0, (uint32_t)di->count); vka_span s;
             if (!src || !vka_scratch(2 * (VkDeviceSize)di->count + 4, 4, &s)) { free(src); SKIP("8-bit indices at %#llx not readable: skipped", (unsigned long long)di->ibuf); }
             for (int i = 0; i < di->count; i++) ((uint16_t *)s.ptr)[i] = (uint16_t)src[i];
             free(src);
@@ -3439,13 +3434,15 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         } else {
             VkBuffer ib = VK_NULL_HANDLE;
             VkDeviceSize io = 0;
-            uint64_t run = vka_gpu_addr_run(di->ibuf, ind ? UINT64_MAX : (uint64_t)(uint32_t)di->count << di->itype, &ib, &io);   // PEANUTS: bounded index range
+            uint64_t want = ind ? UINT64_MAX : (uint64_t)(uint32_t)di->count << di->itype;
+            uint64_t run = vka_gpu_addr_run(di->ibuf, want, &ib, &io);   // PEANUTS: bounded index range
+            if (!ind && run >= want) tail_bind(PN_VKB_READ_INDEX, di->ibuf, &want, 0, 1u << di->itype, &ib, &io);
             uint32_t how = pn_vkb_index_draw(&IB, &DF, run, ib, io);
             if (how == PN_VKB_INDEX_UNPLACED) SKIPU(UNP_INDEX, di->ibuf, "index buffer at %#llx has no aligned, fully placed index range: skipped", (unsigned long long)di->ibuf);
             ib_set(how);
             ibytes = IB.bytes;
         }
-        if (di->ibuf && ibytes) ub_trk_add(di->ibuf, ibytes);
+        if (di->ibuf && ibytes) ub_trk_add(PN_VKB_READ_INDEX, di->ibuf, ibytes);
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co;
                    if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(1, ind, mdi, mdi_n, mdi_st); }
                    else { if (!vka_gpu_addr(ind, 20, &b, &o) || (o & 3)) SKIPU(UNP_INDIRECT, ind, /* PEANUTS: counted + virtual pools */ "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
@@ -3771,6 +3768,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         if (dp->ind) VRED_ONCE("indirect dispatch of a program with its shared memory in the spill buffer (%016llx): its %llu slices are shared by workgroups that many apart", (unsigned long long)sh[5]->key, (unsigned long long)ns);
     }
     c0_at c0 = {0};
+    if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_op(PN_VKB_OP_DISPATCH);
     walk_all(d, sh);
     if (vka_tex_bc_sync_any_pending() || make_sampled_images(sh, 1)) {   // PEANUTS: sampled images and their BC alias writes before the dispatch's writes (PR #824)
         make_sampled_images(sh, 0);
@@ -3895,6 +3893,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (skip) { vka_barrier(g_cb); g_dispatches++; return; }
     if (vka_gp_active) vka_gp_note('c', sh[5]->key, 0, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
     vka_ub_trk_mark_all();
+    if (dp->ind) ovl_read(PN_VKB_READ_INDIRECT, dp->ind, 12);
     vka_rw_pre(g_cb);   // DM_VK_RANGE_WATCH
     vka_rcg_begin();   // PEANUTS: DM_VK_RC_GPU: under the render condition the GPU decides (ended after the dispatch by vka_exec.c)
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);

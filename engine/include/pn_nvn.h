@@ -14,13 +14,6 @@
 #define PN_NVN_CAP_VERSION 1
 
 /**
- * A grant made while another room is still open takes its room in another lane, so both can give their tails back (Odyssey
- * grants for a second display list before the first one ends, on the same thread, for about a third of its lists). With
- * every lane's room open, the lane granted longest ago is used again: its open room is kept whole.
- */
-#define PN_NVN_CMD_LANES 4
-
-/**
  * The texture IDs the registry holds (`vka_treg.h`).
  */
 #define PN_NVN_DP_TEX_IDS (16 << 20)
@@ -50,6 +43,11 @@
  * Answers a thread remembers, one slot per 64 KB of address.
  */
 #define PN_NVN_SHP_ANSWERS 64
+
+/**
+ * How many names there are.
+ */
+#define PN_NVN_NAMES 739
 
 /**
  * Where a device item's value comes from.
@@ -92,6 +90,28 @@ typedef enum PnNvnPoolUse {
      */
     PnNvnPoolUse_Address,
 } PnNvnPoolUse;
+
+/**
+ * What a switch says, asked when a command first needs it.
+ */
+typedef enum PnNvnRecSwitch {
+    /**
+     * `DM_NVN_CMDSTAT`. The answer has called `pn_nvn_cs_setup`.
+     */
+    PnNvnRecSwitch_Counted,
+    /**
+     * `DM_NVN_REPORT_VALUE_TS`
+     */
+    PnNvnRecSwitch_ReportTime,
+    /**
+     * `DM_VK_B2T_MIRROR`
+     */
+    PnNvnRecSwitch_MirrorCopies,
+    /**
+     * The game profile's `render_cond`; asked every time.
+     */
+    PnNvnRecSwitch_RenderCondition,
+} PnNvnRecSwitch;
 
 /**
  * What to do for a use of guest memory.
@@ -167,51 +187,6 @@ typedef struct PnNvnCapBuf {
     size_t n;
     size_t room;
 } PnNvnCapBuf;
-
-/**
- * One lane's chunk.
- */
-typedef struct PnNvnCmdLane {
-    /**
-     * `cur..end`: the chunk's free bytes. Null: no chunk yet.
-     */
-    uint8_t *cur;
-    uint8_t *end;
-    /**
-     * The open room's start. Null: none.
-     */
-    uint8_t *room;
-    /**
-     * The arena's `seq` at the lane's last grant.
-     */
-    uint64_t seq;
-} PnNvnCmdLane;
-
-/**
- * One thread's lanes. All zero is the empty arena.
- */
-typedef struct PnNvnCmdRooms {
-    struct PnNvnCmdLane lanes[PN_NVN_CMD_LANES];
-    uint64_t seq;
-} PnNvnCmdRooms;
-
-/**
- * A list `nvnCommandBufferCopyCommands` reads.
- *
- * It copies, as in NVN: the game may record over the source's command memory as soon as the copy is made. A CALL into it,
- * read a frame later by the replay, found other records there (Unicorn Overlord: a record size of pixel data, then a jump
- * into unmapped memory). The source's records are copied up to its END, across its JUMPs.
- */
-typedef struct PnNvnCmdSource {
-    /**
-     * The next record; the caller moves it past the one it copied.
-     */
-    const uint8_t *at;
-    /**
-     * Records and JUMPs so far; 0 at first.
-     */
-    uint32_t seen;
-} PnNvnCmdSource;
 
 typedef struct PnNvnDeviceAnswer {
     int32_t value;
@@ -331,6 +306,33 @@ typedef struct PnNvnFrameHost {
 } PnNvnFrameHost;
 
 /**
+ * What recording needs of the host, all of it out of the common way.
+ */
+typedef struct PnNvnRecHost {
+    /**
+     * Makes room for `need` bytes at the write position: asks the game for command memory, or lends some.
+     */
+    void (*room)(PnNvnCommandBuffer *c, uint32_t need);
+    /**
+     * A command names `size` bytes at `at` while there are shader-code pools ([`crate::shader_pools`]); `kind` is a `SHK_*`.
+     */
+    void (*named)(int kind, uint64_t at, uint64_t size);
+    /**
+     * The GPU needs the memory (`gpb_pool_need`).
+     */
+    void (*place)(const void *at, uint64_t size, const char *why);
+    /**
+     * Writes a code address of the game as module and offset.
+     */
+    void (*call_site)(uint64_t at, char *to, size_t size);
+    /**
+     * Whether the guest has not mapped some of `size` bytes.
+     */
+    uint64_t (*unmapped)(size_t at, size_t size);
+    int (*switch_)(enum PnNvnRecSwitch which);
+} PnNvnRecHost;
+
+/**
  * A remembered answer: the pool a range hit, or the gap between two pools a range fell in, with the table's count then.
  * While the count is the same (no `Initialize` or `Finalize` of a shader-code pool since), a range inside that pool or gap
  * has the same answer without the search. All zero holds no range.
@@ -353,6 +355,39 @@ typedef struct PnNvnShpRange {
     uint64_t at;
     uint64_t size;
 } PnNvnShpRange;
+
+/**
+ * An NVN name and the function the game gets for it.
+ */
+typedef struct PnNvnImpl {
+    const char *name;
+    const void *call;
+} PnNvnImpl;
+
+/**
+ * The entries of `nvn_entry.S`.
+ */
+typedef struct PnNvnEntries {
+    const void *unimplemented;
+    const void *big_stack;
+    const void *profiled;
+} PnNvnEntries;
+
+/**
+ * The thunks find a slot by its place: 16 bytes each.
+ */
+typedef struct PnNvnSlot {
+    /**
+     * The calls, while they are counted. Raised by the game's threads, read as an atomic.
+     */
+    uint64_t cnt;
+    const void *call;
+} PnNvnSlot;
+
+/**
+ * A C string that stays.
+ */
+typedef const char *PnNvnName;
 
 /**
  * A chunk's header. The host writes all of them as they are; `codec` is 0 and `stored` is `raw`.
@@ -380,6 +415,28 @@ extern "C" {
  * The live shader-code pools of the table. The recorder asks for a use only while it is not 0.
  */
 extern int32_t pn_nvn_shp_live;
+
+/**
+ * The names, in the slots' order.
+ */
+extern const PnNvnName nvn_names[PN_NVN_NAMES];
+
+extern struct PnNvnSlot nvn_slot[PN_NVN_NAMES];
+
+/**
+ * The implementations that run on the large host stack.
+ */
+extern const void *nvn_big_real[PN_NVN_NAMES];
+
+/**
+ * `DM_NVN_PROF`: what the timing entry calls.
+ */
+extern const void *nvn_real[PN_NVN_NAMES];
+
+/**
+ * `DM_NVN_PROF`: the time in each since the last frame, by the platform's clock. Raised and read as atomics.
+ */
+extern uint64_t nvn_prof_ticks[PN_NVN_NAMES];
 
 /**
  * Visits every address and pointer in a record's payload of `size` bytes with its header. 0: an op the walk does not know, a
@@ -472,11 +529,10 @@ void pn_nvn_cap_buf_free(struct PnNvnCapBuf *b);
  * `nvnCommandBufferAddCommandMemory`. `log_calls` is `DM_NVN_CBLOG`. `false`: the host has lent all it may.
  *
  * # Safety
- * `o` must point to an initialized command buffer whose recording is in memory it was given, `rooms` to the calling thread's
- * rooms, zeroed at first, and `pool` to a memory pool or be null.
+ * `o` must point to an initialized command buffer whose recording is in memory it was given, and `pool` to a memory pool or be
+ * null.
  */
 bool pn_nvn_cmd_add(PnNvnCommandBuffer *o,
-                    struct PnNvnCmdRooms *rooms,
                     const PnNvnMemoryPool *pool,
                     int64_t offset,
                     size_t size,
@@ -504,45 +560,14 @@ void pn_nvn_cmd_asks(const PnNvnCommandBuffer *o, uint32_t need, bool log_calls)
  * As for [`pn_nvn_cmd_add`].
  */
 bool pn_nvn_cmd_lend(PnNvnCommandBuffer *o,
-                     struct PnNvnCmdRooms *rooms,
                      uint32_t need,
                      uint64_t frame,
                      bool reuse_old);
 
 /**
- * `nvnCommandBufferEndRecording`, after the END: a recording that ended in the room handed out last gives the room's tail
- * back, and its command buffer's segment ends there.
- *
- * # Safety
- * As for [`pn_nvn_cmd_add`].
- */
-void pn_nvn_cmd_end(PnNvnCommandBuffer *o,
-                    struct PnNvnCmdRooms *rooms);
-
-/**
- * The bytes of the record at `from.at`, after following the JUMPs there; 0 at the list's end. `unmapped` says whether the
- * guest has not mapped some of `n` bytes at an address.
- *
- * # Safety
- * `from` must point to a source; `unmapped` must be right about its records' memory.
- */
-uint32_t pn_nvn_cmd_next(struct PnNvnCmdSource *from,
-                         uint64_t (*unmapped)(size_t at, size_t n));
-
-/**
  * Whether they are on, before the first count.
  */
 void pn_nvn_cs_setup(bool on);
-
-/**
- * A record's type is known.
- */
-void pn_nvn_cs_op(uint32_t op, uint32_t size);
-
-/**
- * A record takes `size` bytes.
- */
-void pn_nvn_cs_record(uint32_t size);
 
 /**
  * The line, when it is due at this frame.
@@ -948,6 +973,128 @@ void pn_nvn_stage_key(const PnNvnShaderData *sd,
                       uint8_t *key);
 
 /**
+ * Before the game's first command.
+ *
+ * # Safety
+ * `host` must point to it.
+ */
+void pn_nvn_rec_setup(const struct PnNvnRecHost *host);
+
+/**
+ * `nvnCommandBufferDispatchCompute`, or `DispatchComputeIndirect` if `ind` is not 0: the GPU then reads the three group counts
+ * there. `caller` is the game's call.
+ *
+ * # Safety
+ * `c` must point to a command buffer.
+ */
+void pn_nvn_rec_dispatch(PnNvnCommandBuffer *c,
+                         int x,
+                         int y,
+                         int z,
+                         uint64_t ind,
+                         uint64_t caller);
+
+/**
+ * Whether a mesh draw is recorded: the replay does not look ahead for one before (`rt-rendergraph`).
+ */
+bool pn_nvn_rec_meshes(void);
+
+/**
+ * `nvnCommandBufferEvaluateDlss`: the parameters as they are now.
+ *
+ * # Safety
+ * As the game's call: a network and parameters initialized by this crate, whose textures are null or readable. `caller` is that
+ * call.
+ */
+void pn_nvn_rec_dlss(PnNvnCommandBuffer *c,
+                     const void *network,
+                     const void *parameters,
+                     uint64_t caller);
+
+/**
+ * A record with a fence or a wait exists: recorded by the game, or read from a capture.
+ */
+void pn_nvn_rec_note_waits(void);
+
+/**
+ * Whether there is one.
+ */
+bool pn_nvn_rec_waits(void);
+
+/**
+ * `nvnCommandBufferSetRenderTargets`.
+ *
+ * # Safety
+ * As the game's call: `n` colours and their views, each of the arrays and entries null or readable. `caller` is that call.
+ */
+void pn_nvn_rec_targets(PnNvnCommandBuffer *c,
+                        int n,
+                        const PnNvnTexture *const *colors,
+                        const uint16_t (*const *views)[8],
+                        const PnNvnTexture *depth,
+                        const uint16_t (*depth_view)[8],
+                        uint64_t caller);
+
+/**
+ * `nvnCommandBufferClearTexture`, or `ClearTextureui`: a region with the given value, by the channels of `mask`.
+ *
+ * # Safety
+ * As the game's call: `view` null or readable, the others readable. `caller` is that call.
+ */
+void pn_nvn_rec_clear_texture(PnNvnCommandBuffer *c,
+                              const PnNvnTexture *texture,
+                              const uint16_t (*view)[8],
+                              const int32_t (*region)[6],
+                              const uint32_t (*value)[4],
+                              bool is_uint,
+                              int mask,
+                              uint64_t caller);
+
+/**
+ * `nvnCommandBufferCopyBufferToTexture`, or `CopyTextureToBuffer`: `buffer` is the source, or the destination.
+ *
+ * # Safety
+ * As the game's call: `texture` and `view` null or readable, `region` readable. `caller` is that call.
+ */
+void pn_nvn_rec_copy_buffer(PnNvnCommandBuffer *c,
+                            bool to_texture,
+                            uint64_t buffer,
+                            const PnNvnTexture *texture,
+                            const uint16_t (*view)[8],
+                            const int32_t (*region)[6],
+                            int flags,
+                            uint64_t caller);
+
+/**
+ * `nvnCommandBufferCopyTextureToTexture`.
+ *
+ * # Safety
+ * As the game's call: the views null or readable, the others readable. `caller` is that call.
+ */
+void pn_nvn_rec_copy_texture(PnNvnCommandBuffer *c,
+                             const PnNvnTexture *src,
+                             const uint16_t (*src_view)[8],
+                             const int32_t (*src_region)[6],
+                             const PnNvnTexture *dst,
+                             const uint16_t (*dst_view)[8],
+                             const int32_t (*dst_region)[6],
+                             int flags,
+                             uint64_t caller);
+
+/**
+ * `nvnCommandBufferDownsample`, or `DownsampleTextureView`: a multisample texture resolved into one with a single sample, whole.
+ *
+ * # Safety
+ * As the game's call: the views null or readable, the textures readable. `caller` is that call.
+ */
+void pn_nvn_rec_downsample(PnNvnCommandBuffer *c,
+                           const PnNvnTexture *src,
+                           const uint16_t (*src_view)[8],
+                           const PnNvnTexture *dst,
+                           const uint16_t (*dst_view)[8],
+                           uint64_t caller);
+
+/**
  * The switches, before the first pool.
  */
 void pn_nvn_shp_setup(bool place, bool log_uses);
@@ -993,6 +1140,36 @@ bool pn_nvn_shp_holds(struct PnNvnShpAnswer *answers, uint64_t a, uint64_t n);
  * The summary of the log, at a present that has one.
  */
 void pn_nvn_shp_report(uint64_t presents);
+
+/**
+ * Fills the slots, before the game runs: `c` are the `n` implementations of the C files.
+ *
+ * # Safety
+ * `c`, unless `n` is 0, and `entries` must point to them.
+ */
+void pn_nvn_slots_fill(const struct PnNvnImpl *c,
+                       size_t n,
+                       const struct PnNvnEntries *entries,
+                       bool profile);
+
+/**
+ * The function a game gets for a name; null for one there is not.
+ *
+ * # Safety
+ * `name` must be null or a C string.
+ */
+const void *pn_nvn_lookup(const char *name, bool counted);
+
+/**
+ * An unimplemented function was called: the first time each, its name and arguments (`nvn_entry.S`).
+ *
+ * # Safety
+ * `slot` must be one of [`nvn_slot`].
+ */
+uint64_t nvn_unimpl_c(const struct PnNvnSlot *slot,
+                      uint64_t x0,
+                      uint64_t x1,
+                      uint64_t x2);
 
 #ifdef __cplusplus
 }  // extern "C"

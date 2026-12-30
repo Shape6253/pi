@@ -1438,6 +1438,14 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) readback_log;
     /**
+     * `DM_NVN_OVERLAP_STATS`: frames between two reports of what an early `nvnSyncWait` could save (`<= 0` = off, default `0`).
+     */
+    PN_ATOMIC(int32_t) nvn_overlap_stats;
+    /**
+     * `DM_NVN_TAIL_RELEASE`: `nvnSyncWait` returns at the frame's tail (`0` = off, `1` = on, `2` = on and checked, default `0`).
+     */
+    PN_ATOMIC(int32_t) nvn_tail_release;
+    /**
      * `DM_FPS_HOLD`: allow late frames to raise hold above vsync target.
      */
     PN_ATOMIC(bool) fps_hold;
@@ -1517,6 +1525,10 @@ typedef struct PnLiveControls {
      * `DM_VK_PRESENT_GRID`: align desired present timestamps to panel refresh grid (default `true`).
      */
     PN_ATOMIC(bool) present_grid;
+    /**
+     * `DM_VK_FG_GRID`: generated frames and the game frames between them each get their own refresh of the measured panel grid (default `false`).
+     */
+    PN_ATOMIC(bool) fg_grid;
     /**
      * `DM_VK_ACQ_CPU_WAIT`: the present thread waits on the CPU until the acquired swapchain image is free, before its copy goes to the queue (default `false`).
      */

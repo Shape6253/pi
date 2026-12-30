@@ -46,7 +46,7 @@ pub struct PnLiveControls {
     /// `DM_VK_TEX_STATS`: up to 8 fragment shader keys to inspect sampled textures.
     pub tex_stats_keys: [AtomicU64; 8],
 
-    // ---- 32-bit atomic controls (143 fields: generation + 24 quick-menu + 118 Vulkan live controls) ----
+    // ---- 32-bit atomic controls (144 fields: generation + 24 quick-menu + 119 Vulkan live controls) ----
     /// Monotonic generation bumped when any control updates, replacing `vka_env_gen`.
     pub generation: AtomicU32,
 
@@ -347,6 +347,10 @@ pub struct PnLiveControls {
     pub pso_miss_budget_ms: AtomicI32,
     /// `DM_VK_READBACK_LOG`: non-zero = log the images a companion texture readback looked at, at most every 5 s (default `0`).
     pub readback_log: AtomicI32,
+    /// `DM_NVN_OVERLAP_STATS`: frames between two reports of what an early `nvnSyncWait` could save (`<= 0` = off, default `0`).
+    pub nvn_overlap_stats: AtomicI32,
+    /// `DM_NVN_TAIL_RELEASE`: `nvnSyncWait` returns at the frame's tail (`0` = off, `1` = on, `2` = on and checked, default `0`).
+    pub nvn_tail_release: AtomicI32,
 
     // ---- Boolean atomic controls (104 fields: 17 quick-menu + 87 Vulkan live controls) ----
     /// `DM_FPS_HOLD`: allow late frames to raise hold above vsync target.
@@ -390,6 +394,8 @@ pub struct PnLiveControls {
     pub present_frame_rate: AtomicBool,
     /// `DM_VK_PRESENT_GRID`: align desired present timestamps to panel refresh grid (default `true`).
     pub present_grid: AtomicBool,
+    /// `DM_VK_FG_GRID`: generated frames and the game frames between them each get their own refresh of the measured panel grid (default `false`).
+    pub fg_grid: AtomicBool,
     /// `DM_VK_ACQ_CPU_WAIT`: the present thread waits on the CPU until the acquired swapchain image is free, before its copy goes to the queue (default `false`).
     pub acq_cpu_wait: AtomicBool,
     /// `DM_VK_PRESENT_TRACE`: log display timing feedback per present (default `false`).
@@ -769,10 +775,13 @@ impl PnLiveControls {
             reup_log_ms: AtomicI32::new(0),
             pso_miss_budget_ms: AtomicI32::new(-1),
             readback_log: AtomicI32::new(0),
+            nvn_overlap_stats: AtomicI32::new(0),
+            nvn_tail_release: AtomicI32::new(0),
 
             lsfg_gen_prewait: AtomicBool::new(true),
             present_frame_rate: AtomicBool::new(true),
             present_grid: AtomicBool::new(true),
+            fg_grid: AtomicBool::new(false),
             acq_cpu_wait: AtomicBool::new(false),
             present_trace: AtomicBool::new(false),
             present_by_storage: AtomicBool::new(true),
@@ -1105,6 +1114,9 @@ impl PnLiveControls {
             }
             "DM_VK_PRESENT_PREWAIT" => {
                 self.present_prewait.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
+            "DM_VK_FG_GRID" => {
+                self.fg_grid.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
             }
             "DM_VK_ACQ_CPU_WAIT" => {
                 self.acq_cpu_wait.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
@@ -1548,6 +1560,12 @@ impl PnLiveControls {
             "DM_VK_READBACK_LOG" => {
                 self.readback_log.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
             }
+            "DM_NVN_OVERLAP_STATS" => {
+                self.nvn_overlap_stats.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
+            }
+            "DM_NVN_TAIL_RELEASE" => {
+                self.nvn_tail_release.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
+            }
             "DM_VK_GAR_MEMO" => {
                 self.gar_memo.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
             }
@@ -1957,6 +1975,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_FRAME_RATE_HOLD",
     "DM_VK_PRESENT_GATE_WAIT",
     "DM_VK_PRESENT_GRID",
+    "DM_VK_FG_GRID",
     "DM_VK_PRESENT_PREWAIT",
     "DM_VK_ACQ_CPU_WAIT",
     "DM_VK_PRESENT_TRACE",
@@ -2148,6 +2167,8 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_UPLOAD_MT_BCN",
     "DM_VK_RG_RULES",
     "DM_VK_READBACK_LOG",
+    "DM_NVN_OVERLAP_STATS",
+    "DM_NVN_TAIL_RELEASE",
     "DM_VK_DEPTH_OFF_OP",
     "DM_VK_DEPTH_EQ_RELAX",
 ];

@@ -97,7 +97,7 @@ typedef struct {
     uint32_t push_desc_qcom_old_off;   // game.tsv push_desc_qcom_old off (rt-vk-backend pipeline/layouts.rs)
     uint32_t avc_low_latency;   // game.tsv avc_low_latency (movie_avc_android.c)
     uint32_t movie_nv12_colorspace;   // game.tsv movie_nv12_colorspace (hle_movie.c)
-    uint32_t sb_gw;   // game.tsv sb_gw on (vka_draw.c stage_writes)
+    uint32_t tail_declared_sizes;   // game.tsv tail_declared_sizes on (vka_draw.c ssbo_desc, DM_NVN_TAIL_RELEASE)
     uint32_t image_raw32;   // profile image_raw32 (vka_tex_desc.c id_view)
     uint32_t tbuf_copy_off;   // game.tsv tbuf_copy off (vka_draw.c tbuf_view)
     uint32_t sparse_plain_all;   // profile sparse_plain_all: 0 not set (the replay's default, on), 1 on, 2 off (vka_sparse_plain.h; rt-texture content.rs / vka_tex_sync.c vka_tex_mirror_mip)
@@ -135,7 +135,7 @@ extern dm_game_profile_t g_profile;   // the loaded profile; zeroed (all "off"/0
 // caller to LOG and refuse to start with (never falls back to defaults: a schema or bounds mismatch is a hard stop, not game-specific guessing).
 const char *profile_rt_load(const char *path);
 
-// Profile switches whose default became on for every game keep an environment override, so a device A/B needs no rebuilt profile: DM_<KEY>=0 / 1
+// Some profile switches (profile_rt.c env_keys) have an environment override, so a device A/B needs no rebuilt profile: DM_<KEY>=0 / 1
 // (env-<title ID>.txt; unset: the profile's value). Call right after profile_rt_load. Writes "KEY=v ..." for what it changed into msg ("" for nothing)
 void profile_rt_env_overrides(char *msg, size_t n);
 

@@ -126,7 +126,7 @@ static void qt_init(void) {
     if (n > 65536u) n = 65536u;
     if (n > 0u && (g_qt = calloc((size_t)n, sizeof *g_qt))) g_qtn = n;
 }
-int vka_qtrace_on(void) { pthread_once(&g_qt_once, qt_init); return g_qtn > 0; }
+static int vka_qtrace_on(void) { pthread_once(&g_qt_once, qt_init); return g_qtn > 0; }
 void vka_qtrace(int kind, uint64_t q, uint64_t fence, uint64_t x, uint32_t a, uint32_t b, uint32_t c, uint32_t d, const volatile void *w) {
     if (!vka_qtrace_on()) return;
     uint64_t t = wns();
@@ -450,7 +450,7 @@ uint64_t gpb_sub_commit(void) {
     { int bad, bi; const uint8_t *bv; int n = j.nh; j.nh = vka_cmd_keep(j.h, n, &bad, &bi, &bv);   // a handle that names no record would fault in the walk below (vka_cmdhandle.h)
       if (bad) VRED_ONCE("submit: command handle %d of %d is %p, which names no record: left out (%d of this submission)", bi, n, (const void *)bv, bad); }
     j.fence = vka_fence_next(); j.frame = vka_frame();
-    if (nvn_recorded_cmd_sync()) {
+    if (pn_nvn_rec_waits()) {
         int cap = 0;
         for (int i = 0; i < j.nh; i++) fence_syncs(j.h[i], j.fence, 0, &j, &cap);
     }

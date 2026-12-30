@@ -1734,6 +1734,21 @@ uint64_t pn_rg_arg_span(uint32_t n, uint32_t stride, uint32_t record_bytes);
 uint32_t pn_rg_expanded_count(int32_t expand, uint32_t count);
 
 /**
+ * Writes the 32-bit indices of a primitive Vulkan has no topology for: `count` vertices as quads (`expand` 1: two triangles
+ * each) or as a line loop closed by its first vertex, [`pn_rg_expanded_count`] of them. `src` holds the draw's own indices of
+ * `size` bytes (1, 2, else 4); null: the vertices from `base` on.
+ *
+ * # Safety
+ * `src` must be null or hold `count` indices, and `out` have room for the expanded count.
+ */
+void pn_rg_expand_indices(int32_t expand,
+                          const uint8_t *src,
+                          uint32_t size,
+                          uint32_t base,
+                          uint32_t count,
+                          uint32_t *out);
+
+/**
  * Check whether an open render pass can keep its colour storeOps across a draw (`vka_imgstore.h`).
  */
 bool pn_rg_keeps_color_store(uint8_t c_load, uint8_t c_dc, uint8_t rmask, uint8_t img_mask);
@@ -1850,6 +1865,19 @@ void pn_rg_shadow_stats(struct PnRenderGraph *rg, struct PnRgShadowStats *out);
  * `rg` from `pn_rg_create` or null; `buf` valid for `len` bytes when `len > 0`.
  */
 size_t pn_rg_shadow_summary(struct PnRenderGraph *rg, char *buf, size_t len);
+
+/**
+ * Counts an attachment of a pass that begins: its load op (`load`: 0 load, 1 clear, 2 don't care) and store op, and its
+ * `bytes` when they are loaded or stored. Read by the statistics on another thread.
+ *
+ * # Safety
+ * `ops` holds the 5 counts of its kind of attachment, `bytes_by` the 2.
+ */
+void pn_rg_count_attachment(uint64_t *ops,
+                            uint64_t *bytes_by,
+                            uint32_t load,
+                            bool store,
+                            uint64_t bytes);
 
 /**
  * Formats render-pass end statistics since the previous call into `out` (NUL-terminated)

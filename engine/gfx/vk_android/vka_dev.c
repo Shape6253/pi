@@ -15,6 +15,7 @@
 #include "../../include/pn_memory.h"   // the upload batches' staging cap under the HAL's advice (pn_mem_up_cap, crates/rt-memory trim.rs)
 #include "../../include/pn_scheduler.h"
 #include "../../include/pn_vk_backend.h"   // the ring of timeline values the host signals (tlsig.rs)
+#include "../../host/dm_mod.h"
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
 #include "../../include/pn_engine_config.h"
 static inline const struct PnEngineConfig *dev_rt_cfg_ensure(void) {
@@ -31,6 +32,16 @@ static inline float dev_live_f32(PN_ATOMIC(uint32_t) *bits_field, float def) {
     memcpy(&f, &bits, sizeof f);
     return f;
 }
+#define DEV_LIVE(field, def) \
+    ({ struct PnLiveControls *l_ = vka_rt_live(); l_ ? atomic_load_explicit(&l_->field, memory_order_acquire) : (def); })
+#define DEV_CFG(field, def) \
+    ({ const struct PnEngineConfig *c_ = vka_rt_cfg(); c_ ? c_->field : (def); })
+#define DEV_LIVE_F32(field, def) \
+    ({ struct PnLiveControls *l_ = vka_rt_live(); l_ ? dev_live_f32(&l_->field, (def)) : (def); })
+#else
+#define DEV_CFG(field, def) (def)
+#define DEV_LIVE(field, def) (def)
+#define DEV_LIVE_F32(field, def) (def)
 #endif
 // One "[auto] KEY=value because driver_id=N (name)" line for each automatic default by driver this device takes (vka_auto.h), once per run at device creation; a switch
 // that is set (env.txt, the launcher, live control before this point) prints nothing: its value is the player's
@@ -87,6 +98,7 @@ static uint32_t read_ram_total_mb(void) {
 
 static void *completion_main(void *arg);
 static void tl_host_init(void);   // "Host-signalled timelines" below
+static VkSemaphore g_cuts;   // the timeline the parts in front of a frame's tail signal (vka_submit_part)
 // ---------- The host's floating-point environment (vka_fpenv.h) ----------
 int vka_fp_guest(void) {
     static _Atomic int v = -1;
@@ -753,6 +765,7 @@ static int init_once(void) {
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
     if ((r = vk.vkCreateSemaphore(V.dev, &sci, NULL, &V.tl))) { VRED("timeline semaphore %d", r); return 0; }
+    if (vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_cuts)) g_cuts = VK_NULL_HANDLE;   // (then no cut is ever seen: the fences wait for their submissions)
     tl_host_init();
     pthread_t th; if (pthread_create(&th, NULL, completion_main, NULL)) { VRED("cannot start the completion thread"); return 0; }
     pthread_detach(th);
@@ -920,7 +933,7 @@ VkResult vka_host_signal(VkSemaphore s, uint64_t v) {
     return vk.vkSignalSemaphore(V.dev, &si);
 }
 
-static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal, VkFence fence);
+static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore also, uint64_t also_v, VkFence fence);
 // Every vka_submit's time waiting for the queue's lock and in the driver's vkQueueSubmit, and the calls (cumulative; the pace cost line, vka_perf.c)
 static _Atomic uint64_t g_qs_lock_ns, g_qs_call_ns, g_qs_n;
 void vka_submit_stats(uint64_t *lock_ns, uint64_t *call_ns, uint64_t *n) { *lock_ns = g_qs_lock_ns; *call_ns = g_qs_call_ns; *n = g_qs_n; }
@@ -929,18 +942,24 @@ static _Atomic uint64_t g_qh_ns[4];
 void vka_qhold_add(int k, uint64_t ns) { g_qh_ns[k & 3] += ns; }
 void vka_qhold_stats(uint64_t *v) { for (int i = 0; i < 4; i++) v[i] = g_qh_ns[i]; }
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal) {
-    return submit_x(cb, signal, nwait, wait, wait_vals, stages, bin_signal, VK_NULL_HANDLE);
+    return submit_x(cb, signal, nwait, wait, wait_vals, stages, bin_signal, 0, VK_NULL_HANDLE);
 }
 // A submission with a fence of its own (vka_exec.c: a commit no timeline value signals yet, whose command buffer slot is reused once that fence is reached)
 VkResult vka_submit_fence(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate) {
     VkSemaphore gs = gate ? vka_gate_sem() : VK_NULL_HANDLE; VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    return submit_x(cb, signal, gs ? 1 : 0, &gs, &gate, &st, VK_NULL_HANDLE, fence);
+    return submit_x(cb, signal, gs ? 1 : 0, &gs, &gate, &st, VK_NULL_HANDLE, 0, fence);
 }
-static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal, VkFence fence) {
+// A part of a submission (vka_exec.c). cut: the value it signals on the cuts' timeline once the GPU has done it and all before it (DM_NVN_TAIL_RELEASE), 0 = none
+VkResult vka_submit_part(VkCommandBuffer cb, uint64_t gate, uint64_t cut) {
+    VkSemaphore gs = gate ? vka_gate_sem() : VK_NULL_HANDLE;
+    VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    return submit_x(cb, 0, gs ? 1 : 0, &gs, &gate, &st, cut ? g_cuts : VK_NULL_HANDLE, cut, VK_NULL_HANDLE);
+}
+static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore also, uint64_t also_v, VkFence fence) {   // also: a second semaphore to signal (also_v: a timeline's value)
     VkSemaphore sig[2]; uint64_t sv[2]; uint32_t ns = 0;
     VkFence hf = signal && V.tl_host ? tls_fence() : VK_NULL_HANDLE;   // host-signalled timelines: the fence after which the host signals `signal`
     if (signal && !hf) { sig[ns] = V.tl; sv[ns++] = signal; }
-    if (bin_signal) { sig[ns] = bin_signal; sv[ns++] = 0; }
+    if (also) { sig[ns] = also; sv[ns++] = also_v; }
     // The waits, and one more for the sparse binds queued before it (vks_queue_locked)
     VkSemaphore ws[9]; uint64_t wv[9]; VkPipelineStageFlags wst[9];
     if (nwait > 8) { VRED_ONCE("vka_submit: %u waits, at most 8 taken: the rest are dropped", nwait); nwait = 8; }
@@ -982,18 +1001,19 @@ uint64_t vka_fence_queued(void) { return __atomic_load_n(&V.tl_queued, __ATOMIC_
 // Fence n is reserved by the submission that signals timeline value n. The completion thread waits for the timeline, then runs that submission's CPU-side effects in order
 // and only then publishes n as done: a SyncWait that returns has seen the events and counters of everything before it, as nvn_mtl.m's post_complete does
 enum { POST_RING = 4096 };
-typedef struct { uint64_t fence; void *ops; int n; void (*run)(void *, int); } post_rec;
+typedef struct { uint64_t fence; void *ops; int n; void (*run)(void *, int); uint64_t cut; } post_rec;   // cut: see completion_main
 static post_rec g_post[POST_RING];
 typedef struct after_rec { struct after_rec *next; uint64_t fence; void (*fn)(void *); void *arg; } after_rec;
 static after_rec *g_after;
 static uint64_t g_fence, g_submitted, g_done;
+static uint64_t g_released;   // the last submission the game may go on after though its tail still runs (completion_main); it counts only ahead of g_done
 static pthread_mutex_t g_fmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_fcv = PTHREAD_COND_INITIALIZER, g_scv = PTHREAD_COND_INITIALIZER;
 static int g_comp_idle;   // the completion thread sleeps on g_scv (under g_fmu): vka_fence_post wakes it only then
 
 uint64_t vka_fence_last(void) { return __atomic_load_n(&g_fence, __ATOMIC_ACQUIRE); }
 uint64_t vka_fence_next(void) { pthread_mutex_lock(&g_fmu); uint64_t f = g_fence + 1; __atomic_store_n(&g_fence, f, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_fmu); return f; }
-void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {
+void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *, int), uint64_t cut) {
     pthread_mutex_lock(&g_fmu);
     while (g_post[fence % POST_RING].fence && g_post[fence % POST_RING].fence != fence) pthread_cond_wait(&g_fcv, &g_fmu);   // that slot's earlier fence has not completed yet
     {   // (diagnostic) a second record for one fence replaces the first; a record for a fence already done never runs
@@ -1001,7 +1021,7 @@ void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *, int)) 
         if (o->fence == fence && atomic_fetch_add(&k, 1) < 8) VRED("fence %llu: a second set of completion effects (%d ops) replaces the first (%d ops, %p)", (unsigned long long)fence, n, o->n, o->ops);
         else if (fence <= g_done && atomic_fetch_add(&k, 1) < 8) VRED("fence %llu: completion effects (%d ops) posted after the fence was done (done %llu): they never run", (unsigned long long)fence, n, (unsigned long long)g_done);
     }
-    g_post[fence % POST_RING] = (post_rec){fence, ops, n, run};
+    g_post[fence % POST_RING] = (post_rec){fence, ops, n, run, cut};
     if (fence > g_submitted) g_submitted = fence;
     vkcw_wake(&g_scv, g_comp_idle);   // only while it sleeps (vka_compwake.h)
     pthread_mutex_unlock(&g_fmu);
@@ -1020,8 +1040,11 @@ void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {
     vka_after_drain();
 }
 uint64_t vka_done(void) { return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
-int vka_wait_done(uint64_t fence, uint64_t timeout_ns) {
-    if (vka_done() >= fence) return 1;
+uint64_t vka_released(void) {
+    uint64_t r = __atomic_load_n(&g_released, __ATOMIC_ACQUIRE), d = vka_done();
+    return r > d ? r : d;
+}
+static int wait_mark(const uint64_t *mark, uint64_t fence, uint64_t timeout_ns) {   // mark: g_done or g_released
     if (!timeout_ns) return 0;
     int cw = vka_worker_cpu_wait(fence);   // a queue the replay parked at a GPU wait (vka_qsched.h), or a gate, holding this fence back goes on once the worker is stuck
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
@@ -1029,11 +1052,29 @@ int vka_wait_done(uint64_t fence, uint64_t timeout_ns) {
     dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull);
     uint64_t wd = vka_wd_enter(VKA_WD_GUEST_WAIT);
     pthread_mutex_lock(&g_fmu);
-    while (g_done < fence) if (pthread_cond_timedwait(&g_fcv, &g_fmu, &dl)) break;
-    int ok = g_done >= fence; pthread_mutex_unlock(&g_fmu);
+    while (g_done < fence && *mark < fence) if (pthread_cond_timedwait(&g_fcv, &g_fmu, &dl)) break;
+    int ok = g_done >= fence || *mark >= fence; pthread_mutex_unlock(&g_fmu);
     vka_wd_leave(wd);
     vka_worker_cpu_wait_end(cw);
     return ok;
+}
+int vka_wait_done(uint64_t fence, uint64_t timeout_ns) { return vka_done() >= fence || wait_mark(&g_done, fence, timeout_ns); }
+int vka_wait_released(uint64_t fence, uint64_t timeout_ns) { return vka_released() >= fence || wait_mark(&g_released, fence, timeout_ns); }
+// The replay's own waits for a submission it has handed to the queue (rt-vk-backend tail.rs): until it is released, and until the end of the one that is
+static void replay_wait(const uint64_t *mark, uint64_t fence) {
+    pthread_mutex_lock(&g_fmu);
+    while (g_done < fence && *mark < fence) pthread_cond_wait(&g_fcv, &g_fmu);
+    pthread_mutex_unlock(&g_fmu);
+}
+void vka_tail_wait(uint64_t fence) { replay_wait(&g_released, fence); }
+void vka_tail_settle(pthread_mutex_t *held) {   // before a change of what a released tail may still use
+    uint64_t r = vka_released();
+    if (r <= vka_done()) return;
+    uint64_t t0 = now_ns();
+    if (held) pthread_mutex_unlock(held);
+    replay_wait(&g_done, r);
+    if (held) pthread_mutex_lock(held);
+    pn_vkb_tail_settled(now_ns() - t0);
 }
 void vka_after(uint64_t fence, void (*fn)(void *), void *arg) {
     pthread_mutex_lock(&g_fmu);
@@ -1154,13 +1195,8 @@ uint64_t vka_gate_add(volatile uint32_t *w, uint32_t mode, uint32_t value, uint6
     if (ev) *ev = VK_NULL_HANDLE;
     static int ev_on = -1;
     if (ev_on < 0) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-        const struct PnEngineConfig *cfg = vka_rt_cfg();
-        int gate_ev = cfg ? (cfg->dev.gate_event ? 1 : 0) : 1;
-        int ew = cfg ? cfg->dev.event_wait : 1;
-#else
-        int gate_ev = 1, ew = 1;
-#endif
+        int gate_ev = DEV_CFG(dev.gate_event, 1) ? 1 : 0;
+        int ew = DEV_CFG(dev.event_wait, 1);
         ev_on = gate_ev && ew != 3 && vk.vkCreateEvent && vk.vkSetEvent && vk.vkCmdWaitEvents && vk.vkDestroyEvent;
     }
     pthread_mutex_lock(&g_gmu);
@@ -1269,12 +1305,7 @@ uint64_t vka_wd_last(int *call) { uint64_t l = atomic_load(&g_wd_last); if (call
 uint64_t vka_wd_dumps(void) { return atomic_load(&g_wd_dumps); }
 static uint64_t wd_setting_ms(void) {   // DM_VK_WATCHDOG in ms, 0 = off (a test's vka_wd_test_config turns it on with its own threshold)
     uint64_t t = atomic_load(&g_wd_thresh_ms); if (t) return t;
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    double s = live ? (double)dev_live_f32(&live->watchdog_s_bits, 0.0f) : 0.0;
-#else
-    double s = 0.0;
-#endif
+    double s = (double)DEV_LIVE_F32(watchdog_s_bits, 0.0f);
     return s > 0 ? (uint64_t)(s * 1000.0) : 0;
 }
 
@@ -1421,12 +1452,7 @@ static void wd_wrap(void) {   // at device creation: the driver's pointers (afte
 static _Atomic int g_hung;
 int vka_hung(void) { return atomic_load_explicit(&g_hung, memory_order_acquire); }
 uint64_t vka_hang_ns(void) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    double s = live ? (double)dev_live_f32(&live->hang_s_bits, 6.0f) : 6.0;
-#else
-    double s = 6.0;
-#endif
+    double s = (double)DEV_LIVE_F32(hang_s_bits, 6.0f);
     if (!(s > 0.5)) s = 6.0;
     return (uint64_t)(s * 1e9);
 }
@@ -1438,12 +1464,7 @@ static void hang_declare(uint64_t want, uint64_t at, double s, const char *what)
 // vendor's fault codes. Called once, after the hang lines
 static void fault_report(void) {
     if (!g_fault_on) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-        const struct PnEngineConfig *cfg = vka_rt_cfg();
-        int fault_off = cfg && cfg->dev.device_fault_env_set && !cfg->dev.device_fault;
-#else
-        int fault_off = 0;
-#endif
+        int fault_off = DEV_CFG(dev.device_fault_env_set, 0) && !DEV_CFG(dev.device_fault, 1);
         VLOG("GPU hang: the driver reports no fault details (VK_EXT_device_fault %s)", fault_off ? "off: DM_VK_DEVICE_FAULT=0" : "not on this device");
         return;
     }
@@ -1484,12 +1505,7 @@ static void hang_declare(uint64_t want, uint64_t at, double s, const char *what)
     vka_exec_hang_report(at + 1);
     crumb_report();   // (with DM_VK_WATCHDOG: the last pass the GPU finished)
     if (strstr(what, "-4") && !atomic_exchange(&g_fault_reported, 1)) fault_report();   // (a lost device: the driver may know where the GPU faulted)
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    int hang_exit = live ? (atomic_load_explicit(&live->hang_exit, memory_order_acquire) ? 1 : 0) : 1;
-#else
-    int hang_exit = 1;
-#endif
+    int hang_exit = DEV_LIVE(hang_exit, 1) ? 1 : 0;
     if (!hang_exit) { VRED("GPU hang: DM_VK_HANG_EXIT=0, the game runs on without the GPU"); return; }
     VRED("GPU hang: the host exits (DM_VK_HANG_EXIT=0 runs on without the GPU)");
     pthread_t th; if (!pthread_create(&th, NULL, hang_exit_main, NULL)) pthread_detach(th);
@@ -1498,12 +1514,7 @@ static void hang_declare(uint64_t want, uint64_t at, double s, const char *what)
 // A host wait for the timeline. Test switch DM_VK_TL_POLL=1 (live): it reads the counter every 0.25 ms instead of blocking in vkWaitSemaphores (does a driver's
 // blocking wait hold its submissions back? Turnip v32 on KGSL, Ocarina of Time's note)
 VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    int tl_poll = live && atomic_load_explicit(&live->tl_poll, memory_order_acquire) ? 1 : 0;
-#else
-    int tl_poll = 0;
-#endif
+    int tl_poll = DEV_LIVE(tl_poll, 0) ? 1 : 0;
     if (!tl_poll) { VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &s, .pValues = &v}; return vk.vkWaitSemaphores(V.dev, &wi, timeout_ns); }
     uint64_t end = now_ns() + timeout_ns;
     for (;;) {
@@ -1514,6 +1525,13 @@ VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
         struct timespec ts = {0, 250000}; nanosleep(&ts, NULL);
     }
 }
+int vka_post_release(void *ops, int n);   // vka_exec.c
+static int cut_reached(uint64_t cut, uint64_t end) {   // waits for a submission's cut, or for its end if that comes first (the part in front of the cut was not submitted)
+    VkSemaphore s[2] = {g_cuts, V.tl};
+    uint64_t v[2] = {cut, end}, at = 0;
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .flags = VK_SEMAPHORE_WAIT_ANY_BIT, .semaphoreCount = 2, .pSemaphores = s, .pValues = v};
+    return !vk.vkWaitSemaphores(V.dev, &wi, 500000000ull) && !vk.vkGetSemaphoreCounterValue(V.dev, g_cuts, &at) && at >= cut;
+}
 static void *completion_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); vka_fp_host("vk-complete"); void vka_perf_thread(int nice); vka_perf_thread(-8);   // vka_perf.c
     uint64_t stall_t0 = 0, stall_at = 0; int stall_logged = 0, parts_logged = 0;
@@ -1523,13 +1541,18 @@ static void *completion_main(void *arg) {
         // Wait for the next fence, not the last one handed to the queue: each fence is published (and its waiters woken) when the GPU reaches it. Waiting for the last one
         // held every earlier fence back until all work queued at that moment had run: Donkey Kong Bananza waits for its previous frame's last fence after queueing two
         // submissions of the next frame, so its wait ended only when those were done too. DM_VK_DONE_LAST=1 (live) waits for the last one, as before, for A/B runs
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-        struct PnLiveControls *live = vka_rt_live();
-        int done_last = live && atomic_load_explicit(&live->done_last, memory_order_acquire) ? 1 : 0;
-#else
-        int done_last = 0;
-#endif
+        int done_last = DEV_LIVE(done_last, 0) ? 1 : 0;
         uint64_t sub = g_submitted, done = g_done, want = done_last ? sub : done + 1; pthread_mutex_unlock(&g_fmu);
+        // DM_NVN_TAIL_RELEASE: the next submission with effects may be cut in front of the frame's tail. When the GPU reaches the cut, the CPU's part of it is done and the
+        // game's fence completes; everything of ours, and nvnQueueFinish, waits for g_done as ever. A cut that is not reached is left to the wait for the end below
+        uint64_t next = want; while (next <= sub && g_post[next % POST_RING].fence != next) next++;
+        post_rec *cp = &g_post[next % POST_RING];
+        if (next <= sub && cp->cut && !vka_hung() && cut_reached(cp->cut, next)) {
+            cp->cut = 0;
+            int go = vka_post_release(cp->ops, cp->n);
+            pthread_mutex_lock(&g_fmu); if (go) __atomic_store_n(&g_released, next, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&g_fcv); pthread_mutex_unlock(&g_fmu);
+        }
         uint64_t v = 0;
         if (!vka_hung()) {
             // The counter is read only for DM_VK_DONE_LAST: a wait that returned has reached want, and on a driver whose zero-timeout queries wait for the GPU ("Host-signalled
@@ -1563,10 +1586,8 @@ static void *completion_main(void *arg) {
         pthread_mutex_lock(&g_fmu);
         for (uint64_t f = done + 1; f <= v; f++) if (g_post[f % POST_RING].fence == f) g_post[f % POST_RING].fence = 0;
         if (v > g_done) __atomic_store_n(&g_done, v, __ATOMIC_RELEASE);
-        after_rec *run = NULL, **pp = &g_after;
-        while (*pp) { after_rec *a = *pp; if (a->fence <= g_done) { *pp = a->next; a->next = run; run = a; } else pp = &a->next; }
         pthread_cond_broadcast(&g_fcv); pthread_mutex_unlock(&g_fmu);
-        while (run) { after_rec *a = run; run = a->next; a->fn(a->arg); free(a); }
+        vka_after_drain();
     }
     return NULL;
 }
@@ -1602,7 +1623,7 @@ static sblk *sblk_new(VkDeviceSize n) {
         VRED("scratch block of %llu bytes not allocated", (unsigned long long)n); if (b->mem) vk.vkFreeMemory(V.dev, b->mem, NULL); vk.vkDestroyBuffer(V.dev, b->buf, NULL); free(b); return NULL; }
     b->ptr = p; atomic_fetch_add(&g_scratch_bytes, n); atomic_fetch_add(&g_scratch_n, 1); vka_mem_grew(n); return b;
 }
-uint64_t vka_scratch_bytes(uint32_t *blocks) { if (blocks) *blocks = atomic_load(&g_scratch_n); return atomic_load(&g_scratch_bytes); }
+static uint64_t vka_scratch_bytes(uint32_t *blocks) { if (blocks) *blocks = atomic_load(&g_scratch_n); return atomic_load(&g_scratch_bytes); }
 void vka_mem_grew(uint64_t bytes) {
     static _Atomic uint64_t acc, step = 1;
     uint64_t s = atomic_load_explicit(&step, memory_order_relaxed);
@@ -1672,6 +1693,24 @@ static void retire(int c, uint64_t value) {
     pthread_mutex_unlock(&g_smu);
 }
 void vka_scratch_retire(uint64_t fence) { retire(0, fence); }
+// DM_NVN_TAIL_RELEASE (rt-vk-backend tail.rs): guest memory as the GPU would find it, copied for the frame's tail; 0: no memory, or a write not done is in the way
+int vka_tail_copy(uint64_t addr, uint64_t len, uint64_t align, PnVkbCopy *out) {
+    vka_span s;
+    if (!vka_scratch(len, align, &s)) return 0;
+    *out = (PnVkbCopy){.buffer = (uint64_t)(uintptr_t)s.buf, .offset = s.off, .bytes = (uint64_t)(uintptr_t)s.ptr};
+    return vka_tex_gw_read(addr, len, s.ptr);
+}
+// What keeps the fences waiting for the whole submission as long as it lasts
+int nvn_sparse_has(void);
+extern dm_mod_vertex_hook_t vka_vertex_hook;   // vka_draw.c
+extern _Atomic int vka_gl_any_bind;            // vka_gl.c
+uint32_t vka_tail_never(void) {
+    uint32_t never = V.tl_host || !g_cuts ? PN_VKB_TAIL_TIMELINE : 0;
+    if (nvn_sparse_has()) never |= PN_VKB_TAIL_VIRTUAL;
+    if (vka_vertex_hook) never |= PN_VKB_TAIL_HOOK;
+    if (atomic_load_explicit(&vka_gl_any_bind, memory_order_acquire)) never |= PN_VKB_TAIL_GL;
+    return never;
+}
 
 // ---------- Upload batches ----------
 // The first content of an image the replay makes (its upload from guest memory, or its clear) is recorded into a command buffer of its own, an upload batch, instead of
@@ -1771,12 +1810,7 @@ void vka_up_flush(void) {
 // replay thread holds no lock (vka_tex_get after the table lock, chunk, the commit): the present and other threads that take the image table do not wait for the GPU
 void vka_up_throttle(void) {
     if (!g_utl) return;
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    double cap_mb = live ? (double)dev_live_f32(&live->upload_inflight_mb_bits, 256.0f) : 256.0;
-#else
-    double cap_mb = 256.0;
-#endif
+    double cap_mb = (double)DEV_LIVE_F32(upload_inflight_mb_bits, 256.0f);
     double cap = pn_mem_up_cap(cap_mb, pn_hal_live_staging_burst_pct());   // the HAL's staging advice scales it (25 to 100 %)
     {   // Every batch's staging taken as still in flight first: under the cap there is nothing to wait for and no timeline query.
         VkDeviceSize all = 0;
@@ -1822,12 +1856,7 @@ int64_t vka_cap_period_clamp(int64_t ns) {
     return PN_SCHED(pn_sched_gpu_floor_clamp_period(ns, cap), cap > 0 && 1000000000ll / cap > ns ? 1000000000ll / cap : ns);
 }
 int64_t vka_floor_period_ns(void) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    double ms = live ? (double)dev_live_f32(&live->gpu_floor_period_ms_bits, 0.0f) : 0.0;
-#else
-    double ms = 0.0;
-#endif
+    double ms = (double)DEV_LIVE_F32(gpu_floor_period_ms_bits, 0.0f);
     if (ms >= 4 && ms <= 200) return (int64_t)(ms * 1e6);
     int64_t m = atomic_load_explicit(&vka_period_min_ns, memory_order_relaxed), v = 16666667;
     return vka_cap_period_clamp(m >= 4000000 && m < v ? m : v);   // (vka_cap_period_clamp)
@@ -1848,12 +1877,7 @@ void vka_floor_present(uint64_t dt_ns) {
 }
 static int g_kg_host;   // KGSL host DCVS: only "highest" (1) or default governor (0)   // PEANUTS: #506
 static inline uint32_t dev_gpu_floor_log(void) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    return live ? atomic_load_explicit(&live->gpu_floor_log, memory_order_acquire) : 0u;
-#else
-    return 0u;
-#endif
+    return DEV_LIVE(gpu_floor_log, 0u);
 }
 // Delegates hysteresis, smooth 60 Hz debounce, and backoff to crates/rt-scheduler/src/gpu_floor.rs.
 static int floor_auto(int top, uint64_t f) {
@@ -1960,22 +1984,12 @@ static void kg_scan(int keep_fds) {   // this process's descriptors on /dev/kgsl
 }
 // DM_VK_GPU_FLOOR_VIA=auto|kgsl|adpf|off: which floor a driver without VK_QCOM_queue_perf_hint may use (auto, unset: KGSL, else ADPF); kgsl: KGSL only, adpf: ADPF only, off: neither
 static int floor_via(const char *what) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    uint32_t m = live ? atomic_load_explicit(&live->gpu_floor_via, memory_order_acquire) : 0u;
-#else
-    uint32_t m = 0u;
-#endif
+    uint32_t m = DEV_LIVE(gpu_floor_via, 0u);
     return m == 0u || m == (what[0] == 'k' ? 1u : 2u);
 }
 static uint8_t g_kg_was[KG_FDS][KG_IDS / 8]; static int g_kg_wasfd[KG_FDS], g_kg_wasn, g_kg_tried;
 void vka_kgsl_before(int has_ext) {   // (not with the queue hint's extension: its driver's contexts are left alone)
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    const struct PnEngineConfig *cfg = vka_rt_cfg();
-    int kgsl_on = cfg ? (cfg->dev.gpu_floor_kgsl ? 1 : 0) : 1;
-#else
-    int kgsl_on = 1;
-#endif
+    int kgsl_on = DEV_CFG(dev.gpu_floor_kgsl, 1) ? 1 : 0;
     g_kg_tried = !has_ext && kgsl_on && floor_via("kgsl");   // DM_VK_GPU_FLOOR_KGSL=0: the old name of DM_VK_GPU_FLOOR_VIA=adpf
     if (!g_kg_tried) return;
     kg_scan(0); g_kg_wasn = g_kg_nfd; memcpy(g_kg_wasfd, g_kg_fd, sizeof g_kg_fd); memcpy(g_kg_was, g_kg_own, sizeof g_kg_own);
@@ -2043,21 +2057,11 @@ static void floor_set_(int s, int tail, int again) {   // again: send it even if
 // every scene (the beat, rt-scheduler gpu_floor/beat.rs) and phones ran warmer from 0.1.8 (#606); 0 elsewhere as before
 static int floor_mode(void) {
     if (!V.perf_hint && !g_kg_n) return -1;
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    int m = live ? atomic_load_explicit(&live->gpu_floor_auto, memory_order_acquire) : -1;
-#else
-    int m = -1;
-#endif
+    int m = DEV_LIVE(gpu_floor_auto, -1);
     return m >= 0 ? m : (!V.perf_hint && g_kg_host ? 1 : 0);
 }
 static int floor_top(void) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    int s = live ? atomic_load_explicit(&live->gpu_floor_pct, memory_order_acquire) : 100;
-#else
-    int s = 100;
-#endif
+    int s = DEV_LIVE(gpu_floor_pct, 100);
     return pn_hal_floor_top(s);   // (0..100, capped by the adaptive HAL's thermal advice: Warm 75, Hot 40, Critical 0)
 }
 // The floor without VK_QCOM_queue_perf_hint and without the KGSL constraint above (a driver that is not on KGSL, or DM_VK_GPU_FLOOR_VIA=adpf): the ADPF session (vka_perf.c) reports each frame's span (recording start to the GPU end of
@@ -2065,12 +2069,7 @@ static int floor_top(void) {
 // the game could run at. Before 2026-11-05 there was no floor at all there: on Turnip DKB stayed at 20 fps with 33-36 ms of GPU time a frame, as the system driver did with
 // DM_VK_GPU_FLOOR=0. It has no level: DM_VK_GPU_FLOOR > 0 turns it on, 0 off, as does DM_VK_GPU_FLOOR_VIA=kgsl or off (live); DM_VK_ADPF_SPAN set explicitly decides the reports. On the Adreno 840 with Turnip it did not raise the GPU clock (282-646 MHz, mean 380; 2026-11-05)
 int vka_floor_adpf(void) {
-#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-    struct PnLiveControls *live = vka_rt_live();
-    int adpf_on = live ? (atomic_load_explicit(&live->gpu_floor_adpf, memory_order_acquire) ? 1 : 0) : 1;
-#else
-    int adpf_on = 1;
-#endif
+    int adpf_on = DEV_LIVE(gpu_floor_adpf, 1) ? 1 : 0;
     return (!V.perf_hint && !g_kg_n && adpf_on && floor_via("adpf")) ? floor_top() : 0;   // DM_VK_GPU_FLOOR_ADPF=0: the old name of DM_VK_GPU_FLOOR_VIA=kgsl (or off)
 }
 int vka_floor_tail_add(void) { if (floor_mode() != 2) return 0; atomic_fetch_add(&g_tail_n, 1); return 1; }   // vka_exec.c, a submission with draws: 1 = counted

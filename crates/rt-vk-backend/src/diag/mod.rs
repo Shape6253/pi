@@ -15,24 +15,32 @@
 pub(crate) mod cfmt;
 mod dispatch;
 mod draws;
+mod overlap;
 mod peek;
 #[cfg(test)]
 mod reference;
+mod replay;
+mod tail;
 #[cfg(test)]
-mod testhost;
+pub(crate) mod testhost;
 mod textures;
 mod watch;
 
 pub use dispatch::*;
 pub use draws::*;
+pub use overlap::*;
+pub use replay::*;
+pub use tail::*;
 pub use textures::*;
 pub use watch::*;
 
+use crate::tail::PnVkbCopy;
 use rt_config::{
     PN_DBG_BISECT, PN_DBG_DISP_OBJ, PN_DBG_GMEM_REACH, PN_DBG_LIVE_MASK, PN_DBG_PEEK_DUMP,
     PN_DBG_RANGE_WATCH, PN_DBG_SB_PEEK, PN_DBG_SB_WATCH, PN_DBG_SHADER_STATS, PN_DBG_SKIP_FS,
     PN_DBG_TEX_PEEK, PN_DBG_UB_PEEK, PnEngineConfig, PnLiveControls,
 };
+use rt_rendergraph::PnRgUbQueue;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -60,8 +68,17 @@ pub const PN_VKB_DIAG_SKIP_FS: u32 = 256;
 pub const PN_VKB_DIAG_SHADER_STATS: u32 = 512;
 /// `DM_VK_DISP_OBJ`: the buffers each compute shader runs on.
 pub const PN_VKB_DIAG_DISP_OBJ: u32 = 1024;
+/// `DM_NVN_OVERLAP_STATS`: what an early `nvnSyncWait` could save ([`overlap`]).
+pub const PN_VKB_DIAG_OVERLAP: u32 = 2048;
+/// `DM_NVN_TAIL_RELEASE`: no diagnostic, but it is told of the same accesses to guest memory ([`crate::tail`]).
+pub const PN_VKB_DIAG_TAIL: u32 = 4096;
+/// `DM_NVN_TAIL_RELEASE=2`: each lookup of guest memory for the GPU is told ([`crate::tail::pn_vkb_tail_looked`]).
+pub const PN_VKB_DIAG_LOOKUPS: u32 = 8192;
+/// Who is told of each access to guest memory (`pn_vkb_overlap_*`).
+pub const PN_VKB_DIAG_ACCESS: u32 = PN_VKB_DIAG_OVERLAP | PN_VKB_DIAG_TAIL;
 /// What [`pn_vkb_diag_binding`] has to see of a buffer descriptor. `DM_VK_SB_WATCH` follows buffers `DM_VK_SB_PEEK` names.
-pub const PN_VKB_DIAG_BUFFERS: u32 = PN_VKB_DIAG_SB_PEEK | PN_VKB_DIAG_UB_PEEK;
+pub const PN_VKB_DIAG_BUFFERS: u32 =
+    PN_VKB_DIAG_SB_PEEK | PN_VKB_DIAG_UB_PEEK | PN_VKB_DIAG_OVERLAP;
 /// What [`pn_vkb_diag_draw`] has to see of a draw.
 pub const PN_VKB_DIAG_DRAWS: u32 = PN_VKB_DIAG_BISECT | PN_VKB_DIAG_SHADER_STATS;
 
@@ -171,22 +188,63 @@ pub struct PnVkbDiagHost {
             out: *mut u32,
         ) -> c_int,
     >,
+    /// The frame the game made the submission being replayed in.
+    pub sub_frame: Option<unsafe extern "C" fn() -> u64>,
+    /// 1 = the GPU works on a copy of guest memory (the shadow buffer pool).
+    pub shadow_on: Option<unsafe extern "C" fn() -> c_int>,
+    /// The bytes from an address on that a virtual pool maps in one run, and where; 0 = in no virtual pool.
+    pub sparse_run: Option<unsafe extern "C" fn(addr: u64, len: u64, physical: *mut u64) -> u64>,
+    /// The memory pool that holds an address: its size (0 = none), its start and its `NVN_MEMORY_POOL_FLAGS_*`.
+    pub pool_at: Option<unsafe extern "C" fn(addr: u64, lo: *mut u64, flags: *mut u32) -> u64>,
+    /// The last submission the GPU has done all of.
+    pub done: Option<unsafe extern "C" fn() -> u64>,
+    /// What keeps every submission's fence waiting for all of it, as `PN_VKB_TAIL_*` bits.
+    pub tail_never: Option<unsafe extern "C" fn() -> u32>,
+    /// Copies guest memory, as the GPU would find it, into scratch memory; 0 = none left, or a write that is not done is in the way.
+    pub tail_copy:
+        Option<unsafe extern "C" fn(addr: u64, len: u64, align: u64, out: *mut PnVkbCopy) -> c_int>,
+    /// The last submission whose fence the game sees as done: that of [`Self::done`], or one whose tail still runs.
+    pub released: Option<unsafe extern "C" fn() -> u64>,
+    /// Waits for a submission to be released.
+    pub tail_wait: Option<unsafe extern "C" fn(fence: u64)>,
+    /// The queue of inline updates that are not copied yet.
+    pub updates: Option<unsafe extern "C" fn() -> *mut PnRgUbQueue>,
 }
 
 impl PnVkbDiagHost {
-    fn cfg(&self) -> Option<&PnEngineConfig> {
+    pub(crate) fn cfg(&self) -> Option<&PnEngineConfig> {
         // SAFETY: the host returns null or its configuration, which lives as long as the process.
         self.cfg.and_then(|f| unsafe { f().as_ref() })
     }
 
-    fn live(&self) -> Option<&PnLiveControls> {
+    pub(crate) fn live(&self) -> Option<&PnLiveControls> {
         // SAFETY: as `cfg`; the controls are atomics.
         self.live.and_then(|f| unsafe { f().as_ref() })
     }
 
-    fn frame(&self) -> u64 {
+    pub(crate) fn frame(&self) -> u64 {
         // SAFETY: a plain query.
         self.frame.map_or(0, |f| unsafe { f() })
+    }
+
+    pub(crate) fn sub_frame(&self) -> u64 {
+        // SAFETY: a plain query.
+        self.sub_frame.map_or(0, |f| unsafe { f() })
+    }
+
+    pub(crate) fn done(&self) -> u64 {
+        // SAFETY: a plain query.
+        self.done.map_or(0, |f| unsafe { f() })
+    }
+
+    pub(crate) fn tail_copy(&self, addr: u64, len: u64, align: u64) -> Option<PnVkbCopy> {
+        let mut span = PnVkbCopy::default();
+        // SAFETY: the host writes `span` only.
+        let made = self
+            .tail_copy
+            .is_some_and(|f| unsafe { f(addr, len, align, &mut span) != 0 });
+        span.size = len;
+        made.then_some(span)
     }
 
     fn read(&self, addr: u64, out: &mut [u32]) -> bool {
@@ -195,7 +253,7 @@ impl PnVkbDiagHost {
             .is_some_and(|f| unsafe { f(addr, out.as_mut_ptr().cast(), size_of_val(out)) != 0 })
     }
 
-    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> bool {
+    pub(crate) fn read_bytes(&self, addr: u64, out: &mut [u8]) -> bool {
         // SAFETY: as `read`.
         self.read
             .is_some_and(|f| unsafe { f(addr, out.as_mut_ptr().cast(), out.len()) != 0 })
@@ -241,10 +299,20 @@ impl PnVkbDiagHost {
         let flags = self
             .cfg()
             .map_or(0, |c| c.debug.flags & !PN_DBG_LIVE_MASK | live);
-        FLAGS
+        let mask = FLAGS
             .iter()
             .filter(|(flag, _)| flags & flag != 0)
-            .fold(0, |mask, (_, bit)| mask | bit)
+            .fold(0, |mask, (_, bit)| mask | bit);
+        let checked = self
+            .live()
+            .is_some_and(|l| l.nvn_tail_release.load(Relaxed) > 1);
+        let live = |f: fn(&PnLiveControls) -> &AtomicI32, bit| {
+            let on = self.live().is_some_and(|l| f(l).load(Relaxed) > 0);
+            if on { bit } else { 0 }
+        };
+        mask | live(|l| &l.nvn_overlap_stats, PN_VKB_DIAG_OVERLAP)
+            | live(|l| &l.nvn_tail_release, PN_VKB_DIAG_TAIL)
+            | if checked { PN_VKB_DIAG_LOOKUPS } else { 0 }
     }
 }
 
@@ -278,6 +346,10 @@ struct Diag {
     watch: watch::RangeWatch,
     draws: draws::Draws,
     objects: dispatch::Objects,
+    overlap: overlap::Overlap,
+    uniforms: replay::UniformStats,
+    timestamps: replay::TimestampLog,
+    counters: replay::CounterReports,
 }
 
 static HOST: OnceLock<PnVkbDiagHost> = OnceLock::new();
@@ -293,6 +365,11 @@ fn with<T: Default>(f: impl FnOnce(&PnVkbDiagHost, &mut Diag) -> T) -> T {
         f(host, diag.get_or_insert_default())
     }))
     .unwrap_or_default()
+}
+
+/// The replay's callbacks, once it has handed them over.
+pub(crate) fn host() -> Option<&'static PnVkbDiagHost> {
+    HOST.get()
 }
 
 /// One log line, from the parts of the draw path that are no diagnostics.
@@ -348,7 +425,12 @@ pub unsafe extern "C" fn pn_vkb_diag_init(h: *const PnVkbDiagHost) {
 /// The diagnostics that are on for the submission that begins, as `PN_VKB_DIAG_*` bits; 0 = none.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_diag_begin() -> u32 {
-    HOST.get().map_or(0, PnVkbDiagHost::mask)
+    let mask = HOST.get().map_or(0, PnVkbDiagHost::mask);
+    overlap::begin(mask);
+    if let Some(h) = HOST.get() {
+        crate::tail::begin(h, mask);
+    }
+    mask
 }
 
 /// A descriptor is made for a buffer in guest memory or for a texture. `bound` is the `VkBuffer`, or the view (0 = none).
@@ -377,7 +459,12 @@ pub unsafe extern "C" fn pn_vkb_diag_binding(
         bound,
     };
     if r.what == PN_VKB_RES_BUF {
-        with(|h, d| d.peeks.buffer(h, &mut d.seen, mask, &b));
+        with(|h, d| {
+            if mask & (PN_VKB_DIAG_SB_PEEK | PN_VKB_DIAG_UB_PEEK) != 0 {
+                d.peeks.buffer(h, &mut d.seen, mask, &b);
+            }
+            d.overlap.binding(h, r, storage);
+        });
     } else if mask & PN_VKB_DIAG_TEX_PEEK != 0
         && with(|h, d| d.textures.wants_binding(h, &mut d.seen, &b))
     {
@@ -401,13 +488,17 @@ struct Binding<'a> {
 /// The submission is committed with `fence`: true = call [`pn_vkb_diag_done`] once it has completed.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_diag_commit(fence: u64) -> bool {
-    with(|_, d| d.peeks.commit(fence))
+    with(|h, d| d.peeks.commit(fence) | d.overlap.commit(h, fence))
 }
 
-/// The submission with `fence` has completed: its peeked buffers are read again.
+/// The submission with `fence` has completed: its peeked buffers are read again, and its time is taken.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_diag_done(fence: u64) {
-    with(|h, d| d.peeks.done(h, fence));
+    let now = overlap::now();
+    with(|h, d| {
+        d.overlap.done(fence, now);
+        d.peeks.done(h, fence);
+    });
 }
 
 #[cfg(test)]

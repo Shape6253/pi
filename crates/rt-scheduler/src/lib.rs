@@ -7,7 +7,8 @@
 // renderer's update and catch-up rule and its update boost (engine/host/hle_audren.c) and the stall
 // watchdog's look and episode rule (engine/gfx/vk_android/vka_dev.c). Moved from C: a present's slot,
 // the frame rate presentation follows and its frame step in whole vsyncs, what GPU timestamps hold, the pace line, the panel's refresh grid,
-// the acquire and wait policy of a present and the GPU clock floor's beat. New, with no C counterpart
+// the acquire and wait policy of a present and the GPU clock floor's beat. New: when a fence may
+// complete before the GPU is done (tail.rs, asked through rt-vk-backend). New, with no C counterpart
 // yet: the output's block queue depth (engine/host/hle_audio.c keeps a fixed one) and underrun
 // concealment (hle_audio.c zero-fills). The C side keeps the threads, locks, waits and calls, and
 // asks here: first as a shadow next to its own decisions, compared, then in their place.
@@ -18,10 +19,13 @@ pub mod frame_rate;
 pub mod frame_step;
 pub mod gpu_floor;
 pub mod gpu_timestamps;
+pub mod meter_lead;
 pub mod pace;
 pub mod panel;
 pub mod present;
 pub mod present_policy;
+/// cbindgen:ignore
+pub mod tail;
 pub mod watchdog;
 
 pub use audio::{
@@ -57,6 +61,10 @@ pub use gpu_timestamps::{
     pn_sched_gpu_ticks_from_ns, pn_sched_gpu_ticks_to_ns, pn_sched_gpu_ts_mode,
     pn_sched_report_value_ts,
 };
+pub use meter_lead::{
+    PN_METER_PENDING, PnMeterImage, PnMeterLead, pn_sched_meter_lead, pn_sched_meter_queued,
+    pn_sched_meter_shown,
+};
 pub use pace::{
     PN_PACE_MAX_ITV, PN_PACE_N, PnPace, PnPaceThr, pn_sched_pace_frame, pn_sched_pace_gpu_sample,
     pn_sched_pace_interval, pn_sched_pace_intervals, pn_sched_pace_pct, pn_sched_pace_reset,
@@ -66,8 +74,9 @@ pub use panel::{
     PN_PANEL_BAD, PN_PANEL_BLOCK, PN_PANEL_FIRST, PN_PANEL_GAP, PN_PANEL_MAX_NS, PN_PANEL_MIN_NS,
     PnPanel, PnPanelGrid, pn_sched_panel_absdiff, pn_sched_panel_cap_vote, pn_sched_panel_fit,
     pn_sched_panel_grid_next, pn_sched_panel_grid_next_deadline, pn_sched_panel_hold,
-    pn_sched_panel_near, pn_sched_panel_reset, pn_sched_panel_same_mode, pn_sched_panel_sample,
-    pn_sched_panel_seed, pn_sched_panel_spread, pn_sched_panel_tick, pn_sched_panel_up,
+    pn_sched_panel_meter_next, pn_sched_panel_near, pn_sched_panel_reset, pn_sched_panel_same_mode,
+    pn_sched_panel_sample, pn_sched_panel_seed, pn_sched_panel_spread, pn_sched_panel_tick,
+    pn_sched_panel_up,
 };
 pub use present::{PnPresentPace, pn_sched_present_pace, present_pace};
 pub use present_policy::{
