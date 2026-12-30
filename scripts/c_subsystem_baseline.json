@@ -153,10 +153,6 @@
     "engine/gfx/vk_android/vka_fpenv.h": 52,
     "engine/gfx/vk_android/vka_framegen.c": 540,
     "engine/gfx/vk_android/vka_fsr3.c": 379,
-    "engine/gfx/vk_android/vka_gbar.c": {
-      "ceiling": 151,
-      "exception": "thin clear-only pass flag hook, GBAR_LIVE_I32, gbar_target, vka_gbar_try_clear_only, vka_gbar_pass_end_imgs, and vka_gbar_clear_end wrappers for rt-rendergraph gbar"
-    },
     "engine/gfx/vk_android/vka_gkey.h": 20,
     "engine/gfx/vk_android/vka_gl.c": 608,
     "engine/gfx/vk_android/vka_gmem.h": 40,
@@ -521,7 +517,6 @@
     "engine/host/tests/t_pad_motion.c": 73,
     "engine/host/tests/t_pause_native_wait.c": 359,
     "engine/host/tests/t_pctl.c": 67,
-    "engine/host/tests/t_peanuts_audiosync.c": 130,
     "engine/host/tests/t_peanuts_audren_svc.c": 60,
     "engine/host/tests/t_peanuts_cheats_plat.c": 57,
     "engine/host/tests/t_peanuts_eoswire.c": 144,
@@ -601,7 +596,6 @@
     },
     "engine/mods/dbfz/tests/t_dbfz.c": 73,
     "engine/peanuts/coop/coop.h": 204,
-    "engine/peanuts/coop/coop_auth.c": 191,
     "engine/peanuts/coop/coop_disc.c": 551,
     "engine/peanuts/coop/coop_int.h": 369,
     "engine/peanuts/coop/coop_ldn.c": 663,
@@ -626,7 +620,6 @@
       "ceiling": 970,
       "exception": "upstream/dev intake cd676cc6d6"
     },
-    "engine/peanuts/import/nx_ncz.c": 446,
     "engine/peanuts/import/nx_zip.h": 30,
     "engine/peanuts/import/nximport.c": 1126,
     "engine/peanuts/import/nximport.h": 123,
@@ -674,7 +667,6 @@
     },
     "engine/peanuts/peanuts.h": 40,
     "engine/peanuts/peanuts_amiibo.c": 544,
-    "engine/peanuts/peanuts_audiosync.c": 292,
     "engine/peanuts/peanuts_audiosync.h": 31,
     "engine/peanuts/peanuts_audiovoice.c": 35,
     "engine/peanuts/peanuts_cheats.h": 20,

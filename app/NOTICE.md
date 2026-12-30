@@ -54,7 +54,7 @@ permissive licences (the library links those its Android target needs: the proc-
 
 Local wireless play between devices runs on pokopia-native's co-op module (`engine/peanuts/coop`, its `windows/src/coop` at
 commit 035bd9c, MIT: "Copyright (c) 2026 the pokopia-native contributors" with the MIT permission notice in
-[`LICENSE`](../engine/peanuts/coop/LICENSE)), as [Recompia](https://github.com/Dittobyte/Recompia) carries it at 75dae2f2. Recompia's relay UDP
+[`LICENSE`](../engine/peanuts/coop/LICENSE); its room code, handshake and message tags are now `crates/rt-horizon/src/coop_auth.rs`), as [Recompia](https://github.com/Dittobyte/Recompia) carries it at 75dae2f2. Recompia's relay UDP
 extension in it (marked "relay UDP extension") comes from a GPL-3.0 repository, which the GPL-3.0 APK already covers. What was left out and the
 local changes are in the module's [README](../engine/peanuts/coop/README.md). Thanks to them.
 
@@ -70,7 +70,7 @@ GPU-written sparse textures (`engine/gfx/vk_android/vka_tex.c`) and the per-prim
 atomics in `AstOptimizer.cs`, of else-ifs for SPIR-V and of TMML's negative LOD, and the Android gather bias, follow
 [nx2android](https://github.com/shirai91/nx2android) by Tung Pham (MIT, as nxnative: "Copyright (c) 2026 seedds" and the MIT permission notice in
 [LICENSE](../LICENSE)), with the TMML finding from yuzu #10234 (no yuzu code); the changes are listed in
-[third_party/ryujinx/README.md](../third_party/ryujinx/README.md). Thanks to them. The NSZ / XCZ reader in `engine/peanuts/import/nx_ncz.c` follows the file layout documented by [nsz](https://github.com/nicoboss/nsz) by nicoboss (MIT); no code of it is used.
+[third_party/ryujinx/README.md](../third_party/ryujinx/README.md). Thanks to them. The NSZ / XCZ reader in `crates/rt-host/src/nx_ncz.rs` follows the file layout documented by [nsz](https://github.com/nicoboss/nsz) by nicoboss (MIT); no code of it is used.
 
 The six default Miis (`DEFAULTS` in `crates/rt-horizon/src/mii.rs`, `MiiStore.DEFAULTS` in the launcher's Mii editor) are the console's default Mii parameters as [Ryujinx](https://github.com/Ryubing/Ryujinx) (MIT, Copyright (c) Ryujinx Team and Contributors) and [Eden](https://git.eden-emu.dev/eden-emu/eden) (`src/core/hle/service/mii/types/raw_data.cpp`, GPL-3.0-or-later) hold them, converted to CharInfo values; the MIT permission notice is in [third_party/ryujinx/LICENSE.txt](../third_party/ryujinx/LICENSE.txt). Thanks to them.
 
