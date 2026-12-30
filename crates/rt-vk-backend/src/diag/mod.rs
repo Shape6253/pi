@@ -200,15 +200,25 @@ pub struct PnVkbDiagHost {
     pub done: Option<unsafe extern "C" fn() -> u64>,
     /// What keeps every submission's fence waiting for all of it, as `PN_VKB_TAIL_*` bits.
     pub tail_never: Option<unsafe extern "C" fn() -> u32>,
-    /// Copies guest memory, as the GPU would find it, into scratch memory; 0 = none left, or a write that is not done is in the way.
-    pub tail_copy:
-        Option<unsafe extern "C" fn(addr: u64, len: u64, align: u64, out: *mut PnVkbCopy) -> c_int>,
+    /// Copies guest memory, as the GPU would find it, into scratch memory, with `room` bytes left behind it; 0 = none left, or a
+    /// write that is not done is in the way.
+    pub tail_copy: Option<
+        unsafe extern "C" fn(
+            addr: u64,
+            len: u64,
+            align: u64,
+            room: u64,
+            out: *mut PnVkbCopy,
+        ) -> c_int,
+    >,
     /// The last submission whose fence the game sees as done: that of [`Self::done`], or one whose tail still runs.
     pub released: Option<unsafe extern "C" fn() -> u64>,
     /// Waits for a submission to be released.
     pub tail_wait: Option<unsafe extern "C" fn(fence: u64)>,
     /// The queue of inline updates that are not copied yet.
     pub updates: Option<unsafe extern "C" fn() -> *mut PnRgUbQueue>,
+    /// Guest memory as it is, on any thread: [`Self::read`] puts the updates of what is being recorded over it. 0 = not readable.
+    pub read_plain: Option<unsafe extern "C" fn(addr: u64, len: u64, out: *mut c_void) -> c_int>,
 }
 
 impl PnVkbDiagHost {
@@ -237,12 +247,18 @@ impl PnVkbDiagHost {
         self.done.map_or(0, |f| unsafe { f() })
     }
 
-    pub(crate) fn tail_copy(&self, addr: u64, len: u64, align: u64) -> Option<PnVkbCopy> {
+    pub(crate) fn tail_copy(
+        &self,
+        addr: u64,
+        len: u64,
+        align: u64,
+        room: u64,
+    ) -> Option<PnVkbCopy> {
         let mut span = PnVkbCopy::default();
         // SAFETY: the host writes `span` only.
         let made = self
             .tail_copy
-            .is_some_and(|f| unsafe { f(addr, len, align, &mut span) != 0 });
+            .is_some_and(|f| unsafe { f(addr, len, align, room, &mut span) != 0 });
         span.size = len;
         made.then_some(span)
     }
@@ -257,6 +273,13 @@ impl PnVkbDiagHost {
         // SAFETY: as `read`.
         self.read
             .is_some_and(|f| unsafe { f(addr, out.as_mut_ptr().cast(), out.len()) != 0 })
+    }
+
+    pub(crate) fn read_plain(&self, addr: u64, out: &mut [u8]) -> bool {
+        let len = out.len() as u64;
+        // SAFETY: as `read`.
+        self.read_plain
+            .is_some_and(|f| unsafe { f(addr, len, out.as_mut_ptr().cast()) != 0 })
     }
 
     fn log(&self, line: String) {
@@ -305,7 +328,7 @@ impl PnVkbDiagHost {
             .fold(0, |mask, (_, bit)| mask | bit);
         let checked = self
             .live()
-            .is_some_and(|l| l.nvn_tail_release.load(Relaxed) > 1);
+            .is_some_and(|l| l.nvn_tail_release.load(Relaxed) == 2);
         let live = |f: fn(&PnLiveControls) -> &AtomicI32, bit| {
             let on = self.live().is_some_and(|l| f(l).load(Relaxed) > 0);
             if on { bit } else { 0 }

@@ -56,7 +56,7 @@ class DiagnosticsOff(unittest.TestCase):
                     before = next(x for x in lines[i - 2:i] if 'g_diag' in x) if m[0] in ('pn_vkb_overlap_now(', 'pn_vkb_overlap_wait(') else code[:m.start()]
                     self.assertRegex(before, r'\bg_diag\b[^&]*& PN_VKB_DIAG_(OVERLAP|ACCESS)(\)| \? )', f'{f.name}:{i + 1}: {m[0]}')
         self.assertEqual({k: sorted(v) for k, v in calls.items()}, {
-            'pn_vkb_overlap_read': ['vka_draw.c', 'vka_exec.c', 'vka_tbuf.c'], 'pn_vkb_overlap_args': ['vka_draw.c'], 'pn_vkb_overlap_write': ['vka_shadow.c'],
+            'pn_vkb_overlap_read': ['vka_draw.c', 'vka_exec.c'], 'pn_vkb_overlap_args': ['vka_draw.c'], 'pn_vkb_overlap_write': ['vka_shadow.c'],
             'pn_vkb_overlap_mark': ['vka_draw.c', 'vka_exec.c'], 'pn_vkb_overlap_effect': ['vka_exec.c'], 'pn_vkb_overlap_queued': ['vka_exec.c'], 'pn_vkb_overlap_now': ['vka_exec.c'], 'pn_vkb_overlap_wait': ['vka_exec.c'],
             'pn_vkb_overlap_op': ['vka_draw.c', 'vka_exec.c'], 'pn_vkb_overlap_record': ['vka_exec.c'], 'pn_vkb_overlap_span': ['vka_gprof.c'],
             'pn_vkb_overlap_present': ['vka_present.c'], 'pn_vkb_overlap_stamp': ['vka_gprof.c'], 'pn_vkb_overlap_times': ['vka_gprof.c']})
@@ -66,10 +66,10 @@ class DiagnosticsOff(unittest.TestCase):
         for f in sorted(DRAW.parent.glob('vka*')):
             for i, line in enumerate(f.read_text(encoding='utf-8').split('\n')):
                 code = line.split('//')[0]
-                for m in re.finditer(r'\bpn_vkb_tail_(bind|live|due|keeps_updates|commit|looked)\(', code):
+                for m in re.finditer(r'\bpn_vkb_tail_(bind|live|holds|due|keeps_updates|commit|looked|pools)\(', code):
                     found.add(m[1])
-                    self.assertRegex(code[:m.start()], r'g_diag & PN_VKB_DIAG_(TAIL|LOOKUPS)\)|\btailed\b|\btail_live\(\) &&', f'{f.name}:{i + 1}')
-        self.assertEqual(found, {'bind', 'live', 'due', 'keeps_updates', 'commit', 'looked'})
+                    self.assertRegex(code[:m.start()], r'g_diag & PN_VKB_DIAG_(TAIL|LOOKUPS)\)|\btailed\b', f'{f.name}:{i + 1}')
+        self.assertEqual(found, {'bind', 'live', 'holds', 'due', 'keeps_updates', 'commit', 'looked', 'pools'})
 
     def test_only_the_games_own_waits_end_at_the_tail(self):
         users = {f.name for f in DRAW.parent.glob('vka*') if re.search(r'\bvka_wait_released\b', f.read_text(encoding='utf-8'))}

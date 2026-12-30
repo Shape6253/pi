@@ -228,35 +228,6 @@ typedef uint8_t PnBcnTargetFormat;
 #endif // __cplusplus
 
 /**
- * How a GPU-owned ASTC-transcoded image preserves its contents when demoted.
- */
-enum PnAstcDemotePreserve
-#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
-  : uint32_t
-#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
- {
-    /**
-     * Cannot preserve with blit or compute decode; clear destination to zero.
-     */
-    PnAstcDemotePreserve_ClearZero = 0,
-    /**
-     * Preserve via `vkCmdBlitImage` from the old ASTC image into the demoted image.
-     */
-    PnAstcDemotePreserve_BlitImage = 1,
-    /**
-     * Preserve via compute decode fallback when explicitly enabled and supported.
-     */
-    PnAstcDemotePreserve_ComputeDecode = 2,
-};
-#ifndef __cplusplus
-#if __STDC_VERSION__ >= 202311L
-typedef enum PnAstcDemotePreserve PnAstcDemotePreserve;
-#else
-typedef uint32_t PnAstcDemotePreserve;
-#endif // __STDC_VERSION__ >= 202311L
-#endif // __cplusplus
-
-/**
  * Skip reason returned by [`plan_b2t_mirror`].
  */
 typedef enum PnB2tSkipReason {
@@ -281,25 +252,6 @@ typedef enum PnB2tSkipReason {
     PnB2tSkipReason_DstAlign = 18,
     PnB2tSkipReason_RangeOverflow = 19,
 } PnB2tSkipReason;
-
-/**
- * What became of a region to write.
- */
-typedef enum PnTexLinearWrite {
-    /**
-     * The region is empty.
-     */
-    PnTexLinearWrite_Empty = 0,
-    PnTexLinearWrite_Written = 1,
-    /**
-     * Not a region of a linear 2D texture with one texel per block.
-     */
-    PnTexLinearWrite_BadRegion = -1,
-    /**
-     * The rows of the storage or of the source are too short for it, or it ends past the storage.
-     */
-    PnTexLinearWrite_BadStride = -2,
-} PnTexLinearWrite;
 
 /**
  * How the texels reach the image.
@@ -364,6 +316,24 @@ typedef enum PnTexRelistState PnTexRelistState;
 typedef uint8_t PnTexRelistState;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
+
+/**
+ * What a write did.
+ */
+typedef enum PnTexWritten {
+    /**
+     * Nothing, and a log line says why (an empty region of a linear texture needs none).
+     */
+    PnTexWritten_Nothing,
+    /**
+     * The region's bytes and no others.
+     */
+    PnTexWritten_Region,
+    /**
+     * The storage may differ anywhere.
+     */
+    PnTexWritten_Storage,
+} PnTexWritten;
 
 /**
  * What a new image holds at first.
@@ -432,12 +402,6 @@ typedef struct PnTexRwQueue PnTexRwQueue;
 typedef struct PnTexWbQueue PnTexWbQueue;
 
 /**
- * The plan: pieces in level, then layer order, and the parts of each piece in row order after
- * those of the pieces before it.
- */
-typedef struct PnUploadPlan PnUploadPlan;
-
-/**
  * What a `VkDeviceMemory` points to.
  */
 typedef struct VkDeviceMemory_T VkDeviceMemory_T;
@@ -480,118 +444,6 @@ typedef struct PnTiledLevel {
      */
     uint32_t band_min;
 } PnTiledLevel;
-
-/**
- * Inputs describing a demoting ASTC image and its replacement image.
- */
-typedef struct PnAstcDemotePlanIn {
-    bool gpu_owned;
-    bool old_inited;
-    bool has_cb;
-    uint32_t src_feats;
-    uint32_t dst_feats;
-    uint32_t src_usage;
-    uint32_t dst_usage;
-    uint8_t dst_kind;
-    bool compute_fallback_ok;
-} PnAstcDemotePlanIn;
-
-/**
- * A texture upload as the texture cache sees it. Sizes are the image's (a CPU-decoded BCn texture
- * has the decoded format's block: 1x1 and its bytes per texel).
- */
-typedef struct PnUploadIn {
-    uint32_t w;
-    uint32_t h;
-    uint32_t depth;
-    uint32_t levels;
-    uint32_t layers;
-    /**
-     * The texture level of image level 0 (a soft texture's base).
-     */
-    uint32_t base;
-    /**
-     * `DM_VK_UPLOAD_MT_MIN`: the smallest upload in bytes the helpers take.
-     */
-    uint32_t min_bytes;
-    /**
-     * `DM_VK_UPLOAD_MT`: the helper threads; 0 or less, none.
-     */
-    int32_t threads;
-    /**
-     * The image format's block width, height and bytes.
-     */
-    uint8_t bw;
-    uint8_t bh;
-    uint8_t bpb;
-    /**
-     * Bytes of a 4x4 block of the storage's BCn format (`bcn`), else 0.
-     */
-    uint8_t bcn_bpb;
-    bool is3d;
-    /**
-     * BCn the GPU cannot sample: stored as 4x4 blocks, decoded on the CPU.
-     */
-    bool bcn;
-    /**
-     * `DM_VK_UPLOAD_MT_BCN`: the helpers take such textures too.
-     */
-    bool bcn_mt;
-    /**
-     * Not for the helpers whatever its size: the NaN scan is on, a video frame, a linear texture,
-     * or depth / stencil.
-     */
-    bool refused;
-} PnUploadIn;
-
-/**
- * The block rows the deswizzler gives a texture level (`nvn_deswizzle_block_rows`), < 0 for none.
- */
-typedef int32_t (*PnTexRowsFn)(void *ctx, uint32_t level);
-
-/**
- * One level of one layer: its scratch span's size, and the copy into the image.
- */
-typedef struct PnUploadPiece {
-    /**
-     * Scratch bytes (`pitch * by * z`).
-     */
-    uint64_t bytes;
-    /**
-     * The image rows' pitch in the scratch span.
-     */
-    uint64_t pitch;
-    /**
-     * Image level and layer, the level's size, and its blocks across and down.
-     */
-    uint32_t level;
-    uint32_t layer;
-    uint32_t w;
-    uint32_t h;
-    uint32_t z;
-    uint32_t bx;
-    uint32_t by;
-} PnUploadPiece;
-
-/**
- * A run of the storage's block rows `[y0, y1)` of a piece, all slices of a 3D level in each.
- */
-typedef struct PnUploadPart {
-    /**
-     * The storage rows' pitch the deswizzler writes (BCn: of the 4x4 blocks).
-     */
-    uint64_t src_pitch;
-    /**
-     * Index into the plan's pieces.
-     */
-    uint32_t piece;
-    uint32_t y0;
-    uint32_t y1;
-    /**
-     * The rows are BCn blocks decoded into the piece's texel rows.
-     */
-    bool decode;
-} PnUploadPart;
 
 /**
  * Callback asking whether guest page `k` starting at `pa0` was written since the image's stamp.
@@ -904,28 +756,6 @@ typedef struct PnMirrorMipIn {
     bool sp_all;
     bool astc_transcode;
 } PnMirrorMipIn;
-
-/**
- * A region in texels.
- */
-typedef struct PnTexRegion {
-    uint32_t level;
-    uint32_t layer;
-    int x;
-    int y;
-    int z;
-    int width;
-    int height;
-    int depth;
-} PnTexRegion;
-
-/**
- * The rows of both sides: bytes from one to the next.
- */
-typedef struct PnTexStrides {
-    size_t storage;
-    size_t source;
-} PnTexStrides;
 
 /**
  * The cache's bookkeeping in an image, at its start; all zero in a new image. Written only by this crate.
@@ -1558,6 +1388,25 @@ typedef struct PnPruneKept {
 typedef int32_t (*PnTexHoldsFn)(size_t obj, uint64_t serial);
 
 /**
+ * A texture's storage and a region of one of its levels.
+ */
+typedef struct PnTexStored {
+    PnNvnTexDesc d;
+    PnNvnTexLayout l;
+    /**
+     * Null: none.
+     */
+    uint8_t *mem;
+    uint32_t level;
+    uint32_t layer;
+    /**
+     * The region (`NVNcopyRegion`): its corner and its size, in texels.
+     */
+    int32_t at[3];
+    int32_t extent[3];
+} PnTexStored;
+
+/**
  * How many of a kind of descriptor a set that is updated after it is bound holds, and one stage of it.
  */
 typedef struct PnPoolLimit {
@@ -1696,6 +1545,11 @@ typedef struct PnTexFirstRules {
     int32_t zero_log;
 } PnTexFirstRules;
 
+/**
+ * ASTC's block of zero texels, a void extent of colour (0, 0, 0, 0): its all-zero block is a reserved mode, the error colour.
+ */
+#define ASTC_ZERO { 252, 253, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, }
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -1764,12 +1618,6 @@ int32_t pn_tex_move_tiled(struct PnTiledLevel l,
                           uint32_t end);
 
 uint64_t nvn_tiled_level_bytes(uint32_t gobs, uint32_t rows, uint32_t th);
-
-/**
- * # Safety
- * Both outputs must be writable and disjoint.
- */
-int32_t pn_tex_tiled_bands(struct PnTiledLevel l, uint32_t *rows, uint64_t *bytes);
 
 /**
  * C ABI wrapper for [`edge_hash`].
@@ -1847,68 +1695,6 @@ void pn_tex_astc_bl_reset(void);
  * `out` is null or valid for writes of `cap` bytes.
  */
 size_t pn_tex_astc_summary_fmt(char *out, size_t cap);
-
-/**
- * Plans how a demoted GPU-owned ASTC image preserves its previous content.
- *
- * # Safety
- * `inp` is null or a valid, aligned pointer for the duration of the call.
- */
-PnAstcDemotePreserve pn_tex_astc_demote_plan(const struct PnAstcDemotePlanIn *inp);
-
-/**
- * The parallel upload's plan for `*input` (`upload::plan`), or null when the serial path takes the
- * upload (also on a null pointer or a panic). `rows(ctx, level)` answers the texture level's block
- * rows. Free it with `pn_tex_upload_plan_free`.
- *
- * # Safety
- * `input` is null or valid; `rows` may be called with `ctx` any number of times.
- */
-struct PnUploadPlan *pn_tex_upload_plan_new(const struct PnUploadIn *input,
-                                            PnTexRowsFn rows,
-                                            void *ctx);
-
-/**
- * The plan's pieces (`*n` of them; null and 0 for a null plan).
- *
- * # Safety
- * `plan` is null or from `pn_tex_upload_plan_new` and not freed; `n` is null or valid.
- */
-const struct PnUploadPiece *pn_tex_upload_plan_pieces(const struct PnUploadPlan *plan, size_t *n);
-
-/**
- * The plan's parts (`*n` of them; null and 0 for a null plan).
- *
- * # Safety
- * `plan` is null or from `pn_tex_upload_plan_new` and not freed; `n` is null or valid.
- */
-const struct PnUploadPart *pn_tex_upload_plan_parts(const struct PnUploadPlan *plan, size_t *n);
-
-/**
- * Frees a plan from `pn_tex_upload_plan_new` (null: nothing).
- *
- * # Safety
- * `plan` is null or from `pn_tex_upload_plan_new` and not freed yet.
- */
-void pn_tex_upload_plan_free(struct PnUploadPlan *plan);
-
-/**
- * Decodes a part of a BCn texture into its piece (`upload::decode_rows`): true when done. `dst` is
- * the piece; the part writes only its own texel rows (`upload::part_texel_rows`), so the helper
- * threads decode the parts of one piece at the same time.
- *
- * # Safety
- * `src` holds `(y1 - y0) * src_pitch` bytes, `dst` `h * dst_pitch` bytes; either may be null (false).
- */
-bool pn_tex_bcn_decode_rows(int32_t nvn_format,
-                            uint32_t w,
-                            uint32_t h,
-                            uint32_t y0,
-                            uint32_t y1,
-                            const uint8_t *src,
-                            size_t src_pitch,
-                            uint8_t *dst,
-                            size_t dst_pitch);
 
 /**
  * Whether an image of `VkFormat` `a` may take views in `b`: two uncompressed colour formats of one texel size.
@@ -2476,6 +2262,14 @@ int32_t pn_tex_linear_wb_split(uint64_t mem,
 bool pn_tex_mirror_mip_ok(const struct PnMirrorMipIn *input, uint32_t *out_la0, uint32_t *out_nz);
 
 /**
+ * [`PnTexImg::take_over`]: the bytes `im` counted before.
+ *
+ * # Safety
+ * `im` and `n` must point to two images, and only the caller use them meanwhile.
+ */
+uint64_t pn_tex_image_swap(struct vka_img *im, struct vka_img *n);
+
+/**
  * An NVN format's bytes per block, 0 for an unknown one. `width` and `height`, which may be null, take a block's texels.
  *
  * # Safety
@@ -2579,23 +2373,6 @@ int pn_tex_sparse_tiles(const PnNvnTexDesc *d,
 size_t pn_tex_linear_stride(const PnNvnTexDesc *d,
                             const PnNvnTexLayout *l,
                             size_t fallback);
-
-/**
- * Copies a region's texels from `from`, whose rows are `strides.source` bytes apart (0: tightly packed), into a linear
- * texture's storage. `prepare`, which may be null, is called with the bytes about to be written. `strides` takes both once
- * the region is one.
- *
- * # Safety
- * `d` and `l` must point to a description and its layout, `storage` to `l.size` writable bytes, `from` to the region's rows,
- * and `strides` must be writable.
- */
-enum PnTexLinearWrite pn_tex_write_linear(const PnNvnTexDesc *d,
-                                          const PnNvnTexLayout *l,
-                                          struct PnTexRegion region,
-                                          uint8_t *storage,
-                                          const uint8_t *from,
-                                          struct PnTexStrides *strides,
-                                          void (*prepare)(void *at, size_t n));
 
 /**
  * Adds `im`, whose storage starts at `mem` (null: none), to the list and to its address's chain. false: the list could
@@ -3187,6 +2964,28 @@ bool pn_tex_own_release(struct PnTexOwnMap *m, uint64_t serial, size_t obj, PnTe
 uint64_t pn_tex_retire_fence(uint64_t last_use, uint64_t recorded);
 
 /**
+ * [`written_rows`] into `y0` and `y1`; false: the whole texture is uploaded.
+ *
+ * # Safety
+ * `im`, `d` and `l` must point to an image, a texture's description and its layout; `y0` and `y1` be writable.
+ */
+bool pn_tex_written_rows(const struct vka_img *im,
+                         const PnNvnTexDesc *d,
+                         const PnNvnTexLayout *l,
+                         uint64_t lo,
+                         uint64_t hi,
+                         uint32_t *y0,
+                         uint32_t *y1);
+
+/**
+ * Whether an image whose storage the CPU wrote in part takes the written bands alone: a large block-linear 2D one.
+ * Splatoon Raiders keeps an 8192x8192 BC5 texture (85.3 MiB with its levels) in memory beside data the CPU writes every
+ * frame: the whole texture was deswizzled and copied 9 to 10 times a frame (850 MB, 255 ms) for a few 64 KiB blocks.
+ */
+bool pn_tex_takes_bands(const struct vka_img *im,
+                        const PnNvnTexDesc *d);
+
+/**
  * Whether an image of format `own` with the list `l` takes views in `v`.
  *
  * # Safety
@@ -3227,17 +3026,6 @@ uint8_t pn_tex_nearest_min(uint8_t min);
 int32_t pn_tex_target_view(int32_t target, uint32_t layers);
 
 int32_t pn_tex_dimension_view(uint8_t dim);
-
-/**
- * The image a buffer texture is read as through an image binding: 1 with `is2d` = 1 for rows of a 2D image, 0 for a 1D
- * one. 0: the binding is no shape a buffer can be copied into (an array, multisampled, a depth compare, 3D, a cube).
- *
- * # Safety
- *
- * `is2d` is null or writable.
- */
-int32_t pn_tex_buffer_image_shape(uint8_t dim,
-                                  int32_t *is2d);
 
 int32_t pn_tex_sampler_pin(bool mip, float min, float max, bool draw);
 
@@ -3294,6 +3082,35 @@ int32_t pn_tex_cube_range(int32_t set,
                           uint32_t faces,
                           uint32_t *base,
                           uint32_t *layers);
+
+/**
+ * Writes a region from rows `*row` and slices `*slice` bytes apart (0: tightly packed); both take what was used.
+ *
+ * # Safety
+ * `to` must be a texture's storage and its description, `from` must have the region's texels, and `row` and `slice` be writable.
+ */
+enum PnTexWritten pn_tex_write_texels(const struct PnTexStored *to,
+                                      const uint8_t *from,
+                                      size_t *row,
+                                      size_t *slice,
+                                      void (*prepare)(void *at, size_t n));
+
+/**
+ * A copy from a texture to another that the GPU made, made in the destination's storage as well. False: it cannot be (3D, a
+ * format mismatch, a region out of range), and the GPU's copy alone stands until the next upload.
+ *
+ * The hardware's copy writes the storage. Where the host uploads a texture from there (a packaged layout, written by the CPU, or
+ * waiting for a flush), an upload later has to carry the copied texels. Yoshi's Crafted World's streamer makes a texture again
+ * with more levels, copies the resident ones from the old texture on the GPU (Unreal's `RHIAsyncReallocateTexture2D`), and
+ * writes the new, finer ones from the CPU. The copied levels held what the pool had there before, and the Yoshis' felt sampled
+ * speckles from the moment a level streamed in.
+ *
+ * # Safety
+ * `from` and `to` must be textures' storage and their descriptions.
+ */
+bool pn_tex_mirror_copy(const struct PnTexStored *from,
+                        const struct PnTexStored *to,
+                        void (*prepare)(void *at, size_t n));
 
 /**
  * NVN2 tracks coherent storage even when empty. On NVN1 only nonzero data

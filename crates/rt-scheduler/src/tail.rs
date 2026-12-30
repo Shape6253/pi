@@ -36,8 +36,11 @@ pub const HOOK: u32 = 1 << 19;
 pub const NO_COPY: u32 = 1 << 20;
 pub const GL: u32 = 1 << 21;
 pub const SPAN: u32 = 1 << 22;
+pub const PASSES: u32 = 1 << 23;
+pub const FAILED: u32 = 1 << 24;
+pub const COSTLY: u32 = 1 << 25;
 
-pub const WHY: [&str; 23] = [
+pub const WHY: [&str; 26] = [
     "no cut",
     "storage read past its declared size",
     "global memory",
@@ -51,7 +54,7 @@ pub const WHY: [&str; 23] = [
     "gate or park",
     "virtual pool",
     "shadow pool",
-    "other reports than the frame before",
+    "reports not seen before",
     "more to copy than the budget",
     "read or written by a queued submission",
     "effects of an earlier commit, or no signal",
@@ -61,10 +64,42 @@ pub const WHY: [&str; 23] = [
     "no memory for a copy",
     "images shared with OpenGL",
     "reports would span too little",
+    "no pass, or too many to follow",
+    "two cuts that failed there",
+    "copies that cost more than they win",
 ];
 
-/// What a tail may read of guest memory in all: it is copied instead.
+/// What a tail may read of guest memory in all, for it is copied instead: while the passes' GPU times are not known, and at
+/// most.
 pub const BUDGET_BYTES: u64 = 64 << 10;
+pub const MOST_BYTES: u64 = 512 << 10;
+/// What a KiB to copy has to win, in ns of GPU work, while its copying is not measured ([`price`]): that of 4 GB/s.
+const PRICE: u64 = 1024;
+/// Bytes copied before the time they took counts.
+const SAMPLE: u64 = 256 << 10;
+
+/// Bytes a submission has to copy for its time to count: of a few, all of it is the way there and says nothing of a KiB.
+pub const SAMPLE_FROM: u64 = 16 << 10;
+
+/// The same by the `bytes` that were copied so far in `ns`, by submissions with [`SAMPLE_FROM`] or more: twice what copying it takes, so that a tail is not chosen for a
+/// gain that is in doubt: the GPU times are off by a tenth or two, and the copies are the replay thread's, which often has time
+/// left. Where the game's memory is not cached for the CPU it is some five times [`PRICE`].
+pub fn price(bytes: u64, ns: u64) -> u64 {
+    if bytes < SAMPLE {
+        PRICE
+    } else {
+        (2 * ns).saturating_mul(1024) / bytes
+    }
+}
+
+/// What the passes of a submission are worth.
+#[derive(Clone, Copy, Debug)]
+pub struct Worth<'a> {
+    /// The GPU time from each pass on, in ns, by the pass.
+    pub after: &'a [u64],
+    /// What a KiB to copy has to win ([`price`]).
+    pub price: u64,
+}
 
 /// A submission that is recorded.
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,7 +111,7 @@ pub struct Recorded {
     /// What spoils the tail, noted since the cut, and what spoils the submission wherever it is.
     pub tail: u32,
     pub anywhere: u32,
-    /// Its reports are those of the frame before: as many, of the same types, in the same order.
+    /// Its reports are those of a frame before: as many, of the same types, in the same order.
     pub reports_known: bool,
 }
 
@@ -104,15 +139,17 @@ const STEPS: usize = 256;
 /// What each pass of the submission being recorded needs of guest memory, with what follows it up to the next pass.
 /// Step 0 is what comes before the first pass.
 pub struct Steps {
-    blocked: [bool; STEPS],
-    bytes: [u64; STEPS],
+    /// What keeps a pass out of the tail (by [`WHY`]).
+    blocked: [u32; STEPS],
+    /// Summed up from a step to the last: what a tail that begins there has to copy.
+    bytes: [i64; STEPS],
     passes: usize,
 }
 
 impl Default for Steps {
     fn default() -> Self {
         Steps {
-            blocked: [false; STEPS],
+            blocked: [0; STEPS],
             bytes: [0; STEPS],
             passes: 0,
         }
@@ -122,7 +159,7 @@ impl Default for Steps {
 impl Steps {
     pub fn clear(&mut self) {
         let used = STEPS.min(self.passes + 1);
-        self.blocked[..used].fill(false);
+        self.blocked[..used].fill(0);
         self.bytes[..used].fill(0);
         self.passes = 0;
     }
@@ -135,38 +172,115 @@ impl Steps {
         self.passes
     }
 
-    pub fn block(&mut self) {
+    /// The bytes a tail has to copy for `pass`, None when it is blocked. Less than 0: it saves later ones a copy.
+    pub fn copies(&self, pass: usize) -> Option<i64> {
+        let open = self.blocked.get(pass).is_some_and(|why| *why == 0);
+        open.then(|| self.bytes[pass])
+    }
+
+    pub fn block(&mut self, why: u32) {
         if let Some(b) = self.blocked.get_mut(self.passes) {
-            *b = true;
+            *b |= why;
         }
     }
 
     /// `bytes` are read that a copy could replace. `before`: the step that read them last, which then need not have.
     pub fn read(&mut self, bytes: u64, before: Option<usize>) {
         if let Some(b) = before.and_then(|s| self.bytes.get_mut(s)) {
-            *b = b.saturating_sub(bytes);
+            *b -= bytes as i64;
         }
         if let Some(b) = self.bytes.get_mut(self.passes) {
-            *b += bytes;
+            *b += bytes as i64;
         }
     }
 
-    /// The first pass of the tail (from 1), and the bytes to copy from there on: nothing is blocked and they are within the
-    /// budget.
-    pub fn tail(&self) -> Option<(usize, u64)> {
+    /// `bytes` are read that inline updates have just changed. They were copied into place while `pass` was the last pass; a
+    /// tail that begins with the next one, or before, has them wait instead, and the read costs it nothing.
+    pub fn read_updated(&mut self, bytes: u64, pass: usize) {
+        self.read(bytes, None);
+        if pass < self.passes
+            && let Some(b) = self.bytes.get_mut(pass + 1)
+        {
+            *b -= bytes as i64;
+        }
+    }
+
+    /// The first pass of the tail (from 1), and the bytes to copy from there on. Nothing is blocked in it.
+    ///
+    /// With `worth` it is the tail that wins the most for its copies. Without, the first within [`BUDGET_BYTES`].
+    pub fn tail(&self, worth: Option<Worth>) -> Option<(usize, u64)> {
         if self.passes >= STEPS {
             return None;
         }
-        let mut found = None;
+        let limit = if worth.is_some() {
+            MOST_BYTES
+        } else {
+            BUDGET_BYTES
+        };
+        let (mut found, mut most) = (None, i64::MIN);
         let mut spent = 0;
         for step in (1..=self.passes).rev() {
             spent += self.bytes[step];
-            if self.blocked[step] || spent > BUDGET_BYTES {
+            if self.blocked[step] != 0 {
                 break;
             }
-            found = Some((step, spent));
+            // one that is over the budget may be followed by one that is not (`read_updated`)
+            let bytes = spent as u64;
+            if bytes > limit {
+                continue;
+            }
+            let won = worth.map_or(0, |w| {
+                let work = w.after.get(step).copied().unwrap_or(0);
+                work as i64 - (bytes * w.price / 1024) as i64
+            });
+            if won >= most {
+                (found, most) = (Some((step, bytes)), won);
+            }
         }
         found
+    }
+
+    /// Whether the passes' GPU times could have the tail begin elsewhere.
+    pub fn has_choice(&self) -> bool {
+        // as if every pass took a second
+        let left = |pass| (STEPS - pass) as u64 * 1_000_000_000;
+        let after: Vec<u64> = (0..=self.passes.min(STEPS)).map(left).collect();
+        let worth = Worth {
+            after: &after,
+            price: PRICE,
+        };
+        self.tail(Some(worth)) != self.tail(None)
+    }
+
+    /// The bytes that a tail from pass `first` on has to copy, None when it cannot begin there.
+    pub fn from(&self, first: usize) -> Option<u64> {
+        if self.passes >= STEPS || !(1..=self.passes).contains(&first) {
+            return None;
+        }
+        let blocked = self.blocked[first..=self.passes].iter().any(|b| *b != 0);
+        let bytes = self.bytes[first..=self.passes].iter().sum::<i64>() as u64;
+        (!blocked && bytes <= MOST_BYTES).then_some(bytes)
+    }
+
+    /// Why a tail does not begin a pass earlier (by [`WHY`], 0: it is all of the passes), or with the last pass when there is
+    /// none, and the bytes to copy when it is for them. `weighed`: it was chosen by what the passes are worth.
+    pub fn before_tail(&self, tail: Option<(usize, u64)>, weighed: bool) -> (u32, u64) {
+        let step = match tail {
+            Some((first, _)) => first - 1,
+            None if self.passes >= STEPS => 0,
+            None => self.passes,
+        };
+        if step == 0 {
+            return (if tail.is_some() { 0 } else { PASSES }, 0);
+        }
+        match self.blocked[step] {
+            0 => {
+                let bytes = self.bytes[step..=self.passes].iter().sum::<i64>() as u64;
+                let fits = weighed && bytes <= MOST_BYTES;
+                (if fits { COSTLY } else { BUDGET }, bytes)
+            }
+            why => (why, 0),
+        }
     }
 }
 
@@ -212,6 +326,7 @@ pub struct Plan {
     /// The first pass a tail may begin with, because the one before it spoiled two cuts, and until which frame.
     least: usize,
     least_until: u64,
+    failed_in: u64,
 }
 
 impl Plan {
@@ -229,6 +344,11 @@ impl Plan {
             0
         };
         self.tail = tail;
+    }
+
+    /// The pass the next cut comes before.
+    pub fn first(&self) -> Option<usize> {
+        self.tail
     }
 
     /// Whether to cut before the pass that follows `passes` others. `waited`: the frame the game last waited for a fence in, + 1 (0: never).
@@ -265,6 +385,7 @@ impl Plan {
             0
         };
         self.spoiled = spoiled;
+        self.failed_in = frame;
         if least > self.least || least != 0 && frame >= self.least_until {
             (self.least, self.least_until) = (least, frame + PAUSE_MOST);
             self.pause = 0;
@@ -273,9 +394,17 @@ impl Plan {
         self.until = frame + self.pause;
     }
 
-    pub fn paid_off(&mut self) {
-        self.pause = 0;
-        self.spoiled = None;
+    /// The same for a reason that the submission's end takes away: only a short pause.
+    pub fn rest(&mut self, frame: u64) {
+        self.until = frame + PAUSE;
+    }
+
+    /// The game went on at the cut of `frame`, which is known some frames later.
+    pub fn paid_off(&mut self, frame: u64) {
+        if frame > self.failed_in {
+            self.pause = 0;
+            self.spoiled = None;
+        }
     }
 }
 
@@ -308,6 +437,10 @@ impl Release {
         Release(if may { Stage::Held } else { Stage::Whole })
     }
 
+    pub fn may(&self) -> bool {
+        self.0 == Stage::Held
+    }
+
     /// The GPU reached the cut: true = do its effects now and let the game go on.
     pub fn at_cut(&mut self) -> bool {
         let go = self.0 == Stage::Held;
@@ -326,58 +459,78 @@ impl Release {
     }
 }
 
+/// Lists of reports kept: a game may give its frames different ones in turn.
+const LISTS: usize = 8;
+
 /// How long before a submission's last report each of its reports came, from the last time it was measured, in ns.
 #[derive(Clone, Debug, Default)]
 pub struct Times {
-    types: Vec<u32>,
-    before_last: Vec<u64>,
+    /// By the types of the reports, the latest first.
+    lists: Vec<(Vec<u32>, Vec<u64>)>,
 }
 
 impl Times {
     pub fn known(&self, types: &[u32]) -> bool {
-        types.is_empty() || self.types == types
+        types.is_empty() || self.lists.iter().any(|(t, _)| t == types)
     }
 
     /// The reports' GPU times in ticks of `tick_ns`, in order.
     pub fn learn(&mut self, types: &[u32], ticks: &[u64], tick_ns: f64) {
-        self.types.clear();
-        self.types.extend_from_slice(types);
+        let mut list = match self.lists.iter().position(|(t, _)| t == types) {
+            Some(at) => self.lists.remove(at),
+            None => (types.to_vec(), Vec::new()),
+        };
         let last = ticks.iter().copied().max().unwrap_or(0);
-        self.before_last.clear();
+        list.1.clear();
         let ns = ticks.iter().map(|t| ((last - t) as f64 * tick_ns) as u64);
-        self.before_last.extend(ns);
+        list.1.extend(ns);
+        self.lists.insert(0, list);
+        self.lists.truncate(LISTS);
     }
 
-    pub fn before_last(&self) -> &[u64] {
-        &self.before_last
+    pub fn before_last(&self, types: &[u32]) -> &[u64] {
+        let list = self.lists.iter().find(|(t, _)| t == types);
+        list.map_or(&[], |(_, before)| before)
     }
 
-    /// The times to write for the reports at a cut, in ns: as if the last one came at `now`. `head`: the ticks of the first
+    /// The times to write for the reports of these `types` at a cut, in ns: as if the last one came at `now`. `head`: the ticks of the first
     /// reports, which the GPU has done already (0 = not known). None is earlier than the one before it, the first not
     /// earlier than `floor`, and none is later than `now`.
     ///
-    /// None at all when `floor`, what the game has read last, leaves them less than 95 % of the time they span: the game would
-    /// take its frame for a cheaper one.
-    pub fn predict(&self, head: &[u64], tick_ns: f64, floor: u64, now: u64) -> Option<Vec<u64>> {
+    /// Err when `floor`, what the game has read last, leaves the reports less than 95 % of the time they span: the game would
+    /// take its frame for a cheaper one. Then as many ns have to pass first.
+    pub fn predict(
+        &self,
+        types: &[u32],
+        head: &[u64],
+        tick_ns: f64,
+        floor: u64,
+        now: u64,
+    ) -> Result<Vec<u64>, u64> {
+        let before_last = self.before_last(types);
         // the last report that is done, which the others that are done are measured from
         let done = head.iter().rposition(|t| *t != 0);
-        let mut least = floor.min(now);
-        let mut span = 0;
-        let mut times = Vec::with_capacity(self.before_last.len());
-        for (i, before) in self.before_last.iter().enumerate() {
+        let floor = floor.min(now);
+        let mut least = floor;
+        let mut span = None;
+        let mut times = Vec::with_capacity(before_last.len());
+        for (i, before) in before_last.iter().enumerate() {
             let back = match (done, head.get(i)) {
                 (Some(d), Some(t)) if *t != 0 => {
                     let measured = head[d].saturating_sub(*t) as f64 * tick_ns;
-                    self.before_last[d].saturating_add(measured as u64)
+                    before_last[d].saturating_add(measured as u64)
                 }
                 _ => *before,
             };
-            span = span.max(back);
+            span.get_or_insert(back);
             least = now.saturating_sub(back).max(least);
             times.push(least);
         }
-        let left = times.first().map_or(0, |first| now - first);
-        (left >= span - span / 20).then_some(times)
+        let span = span.unwrap_or(0);
+        match floor.saturating_add(span - span / 20).checked_sub(now) {
+            None | Some(0) => Ok(times),
+            Some(left) => Err(left),
+        }
     }
 }
 
@@ -466,6 +619,9 @@ mod tests {
             NO_COPY,
             GL,
             SPAN,
+            PASSES,
+            FAILED,
+            COSTLY,
         ];
         assert_eq!(all.len(), WHY.len());
         for (i, bit) in all.iter().enumerate() {
@@ -474,23 +630,23 @@ mod tests {
     }
 
     fn first(s: &Steps) -> Option<usize> {
-        s.tail().map(|(pass, _)| pass)
+        s.tail(None).map(|(pass, _)| pass)
     }
 
     #[test]
     fn the_tail_begins_after_the_last_blocked_pass() {
         let mut s = Steps::default();
         assert_eq!(first(&s), None, "no pass");
-        s.block();
+        s.block(WRITE);
         s.pass();
         assert_eq!(first(&s), Some(1), "what comes before the first pass");
-        s.block();
+        s.block(WRITE);
         assert_eq!(first(&s), None);
         s.pass();
         s.pass();
         assert_eq!(first(&s), Some(2));
         s.read(BUDGET_BYTES, None);
-        assert_eq!(s.tail(), Some((2, BUDGET_BYTES)), "all of the budget");
+        assert_eq!(s.tail(None), Some((2, BUDGET_BYTES)), "all of the budget");
         s.pass();
         s.read(1, None);
         assert_eq!(first(&s), Some(4), "one byte more");
@@ -510,7 +666,7 @@ mod tests {
         for _ in 0..STEPS {
             s.pass();
             s.read(1, None);
-            s.block();
+            s.block(WRITE);
         }
         assert_eq!(first(&s), None);
         s.clear();
@@ -537,9 +693,12 @@ mod tests {
             p.failed(100, None);
         }
         assert!(!p.due(4, 1123, 1000) && p.due(4, 1124, 1000), "the most");
-        p.paid_off();
+        p.paid_off(100);
         p.failed(2000, None);
-        assert!(p.due(4, 2008, 2000));
+        assert!(!p.due(4, 3023, 2999), "a release of before the failure");
+        p.paid_off(2001);
+        p.failed(4000, None);
+        assert!(p.due(4, 4008, 4000));
         p.observe(Some(6), 20, 1);
         assert!(!p.due(5, 3000, 3000), "seen once");
         for _ in 0..5 {
@@ -696,11 +855,11 @@ mod tests {
         t.learn(&[0, 16, 0, 0], &[100, 300, 800, 1000], 10.0);
         assert!(t.known(&[0, 16, 0, 0]));
         assert!(!t.known(&[0, 16, 0]) && !t.known(&[16, 0, 0, 0]));
-        assert_eq!(t.before_last(), [9000, 7000, 2000, 0]);
+        assert_eq!(t.before_last(&[0, 16, 0, 0]), [9000, 7000, 2000, 0]);
         // two reports are done, 150 ticks apart this time
         let now = 50_000;
-        let times = |head: &[u64], floor| t.predict(head, 10.0, floor, now);
-        let some = |times: [u64; 4]| Some(times.to_vec());
+        let times = |head: &[u64], floor| t.predict(&[0, 16, 0, 0], head, 10.0, floor, now);
+        let some = |times: [u64; 4]| Ok(times.to_vec());
         assert_eq!(
             times(&[1000, 1150], 0),
             some([41_500, 43_000, 48_000, 50_000])
@@ -716,12 +875,16 @@ mod tests {
             some([41_450, 43_000, 48_000, 50_000]),
             "not before what the game has read"
         );
-        assert_eq!(times(&[], 41_451), None, "the frame would look 5 % cheaper");
-        assert_eq!(times(&[], 60_000), None);
+        assert_eq!(
+            times(&[], 41_457),
+            Err(7),
+            "the frame would look 5 % cheaper"
+        );
+        assert_eq!(times(&[], 60_000), Err(8550), "all of it");
         t.learn(&[0], &[700], 10.0);
         assert_eq!(
-            t.predict(&[], 10.0, 60_000, now),
-            Some(vec![now]),
+            t.predict(&[0], &[], 10.0, 60_000, now),
+            Ok(vec![now]),
             "one spans nothing"
         );
     }
@@ -745,9 +908,18 @@ mod tests {
             t.learn(&types, &ticks, next(100) as f64 / 7.0);
             let head: Vec<u64> = (0..next(n as u64 + 1)).map(|_| next(1 << 40)).collect();
             now += next(20_000_000);
-            let Some(times) = t.predict(&head, next(100) as f64 / 7.0, floor, now) else {
-                kept += 1;
-                continue;
+            let tick_ns = next(100) as f64 / 7.0;
+            let times = match t.predict(&types, &head, tick_ns, floor, now) {
+                Ok(times) => times,
+                Err(left) => {
+                    kept += 1;
+                    assert!(
+                        t.predict(&types, &head, tick_ns, floor, now + left - 1)
+                            .is_err()
+                    );
+                    now += left;
+                    t.predict(&types, &head, tick_ns, floor, now).unwrap()
+                }
             };
             assert_eq!(times.len(), n);
             for time in times {
@@ -756,5 +928,203 @@ mod tests {
             }
         }
         assert!((1..4999).contains(&kept), "both happen: {kept}");
+    }
+
+    #[test]
+    fn a_game_the_gpu_limits_goes_on_a_little_earlier_each_frame() {
+        // 17 ms on the GPU without a break, the last 5.5 of them the tail
+        let (frame, tail) = (17_000_000, 5_500_000);
+        let mut t = Times::default();
+        t.learn(&[0, 0], &[0, frame], 1.0);
+        let mut last = frame;
+        let mut early = Vec::new();
+        for end in (2..10).map(|n| n * frame) {
+            let mut now = end - tail;
+            if let Err(left) = t.predict(&[0, 0], &[], 1.0, last, now) {
+                now += left;
+            }
+            let times = t.predict(&[0, 0], &[], 1.0, last, now).unwrap();
+            assert!(times[0] >= last && times[1] == now && now <= end);
+            assert!(times[1] - times[0] >= frame / 100 * 95);
+            last = now;
+            early.push((end - now) / 10_000);
+        }
+        assert_eq!(early, [85, 170, 255, 340, 425, 510, 550, 550]);
+    }
+
+    #[test]
+    fn updates_that_a_tail_would_hold_cost_it_nothing() {
+        let mut s = Steps::default();
+        let big = BUDGET_BYTES + 1;
+        (0..3).for_each(|_| s.pass());
+        s.read(big, None);
+        // updated after pass 3, read by 4 and 5
+        s.pass();
+        s.read_updated(big, 3);
+        s.pass();
+        s.read(big, Some(4));
+        assert_eq!(
+            s.tail(None),
+            Some((4, 0)),
+            "with pass 3 the content before the update"
+        );
+        // updated again after pass 5
+        s.pass();
+        s.read_updated(big, 5);
+        s.read(96, None);
+        assert_eq!(
+            s.tail(None),
+            Some((4, 96)),
+            "though one from 5 on is over the budget"
+        );
+        // what follows the update without a pass between them reads it in place
+        s.read_updated(big, 6);
+        assert_eq!(s.tail(None), None);
+    }
+
+    #[test]
+    fn what_stands_before_the_tail_is_named() {
+        let mut s = Steps::default();
+        assert_eq!(s.before_tail(s.tail(None), false), (PASSES, 0));
+        s.pass();
+        s.read(96, None);
+        assert_eq!(
+            s.before_tail(s.tail(None), false),
+            (0, 0),
+            "all of it is the tail"
+        );
+        s.block(EVENT);
+        s.block(WRITE);
+        assert_eq!(
+            s.before_tail(s.tail(None), false),
+            (EVENT | WRITE, 0),
+            "no tail"
+        );
+        s.pass();
+        s.read(BUDGET_BYTES, None);
+        s.pass();
+        s.read(96, None);
+        assert_eq!(s.tail(None), Some((3, 96)));
+        assert_eq!(
+            s.before_tail(s.tail(None), false),
+            (BUDGET, BUDGET_BYTES + 96)
+        );
+        s.clear();
+        (0..3).for_each(|_| s.pass());
+        s.block(INDIRECT);
+        s.pass();
+        assert_eq!(
+            (s.tail(None), s.before_tail(s.tail(None), false)),
+            (Some((4, 0)), (INDIRECT, 0))
+        );
+        (0..STEPS).for_each(|_| s.pass());
+        assert_eq!(s.before_tail(s.tail(None), false), (PASSES, 0));
+    }
+
+    #[test]
+    fn a_tail_begins_where_its_copies_win_the_most() {
+        let mut s = Steps::default();
+        let kb = |n: u64| n << 10;
+        s.pass();
+        s.block(WRITE);
+        for bytes in [700, 372, 96, 0, 13] {
+            s.pass();
+            s.read(kb(bytes), None);
+        }
+        assert_eq!(s.tail(None), Some((5, kb(13))));
+        assert_eq!(s.before_tail(s.tail(None), false), (BUDGET, kb(109)));
+        assert!(s.has_choice());
+        let us = |after: [u64; 7]| after.map(|us| us * 1000);
+        fn by(after: &[u64]) -> Option<Worth<'_>> {
+            Some(Worth {
+                after,
+                price: PRICE,
+            })
+        }
+        // pass 4 wins 800 us for 96 KB, pass 3 only 300 us for 372
+        let after = us([9000, 9000, 6000, 3300, 3000, 2200, 100]);
+        assert_eq!(s.tail(by(&after)), Some((4, kb(109))));
+        assert_eq!(s.before_tail(s.tail(by(&after)), true), (COSTLY, kb(481)));
+        // pass 3 is worth it, and pass 2 is over the limit
+        let after = us([9000, 9000, 6000, 4000, 3000, 2200, 100]);
+        assert_eq!(s.tail(by(&after)), Some((3, kb(481))));
+        assert_eq!(s.before_tail(s.tail(by(&after)), true), (BUDGET, kb(1181)));
+        // pass 4 alone is not worth its copies, the two together are
+        let after = us([9000, 9000, 6000, 2800, 2250, 2200, 100]);
+        assert_eq!(s.tail(by(&after)), Some((3, kb(481))));
+        // neither is
+        let after = us([9000, 9000, 6000, 2300, 2250, 2200, 100]);
+        assert_eq!(s.tail(by(&after)), Some((5, kb(13))));
+        // copies that take ten times as long have to win ten times as much
+        let after = us([9000, 9000, 6000, 4000, 3000, 2200, 100]);
+        let slow = Some(Worth {
+            after: &after,
+            price: 10 * PRICE,
+        });
+        assert_eq!(s.tail(slow), Some((5, kb(13))));
+        // a tail held where it was
+        assert_eq!((s.from(3), s.from(4)), (Some(kb(481)), Some(kb(109))));
+        assert_eq!((s.from(1), s.from(2)), (None, None), "blocked, too much");
+        assert_eq!((s.from(0), s.from(7)), (None, None), "no such pass");
+        s.clear();
+        s.pass();
+        s.read(kb(13), None);
+        assert!(!s.has_choice());
+    }
+
+    #[test]
+    fn a_win_of_five_times_the_copies_is_not_in_doubt() {
+        // Mario vs. Donkey Kong on a Mali-G57: 29.4 KB from pass 9 on, 97 more for passes 5 to 8, which take 1.1 ms (the releases
+        // came 1.0 ms earlier). Four times the copies' time was 0.86 to 1.04 ms, and the tail went back and forth.
+        let kb = |n: f64| (n * 1024.0) as u64;
+        let mut s = Steps::default();
+        for pass in 1..=9 {
+            s.pass();
+            match pass {
+                4 => s.read(kb(4722.0), None),
+                8 => s.read(kb(97.0), None),
+                9 => s.read(kb(29.4), None),
+                _ => {}
+            }
+        }
+        for (copied, us) in [(29.4, 74), (125.6, 278)] {
+            let price = price(kb(1000.0 * copied), us * 1_000_000);
+            for (win, first) in [(1100, 5), (700, 5), (300, 9)] {
+                let mut after = [0; 10];
+                (1..=9).for_each(|pass| after[pass] = 3_600_000);
+                (1..=5).for_each(|pass| after[pass] += win * 1000);
+                let after = &after[..];
+                let tail = s.tail(Some(Worth { after, price })).unwrap();
+                assert_eq!(tail.0, first, "{win} us, {copied} KB");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copys_price_is_twice_what_it_takes() {
+        assert_eq!(price(SAMPLE - 1, 1 << 40), PRICE, "too few to tell");
+        // 2 GB/s, and 200 MB/s from memory that is not cached
+        assert_eq!(price(4 << 20, 2 << 20), PRICE);
+        assert_eq!(price(1_000_000, 5_000_000), 10 * 1024);
+    }
+
+    #[test]
+    fn a_game_may_take_turns_with_its_reports() {
+        let mut t = Times::default();
+        t.learn(&[0, 0], &[100, 300], 1.0);
+        t.learn(&[0, 0, 0], &[100, 200, 300], 1.0);
+        assert!(t.known(&[0, 0]) && t.known(&[0, 0, 0]));
+        t.learn(&[0, 0], &[100, 400], 1.0);
+        assert_eq!(t.before_last(&[0, 0]), [300, 0]);
+        assert_eq!(t.before_last(&[0, 0, 0]), [200, 100, 0]);
+        assert_eq!(t.predict(&[0, 0], &[], 1.0, 0, 1000), Ok(vec![700, 1000]));
+        for n in 4..4 + LISTS {
+            t.learn(&vec![0; n], &vec![1; n], 1.0);
+        }
+        assert!(!t.known(&[0, 0]), "the oldest goes");
+        let mut p = Plan::default();
+        (1..4).for_each(|n| p.observe(Some(2), 9, n));
+        (0..9).for_each(|n| p.rest(100 * n));
+        assert!(!p.due(1, 807, 807) && p.due(1, 808, 808), "no longer pause");
     }
 }

@@ -29,6 +29,8 @@ struct State {
     /// Guest memory copied for a tail, and whether there is no more room for any.
     copies: Vec<(u64, u64)>,
     copied: u64,
+    /// Where the copies are said to be; 0: nowhere.
+    copy_into: u64,
     no_copies: bool,
     released: u64,
     /// The fences waited for.
@@ -62,6 +64,7 @@ impl World {
             live: Some(live),
             frame: Some(frame),
             read: Some(read),
+            read_plain: Some(read_plain),
             log: Some(log),
             red: None,
             red_repeat: None,
@@ -178,6 +181,11 @@ impl World {
         });
     }
 
+    /// The copies that follow lie here.
+    pub fn copy_into(&self, bytes: &mut [u8]) {
+        STATE.with(|s| s.borrow_mut().copy_into = bytes.as_mut_ptr().addr() as u64);
+    }
+
     /// Whether an update is waiting that touches a range.
     pub fn updated(&self, addr: u64, len: u64) -> bool {
         STATE.with(|s| {
@@ -227,6 +235,11 @@ unsafe extern "C" fn live() -> *mut PnLiveControls {
 
 unsafe extern "C" fn frame() -> u64 {
     STATE.with(|s| s.borrow().frame)
+}
+
+unsafe extern "C" fn read_plain(addr: u64, len: u64, out: *mut c_void) -> c_int {
+    // SAFETY: as `read`.
+    unsafe { read(addr, out, len as usize) }
 }
 
 unsafe extern "C" fn read(addr: u64, out: *mut c_void, len: usize) -> c_int {
@@ -388,7 +401,13 @@ unsafe extern "C" fn tail_never() -> u32 {
     STATE.with(|s| s.borrow().never)
 }
 
-unsafe extern "C" fn tail_copy(addr: u64, len: u64, align: u64, out: *mut PnVkbCopy) -> c_int {
+unsafe extern "C" fn tail_copy(
+    addr: u64,
+    len: u64,
+    align: u64,
+    _room: u64,
+    out: *mut PnVkbCopy,
+) -> c_int {
     STATE.with(|s| {
         let s = &mut *s.borrow_mut();
         if s.no_copies {
@@ -402,7 +421,7 @@ unsafe extern "C" fn tail_copy(addr: u64, len: u64, align: u64, out: *mut PnVkbC
                 buffer: 1,
                 offset: s.copied * align,
                 size: 0,
-                bytes: 0,
+                bytes: s.copy_into,
             }
         };
         1
