@@ -19,7 +19,7 @@ use crate::shadow::PnRgProgramFacts;
 use crate::vk_bits::*;
 
 pub const PN_RG_ABI_MAJOR: u32 = 1;
-pub const PN_RG_ABI_MINOR: u32 = 18;
+pub const PN_RG_ABI_MINOR: u32 = 19;
 
 /// Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code for load and store ops
 /// (`pn_rg_plan_*`, ABI 1.2), B3 for the pass end's barrier (`pn_rg_plan_quiet`, ABI 1.4); with
@@ -93,6 +93,10 @@ pub const PN_RG_RULE_B3_CLEAR_ONLY: u32 = 1 << 18;
 /// submission's end) still does, and so does a first draw that reads one of the targets; a later
 /// one ends the pass first. Off in default `-1` until measured on more GPUs.
 pub const PN_RG_RULE_CLEAR_KEEP: u32 = 1 << 19;
+/// ABI 1.19: the replay has replayed submissions this graph was not told of (it is made again, or
+/// late): a queue may have any program bound until its stages are bound again, and its submissions
+/// are uncertain until then.
+pub const PN_RG_RULE_QUEUES_UNSEEN: u32 = 1 << 20;
 /// The rules every GPU applies while `DM_VK_RG_RULES` is -1, its default (`pn_rg_rules`):
 /// B1, B2, B3, L7 (`STORE_OP_NONE`), B3-early, B3-buffers, RT_SERIAL_KEEP, L8 dead store,
 /// and B3-targets.
@@ -2366,6 +2370,7 @@ mod tests {
             segment: Some(seg),
             targets: Some(tgts),
             bind: Some(bnd),
+            program: None,
         };
         let sw = PnRgShadowSwitches {
             chunk_draws: 150,

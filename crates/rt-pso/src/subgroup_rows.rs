@@ -4,11 +4,7 @@
 //! `engine/gfx/vk_android/vka_spvpatch.c`): a `BuiltIn NumSubgroups` or `BuiltIn SubgroupId` decoration before the first
 //! function. Walked as the C function walks it.
 
-const OP_FUNCTION: u32 = 54;
-const OP_DECORATE: u32 = 71;
-const DEC_BUILTIN: u32 = 11;
-const BI_NUM_SUBGROUPS: u32 = 38;
-const BI_SUBGROUP_ID: u32 = 40;
+use crate::spv::*;
 
 /// True when the module reads `NumSubgroups` or `SubgroupId`; false otherwise and for words that are not a module.
 pub fn subgroup_rows(w: &[u32]) -> bool {
@@ -34,18 +30,4 @@ pub fn subgroup_rows(w: &[u32]) -> bool {
         i += len;
     }
     false
-}
-
-/// C ABI of [`subgroup_rows`]: 1 or 0 (also for a null `w` or a panic).
-///
-/// # Safety
-/// `w` must be null or point to `nw` readable words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_subgroup_rows(w: *const u32, nw: usize) -> i32 {
-    if w.is_null() {
-        return 0;
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    std::panic::catch_unwind(|| i32::from(subgroup_rows(words))).unwrap_or(0)
 }

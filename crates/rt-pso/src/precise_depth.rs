@@ -8,23 +8,8 @@
 //! selects and phis; each FAdd, FSub, FMul, FDiv and GLSL Fma in it without NoContraction gets one, inserted before
 //! the FragDepth BuiltIn decoration, in the order found.
 
-const OP_EXT_INST_IMPORT: u32 = 11;
-const OP_EXT_INST: u32 = 12;
-const OP_FUNCTION: u32 = 54;
-const OP_STORE: u32 = 62;
-const OP_DECORATE: u32 = 71;
-const OP_COPY_OBJECT: u32 = 83;
-const OP_F_NEGATE: u32 = 127;
-const OP_F_ADD: u32 = 129;
-const OP_F_SUB: u32 = 131;
-const OP_F_MUL: u32 = 133;
-const OP_F_DIV: u32 = 136;
-const OP_SELECT: u32 = 169;
-const OP_PHI: u32 = 245;
-const DEC_BUILTIN: u32 = 11;
-const DEC_NO_CONTRACTION: u32 = 42;
-const BI_FRAG_DEPTH: u32 = 22;
-const GLSL_FMA: u32 = 50;
+use crate::spv::*;
+
 /// The C rewrite leaves a module with a larger id bound alone.
 const MAX_BOUND: u32 = 0x3f_ffff;
 
@@ -99,7 +84,7 @@ pub fn precise_depth(w: &[u32]) -> Option<Vec<u32>> {
             queue.push(w[i + 2]);
         }
         let (first, stride, arithmetic) = match op {
-            OP_F_ADD | OP_F_SUB | OP_F_MUL | OP_F_DIV if len == 5 => (3, 1, true),
+            OP_F_ADD | OP_F_SUB | OP_FMUL | OP_F_DIV if len == 5 => (3, 1, true),
             OP_EXT_INST if len == 8 && glsl != 0 && w[i + 3] == glsl && w[i + 4] == GLSL_FMA => {
                 (5, 1, true)
             }
@@ -151,40 +136,4 @@ pub fn precise_depth(w: &[u32]) -> Option<Vec<u32>> {
     }
     out.extend_from_slice(&w[insert..]);
     Some(out)
-}
-
-/// C ABI of [`precise_depth`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when
-/// there is nothing to do; -2 when `out` is null or `out_cap` too small, with the length needed in `*out_nw` (call
-/// again with that much room); -1 on a null `w` or `out_nw`, or a panic.
-///
-/// # Safety
-/// `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, and `out_nw` point to
-/// a writable `usize`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_precise_depth(
-    w: *const u32,
-    nw: usize,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-) -> i32 {
-    if w.is_null() || out_nw.is_null() {
-        return -1;
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    match std::panic::catch_unwind(|| precise_depth(words)) {
-        Ok(Some(o)) => {
-            // SAFETY: `out_nw` is non-null and writable per contract.
-            unsafe { *out_nw = o.len() };
-            if out.is_null() || o.len() > out_cap {
-                return -2;
-            }
-            // SAFETY: `out` has room for `out_cap` >= `o.len()` words and does not overlap `o`.
-            unsafe { core::ptr::copy_nonoverlapping(o.as_ptr(), out, o.len()) };
-            1
-        }
-        Ok(None) => 0,
-        Err(_) => -1,
-    }
 }

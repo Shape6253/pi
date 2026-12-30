@@ -5,12 +5,7 @@
 //! Index decoration, moves to Location 0, Index 1. The words are walked as the C function walks them, so a module
 //! is refused with the same text.
 
-const OP_FUNCTION: u32 = 54;
-const OP_VARIABLE: u32 = 59;
-const OP_DECORATE: u32 = 71;
-const DEC_LOCATION: u32 = 30;
-const DEC_INDEX: u32 = 32;
-const SC_OUTPUT: u32 = 3;
+use crate::spv::*;
 
 /// The rewritten module (4 words longer than `w`), or why it was refused.
 pub fn dual_src(w: &[u32]) -> Result<Vec<u32>, String> {
@@ -105,50 +100,4 @@ pub fn dual_src(w: &[u32]) -> Result<Vec<u32>, String> {
         return Err("Location 1 decoration not rewritten".into());
     }
     Ok(o)
-}
-
-/// C ABI of [`dual_src`]. Writes the rewritten module into `out` (room for `out_cap` words: `nw + 4` is always
-/// enough) and its length into `*out_nw`; on a refusal its reason into `err` (`errn` bytes, NUL-terminated and cut to
-/// fit, as `snprintf`). Returns 1 when rewritten, 0 when refused, -1 on a null pointer, too little room or a panic.
-///
-/// # Safety
-/// `w` must point to `nw` readable words, `out` to `out_cap` writable words, `out_nw` to a writable `usize`, and
-/// `err` be null or point to `errn` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_dual_src(
-    w: *const u32,
-    nw: usize,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-    err: *mut core::ffi::c_char,
-    errn: usize,
-) -> i32 {
-    if w.is_null() || out.is_null() || out_nw.is_null() {
-        return -1;
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    match std::panic::catch_unwind(|| dual_src(words)) {
-        Ok(Ok(o)) if o.len() <= out_cap => {
-            // SAFETY: `out` has room for `out_cap` >= `o.len()` words and does not overlap `o`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(o.as_ptr(), out, o.len());
-                *out_nw = o.len();
-            }
-            1
-        }
-        Ok(Err(why)) => {
-            if !err.is_null() && errn > 0 {
-                let n = why.len().min(errn - 1);
-                // SAFETY: `err` has room for `errn` > `n` bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(why.as_ptr(), err.cast::<u8>(), n);
-                    *err.add(n) = 0;
-                }
-            }
-            0
-        }
-        _ => -1,
-    }
 }

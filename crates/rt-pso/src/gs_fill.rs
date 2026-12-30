@@ -10,52 +10,12 @@
 //! it is still clear, one degenerate primitive with all positions at
 //! `(0, 0, 0, -1)` is emitted.
 
-use core::ffi::c_char;
+use crate::spv::*;
 
-use crate::replay::{c_words, put_text, to_c};
-
-const SPV_MAGIC: u32 = 0x0723_0203;
-
-const OP_LINE: u32 = 8;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_EXECUTION_MODE: u32 = 16;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_CONSTANT_COMPOSITE: u32 = 44;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_PARAMETER: u32 = 55;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_I_EQUAL: u32 = 170;
-const OP_EMIT_VERTEX: u32 = 218;
-const OP_END_PRIMITIVE: u32 = 219;
-const OP_EMIT_STREAM_VERTEX: u32 = 220;
-const OP_END_STREAM_PRIMITIVE: u32 = 221;
-const OP_SELECTION_MERGE: u32 = 247;
-const OP_LABEL: u32 = 248;
-const OP_BRANCH: u32 = 249;
-const OP_BRANCH_CONDITIONAL: u32 = 250;
-const OP_RETURN: u32 = 253;
-const OP_NO_LINE: u32 = 317;
-
-const EXEC_GEOMETRY: u32 = 3;
 const MODE_OUTPUT_VERTICES: u32 = 26;
 const MODE_OUTPUT_POINTS: u32 = 27;
 const MODE_OUTPUT_LINE_STRIP: u32 = 28;
 const MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
-const DEC_BUILTIN: u32 = 11;
-const BI_POSITION: u32 = 0;
-const SC_OUTPUT: u32 = 3;
-const SC_PRIVATE: u32 = 6;
 
 const F32_NEG_ONE_BITS: u32 = 0xbf80_0000;
 
@@ -158,7 +118,7 @@ pub fn gs_fill(w: &[u32]) -> Result<Option<Vec<u32>>, String> {
         }
         if op == OP_ENTRY_POINT && len >= 3 {
             neps += 1;
-            if w[i + 1] == EXEC_GEOMETRY {
+            if w[i + 1] == MODEL_GEOMETRY {
                 ep = w[i + 2];
                 ep_at = i;
             }
@@ -416,45 +376,4 @@ pub fn gs_fill(w: &[u32]) -> Result<Option<Vec<u32>>, String> {
     }
     o[3] = nb;
     Ok(Some(o))
-}
-
-/// C ABI of [`gs_fill`]. Returns a malloc'd module owned by the caller (release with `free`),
-/// or null when nothing needed rewriting (`err` empty) or on error (`err` filled).
-///
-/// # Safety
-/// `w` must be null or contain `nw` readable words. Non-null outputs (`out_nw`, `err`) must be
-/// writable for their stated sizes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_gs_fill_alloc(
-    w: *const u32,
-    nw: usize,
-    out_nw: *mut usize,
-    err: *mut c_char,
-    errn: usize,
-) -> *mut u32 {
-    // SAFETY: all pointers are null or valid/writable per contract.
-    unsafe {
-        if !out_nw.is_null() {
-            *out_nw = 0;
-        }
-        put_text(err, errn, "");
-        match std::panic::catch_unwind(|| gs_fill(c_words(w, nw))) {
-            Ok(Ok(None)) => core::ptr::null_mut(),
-            Ok(Ok(Some(o))) => {
-                let p = to_c(&o, out_nw);
-                if p.is_null() {
-                    put_text(err, errn, "out of memory");
-                }
-                p
-            }
-            Ok(Err(why)) => {
-                put_text(err, errn, &why);
-                core::ptr::null_mut()
-            }
-            Err(_) => {
-                put_text(err, errn, "rt-pso panicked");
-                core::ptr::null_mut()
-            }
-        }
-    }
 }

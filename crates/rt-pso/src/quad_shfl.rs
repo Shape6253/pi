@@ -3,26 +3,7 @@
 //! Rewrite in-quad warp shuffles to quad swaps and broadcasts (`vka_spv_quad_shfl` in
 //! `engine/gfx/vk_android/vka_spvpatch.c`).
 
-use core::ffi::{c_char, c_int};
-
-use crate::replay::{c_words, put_text, to_c};
-
-const OP_CAPABILITY: u32 = 17;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_PARAMETER: u32 = 55;
-const OP_FUNCTION_END: u32 = 56;
-const OP_FUNCTION_CALL: u32 = 57;
-const OP_STORE: u32 = 62;
-const OP_BITWISE_XOR: u32 = 198;
-const OP_BITWISE_AND: u32 = 199;
-const OP_GNU_ELECT: u32 = 333;
-const OP_GNU_SHUFFLE: u32 = 345;
-const OP_GNU_QUAD_BROADCAST: u32 = 365;
-const OP_GNU_QUAD_SWAP: u32 = 366;
-const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+use crate::spv::*;
 
 /// Returns `0..=2` for a BFLY quad swap direction, `4..=7` for an IDX quad broadcast lane, or `-1`.
 fn qx_quad_op(kind: u8, b: u32, c: u32) -> i32 {
@@ -315,50 +296,4 @@ pub fn quad_shfl(w: &[u32]) -> Result<Option<(Vec<u32>, usize)>, String> {
 
     o[3] = next;
     Ok(Some((o, sites)))
-}
-
-/// C ABI of [`quad_shfl`]. Returns a `malloc`'d module (release with `free`), or null.
-///
-/// # Safety
-/// `w` must be null or point to `nw` readable words. Non-null outputs must be writable for their
-/// stated sizes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_quad_shfl_alloc(
-    w: *const u32,
-    nw: usize,
-    out_nw: *mut usize,
-    sites: *mut c_int,
-    err: *mut c_char,
-    errn: usize,
-) -> *mut u32 {
-    // SAFETY: per contract.
-    unsafe {
-        if !sites.is_null() {
-            *sites = 0;
-        }
-        put_text(err, errn, "");
-        let words = c_words(w, nw);
-        match std::panic::catch_unwind(|| quad_shfl(words)) {
-            Ok(Ok(Some((o, n)))) => {
-                let p = to_c(&o, out_nw);
-                if p.is_null() {
-                    put_text(err, errn, "out of memory");
-                    return core::ptr::null_mut();
-                }
-                if !sites.is_null() {
-                    *sites = c_int::try_from(n).unwrap_or(c_int::MAX);
-                }
-                p
-            }
-            Ok(Ok(None)) => core::ptr::null_mut(),
-            Ok(Err(why)) => {
-                put_text(err, errn, &why);
-                core::ptr::null_mut()
-            }
-            Err(_) => {
-                put_text(err, errn, "rt-pso panicked");
-                core::ptr::null_mut()
-            }
-        }
-    }
 }

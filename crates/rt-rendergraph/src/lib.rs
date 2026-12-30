@@ -13,6 +13,7 @@ pub mod lower;
 pub mod overwrite;
 pub mod plan;
 pub mod prepass;
+mod program_memo;
 pub mod replay;
 pub mod shadow;
 pub mod stats;
@@ -34,4 +35,6 @@ pub use t2t_path::*;
 pub use tf_carry::*;
 pub use ub_defer::*;
 pub use vk_bits::*;
+#[cfg(test)]
+mod marks_test;
 mod selftest;

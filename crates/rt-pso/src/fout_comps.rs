@@ -6,22 +6,7 @@
 //! a variable index, a copy, a call) all of them; a component the variable does not have is never written. A module
 //! with a Component decoration is not read (outputs split by Component): the caller then masks nothing more.
 
-const OP_NAME: u32 = 5;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_DECORATE: u32 = 71;
-const DEC_LOCATION: u32 = 30;
-const DEC_COMPONENT: u32 = 31;
-const SC_OUTPUT: u32 = 3;
-
+use crate::spv::*;
 use crate::words::table;
 
 /// Bit c of `comp[loc]` (loc < 8): component c of the output at that location can be written. `None` when the
@@ -123,28 +108,4 @@ pub fn fout_comps(w: &[u32]) -> Option<[u8; 8]> {
         i += len;
     }
     Some(comp)
-}
-
-/// C ABI of [`fout_comps`]: fills `comp` (8 bytes; zeros when not read) and returns 0, or -1 when the module is
-/// not read, a pointer is null or a panic happened.
-///
-/// # Safety
-/// `w` must point to `nw` readable words and `comp` to 8 writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_fout_comps(w: *const u32, nw: usize, comp: *mut u8) -> i32 {
-    if w.is_null() || comp.is_null() {
-        return -1;
-    }
-    // SAFETY: `comp` has room for 8 bytes per contract.
-    unsafe { core::ptr::write_bytes(comp, 0, 8) };
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    match std::panic::catch_unwind(|| fout_comps(words)) {
-        Ok(Some(c)) => {
-            // SAFETY: `comp` has room for 8 bytes.
-            unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), comp, 8) };
-            0
-        }
-        _ => -1,
-    }
 }

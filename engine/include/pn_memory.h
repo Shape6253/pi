@@ -291,12 +291,12 @@ static inline __attribute__((unused)) bool pn_mem_switch_on(int32_t live, int ha
 #define PN_MEM_SH_SHAPE_CUBE 3
 
 /**
- * A GPU-written image the dead sweep evicted (`vka_tex.c img_dead_sweep_locked`).
+ * A GPU-written image the dead sweep evicted (`rt-vk-backend` `texture/limit.rs` `sweep_dead`).
  */
 #define PN_MEM_SH_DROP_DEAD 0
 
 /**
- * A GPU-written image the pressure prune evicted (`vka_tex_prune_locked`).
+ * A GPU-written image the pressure prune evicted (`prune` there).
  */
 #define PN_MEM_SH_DROP_PRESSURE 1
 
@@ -593,6 +593,24 @@ typedef enum PnFlushDecision {
 } PnFlushDecision;
 
 /**
+ * Why an ask is put off.
+ */
+typedef enum PnLateWhy {
+    /**
+     * Another thread is giving memory back there.
+     */
+    PnLateWhy_GiveBack = 0,
+    /**
+     * It found no memory.
+     */
+    PnLateWhy_NoMemory = 1,
+    /**
+     * Its pool found none before, so it was not tried.
+     */
+    PnLateWhy_PoolWaits = 2,
+} PnLateWhy;
+
+/**
  * How an aligned request ended.
  */
 enum PnSaResult
@@ -787,6 +805,9 @@ typedef struct PnMemProbe {
  */
 typedef struct PnMemShadowStats {
     uint64_t views;
+    /**
+     * Those the table was told of: most are only noted beside it ([`UseNotes`]).
+     */
     uint64_t uses;
     /**
      * Uses of a view the shadow never saw made (made before the switch was on, or by a path it
@@ -1341,15 +1362,6 @@ typedef struct PnPoolTable {
 } PnPoolTable;
 
 /**
- * An ask for `[lo, hi)`; `join`: in one piece.
- */
-typedef struct PnLateAsk {
-    uint64_t lo;
-    uint64_t hi;
-    bool join;
-} PnLateAsk;
-
-/**
  * The caller's segment table (`vka_mem.c` `g_sg`): `n` segments sorted by start and disjoint, `stride` bytes apart. Each
  * starts with its bounds `[lo, hi)` as two `uint64_t` and has an `int` at `alias_off`, not 0 for an exported-alias segment, an
  * `int` at `refs_off`, the pools that hold it, and a pointer at `shadow_off`, not null for a shadow buffer's.
@@ -1861,7 +1873,7 @@ void pn_mem_sh_view(uint64_t view, uint64_t image);
 
 /**
  * The view was handed out for GPU work in submission `fence`; `false` when its image was released
- * already (counted).
+ * already (counted). Most uses are noted beside the table and not counted ([`UseNotes`]).
  */
 bool pn_mem_sh_use(uint64_t view, uint64_t fence);
 
@@ -3241,9 +3253,15 @@ void pn_mem_pool_left(int32_t i,
                       uint64_t last_size);
 
 /**
- * The entry of a pool over `[lo, hi)`, or -1.
+ * Whether a pool the game has not ended lies over `[lo, hi)`; the first one's start and size go to `mem` and `size`.
+ *
+ * # Safety
+ * Both must be null or writable.
  */
-int32_t pn_mem_pool_over(uint64_t lo, uint64_t hi);
+bool pn_mem_pool_over(uint64_t lo,
+                      uint64_t hi,
+                      uint64_t *mem,
+                      uint64_t *size);
 
 /**
  * The first pool that needs the segment `[lo, hi)`, by its index; -1: none. `told`: only one that was told so while the segment
@@ -3261,13 +3279,13 @@ int32_t pn_mem_pool_heir(struct PnPoolTable pools,
                          bool told);
 
 /**
- * `[lo, hi)` is not placed, or not all of it: it is asked for again later. `given_back`: because another thread is giving
- * memory back there; else there was no memory.
+ * `[lo, hi)` of the pool with the number `pool` (0: not known) is not placed, or not all of it: it is asked for again later.
  */
 void pn_mem_late_push(uint64_t lo,
                       uint64_t hi,
                       bool join,
-                      bool given_back);
+                      enum PnLateWhy why,
+                      uint64_t pool);
 
 /**
  * Whether an ask waits for a give-back.
@@ -3275,12 +3293,17 @@ void pn_mem_late_push(uint64_t lo,
 bool pn_mem_late_blocked(void);
 
 /**
- * A submission begins: up to `n` asks to repeat now, into `out`; how many. They are no longer kept.
+ * Whether an ask that waits for a give-back is for a byte of `[lo, hi)`.
+ */
+bool pn_mem_late_over(uint64_t lo, uint64_t hi);
+
+/**
+ * A submission begins: `ask` (`pool_need`) is called for what is due now. It may put it off again.
  *
  * # Safety
- * `out` must have room for `n`.
+ * `ask` must be callable by this thread with any range that was put off.
  */
-size_t pn_mem_late_due(struct PnLateAsk *out, size_t n);
+void pn_mem_late_round(void (*ask)(const void *addr, uint64_t len, const char *why, int join));
 
 /**
  * Whether a pool of `size` bytes is placed by parts. `part_min` 0: never. A pool of less than two granules is placed

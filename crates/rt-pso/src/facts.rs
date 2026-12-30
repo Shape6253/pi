@@ -6,28 +6,10 @@
 //! the planner's C bridge reads it per bind.
 //! A shader never scanned is unknown, which the planner takes conservatively.
 
+use crate::spv::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-
-const OP_TYPE_IMAGE: u32 = 25;
-const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_VARIABLE: u32 = 59;
-const OP_DECORATE: u32 = 71;
-const OP_KILL: u32 = 252;
-const OP_TERMINATE_INVOCATION: u32 = 4416;
-const OP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5380;
-const DEC_BUILTIN: u32 = 11;
-const BI_SAMPLE_MASK: u32 = 20;
-const BI_FRAG_DEPTH: u32 = 22;
-const SC_UNIFORM_CONSTANT: u32 = 0;
-const SC_UNIFORM: u32 = 2;
-const SC_OUTPUT: u32 = 3;
-const SC_STORAGE_BUFFER: u32 = 12;
-const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 /// Bit of [`PnPsoFsFacts::unbounded_reads`]: a buffer of no fixed size (a storage buffer ending in a runtime array,
 /// or memory by device address).
@@ -143,6 +125,24 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Counts what may change the facts of a program for the render graph: a module's facts kept here,
+/// and what C reports with [`pn_pso_facts_changed`].
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// C ABI: a program was resolved or released, or whether its vertex shader captures (`vka_tf.c`)
+/// may have changed. Called after the change, or with the lock held that a reader of it takes.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_pso_facts_changed() {
+    CHANGES.fetch_add(1, Ordering::Release);
+}
+
+/// C ABI: a count that moves with every such change: a program's facts read after it was hold as
+/// long as it stays.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_pso_facts_stamp() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
+
 /// FNV-1a over the module's words.
 fn words_hash(w: &[u32]) -> u64 {
     w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
@@ -150,13 +150,12 @@ fn words_hash(w: &[u32]) -> u64 {
     })
 }
 
-/// C ABI: scans the pixel shader module `w` for shader `key` and keeps its facts; the same words under a key already
+/// Scans the pixel shader module `w` for shader `key` and keeps its facts; the same words under a key already
 /// kept are not read again, other words replace them (words that are not a module are left alone).
 ///
 /// # Safety
 /// `w` must be null or point to `nw` readable words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_facts_note(key: u64, w: *const u32, nw: usize) {
+pub unsafe fn pn_pso_facts_note(key: u64, w: *const u32, nw: usize) {
     if w.is_null() {
         return;
     }
@@ -180,6 +179,7 @@ pub unsafe extern "C" fn pn_pso_facts_note(key: u64, w: *const u32, nw: usize) {
             Some(f) => _ = c.insert(key, (h, f)),
             None => _ = c.remove(&key), // the module in use is not one: unknown, not the old one's facts
         }
+        pn_pso_facts_changed();
     });
 }
 

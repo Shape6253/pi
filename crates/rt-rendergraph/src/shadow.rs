@@ -18,19 +18,21 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use rt_ir::{PSetRt, Segments, SubmissionView};
+use rt_ir::{IrError, MAX_CALL_DEPTH, OP_CALL, OP_END, OP_JUMP, OP_MIN_SIZE, PSetRt, Record};
 
+use crate::abi::PN_RG_RULE_QUEUES_UNSEEN;
 use crate::abi::{
     PN_RG_DS_DEPTH, PN_RG_DS_STENCIL, PN_RG_END_CAUSE_MASK, PN_RG_END_SUBMISSION,
     PN_RG_FB_BAR_DEPTH, PN_RG_FB_BAR_SHADER, PN_RG_FB_DS_WROTE, PN_RG_RULE_CLEAR_KEEP,
-    PN_RG_RULE_L1_DISCARD, PN_RG_RULE_L2_CLEAR, PN_RG_RULE_MARKS_ONLY, PN_RG_RULE_NO_COMPARE,
-    PN_RG_RULE_RT_SERIAL_KEEP, PnRenderGraph, ds_bits,
+    PN_RG_RULE_L1_DISCARD, PN_RG_RULE_L2_CLEAR, PN_RG_RULE_L6_OVERWRITE, PN_RG_RULE_MARKS_ONLY,
+    PN_RG_RULE_NO_COMPARE, PN_RG_RULE_RT_SERIAL_KEEP, PnRenderGraph, ds_bits,
 };
 use crate::lower::{
-    Bindings, COND_GPU, Facts, FsFacts, Lowered, MdiGpu, ProgramFacts, QueueState,
-    UNCERTAIN_DROPPED, UNCERTAIN_NAMES, UNCERTAIN_RENDER_COND, lower,
+    Bindings, COND_GPU, Facts, FsFacts, Gather, Lowered, MAX_LOWERED_OPS, MdiGpu, ProgramFacts,
+    QueueState, UNCERTAIN_DROPPED, UNCERTAIN_NAMES, UNCERTAIN_RENDER_COND, lower_into,
 };
 use crate::plan::{AttId, EndBarrier, L6Mark, PlanOp, RtSet, SkeletonConfig, SkeletonPlan};
+use crate::program_memo::ProgramMemo;
 
 /// Cause codes are below this (`PN_RG_END_*`); larger ones count as `other`.
 pub const PN_RG_CAUSES: usize = 32;
@@ -110,7 +112,7 @@ pub struct PnRgProgramFacts {
     pub img_read_free: bool,
 }
 
-/// Callbacks into the replay, used only during `pn_rg_shadow_submit`. All three are required.
+/// Callbacks into the replay, used only during `pn_rg_shadow_submit`. All but `program` are required.
 /// A callback must not call a `pn_rg_*` function that takes a render graph.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -124,6 +126,10 @@ pub struct PnRgShadowHooks {
     pub targets: Option<unsafe extern "C" fn(*mut c_void, *const c_void, *mut PnRgTargets)>,
     /// A program bind for NVN `stages`: returns the stages it really binds and fills the facts.
     pub bind: Option<unsafe extern "C" fn(*mut c_void, u64, u32, *mut PnRgProgramFacts) -> u32>,
+    /// ABI 1.19: a program's serial, which no other program ever has (0: none), and a stamp: while
+    /// it stays, `bind` would say the same of that serial for the same stages again, so it is not
+    /// asked. Null: `bind` is asked every time.
+    pub program: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> u64>,
 }
 
 /// The replay's switches for this submission, as it reads them (live values).
@@ -258,6 +264,13 @@ pub(crate) struct ShadowState {
     no_compare: bool,
     /// The replay needs only B3, L7, and L8 (or L2 when a submission contains a clear).
     marks_only: bool,
+    /// `PN_RG_RULE_QUEUES_UNSEEN` is among the rules: what the queues have bound is not known.
+    queues_unseen: bool,
+    /// `PN_RG_RULE_L6_OVERWRITE` is among the rules.
+    l6: bool,
+    programs: ProgramMemo,
+    /// The memory of the last submission lowered, for the next one.
+    spare: Lowered,
     /// `PN_RG_RULE_L2_CLEAR` is among the rules: submissions with a clear need a full plan.
     l2_clear: bool,
     /// `PN_RG_RULE_RT_SERIAL_KEEP` is among the rules: identify targets by non-zero serial.
@@ -366,12 +379,13 @@ impl From<&PnRgTargets> for RtSet {
     }
 }
 
-/// The three callbacks, checked present.
+/// The callbacks, those required checked present.
 struct Hooks {
     ctx: *mut c_void,
     segment: unsafe extern "C" fn(*mut c_void, u64, *mut usize) -> *const u8,
     targets: unsafe extern "C" fn(*mut c_void, *const c_void, *mut PnRgTargets),
     bind: unsafe extern "C" fn(*mut c_void, u64, u32, *mut PnRgProgramFacts) -> u32,
+    program: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> u64>,
 }
 
 impl Hooks {
@@ -381,11 +395,12 @@ impl Hooks {
             segment: h.segment?,
             targets: h.targets?,
             bind: h.bind?,
+            program: h.program,
         })
     }
 }
 
-struct HookFacts<'h>(&'h Hooks, MdiGpu, bool);
+struct HookFacts<'h>(&'h Hooks, MdiGpu, bool, &'h mut ProgramMemo);
 
 impl Facts for HookFacts<'_> {
     fn serial_keep(&self) -> bool {
@@ -419,9 +434,19 @@ impl Facts for HookFacts<'_> {
     }
 
     fn bind(&mut self, prog: u64, stages: u32) -> (u32, Option<ProgramFacts>) {
+        let mut stamp = 0u64;
+        // SAFETY: the hook contract: `stamp` is a valid u64.
+        let serial = (self.0.program).map_or(0, |f| unsafe { f(self.0.ctx, prog, &mut stamp) });
+        let ask = || self.0.program_facts(prog, stages);
+        self.3.bind(serial, stages, stamp, ask)
+    }
+}
+
+impl Hooks {
+    fn program_facts(&self, prog: u64, stages: u32) -> (u32, Option<ProgramFacts>) {
         let mut out = PnRgProgramFacts::default();
         // SAFETY: the hook contract: `out` is a valid PnRgProgramFacts.
-        let mask = unsafe { (self.0.bind)(self.0.ctx, prog, stages, &mut out) };
+        let mask = unsafe { (self.bind)(self.ctx, prog, stages, &mut out) };
         let facts = out.bound.then_some(ProgramFacts {
             key: out.key,
             writing_stages: out.writing_stages,
@@ -488,51 +513,130 @@ fn view_identity_tagged(domain: u64, tex: u64, has_view: bool, view: &[u16; 8]) 
     })
 }
 
-struct HookSegments<'h>(&'h Hooks);
+/// A record larger than this is not one the replay walks.
+const RECORD_MAX: u32 = 64 << 20;
+/// A walk longer than this many records is taken for a loop.
+const STEPS_MAX: u32 = 1 << 26;
+/// How far ahead of the walk the memory is asked for: the records are short, each header is found
+/// through the one before, and the thread that wrote them ran on another core.
+const AHEAD: usize = 512;
 
-impl<'h> Segments<'h> for HookSegments<'h> {
-    fn segment(&self, handle: u64) -> Option<&'h [u8]> {
+/// Asks for the cache line at `p`, mapped or not.
+#[inline(always)]
+fn prefetch(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch reads nothing and does not fault.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = p;
+}
+
+/// The records of a submission in command memory, walked once and in the order the replay walks
+/// them (`rt_ir::SubmissionView` over known lengths): JUMP goes on in its target, CALL comes back,
+/// and neither they nor END are handed out. The walk stops with an error where the replay would
+/// not read a record.
+struct Records<'h> {
+    hooks: &'h Hooks,
+    handles: std::slice::Iter<'h, u64>,
+    /// The next record and the end of its segment, null when only its END or JUMP tells; and the
+    /// lists to come back to.
+    at: Option<(*const u8, *const u8)>,
+    back: Vec<(*const u8, *const u8)>,
+    steps: u32,
+}
+
+impl<'h> Records<'h> {
+    /// # Safety
+    /// The hook contract: every segment the hooks hand out stays readable to its END or JUMP, or
+    /// to its first record that cannot be one, and unchanged, while the records are used.
+    unsafe fn new(hooks: &'h Hooks, handles: &'h [u64]) -> Self {
+        Self {
+            hooks,
+            handles: handles.iter(),
+            at: None,
+            back: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    fn enter(&mut self, handle: u64) -> Result<(), IrError> {
         let mut len = 0usize;
-        // SAFETY: the hook contract: the bytes stay valid and unchanged during the submit call,
-        // which outlives every use of this slice (nothing keeps it after `lower` returns).
-        let p = unsafe { (self.0.segment)(self.0.ctx, handle, &mut len) };
+        // SAFETY: the contract of `new`.
+        let p = unsafe { (self.hooks.segment)(self.hooks.ctx, handle, &mut len) };
         if p.is_null() {
-            return None;
+            return Err(IrError::NoSegment { handle });
         }
-        if len == 0 {
-            // SAFETY: the hook contract: the segment is readable to its END or JUMP.
-            len = unsafe { segment_len(p) }?;
+        let end = if len == 0 {
+            std::ptr::null()
+        } else {
+            p.wrapping_add(len)
+        };
+        self.at = Some((p, end));
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn step(&mut self) -> Result<Option<Record<'h>>, IrError> {
+        loop {
+            self.steps += 1;
+            if self.steps > STEPS_MAX {
+                return Err(IrError::TooDeep);
+            }
+            let Some((p, end)) = self.at else {
+                let Some(&handle) = self.handles.next() else {
+                    return Ok(None);
+                };
+                self.enter(handle)?;
+                continue;
+            };
+            let at = p as usize;
+            if !end.is_null() && end as usize - at < 8 {
+                return Err(IrError::Truncated { at });
+            }
+            prefetch(p.wrapping_add(AHEAD));
+            // SAFETY: a record header lies before the segment's end (the contract of `new`).
+            let [op, size] = unsafe { std::ptr::read_unaligned(p.cast::<[u32; 2]>()) };
+            let past = !end.is_null() && size as usize > end as usize - at;
+            if size < 8 || size & 7 != 0 || size > RECORD_MAX || past {
+                return Err(IrError::BadSize { at, size });
+            }
+            match OP_MIN_SIZE.get(op as usize) {
+                None => return Err(IrError::UnknownOp { at, op }),
+                Some(&min) if size < min => return Err(IrError::Short { at, op, size }),
+                Some(_) => {}
+            }
+            // SAFETY: the record's `size` bytes are the segment's (the contract of `new`).
+            let (payload, next) = unsafe {
+                let payload = std::slice::from_raw_parts(p.add(8), size as usize - 8);
+                (payload, p.add(size as usize))
+            };
+            let target = || payload.first_chunk().map_or(0, |b| u64::from_ne_bytes(*b));
+            match op {
+                OP_END => self.at = self.back.pop(),
+                OP_JUMP => self.enter(target())?,
+                OP_CALL => {
+                    if self.back.len() >= MAX_CALL_DEPTH {
+                        return Err(IrError::TooDeep);
+                    }
+                    self.back.push((next, end));
+                    self.enter(target())?;
+                }
+                _ => {
+                    self.at = Some((next, end));
+                    return Ok(Some(Record { op, payload }));
+                }
+            }
         }
-        // SAFETY: as above.
-        Some(unsafe { std::slice::from_raw_parts(p, len) })
     }
 }
 
-/// A record larger than this, or a segment past this, is not one the replay walks.
-const SEG_RECORD_MAX: u32 = 64 << 20;
-const SEG_MAX: usize = 256 << 20;
-
-/// The bytes of the segment at `p` up to and with its END or JUMP, walked as the replay walks it
-/// (records of 8 bytes and up, in steps of 8, of an op it knows); `None` for a record that
-/// cannot be one.
-///
-/// # Safety
-/// `p` must be readable to the segment's END or JUMP, or to the first record that cannot be one.
-unsafe fn segment_len(p: *const u8) -> Option<usize> {
-    let mut n = 0usize;
-    loop {
-        // SAFETY: a record header lies before the segment's end (the contract).
-        let [op, size] = unsafe { std::ptr::read_unaligned(p.add(n).cast::<[u32; 2]>()) };
-        if size < 8 || size & 7 != 0 || size > SEG_RECORD_MAX || op >= rt_ir::OP_COUNT {
-            return None;
-        }
-        n += size as usize;
-        if op == rt_ir::OP_END || op == rt_ir::OP_JUMP {
-            return Some(n);
-        }
-        if n > SEG_MAX {
-            return None;
-        }
+impl<'h> Iterator for Records<'h> {
+    type Item = Result<Record<'h>, IrError>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.step().transpose() // (`lower_into` stops at an error)
     }
 }
 
@@ -652,44 +756,66 @@ impl ShadowState {
             self.stats.queue_resets += 1;
         }
         let reset_before = self.stats.queue_resets > 0;
+        let unseen = self.queues_unseen;
         let q = self.queues.entry(queue).or_insert_with(|| QueueState {
             // A queue first seen after a reset may have state the replay kept: uncertain until
             // its next OP_SET_RT.
-            stale: reset_before,
-            bufs: if reset_before {
+            stale: reset_before || unseen,
+            bufs: if reset_before || unseen {
                 Bindings::unknown()
             } else {
                 Bindings::default()
             },
-            ..QueueState::default()
+            ..if unseen {
+                QueueState::unseen()
+            } else {
+                QueueState::default()
+            }
         });
-        let segs = HookSegments(hooks);
-        let view = SubmissionView::new(handles, &segs);
-        match lower(view.ops(), &mut HookFacts(hooks, mdi, self.serial_keep), q) {
-            Ok(mut lowered) => {
+        // with rule L2 a submission may turn out to need its plan
+        let plan = !self.marks_only || self.l2_clear;
+        let gather = Gather {
+            plan,
+            l6: plan || self.l6,
+        };
+        let mut facts = HookFacts(hooks, mdi, self.serial_keep, &mut self.programs);
+        let mut lowered = std::mem::take(&mut self.spare);
+        let walked = lower_into(
+            // SAFETY: the caller's contract; nothing keeps a record after the walk.
+            unsafe { Records::new(hooks, handles) },
+            &mut facts,
+            q,
+            gather,
+            MAX_LOWERED_OPS,
+            &mut lowered,
+        );
+        match walked {
+            Ok(()) => {
                 lowered.tf_pass = self.tf_pass;
-                let ops = u32::try_from(lowered.ops.len()).unwrap_or(u32::MAX);
+                let ops = lowered.count;
                 let uncertain = lowered.uncertain_why;
-                let has_clear = lowered
-                    .ops
-                    .iter()
-                    .any(|o| matches!(o, PlanOp::Clear { .. }));
-                let sub_marks_only = self.marks_only && (!self.l2_clear || !has_clear);
+                let has = |f: fn(&PlanOp) -> bool| lowered.ops.iter().any(|(_, o)| f(o));
+                let sub_marks_only = self.marks_only
+                    && !(self.l2_clear && has(|o| matches!(o, PlanOp::Clear { .. })));
                 let (plan, deferred, replan, early, marks_only) = if lowered.conds == 0 {
                     let plan = if sub_marks_only {
                         lowered.marks()
                     } else {
                         lowered.plan(cfg)
                     };
-                    let replan =
-                        (!self.no_compare && plan.ub_in_pass > 0).then(|| Box::new((lowered, cfg)));
+                    let replan = if !self.no_compare && plan.ub_in_pass > 0 {
+                        Some(Box::new((lowered, cfg)))
+                    } else {
+                        self.spare = lowered;
+                        None
+                    };
                     (plan, None, replan, false, sub_marks_only)
                 } else {
                     // Rules L7 and B3 before the outcomes: a draw or clear a condition skips
                     // counts as done, which only adds uses and loud draws, and a condition never
                     // skips work that ends a pass; a transform feedback end a skipped draw may
                     // have made is not certain, so with one there are no marks
-                    let early = !lowered.ops.iter().any(|o| matches!(o, PlanOp::TfEnd));
+                    let early = !has(|o| matches!(o, PlanOp::TfEnd));
                     let plan = if early {
                         lowered.marks()
                     } else {
@@ -713,10 +839,11 @@ impl ShadowState {
                     marks_only,
                     outcomes: Vec::new(),
                     queue,
-                    observed: Vec::with_capacity(64),
+                    observed: Vec::new(),
                 }));
                 self.open.insert(sub, planned);
             }
+            // (the memory is not kept: a walk in a circle went on to the most ops there may be)
             Err(_) => self.fail(sub),
         }
     }
@@ -727,6 +854,9 @@ impl ShadowState {
             && bits & PN_RG_FB_DS_WROTE != 0
         {
             self.updates.l7_wrote += 1;
+        }
+        if self.no_compare {
+            return;
         }
         if let Some(Current::Planned(p)) = self.open.get_mut(&sub) {
             if p.observed.len() < MAX_OBSERVED {
@@ -774,7 +904,9 @@ impl ShadowState {
                         {
                             q.cond_outcome = ok.then(|| p.outcomes[c as usize]);
                         }
-                        if ok && p.plan.ub_in_pass > 0 {
+                        if self.no_compare {
+                            self.spare = l;
+                        } else if ok && p.plan.ub_in_pass > 0 {
                             p.replan = Some(Box::new((l, cfg)));
                         }
                         ok
@@ -1021,6 +1153,8 @@ pub unsafe extern "C" fn pn_rg_shadow_submit(
         g.shadow.marks_only = g.shadow.no_compare
             && g.rules() & PN_RG_RULE_MARKS_ONLY != 0
             && g.rules() & PN_RG_RULE_L1_DISCARD == 0;
+        g.shadow.queues_unseen = g.rules() & PN_RG_RULE_QUEUES_UNSEEN != 0;
+        g.shadow.l6 = g.rules() & PN_RG_RULE_L6_OVERWRITE != 0;
         g.shadow.l2_clear = g.rules() & PN_RG_RULE_L2_CLEAR != 0;
         g.shadow.serial_keep = g.rules() & PN_RG_RULE_RT_SERIAL_KEEP != 0;
         g.shadow.tf_pass = tf_pass;
@@ -1511,6 +1645,7 @@ mod tests {
             segment: Some(seg_cb),
             targets: Some(targets_cb),
             bind: Some(bind_cb),
+            program: None,
         }
     }
 
@@ -1999,19 +2134,66 @@ mod tests {
         unsafe { pn_rg_destroy(rg) };
     }
 
+    /// The same segments, their lengths left to the walk.
+    unsafe extern "C" fn open_seg_cb(ctx: *mut c_void, h: u64, len: *mut usize) -> *const u8 {
+        // SAFETY: the same contract.
+        let p = unsafe { seg_cb(ctx, h, len) };
+        unsafe { *len = 0 };
+        p
+    }
+
+    /// The ops walked, and whether the walk came to its end; the same with and without lengths.
+    fn walked(w: &World, handles: &[u64]) -> (Vec<u32>, bool) {
+        let of = |segment| {
+            let h = Hooks {
+                segment,
+                ..Hooks::from_raw(&hooks(w)).unwrap()
+            };
+            let mut ops = Vec::new();
+            // SAFETY: `w` holds every segment.
+            for r in unsafe { Records::new(&h, handles) } {
+                match r {
+                    Ok(r) => ops.push(r.op),
+                    Err(_) => return (ops, false),
+                }
+            }
+            (ops, true)
+        };
+        let known = of(seg_cb);
+        assert_eq!(of(open_seg_cb), known);
+        known
+    }
+
     #[test]
-    fn a_segment_is_walked_to_its_end_or_jump() {
-        let seg = [rec(OP_DRAW, &[0u8; 8]), rec(OP_END, &[])].concat();
-        assert_eq!(unsafe { segment_len(seg.as_ptr()) }, Some(seg.len()));
-        let jump = [rec(OP_DRAW, &[0u8; 8]), rec(rt_ir::OP_JUMP, &[0u8; 8])].concat();
-        assert_eq!(unsafe { segment_len(jump.as_ptr()) }, Some(jump.len()));
-        // a size that is not a step of 8, or an op the replay does not know
-        let mut bad = seg.clone();
-        bad[4] = 12;
-        assert_eq!(unsafe { segment_len(bad.as_ptr()) }, None);
-        let mut bad = seg.clone();
-        bad[0] = rt_ir::OP_COUNT as u8;
-        assert_eq!(unsafe { segment_len(bad.as_ptr()) }, None);
+    fn records_are_walked_as_the_replay_walks_them() {
+        let to = |h: u64| h.to_le_bytes();
+        let ends = |parts: &[Vec<u8>]| [parts.concat(), rec(OP_END, &[])].concat();
+        let mut w = World {
+            segs: HashMap::from([
+                (
+                    1,
+                    ends(&[draw(), rec(OP_CALL, &to(2)), rec(OP_DISPATCH, &[0; 64])]),
+                ),
+                (2, [set_rt(1), rec(OP_JUMP, &to(3))].concat()),
+                (3, ends(&[draw()])),
+                (4, ends(&[draw(), rec(OP_CALL, &to(4))])),
+                (5, [draw(), rec(OP_JUMP, &to(99))].concat()),
+            ]),
+        };
+        let all = vec![OP_DRAW, OP_SET_RT, OP_DRAW, OP_DISPATCH];
+        assert_eq!(walked(&w, &[1]), (all.clone(), true));
+        assert_eq!(walked(&w, &[3, 1]), ([vec![OP_DRAW], all].concat(), true));
+        assert_eq!(walked(&w, &[]), (vec![], true));
+        // calls without end, and a target that is no segment
+        assert_eq!(walked(&w, &[4]), (vec![OP_DRAW; MAX_CALL_DEPTH + 1], false));
+        assert_eq!(walked(&w, &[5]), (vec![OP_DRAW], false));
+        // a size that is not a step of 8 or shorter than the op, and an op the replay does not know
+        for (at, byte) in [(4, 12), (4, 16), (0, rt_ir::OP_COUNT as u8)] {
+            w.segs.insert(6, ends(&[draw(), draw()]));
+            let second = draw().len();
+            w.segs.get_mut(&6).unwrap()[second + at] = byte;
+            assert_eq!(walked(&w, &[6]), (vec![OP_DRAW], false));
+        }
     }
 
     #[test]
@@ -2140,6 +2322,7 @@ mod tests {
             segment: Some(seg_cb),
             targets: Some(aliased_targets_cb),
             bind: Some(bind_cb),
+            program: None,
         };
         let s = switches();
         let handles = [0x1000u64];
@@ -2693,6 +2876,7 @@ mod tests {
             segment: Some(seg_cb),
             targets: Some(targets_cb),
             bind: Some(tf_bind_cb),
+            program: None,
         };
         let sw = switches();
         assert_eq!(
@@ -2869,6 +3053,7 @@ mod tests {
                     segment: Some(seg_cb),
                     targets: Some(l8_targets_cb),
                     bind: Some(l8_bind_cb),
+                    program: None,
                 };
                 let mut s = switches();
                 s.chunk_pass_draws = chunk_pass;
@@ -3119,6 +3304,7 @@ mod tests {
                 segment: Some(seg_cb),
                 targets: Some(l8_targets_cb),
                 bind: Some(l8_bind_cb),
+                program: None,
             };
             let s = switches();
             let handles = [0x1000u64];

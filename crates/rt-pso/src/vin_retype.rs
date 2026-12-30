@@ -7,30 +7,8 @@
 //! locations in bits 16-31 of the masks. Any other use of such a variable or chain refuses the module. The words are
 //! walked as the C function walks them, and a module it refuses is refused with the same text.
 
-use crate::words::{OP_SWITCH, switch_words};
-
-const OP_NAME: u32 = 5;
-const OP_MEMBER_NAME: u32 = 6;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_FUNCTION: u32 = 54;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_CONVERT_S_TO_F: u32 = 111;
-const OP_CONVERT_U_TO_F: u32 = 112;
-const OP_BITCAST: u32 = 124;
-const OP_DECORATE_ID: u32 = 332;
-const OP_DECORATE_STRING: u32 = 5632;
-const OP_MEMBER_DECORATE_STRING: u32 = 5633;
-const DEC_LOCATION: u32 = 30;
-const SC_INPUT: u32 = 1;
+use crate::spv::*;
+use crate::words::switch_words;
 
 /// `printf("%#x")`: `0x` before a nonzero value, a bare 0.
 fn alt_hex(v: u32) -> String {
@@ -310,55 +288,4 @@ pub fn vin_retype(w: &[u32], umask: u32, smask: u32) -> Result<Vec<u32>, String>
     }
     o[3] = nb;
     Ok(o)
-}
-
-/// C ABI of [`vin_retype`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when
-/// refused, with the reason in `err` (`errn` bytes, NUL-terminated and cut to fit, as `snprintf`); -2 when `out` is
-/// null or `out_cap` too small, with the length needed in `*out_nw`; -1 on a null `w` or `out_nw`, or a panic.
-///
-/// # Safety
-/// `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
-/// writable `usize`, and `err` be null or point to `errn` writable bytes.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_pso_vin_retype(
-    w: *const u32,
-    nw: usize,
-    umask: u32,
-    smask: u32,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-    err: *mut core::ffi::c_char,
-    errn: usize,
-) -> i32 {
-    if w.is_null() || out_nw.is_null() {
-        return -1;
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    match std::panic::catch_unwind(|| vin_retype(words, umask, smask)) {
-        Ok(Ok(o)) => {
-            // SAFETY: `out_nw` is non-null and writable per contract.
-            unsafe { *out_nw = o.len() };
-            if out.is_null() || o.len() > out_cap {
-                return -2;
-            }
-            // SAFETY: `out` has room for `out_cap` >= `o.len()` words and does not overlap `o`.
-            unsafe { core::ptr::copy_nonoverlapping(o.as_ptr(), out, o.len()) };
-            1
-        }
-        Ok(Err(why)) => {
-            if !err.is_null() && errn > 0 {
-                let n = why.len().min(errn - 1);
-                // SAFETY: `err` has room for `errn` > `n` bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(why.as_ptr(), err.cast::<u8>(), n);
-                    *err.add(n) = 0;
-                }
-            }
-            0
-        }
-        Err(_) => -1,
-    }
 }

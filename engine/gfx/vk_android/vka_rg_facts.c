@@ -1,7 +1,7 @@
 // PEANUTS: the render graph's plan next to the replay (DM_VK_RG_SHADOW, live, default 0; DM_VK_RG_RULES, the rules it applies). At a submission's first run the
 // render graph (crates/rt-rendergraph) lowers its records for B3 and L7. L2 and comparison need the pass plan. The replay reports each pass end's record and cause
 // (vka_draw.c vka_rp_end_why), and at the final commit the two are compared per cause (pn_rg_shadow_*). Only the rules change what the replay records. The render
-// graph reads the replay through three callbacks, all lookups that make and load nothing: a command segment's bytes, a render-target record's attachments
+// graph reads the replay through four callbacks, all lookups that make and load nothing: a command segment's bytes, a render-target record's attachments
 // (vka_tex_rt_extent; a view format with no Vulkan format is logged once by vka_fmt_of, as the pass would) and a program bind's facts (vka_prog_shaders_peek,
 // vka_tf_noted). With both switches off the replay makes no call into the render graph and takes no lock for it: vka_rg_rec is one pointer test per record. The
 // replay thread alone calls in here (the render graph refuses other threads). A build without its library (PN_HAS_RT_RENDERGRAPH unset) plans nothing.
@@ -30,7 +30,7 @@ uint32_t vka_rg_at;
 _Static_assert(sizeof(const uint8_t *) == sizeof(uint64_t), "command handles are handed over as 64-bit values");
 _Static_assert(offsetof(view_t, base_level) == 2 && offsetof(view_t, format) == 4 && offsetof(view_t, min_layer) == 6 && offsetof(view_t, nlayers) == 8, "the render graph reads a view as 16-bit words");
 static PnRenderGraph *g_rg;
-static int g_rg_was_on, g_rg_refused;
+static int g_rg_was_on, g_rg_refused, g_ran, g_cmp;   // g_ran: a submission was begun before, which a graph made now has not seen; g_cmp: made to compare (DM_VK_RG_SHADOW); else it gathers what its rules read, and pass ends are not reported
 static uint32_t g_rules;   // the rules the render graph was made with
 static uint64_t g_sub;     // the submission being replayed, while vka_rg_n is set
 static uint64_t g_ndone;   // compared submissions, for the summary line
@@ -77,6 +77,8 @@ static void targets_cb(void *ctx, const void *rec, PnRgTargets *out) {
         if (i == n && kind >= 3) { out->depth_aspect = kind == 3 || kind == 5; out->stencil_aspect = kind == 4 || kind == 5; }
     }
 }
+// A program's serial (0: it has none), and the count its facts hold for: the render graph asks bind_cb again when it moved
+static uint64_t prog_cb(void *ctx, uint64_t prog, uint64_t *stamp) { (void)ctx; *stamp = pn_pso_facts_stamp(); return prog ? ((const prog_t *)(uintptr_t)prog)->serial : 0; }
 // A BindProgram for NVN stages: the stages it binds as vka_draw.c vka_state_op does, and the program's facts when its shaders were resolved before
 static uint32_t bind_cb(void *ctx, uint64_t prog, uint32_t stages, PnRgProgramFacts *out) {
     (void)ctx;
@@ -86,9 +88,7 @@ static uint32_t bind_cb(void *ctx, uint64_t prog, uint32_t stages, PnRgProgramFa
     vka_progsh ps = {0}; int known = p->serial && vka_prog_shaders_peek(p, &ps) && !(ps.bad & VKA_BAD_MISSING);
     if (m & 1) m = pn_rg_bindprog_mask(m, 1, known, known && (ps.sh[0] || (ps.bad & 1)), known && (ps.sh[6] || ps.sh[7] || (ps.bad & 0xc0)));
     else m &= ~PN_RG_BINDPROG_COMPUTE;
-    out->key = p->serial;
-    out->bound = true;
-    out->known = known;
+    *out = (PnRgProgramFacts){.key = p->serial, .bound = true, .known = known};
     if (!known) return m;
     const vka_shader *fs = ps.sh[1];   // the pixel shader's facts (crates/rt-pso, scanned when its base module was made) and its colour output locations
     PnPsoFsFacts ff;
@@ -110,18 +110,18 @@ static uint32_t bind_cb(void *ctx, uint64_t prog, uint32_t stages, PnRgProgramFa
 
 // ---------- The replay's side ----------
 int vka_rg_begin(uint64_t queue, uint64_t sub, const uint64_t *h, uint32_t n, void *twins) {
-    uint32_t rules = RG_RULES(); int on = RG_LIVE_ON() || rules, was = g_rg_was_on;   // (a rule applied plans as the comparison does)
-    g_rg_was_on = on;
+    uint32_t rules = RG_RULES(); int cmp = RG_LIVE_ON(), on = cmp || rules, was = g_rg_was_on, ran = g_ran;   // (a rule applied plans as the comparison does)
+    g_rg_was_on = on; g_ran = 1;
     if (!on || g_rg_refused) return 0;
-    if (g_rg && (!was || rules != g_rules)) { pn_rg_destroy(g_rg); g_rg = NULL; }   // on again: what it knew of the queues before the gap is stale; other rules: made again
+    if (g_rg && (!was || rules != g_rules || cmp != g_cmp)) { pn_rg_destroy(g_rg); g_rg = NULL; }   // on again: what it knew of the queues before the gap is stale; other rules, or the comparison switched: made again
     if (!g_rg) {
-        PnRgConfig c = {.abi_version = (uint32_t)PN_RG_ABI_MAJOR << 16 | PN_RG_ABI_MINOR, .rule_mask = rules | (RG_LIVE_ON() ? 0u : (PN_RG_RULE_NO_COMPARE | PN_RG_RULE_MARKS_ONLY)), .policy = {.split_inside_pass = !vka_hal_no_midpass_split() && vka_hal_defaults()->chunk_pass_default}};   // B3 and L7 read the marks. L2 and shadow comparison still need the passes.
-        g_rules = rules;
+        PnRgConfig c = {.abi_version = (uint32_t)PN_RG_ABI_MAJOR << 16 | PN_RG_ABI_MINOR, .rule_mask = rules | (ran ? PN_RG_RULE_QUEUES_UNSEEN : 0u) | (cmp ? 0u : (PN_RG_RULE_NO_COMPARE | PN_RG_RULE_MARKS_ONLY)), .policy = {.split_inside_pass = !vka_hal_no_midpass_split() && vka_hal_defaults()->chunk_pass_default}};   // B3 and L7 read the marks. L2 and shadow comparison still need the passes.
+        g_rules = rules; g_cmp = cmp;
         if (!(g_rg = pn_rg_create(&c))) { g_rg_refused = 1; VRED("render graph comparison: the render graph refused this build's header (ABI %u.%u): off", PN_RG_ABI_MAJOR, PN_RG_ABI_MINOR); return 0; }
     }
     PnRgShadowSwitches sw;
     if (!vka_rg_switches(&sw)) return 0;   // (no command buffer: the replay opens no pass in this submission)
-    PnRgShadowHooks k = {.ctx = twins, .segment = seg_cb, .targets = targets_cb, .bind = bind_cb};
+    PnRgShadowHooks k = {.ctx = twins, .segment = seg_cb, .targets = targets_cb, .bind = bind_cb, .program = prog_cb};
     pn_rg_shadow_submit(g_rg, queue, sub, h, n, &k, &sw);   // (one it could not plan is counted failed there; its ends and done are absorbed)
     return 1;
 }
@@ -135,7 +135,7 @@ void vka_rg_leave(int parked) {
     if (++g_ndone == 500 || !(g_ndone % 2000)) vka_rg_log_summary();
 }
 void vka_rg_log_summary(void) { char b[1024]; if (g_rg && RG_LIVE_ON() && pn_rg_shadow_summary(g_rg, b, sizeof b)) VLOG("render graph comparison: %s", b); }   // also at a replay's end (vka_replay.c)
-void vka_rg_end(uint32_t bits) { if (vka_rg_n) pn_rg_shadow_end(g_rg, g_sub, vka_rg_at, bits); }
+void vka_rg_end(uint32_t bits) { if (vka_rg_n && g_cmp) pn_rg_shadow_end(g_rg, g_sub, vka_rg_at, bits); }
 void vka_rg_cond(uint32_t outcome) { if (vka_rg_n) pn_rg_shadow_cond(g_rg, g_sub, outcome); }
 int vka_rg_quiet(void) { return vka_rg_n && (g_rules & PN_RG_RULE_B3_END_NARROW) && pn_rg_plan_quiet(g_rg, g_sub, vka_rg_at); }   // PEANUTS: rule B3, a pass begun at the record replayed may overlap the passes before it (vka_gbar.c); not seen: vertex, index or indirect reads of memory a render target also holds
 // L2: the queued clears to fold into the pass beginning at the record being replayed (bit k: c[k]), -1: the replay decides (pn_rg_plan_fold)

@@ -253,11 +253,16 @@ static vka_img *made_here[48];
 // Images made and given back: 48 live ones over 40 places in memory, in pools of every kind
 // One of them gets another VkImage: memory of its own, all its levels, another first level, no ASTC blocks, another view format, another scale
 static uint64_t swap_kinds[6];
+static view_ent *one_view(VkImageView v) {
+    view_ent *e = calloc(1, sizeof *e);
+    e->v = v;
+    return e;
+}
 static void swap_image(void) {
     vka_img *im = made_here[below(48)];
     if (!im || im->is_video || im->d.target == 10) return;
-    static uint64_t viewed = 0x7770000;
-    im->inited = below(5) != 0, im->gpu_owned = below(2), im->track = below(2), im->holds = below(3) ? 0 : 1 + (int)below(2), im->views = (void *)(uintptr_t)++viewed;
+    static uintptr_t viewed = 0x7770000;
+    im->inited = below(5) != 0, im->gpu_owned = below(2), im->track = below(2), im->holds = below(3) ? 0 : 1 + (int)below(2), im->views = one_view((VkImageView)++viewed);
     asked.live = below(8) != 0, asked.sparse = im->vpool != NULL, asked.video = 0;
     if (im->vpool) asked.live = 1;
     pass_open = below(4) == 0;
@@ -296,7 +301,7 @@ static void swap_image(void) {
     } else return;
     swap_kinds[which]++;
     put(which); put((uint32_t)r); put(notes); put64(atomic_load(&g_tgen) - gen); put64(g_img_bytes); put64(g_soft_n); put64(g_soft_bytes); put64(address_space);
-    put64((uintptr_t)im->img); put64((uintptr_t)im->m.dm); put64(im->m.size); put(im->m.z); put(im->m.fam); put64((uintptr_t)im->views); put(im->usage); put64(im->bytes);
+    put64((uintptr_t)im->img); put64((uintptr_t)im->m.dm); put64(im->m.size); put(im->m.z); put(im->m.fam); put64(im->views ? (uintptr_t)((view_ent *)im->views)->v : 0); put(im->usage); put64(im->bytes);
     put(im->w); put(im->h); put(im->levels); put(im->base); put(im->f.vk); put(im->f.view); put(im->f.bw); put(im->astc_transcode); put(im->fl.nx); put(im->fl.alt);
     if (exact) { put(im->cflags); put(im->nvf); for (uint32_t i = 0; i < im->nvf; i++) put(im->vf[i]); }   // (an image that left its zeroed memory kept those of the one it left)
     if (exact == 1) put(im->pool_fit);   // (and one with another first level or other formats what was measured of the one before)
@@ -305,6 +310,45 @@ static void swap_image(void) {
     if (exact != 1) im->cflags = im->nvf = im->pool_fit = 0;
     if (im->zold && below(2)) { vka_after(1, img_destroy, im->zold); im->zold = NULL; }
 }
+#ifdef NEW
+// What the C before did otherwise, so that no sum has it: another first level while somebody holds the image, which went under its holder, and an encoded image with neither storage
+// nor a pool, which was encoded again. With DM_VK_MEM_SHADOW on, which has to agree
+static void new_image(void);
+static void since_the_sums(void) {
+    VkCommandBuffer cb = (VkCommandBuffer)0x40;
+    uint32_t held = 0, bare = 0;
+    atomic_store(&live.mem_shadow, 1), atomic_store(&live.view_learn, 0);   // (what is learned goes into the run's file)
+    uint64_t differences = pn_mem_sh_stats(NULL);
+    for (int i = 0; i < 100000 && (held < 50 || bare < 5); i++) {
+        pn_tex_astc_bl_reset();
+        new_image();
+        asked.live = asked.sparse = 1, asked.video = 0, address_space = 1ull << 40, pool_done = retire_fence > pool_fence ? retire_fence : pool_fence;
+        run_pending();
+        vka_img *im = made_here[below(48)];
+        if (!im || im->is_video || im->zold || im->d.target == 10) continue;
+        if (im->astc_transcode && !im->mem) {
+            if (!astc_demote_locked(im, cb, "nothing to know it by", 1, 0, 0, NULL, NULL, NULL, NULL)) continue;
+            if (im->astc_transcode) abort();
+            bare++;
+        } else if (im->vpool && !im->rsc && !im->astc_transcode && !im->m.z) {
+            static uintptr_t viewed = 0x6660000;
+            VkImage was = im->img;
+            im->holds = 1, im->views = one_view((VkImageView)++viewed);
+            pn_mem_sh_view(viewed, (uintptr_t)im);
+            int made = img_rebase(im, below(im->base + im->levels), cb);
+            uint64_t destroyed = count[4];
+            run_pending();
+            if (made ? !im->zold || im->zold->img != was || im->img == was : im->zold || im->img != was) abort();
+            if (count[4] != destroyed) abort();
+            pn_vkb_tex_unhold(im);
+            run_pending();
+            if (im->zold || count[4] != destroyed + (uint64_t)made) abort();
+            held += (uint32_t)made;
+        }
+    }
+    if (held < 50 || bare < 5 || pn_mem_sh_stats(NULL) != differences) { fprintf(stderr, "%u held, %u without storage, %llu differences\n", held, bare, (unsigned long long)(pn_mem_sh_stats(NULL) - differences)); abort(); }
+}
+#endif
 static void gone_image(vka_img *im) {
     pn_tex_live_del(&g_lv, im);
     if (im->zold) img_destroy(im->zold);
@@ -477,7 +521,7 @@ static void upload(void) {
         int tiled = nvn_tex_sparse_tiles(&t.d, &tw, &th, &td);
         if (tiled > (int)im.base && td == 1 && !im.astc_transcode && below(3)) im.rs = (vks_img *)(uintptr_t)(0x90000 + below(50)), im.rs_tw = tw, im.rs_th = th;
     } else im.span = span_of(t.mem, t.L.size);
-    nan_on = below(12) == 0, helpers_decode = below(2);
+    nan_on = below(12) == 0, hal.upload_mt_bcn = below(2);
     atomic_store(&live.upload_mt, (int)below(5) - (below(9) == 0)), atomic_store(&live.upload_mt_min, below(2) ? 1 : 1 << below(20)), atomic_store(&live.upload_mt_bcn, (int)below(3) - 1);
     atomic_store(&live.bands, below(9) != 0);
     atomic_store(&live.nanscan_dump_active, 1), atomic_store(&live.nanscan_dump_fmt, 0x79), atomic_store(&live.nanscan_dump_w, 64);
@@ -619,10 +663,14 @@ static void pools(void) {
 #endif
         break;
     case 4:   // a submission's start (write_tex)
+#ifdef NEW
+        for (uint32_t i; pn_vkb_pool_next(&i);) {
+#else
         for (int k = 0; k < g_ntd; k++) {
             int i = g_tdirty[k];
-            vka_img *im = &pool_image[i];
             g_tdflag[i] = 0;
+#endif
+            vka_img *im = &pool_image[i];
             put((uint32_t)i);
 #ifdef NEW
             int want = pn_vkb_pool_reads_wanted((uint32_t)i);
@@ -642,7 +690,9 @@ static void pools(void) {
             }
 #endif
         }
+#ifndef NEW
         g_ntd = 0;
+#endif
         break;
     case 5: pool_image[id].bytes = 0; break;   // evicted
     case 6:   // a view for a slot
@@ -848,6 +898,9 @@ int main(int argc, char **argv) {
         printf("many slices %016llx\n", (unsigned long long)sum);
         gone = 0;
 #ifdef NEW
+        fflush(stdout);
+        if (!(child = fork())) { since_the_sums(); _exit(0); }
+        if (waitpid(child, &status, 0) != child || status) return 1;
         pn_vkb_astc_destroy();
 #else
         vka_bcn_astc_destroy();

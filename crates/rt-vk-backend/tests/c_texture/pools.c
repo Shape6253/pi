@@ -17,8 +17,30 @@ static smap_ent *map_get(uint64_t serial) {
     e.im = &pool_image[serial - 1];
     return e.im->bytes ? &e : NULL;
 }
+#ifndef NEW
 static int *g_tdirty, g_ntd, g_tdcap;
 static uint8_t *g_tdflag;
+#endif
+#ifdef NEW
+// What the images' limit asks for: it is not measured here (tests/c_lifetime does)
+static void not_here(void) { abort(); }
+#define vka_hal_tex_cache_cap_bytes (void *)not_here
+#define vka_hal_tex_cache_budget_mb (void *)not_here
+#define vka_hal_mem_avail_mb (void *)not_here
+#define vka_fileback_bytes (void *)not_here
+#define dm_movie_playing (void *)not_here
+#define vka_imem_zbytes (void *)not_here
+#define tex_epoch_default not_here
+#define pn_env_get(name) NULL
+static int g_ntreg;
+static const treg_ent *treg_at(int i) { return &registered[i]; }
+#endif
+// An image's end, which the swaps bring about
+static _Atomic uint64_t g_retiring_bytes;
+static void vka_imem_free(vka_imem *m) { put(106); put64((uintptr_t)m->dm); }
+static void vks_free(vks_img *s) { put(107); put64((uintptr_t)s); }
+static void vks_va_give(uint64_t n);
+static int32_t tex_obj_holds(size_t obj, uint64_t serial) { return 0; }
 static _Atomic int g_gpu_end;
 static uint64_t pool_fence = 1, pool_done;
 static uint64_t vka_done(void) { return pool_done; }

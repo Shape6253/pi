@@ -18,59 +18,7 @@
 //!   interface, and emits `if (%clip_in < 0.0) OpKill` at the start of the entry function (right
 //!   after the entry block's leading `Function` `OpVariable` instructions).
 
-use core::ffi::c_void;
-
-const SPV_MAGIC: u32 = 0x0723_0203;
-const OP_CAPABILITY: u32 = 17;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_MATRIX: u32 = 24;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_END: u32 = 56;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_COPY_OBJECT: u32 = 83;
-const OP_F_ORD_LESS_THAN: u32 = 184;
-const OP_SELECTION_MERGE: u32 = 247;
-const OP_LABEL: u32 = 248;
-const OP_BRANCH_CONDITIONAL: u32 = 250;
-const OP_KILL: u32 = 252;
-const OP_RETURN: u32 = 253;
-
-const CAP_CLIP_DISTANCE: u32 = 32;
-const SC_INPUT: u32 = 1;
-const SC_OUTPUT: u32 = 3;
-const SC_PRIVATE: u32 = 6;
-const SC_FUNCTION: u32 = 7;
-const DEC_RELAXED_PRECISION: u32 = 0;
-const DEC_BUILTIN: u32 = 11;
-const DEC_NOPERSPECTIVE: u32 = 13;
-const DEC_FLAT: u32 = 14;
-const DEC_PATCH: u32 = 15;
-const DEC_CENTROID: u32 = 16;
-const DEC_SAMPLE: u32 = 17;
-const DEC_INVARIANT: u32 = 18;
-const DEC_STREAM: u32 = 29;
-const DEC_LOCATION: u32 = 30;
-const DEC_COMPONENT: u32 = 31;
-const DEC_INDEX: u32 = 32;
-const DEC_OFFSET: u32 = 35;
-const DEC_XFB_BUFFER: u32 = 36;
-const DEC_XFB_STRIDE: u32 = 37;
-const BUILTIN_CLIP_DISTANCE: u32 = 3;
+use crate::spv::*;
 
 fn is_forbidden_private_deco(deco: u32) -> bool {
     matches!(
@@ -99,10 +47,6 @@ pub const PN_PSO_CLIP_CAP: u32 = 1 << 0;
 pub const PN_PSO_CLIP_STANDALONE: u32 = 1 << 1;
 /// Scan bit: module has a `BuiltIn ClipDistance` member inside a struct.
 pub const PN_PSO_CLIP_STRUCT_MEMBER: u32 = 1 << 2;
-
-unsafe extern "C" {
-    fn malloc(size: usize) -> *mut c_void;
-}
 
 fn word_op(w: u32) -> u32 {
     w & 0xffff
@@ -151,12 +95,12 @@ pub fn clip_dist_scan(w: &[u32]) -> u32 {
                 flags |= PN_PSO_CLIP_CAP;
             }
             OP_DECORATE
-                if len >= 4 && w[i + 2] == DEC_BUILTIN && w[i + 3] == BUILTIN_CLIP_DISTANCE =>
+                if len >= 4 && w[i + 2] == DEC_BUILTIN && w[i + 3] == BI_CLIP_DISTANCE =>
             {
                 flags |= PN_PSO_CLIP_STANDALONE;
             }
             OP_MEMBER_DECORATE
-                if len >= 5 && w[i + 3] == DEC_BUILTIN && w[i + 4] == BUILTIN_CLIP_DISTANCE =>
+                if len >= 5 && w[i + 3] == DEC_BUILTIN && w[i + 4] == BI_CLIP_DISTANCE =>
             {
                 flags |= PN_PSO_CLIP_STRUCT_MEMBER;
             }
@@ -476,12 +420,12 @@ fn scan_facts(w: &[u32]) -> Result<ModuleFacts, &'static str> {
                 }
             }
             OP_DECORATE
-                if len >= 4 && w[i + 2] == DEC_BUILTIN && w[i + 3] == BUILTIN_CLIP_DISTANCE =>
+                if len >= 4 && w[i + 2] == DEC_BUILTIN && w[i + 3] == BI_CLIP_DISTANCE =>
             {
                 f.standalone_clip.push(w[i + 1]);
             }
             OP_MEMBER_DECORATE
-                if len >= 5 && w[i + 3] == DEC_BUILTIN && w[i + 4] == BUILTIN_CLIP_DISTANCE =>
+                if len >= 5 && w[i + 3] == DEC_BUILTIN && w[i + 4] == BI_CLIP_DISTANCE =>
             {
                 f.struct_clip.push((w[i + 1], w[i + 2]));
             }
@@ -768,7 +712,7 @@ pub fn lower_clip_dist_vertex(w: &[u32], out_loc: u32) -> Result<Option<Vec<u32>
                     continue;
                 }
                 if op == OP_DECORATE && len >= 3 && w[i + 1] == clip_var {
-                    if len >= 4 && w[i + 2] == DEC_BUILTIN && w[i + 3] == BUILTIN_CLIP_DISTANCE {
+                    if len >= 4 && w[i + 2] == DEC_BUILTIN && w[i + 3] == BI_CLIP_DISTANCE {
                         out.extend_from_slice(&ins(
                             OP_DECORATE,
                             &[out_clip_var, DEC_LOCATION, out_loc],
@@ -860,7 +804,7 @@ pub fn lower_clip_dist_vertex(w: &[u32], out_loc: u32) -> Result<Option<Vec<u32>
             if op == OP_DECORATE
                 && len >= 4
                 && w[i + 2] == DEC_BUILTIN
-                && w[i + 3] == BUILTIN_CLIP_DISTANCE
+                && w[i + 3] == BI_CLIP_DISTANCE
             {
                 out.extend_from_slice(&ins(OP_DECORATE, &[w[i + 1], DEC_LOCATION, out_loc]));
                 i += len;
@@ -990,7 +934,7 @@ pub fn lower_clip_dist_vertex(w: &[u32], out_loc: u32) -> Result<Option<Vec<u32>
             && w[i + 1] == struct_ty
             && w[i + 2] == member_idx
             && w[i + 3] == DEC_BUILTIN
-            && w[i + 4] == BUILTIN_CLIP_DISTANCE
+            && w[i + 4] == BI_CLIP_DISTANCE
         {
             i += len;
             continue;
@@ -1165,92 +1109,6 @@ pub fn lower_clip_dist_fragment(w: &[u32], in_loc: u32) -> Result<Option<Vec<u32
     }
     out[3] = next_id;
     Ok(Some(out))
-}
-
-unsafe fn to_c_alloc(words: &[u32], out_nw: *mut usize) -> *mut u32 {
-    if words.is_empty() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: plain allocation checked for null below.
-    let p = unsafe { malloc(words.len() * 4) }.cast::<u32>();
-    if p.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: non-overlapping copy of exact byte length.
-    unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), p, words.len()) };
-    if !out_nw.is_null() {
-        // SAFETY: writable per contract.
-        unsafe { *out_nw = words.len() };
-    }
-    p
-}
-
-/// C ABI of [`clip_dist_scan`]: 0 when unused or invalid.
-///
-/// # Safety
-/// `w` must be null or point to `nw` readable words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_clip_dist_scan(w: *const u32, nw: usize) -> u32 {
-    if w.is_null() {
-        return 0;
-    }
-    // SAFETY: per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    std::panic::catch_unwind(|| clip_dist_scan(words)).unwrap_or(0)
-}
-
-/// C ABI of [`lower_clip_dist_vertex`]: returns a `malloc`'d buffer when rewritten, else null.
-///
-/// # Safety
-/// `w` must be null or point to `nw` readable words; `out_nw` must be null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_clip_dist_vertex_alloc(
-    w: *const u32,
-    nw: usize,
-    out_loc: u32,
-    out_nw: *mut usize,
-) -> *mut u32 {
-    if !out_nw.is_null() {
-        // SAFETY: writable per contract.
-        unsafe { *out_nw = 0 };
-    }
-    if w.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    std::panic::catch_unwind(|| match lower_clip_dist_vertex(words, out_loc) {
-        Ok(Some(v)) => unsafe { to_c_alloc(&v, out_nw) },
-        _ => core::ptr::null_mut(),
-    })
-    .unwrap_or(core::ptr::null_mut())
-}
-
-/// C ABI of [`lower_clip_dist_fragment`]: returns a `malloc`'d buffer when rewritten, else null.
-///
-/// # Safety
-/// `w` must be null or point to `nw` readable words; `out_nw` must be null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_clip_dist_fragment_alloc(
-    w: *const u32,
-    nw: usize,
-    in_loc: u32,
-    out_nw: *mut usize,
-) -> *mut u32 {
-    if !out_nw.is_null() {
-        // SAFETY: writable per contract.
-        unsafe { *out_nw = 0 };
-    }
-    if w.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    std::panic::catch_unwind(|| match lower_clip_dist_fragment(words, in_loc) {
-        Ok(Some(v)) => unsafe { to_c_alloc(&v, out_nw) },
-        _ => core::ptr::null_mut(),
-    })
-    .unwrap_or(core::ptr::null_mut())
 }
 
 #[cfg(test)]

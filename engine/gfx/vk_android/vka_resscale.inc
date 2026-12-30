@@ -21,10 +21,10 @@
 // follows. A holder outside the recording thread (the present, frame generation, a texel read) reads the image's size and handle together under vka_rs_mu, which the
 // change only tries to take: when it cannot, the change is not made this time and its caller leaves its work out once (counted as busy / skipped).
 //
-// Lifetimes, checked against the three swaps the cache already had (img_own, soft_harden, img_storage_upgrade): the new vka_img from img_create is in no table (the
+// Lifetimes, as in every place that gives an image another VkImage (img_take): the new vka_img from img_create is in no table (the
 // serial map and the live list take an image only in vka_tex_get), so after the swap it is only the holder of the old VkImage, its memory and its views, destroyed
-// once: by the callback queued for the submission after the last one reserved, or, while im is held, from im->zold when the last holder lets go (im_unhold_locked) or
-// im itself goes (img_destroy). im keeps its identity: its references, holds, map entries, place in the live list and lingering are untouched. Nothing is evicted
+// once: by the callback queued for the submission after the last one reserved, or, while im is held, from im->zold when the last holder lets go (pn_vkb_tex_unhold) or
+// im itself goes (pn_vkb_tex_image_destroy). im keeps its identity: its references, holds, map entries, place in the live list and lingering are untouched. Nothing is evicted
 // here (no prune: the next new image's creation makes room), so no other image is freed while a caller holds pointers from this pass.
 // DM_RES_SCALE and DM_RES_SCALE_POT (restart only) come from rt-config's startup string table; a build without it reads them as unset (off)
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
@@ -96,9 +96,9 @@ int rs_set_locked(vka_img *im, VkCommandBuffer cb, int up, int why, int self) {
     if (!cb) return 0;
     if (up && !rs_can_locked(im)) return 0;
     uint64_t now = im->m.z ? im->m.size : im->bytes;
-    if (up && g_img_lim && pn_tex_rs_bytes(now, vka_rs_q) > g_img_lim / 4) {   // one image of a quarter of all the cache may hold: not worth what it would push out
+    if (up && g_tc.budget.limit && pn_tex_rs_bytes(now, vka_rs_q) > g_tc.budget.limit / 4) {   // one image of a quarter of all the cache may hold: not worth what it would push out
         if (vka_rs_st.up_no_mem++ < 16) VLOG("res scale: texture serial %llu %ux%u format %#x stays at 1x: scaled it would take %.0f MiB of the image cache's %llu MiB", (unsigned long long)im->serial,
-                                             im->d.width, im->d.height, im->d.format, pn_tex_rs_bytes(now, vka_rs_q) / 1048576.0, (unsigned long long)(g_img_lim >> 20));
+                                             im->d.width, im->d.height, im->d.format, pn_tex_rs_bytes(now, vka_rs_q) / 1048576.0, (unsigned long long)(g_tc.budget.limit >> 20));
         im->rs_no = 1; return 0;
     }
     int locked = 0;

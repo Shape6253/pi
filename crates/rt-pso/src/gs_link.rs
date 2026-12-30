@@ -11,44 +11,7 @@
 //! existing GS input array when present), or writing `OpConstantNull` when the
 //! vertex shader does not provide that location either.
 
-use core::ffi::c_char;
-
-use crate::replay::{c_words, put_text, to_c};
-
-const SPV_MAGIC: u32 = 0x0723_0203;
-
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_CONSTANT_NULL: u32 = 46;
-const OP_FUNCTION: u32 = 54;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_DECORATION_GROUP: u32 = 73;
-const OP_GROUP_DECORATE: u32 = 74;
-const OP_GROUP_MEMBER_DECORATE: u32 = 75;
-const OP_EMIT_VERTEX: u32 = 218;
-const OP_EMIT_STREAM_VERTEX: u32 = 220;
-const OP_DECORATE_ID: u32 = 332;
-const OP_DECORATE_STRING: u32 = 5632;
-const OP_MEMBER_DECORATE_STRING: u32 = 5633;
-
-const SC_INPUT: u32 = 1;
-const SC_OUTPUT: u32 = 3;
-const DEC_BUILTIN: u32 = 11;
-const DEC_LOCATION: u32 = 30;
-const DEC_COMPONENT: u32 = 31;
-const BI_POSITION: u32 = 0;
+use crate::spv::*;
 
 fn is_annot(op: u32) -> bool {
     matches!(
@@ -551,67 +514,4 @@ pub fn gs_link(gw: &[u32], vw: &[u32], fw: &[u32]) -> Result<Option<(Vec<u32>, u
 
     o[3] = nb;
     Ok(Some((o, copied, nulled)))
-}
-
-/// C ABI of [`gs_link`]. Returns a malloc'd module owned by the caller (release with `free`),
-/// or null when nothing needed linking (`err` empty) or on error (`err` filled).
-///
-/// # Safety
-/// Input pointers must be null or contain the stated number of readable words. Non-null outputs
-/// (`copied`, `nulled`, `out_nw`, `err`) must be writable for their stated sizes.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_pso_gs_link_alloc(
-    gw: *const u32,
-    gn: usize,
-    vw: *const u32,
-    vn: usize,
-    fw: *const u32,
-    fn_: usize,
-    copied: *mut u32,
-    nulled: *mut u32,
-    out_nw: *mut usize,
-    err: *mut c_char,
-    errn: usize,
-) -> *mut u32 {
-    // SAFETY: all pointers are null or valid/writable per contract.
-    unsafe {
-        if !copied.is_null() {
-            *copied = 0;
-        }
-        if !nulled.is_null() {
-            *nulled = 0;
-        }
-        if !out_nw.is_null() {
-            *out_nw = 0;
-        }
-        put_text(err, errn, "");
-        match std::panic::catch_unwind(|| {
-            gs_link(c_words(gw, gn), c_words(vw, vn), c_words(fw, fn_))
-        }) {
-            Ok(Ok(None)) => core::ptr::null_mut(),
-            Ok(Ok(Some((o, cp, nl)))) => {
-                let p = to_c(&o, out_nw);
-                if p.is_null() {
-                    put_text(err, errn, "out of memory");
-                    return core::ptr::null_mut();
-                }
-                if !copied.is_null() {
-                    *copied = cp;
-                }
-                if !nulled.is_null() {
-                    *nulled = nl;
-                }
-                p
-            }
-            Ok(Err(why)) => {
-                put_text(err, errn, &why);
-                core::ptr::null_mut()
-            }
-            Err(_) => {
-                put_text(err, errn, "rt-pso panicked");
-                core::ptr::null_mut()
-            }
-        }
-    }
 }

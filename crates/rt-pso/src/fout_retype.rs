@@ -10,35 +10,7 @@
 //! to integer and each load bit-casts back to float so the bit pattern reaches
 //! the attachment unchanged.
 
-use core::ffi::c_char;
-
-use crate::replay::{c_words, put_text, to_c};
-
-const SPV_MAGIC: u32 = 0x0723_0203;
-
-const OP_NAME: u32 = 5;
-const OP_MEMBER_NAME: u32 = 6;
-const OP_EXT_INST: u32 = 12;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_FUNCTION: u32 = 54;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_BITCAST: u32 = 124;
-const OP_DECORATE_ID: u32 = 332;
-const OP_DECORATE_STRING: u32 = 5632;
-const OP_MEMBER_DECORATE_STRING: u32 = 5633;
-
-const DEC_LOCATION: u32 = 30;
-const SC_OUTPUT: u32 = 3;
+use crate::spv::*;
 
 /// `printf("%#x")`: `0x` before a nonzero value, a bare `0`.
 fn alt_hex(v: u32) -> String {
@@ -341,47 +313,4 @@ pub fn fout_retype(w: &[u32], umask: u32, smask: u32) -> Result<Option<Vec<u32>>
 
     o[3] = nb;
     Ok(Some(o))
-}
-
-/// C ABI of [`fout_retype`]. Returns a malloc'd module owned by the caller (release with `free`),
-/// or null with the reason written to `err`.
-///
-/// # Safety
-/// `w` must be null or contain `nw` readable words. Non-null outputs (`out_nw`, `err`) must be
-/// writable for their stated sizes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_fout_retype_alloc(
-    w: *const u32,
-    nw: usize,
-    umask: u32,
-    smask: u32,
-    out_nw: *mut usize,
-    err: *mut c_char,
-    errn: usize,
-) -> *mut u32 {
-    // SAFETY: all pointers are null or valid/writable per contract.
-    unsafe {
-        if !out_nw.is_null() {
-            *out_nw = 0;
-        }
-        put_text(err, errn, "");
-        match std::panic::catch_unwind(|| fout_retype(c_words(w, nw), umask, smask)) {
-            Ok(Ok(None)) => core::ptr::null_mut(),
-            Ok(Ok(Some(o))) => {
-                let p = to_c(&o, out_nw);
-                if p.is_null() {
-                    put_text(err, errn, "out of memory");
-                }
-                p
-            }
-            Ok(Err(why)) => {
-                put_text(err, errn, &why);
-                core::ptr::null_mut()
-            }
-            Err(_) => {
-                put_text(err, errn, "rt-pso panicked");
-                core::ptr::null_mut()
-            }
-        }
-    }
 }

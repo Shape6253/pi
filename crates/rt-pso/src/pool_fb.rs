@@ -18,88 +18,14 @@
 //! The words are walked as the C function walks them, so any input, malformed included, gives the same words, the
 //! same counts and the same refusal text.
 
+use crate::spv::*;
+
 /// The device has vertexPipelineStoresAndAtomics: vertex, tessellation and geometry modules may take the code
 /// (`VKA_PFB_VTX_STORES`).
 pub const PN_PSO_PFB_VTX_STORES: u32 = 1;
 /// A pixel shader whose tests give the same result early gets EarlyFragmentTests (`VKA_PFB_EARLY`).
 pub const PN_PSO_PFB_EARLY: u32 = 2;
 
-const OP_UNDEF: u32 = 1;
-const OP_LINE: u32 = 8;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_EXECUTION_MODE: u32 = 16;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_MATRIX: u32 = 24;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_TYPE_FORWARD_POINTER: u32 = 39;
-const OP_CONSTANT: u32 = 43;
-const OP_CONSTANT_NULL: u32 = 46;
-const OP_SPEC_CONSTANT: u32 = 50;
-const OP_SPEC_CONSTANT_OP: u32 = 52;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_END: u32 = 56;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_COPY_MEMORY: u32 = 63;
-const OP_COPY_MEMORY_SIZED: u32 = 64;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_COMPOSITE_EXTRACT: u32 = 81;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_IMAGE_WRITE: u32 = 99;
-const OP_BITCAST: u32 = 124;
-const OP_I_ADD: u32 = 128;
-const OP_I_SUB: u32 = 130;
-const OP_SELECT: u32 = 169;
-const OP_I_EQUAL: u32 = 170;
-const OP_I_NOT_EQUAL: u32 = 171;
-const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
-const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
-const OP_BITWISE_AND: u32 = 199;
-const OP_ATOMIC_STORE: u32 = 228;
-const OP_ATOMIC_OR: u32 = 241;
-const OP_PHI: u32 = 245;
-const OP_LOOP_MERGE: u32 = 246;
-const OP_SELECTION_MERGE: u32 = 247;
-const OP_LABEL: u32 = 248;
-const OP_BRANCH: u32 = 249;
-const OP_BRANCH_CONDITIONAL: u32 = 250;
-const OP_SWITCH: u32 = 251;
-const OP_KILL: u32 = 252;
-const OP_NO_LINE: u32 = 317;
-const OP_TERMINATE_INVOCATION: u32 = 4416;
-const OP_DEMOTE: u32 = 5380;
-const DEC_SPEC_ID: u32 = 1;
-const DEC_BLOCK: u32 = 2;
-const DEC_BUFFER_BLOCK: u32 = 3;
-const DEC_ARRAY_STRIDE: u32 = 6;
-const DEC_BUILTIN: u32 = 11;
-const DEC_FLAT: u32 = 14;
-const DEC_LOCATION: u32 = 30;
-const DEC_BINDING: u32 = 33;
-const DEC_DESCRIPTOR_SET: u32 = 34;
-const DEC_OFFSET: u32 = 35;
-const SC_INPUT: u32 = 1;
-const SC_UNIFORM: u32 = 2;
-const SC_OUTPUT: u32 = 3;
-const SC_IMAGE: u32 = 11;
-const SC_STORAGE_BUFFER: u32 = 12;
-const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
-const EM_EARLY_FRAGMENT_TESTS: u32 = 9;
-const EM_DEPTH_REPLACING: u32 = 12;
-const BI_SAMPLE_MASK: u32 = 20;
-const BI_FRAG_DEPTH: u32 = 22;
-const BI_STENCIL_REF: u32 = 5014;
-const MODEL_VERTEX: u32 = 0;
-const MODEL_FRAGMENT: u32 = 4;
 const OOM: &str = "out of memory";
 
 /// Where the pool and the bitmap are, and what the device and pipeline allow.
@@ -307,7 +233,10 @@ fn pass(
         }
         if first_fn < nw {
             // a function's body
-            if matches!(op, OP_KILL | OP_TERMINATE_INVOCATION | OP_DEMOTE) {
+            if matches!(
+                op,
+                OP_KILL | OP_TERMINATE_INVOCATION | OP_DEMOTE_TO_HELPER_INVOCATION
+            ) {
                 kill += 1;
             }
             if op == OP_IMAGE_WRITE {
@@ -846,94 +775,6 @@ pub fn pool_fb(w: &[u32], a: &PoolFbArgs) -> Result<Option<PoolFbOut>, String> {
     pass(w, a, Some(&rec), None, None)
 }
 
-/// C ABI of [`pool_fb`]. Returns 1 with the rewritten module in `out`, its length in `*out_nw`, the reads given the
-/// code in `*sites` and the mode added in `*early`; 0 when the module reads no pool (`err` empty); -3 when it cannot
-/// take the code, with the reason in `err` (`errn` bytes, NUL-terminated and cut to fit, as `snprintf`); -2 when
-/// `out` is null or `out_cap` too small, with the length needed in `*out_nw` (call again with that much room); -1 on
-/// a null `w` or `out_nw`, or a panic. `*sites` and `*early` are 0 unless the module was rewritten; `sites`, `early`
-/// and `err` may be null.
-///
-/// # Safety
-/// `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
-/// writable `usize`, `sites` and `early` each be null or point to a writable `int32_t`, and `err` be null or point to
-/// `errn` writable bytes.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_pso_pool_fb(
-    w: *const u32,
-    nw: usize,
-    set: u32,
-    tex_binding: u32,
-    fb_set: u32,
-    fb_binding: u32,
-    flags: u32,
-    alpha_spec: u32,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-    sites: *mut i32,
-    early: *mut i32,
-    err: *mut core::ffi::c_char,
-    errn: usize,
-) -> i32 {
-    if w.is_null() || out_nw.is_null() {
-        return -1;
-    }
-    let put_counts = |s: i32, e: i32| {
-        // SAFETY: each is null or points to a writable `int32_t` per contract.
-        unsafe {
-            if !sites.is_null() {
-                *sites = s;
-            }
-            if !early.is_null() {
-                *early = e;
-            }
-        }
-    };
-    put_counts(0, 0);
-    if !err.is_null() && errn > 0 {
-        // SAFETY: `err` has room for `errn` > 0 bytes.
-        unsafe { *err = 0 };
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    let a = PoolFbArgs {
-        set,
-        tex_binding,
-        fb_set,
-        fb_binding,
-        flags,
-        alpha_spec,
-    };
-    match std::panic::catch_unwind(|| pool_fb(words, &a)) {
-        Ok(Ok(Some(o))) => {
-            put_counts(o.sites, o.early);
-            let n = o.words.len();
-            // SAFETY: `out_nw` is non-null and writable per contract.
-            unsafe { *out_nw = n };
-            if out.is_null() || n > out_cap {
-                return -2;
-            }
-            // SAFETY: `out` has room for `out_cap` >= `n` words and does not overlap `o.words`.
-            unsafe { core::ptr::copy_nonoverlapping(o.words.as_ptr(), out, n) };
-            1
-        }
-        Ok(Ok(None)) => 0,
-        Ok(Err(why)) => {
-            if !err.is_null() && errn > 0 {
-                let n = why.len().min(errn - 1);
-                // SAFETY: `err` has room for `errn` > `n` bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(why.as_ptr(), err.cast::<u8>(), n);
-                    *err.add(n) = 0;
-                }
-            }
-            -3
-        }
-        Err(_) => -1,
-    }
-}
-
 /// The relay of a pipeline whose vertex module reads the pool on a device without vertexPipelineStoresAndAtomics: the
 /// vertex module writes the IDs it reads into flat outputs `pn_ids` ([`relay_vertex`]), the pixel module reads them
 /// as flat inputs and sets their bits ([`relay_pixel`]).
@@ -1324,7 +1165,7 @@ pub fn relay_vertex(
                         m,
                         iu,
                         c[4],
-                        (5 << 16) | OP_I_ADD,
+                        (5 << 16) | OP_IADD,
                         t_u32,
                         v,
                         m,
@@ -1375,217 +1216,4 @@ pub fn relay_pixel(w: &[u32], a: &PoolFbArgs, plan: &RelayPlan) -> Result<PoolFb
     let mut o = pass(w, a, Some(&rec), None, Some(plan))?.ok_or("relay: no module")?;
     o.sites += 4 * plan.slots as i32;
     Ok(o)
-}
-
-/// Puts `r` where the C ABI wants it: 1 with the words in `out` and their count in `*out_nw`, -2 when `out` is null
-/// or `out_cap` too small (the count in `*out_nw`), -3 with the reason in `err` (cut to fit, NUL-terminated).
-///
-/// # Safety
-/// As the callers' contracts: `out` null or `out_cap` writable words, `out_nw` a writable `usize`, `err` null or
-/// `errn` writable bytes.
-unsafe fn deliver(
-    r: Result<Vec<u32>, String>,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-    err: *mut core::ffi::c_char,
-    errn: usize,
-) -> i32 {
-    match r {
-        Ok(words) => {
-            let n = words.len();
-            // SAFETY: `out_nw` is non-null and writable per contract.
-            unsafe { *out_nw = n };
-            if out.is_null() || n > out_cap {
-                return -2;
-            }
-            // SAFETY: `out` has room for `out_cap` >= `n` words and does not overlap `words`.
-            unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), out, n) };
-            1
-        }
-        Err(why) => {
-            if !err.is_null() && errn > 0 {
-                let n = why.len().min(errn - 1);
-                // SAFETY: `err` has room for `errn` > `n` bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(why.as_ptr(), err.cast::<u8>(), n);
-                    *err.add(n) = 0;
-                }
-            }
-            -3
-        }
-    }
-}
-
-/// C ABI of [`relay_plan`]: true with the plan in `*out_location`, `*out_slots` and `*out_sites` (each may be null;
-/// all 0 on false); false also on a null `vs` or `fs`, or a panic.
-///
-/// # Safety
-/// `vs` must point to `vn` readable words and `fs` to `fn_`, and each out pointer be null or point to a writable
-/// `uint32_t`.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_pso_relay_plan(
-    vs: *const u32,
-    vn: usize,
-    fs: *const u32,
-    fn_: usize,
-    set: u32,
-    tex_binding: u32,
-    max_locations: u32,
-    out_location: *mut u32,
-    out_slots: *mut u32,
-    out_sites: *mut u32,
-) -> bool {
-    let put = |p: RelayPlan| {
-        for (o, v) in [
-            (out_location, p.location),
-            (out_slots, p.slots),
-            (out_sites, p.sites),
-        ] {
-            if !o.is_null() {
-                // SAFETY: null or a writable `uint32_t` per contract.
-                unsafe { *o = v };
-            }
-        }
-    };
-    put(RelayPlan::default());
-    if vs.is_null() || fs.is_null() {
-        return false;
-    }
-    // SAFETY: non-null, with `vn` and `fn_` readable words per contract.
-    let (v, f) = unsafe {
-        (
-            core::slice::from_raw_parts(vs, vn),
-            core::slice::from_raw_parts(fs, fn_),
-        )
-    };
-    match std::panic::catch_unwind(|| relay_plan(v, f, set, tex_binding, max_locations)) {
-        Ok(Some(p)) => {
-            put(p);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// C ABI of [`relay_vertex`]. Returns 1 with the module in `out` and its length in `*out_nw`; -2 when `out` is null
-/// or `out_cap` too small, with the length needed in `*out_nw`; -3 when refused, with the reason in `err` (`errn`
-/// bytes, NUL-terminated and cut to fit); -1 on a null `w` or `out_nw`, or a panic. `err` may be null.
-///
-/// # Safety
-/// `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
-/// writable `usize`, and `err` be null or point to `errn` writable bytes.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_pso_relay_vertex(
-    w: *const u32,
-    nw: usize,
-    set: u32,
-    tex_binding: u32,
-    location: u32,
-    slots: u32,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-    err: *mut core::ffi::c_char,
-    errn: usize,
-) -> i32 {
-    if w.is_null() || out_nw.is_null() {
-        return -1;
-    }
-    if !err.is_null() && errn > 0 {
-        // SAFETY: `err` has room for `errn` > 0 bytes.
-        unsafe { *err = 0 };
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    let plan = RelayPlan {
-        location,
-        slots,
-        sites: 0,
-    };
-    match std::panic::catch_unwind(|| relay_vertex(words, set, tex_binding, &plan)) {
-        // SAFETY: the pointers as this function's contract.
-        Ok(r) => unsafe { deliver(r, out, out_cap, out_nw, err, errn) },
-        Err(_) => -1,
-    }
-}
-
-/// C ABI of [`relay_pixel`]. Returns 1 with the module in `out`, its length in `*out_nw`, the reads and IDs given the
-/// code in `*sites` and the mode added in `*early`; -2 when `out` is null or `out_cap` too small, with the length
-/// needed in `*out_nw`; -3 when refused, with the reason in `err` (`errn` bytes, NUL-terminated and cut to fit); -1
-/// on a null `w` or `out_nw`, or a panic. `*sites` and `*early` are 0 unless the module was made; `sites`, `early`
-/// and `err` may be null.
-///
-/// # Safety
-/// `w` must point to `nw` readable words, `out` be null or point to `out_cap` writable words, `out_nw` point to a
-/// writable `usize`, `sites` and `early` each be null or point to a writable `int32_t`, and `err` be null or point to
-/// `errn` writable bytes.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn pn_pso_relay_pixel(
-    w: *const u32,
-    nw: usize,
-    set: u32,
-    tex_binding: u32,
-    fb_set: u32,
-    fb_binding: u32,
-    flags: u32,
-    alpha_spec: u32,
-    location: u32,
-    slots: u32,
-    out: *mut u32,
-    out_cap: usize,
-    out_nw: *mut usize,
-    sites: *mut i32,
-    early: *mut i32,
-    err: *mut core::ffi::c_char,
-    errn: usize,
-) -> i32 {
-    if w.is_null() || out_nw.is_null() {
-        return -1;
-    }
-    let put_counts = |s: i32, e: i32| {
-        // SAFETY: each is null or points to a writable `int32_t` per contract.
-        unsafe {
-            if !sites.is_null() {
-                *sites = s;
-            }
-            if !early.is_null() {
-                *early = e;
-            }
-        }
-    };
-    put_counts(0, 0);
-    if !err.is_null() && errn > 0 {
-        // SAFETY: `err` has room for `errn` > 0 bytes.
-        unsafe { *err = 0 };
-    }
-    // SAFETY: non-null, and `nw` readable words per contract.
-    let words = unsafe { core::slice::from_raw_parts(w, nw) };
-    let a = PoolFbArgs {
-        set,
-        tex_binding,
-        fb_set,
-        fb_binding,
-        flags,
-        alpha_spec,
-    };
-    let plan = RelayPlan {
-        location,
-        slots,
-        sites: 0,
-    };
-    match std::panic::catch_unwind(|| relay_pixel(words, &a, &plan)) {
-        Ok(r) => {
-            let r = r.map(|o| {
-                put_counts(o.sites, o.early);
-                o.words
-            });
-            // SAFETY: the pointers as this function's contract.
-            unsafe { deliver(r, out, out_cap, out_nw, err, errn) }
-        }
-        Err(_) => -1,
-    }
 }
