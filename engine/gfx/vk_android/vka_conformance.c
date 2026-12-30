@@ -456,7 +456,7 @@ static conf_status_t run_hal_probe(ANativeWindow *w, conf_res_t *out) {
     char backend[64] = "?", mem[64] = "?";
     json_extract_str(g_hal_json, "selected_backend", backend, sizeof backend);
     json_extract_str(g_hal_json, "memory_strategy", mem, sizeof mem);
-    snprintf(out->detail, sizeof out->detail, "backend=%s memory_strategy=%s", backend, mem);
+    snprintf(out->detail, sizeof out->detail, "backend=%s memory_strategy=%s (before the device's own memory probes: hal.adaptive has the one in use)", backend, mem);
     return CONF_PASS;
 }
 
@@ -546,7 +546,7 @@ static conf_status_t run_hal_adaptive(ANativeWindow *w, conf_res_t *out) {
     }
 
     // Step 3: Hot + MemTight
-    vka_adapt_sample_t s3 = {760, 3, 650u, 8000u, 200u, 166u};
+    vka_adapt_sample_t s3 = {760, 3, 1000u, 8000u, 200u, 166u};   // (an 8 GB phone: Tight under 1280 MiB, Critical under 800)
     vka_adapt_advice_t a3 = {0};
     if (!vka_hal_adapt_step(&st, &s3, &a3) ||
         a3.thermal_level != VKA_THERMAL_HOT || a3.mem_pressure != VKA_MEM_PRESSURE_TIGHT ||
@@ -600,8 +600,8 @@ static conf_status_t run_hal_adaptive(ANativeWindow *w, conf_res_t *out) {
     snprintf(out->path, sizeof out->path, "native");
     out->simulated = 0;
     snprintf(out->detail, sizeof out->detail,
-             "tier=%s bcn_mask=0x%02x quirks=%#x tex_cache=%uMB staging=%uMB workers=%u flow=%u->%u->%u->pause(ok)",
-             tier_name, (unsigned)mask, hal->quirks, hal->tex_cache_budget_mb,
+             "memory=%s tier=%s bcn_mask=0x%02x quirks=%#x tex_cache=%uMB staging=%uMB workers=%u flow=%u->%u->%u->pause(ok)",
+             vka_hal_mem_name(), tier_name, (unsigned)mask, hal->quirks, hal->tex_cache_budget_mb,
              hal->staging_budget_mb, hal->packer_recommended_workers,
              a1.lsfg_flow_pct, a2.lsfg_flow_pct, a3.lsfg_flow_pct);
     return CONF_PASS;
@@ -713,6 +713,8 @@ static conf_status_t run_mem_leak_10k(ANativeWindow *w, conf_res_t *out) {
         mtl_pool_del(mem);
     }
     mtl_finish();
+    // The warmup's last finish can leave the driver paging its code in (Mali-G615: 11.7 MiB of libGLES_mali.so, racing the snapshot below): wait for file RSS to hold within 64 KiB for 200 ms, at most 1.5 s
+    for (int i = 0, calm = 0; i < 60 && calm < 8; i++) { double f0 = 0.0, f1 = 0.0; conf_rss_breakdown_mb(NULL, &f0, NULL); struct timespec ts = {0, 25000000L}; nanosleep(&ts, NULL); conf_rss_breakdown_mb(NULL, &f1, NULL); calm = (f1 - f0 < 0.0625 && f0 - f1 < 0.0625) ? calm + 1 : 0; }
 
     uint64_t placed0 = vka_mem_placed_bytes(NULL);
     double rss0 = conf_rss_mb();

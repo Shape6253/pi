@@ -52,6 +52,11 @@ typedef struct PnPsoFsFacts {
 } PnPsoFsFacts;
 
 /**
+ * The driver's vkCreateShaderModule (or the next hook under it), as the module hook passes it on.
+ */
+typedef int32_t (*PnPsoCsmFn)(void*, const void*, const void*, void*);
+
+/**
  * Makes a shader module of `nw` words into `*out`; 0 when made (the replay's vkCreateShaderModule below its hooks).
  */
 typedef int32_t (*PnPsoMakeModuleFn)(const uint32_t *w, size_t nw, uint64_t *out);
@@ -80,10 +85,6 @@ typedef struct PnPsoStageInfo {
     const void *p_spec;
 } PnPsoStageInfo;
 
-typedef uint32_t *(*PnPsoSpecFreezeFn)(const uint32_t*, size_t, uint32_t, uint32_t, size_t*);
-
-typedef uint32_t *(*PnPsoDualSrcFn)(const uint32_t*, size_t, size_t*, char*, size_t);
-
 typedef uint32_t *(*PnPsoPoolFbFn)(const uint32_t*,
                                    size_t,
                                    uint32_t,
@@ -98,8 +99,6 @@ typedef uint32_t *(*PnPsoPoolFbFn)(const uint32_t*,
                                    char*,
                                    size_t);
 
-typedef int (*PnPsoFoutCompsFn)(const uint32_t*, size_t, uint8_t*);
-
 typedef uint32_t *(*PnPsoPreciseDepthFn)(const uint32_t*, size_t, size_t*);
 
 typedef uint32_t *(*PnPsoVinRetypeFn)(const uint32_t*,
@@ -109,10 +108,6 @@ typedef uint32_t *(*PnPsoVinRetypeFn)(const uint32_t*,
                                       size_t*,
                                       char*,
                                       size_t);
-
-typedef int (*PnPsoSubgroupRowsFn)(const uint32_t*, size_t);
-
-typedef int (*PnPsoHasCapFn)(const uint32_t*, size_t, uint32_t);
 
 #ifdef __cplusplus
 extern "C" {
@@ -274,6 +269,20 @@ int32_t pn_pso_relay_pixel(const uint32_t *w,
                            size_t errn);
 
 /**
+ * C ABI for the module hook's modules that skip the pool feedback's rewrite: `next(d, ci, a, m)`, with `ci`'s words
+ * given [`pos_invariant`] first when `DM_VK_POS_INVARIANT` is on; returns `next`'s result.
+ *
+ * # Safety
+ * The arguments are those of vkCreateShaderModule and `next` must be it; `ci` must be null or point to a readable
+ * `PnPsoModuleInfo` (a `VkShaderModuleCreateInfo`) whose `p_code` is null or points to `code_size` readable bytes.
+ */
+int32_t pn_pso_pos_csm(PnPsoCsmFn next,
+                       void *d,
+                       const void *ci,
+                       const void *a,
+                       void *m);
+
+/**
  * C ABI of [`precise_depth`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when
  * there is nothing to do; -2 when `out` is null or `out_cap` too small, with the length needed in `*out_nw` (call
  * again with that much room); -1 on a null `w` or `out_nw`, or a panic.
@@ -313,9 +322,10 @@ uint64_t pn_pso_twin_take(uint64_t m);
 /**
  * C ABI, once when the hook is installed: relay `on` (else nothing is kept and no relay is made; twins work either
  * way), the pool feedback flags ([`crate::PN_PSO_PFB_EARLY`]) the relay pixel modules are made with, the Locations
- * the vertex outputs and pixel inputs allow, the callbacks that make and destroy modules, and `alpha_freeze`
- * (`DM_VK_ALPHA_FREEZE`: alpha-tested pipelines take modules with the function folded in). Relay and the fold stay
- * off without both callbacks.
+ * the vertex outputs and pixel inputs allow, the callbacks that make and destroy modules, and `fold` (bit 0
+ * `DM_VK_ALPHA_FREEZE`: alpha-tested pipelines take pixel modules with the function folded in; bit 1
+ * `DM_VK_SPEC_FOLD`: every stage takes its module with its specialization folded in; bit 2 `DM_VK_POS_INVARIANT`:
+ * position outputs made `Invariant`, [`crate::pos_invariant`]). Relay and the fold stay off without both callbacks.
  */
 void pn_pso_relay_init(int32_t relay,
                        uint32_t pfb_flags,
@@ -323,15 +333,15 @@ void pn_pso_relay_init(int32_t relay,
                        uint32_t max_fragment_in_components,
                        PnPsoMakeModuleFn make,
                        PnPsoDropModuleFn drop,
-                       int32_t alpha_freeze);
+                       int32_t fold);
 
 /**
  * C ABI around the driver's vkCreateShaderModule: returns its result `r` unchanged and, with `r` 0 and module `*m`
  * made, keeps the words of `ci` (as they came in, before the pool feedback rewrite): with relay on, for a relay, as a
  * vertex module when `err` (the pool feedback's refusal, NUL-terminated, may be null or empty) says it is a
  * vertex-pipeline stage on a device without vertex stores and the module has a Vertex entry point, as a pixel module
- * when it has a Fragment entry point; with the fold on, a pixel module with the alpha test's SpecId for the fold.
- * Other modules are not kept.
+ * when it has a Fragment entry point; for the fold, a pixel module with the alpha test's SpecId (`DM_VK_ALPHA_FREEZE`)
+ * or, with `DM_VK_SPEC_FOLD`, any module but a compute one with a SpecId. Other modules are not kept.
  *
  * # Safety
  * `ci` must be null or point to a readable `PnPsoModuleInfo` (a `VkShaderModuleCreateInfo`) whose `p_code` is null or points to `code_size`
@@ -343,9 +353,11 @@ int32_t pn_pso_relay_note(int32_t r,
                           const char *err);
 
 /**
- * C ABI at pipeline build, over its `n` stages. With the alpha test on (`alpha_func` > 0), the fold on and relay off,
- * a pixel stage whose module's words are kept for the fold takes the module with the function folded in (late depth
- * tests) and no specialization, and nothing else changes (returns 0). Otherwise the pixel stage takes
+ * C ABI at pipeline build, over its `n` stages. With the fold on and relay off, a stage whose module's words are kept
+ * takes the module with its specialization folded in and no specialization: with `DM_VK_ALPHA_FREEZE` the pixel stage
+ * of a pipeline with the alpha test on (`alpha_func` > 0), with `DM_VK_SPEC_FOLD` every stage given a
+ * VkSpecializationInfo (its 4-byte values). When the pixel stage was folded (late depth tests), nothing else changes
+ * (returns 0). Otherwise the pixel stage takes
  * [`pn_pso_twin_pick`]'s module; then a pipeline
  * of exactly a vertex and a pixel stage (no tessellation, geometry, task or mesh) whose vertex words and pixel words
  * (of the early module, when the twin was picked) are kept gets the relay modules in both stages, made on its first
@@ -378,36 +390,12 @@ size_t pn_pso_relay_line(char *out,
                          size_t n);
 
 /**
- * `vka_spv_spec_freeze` (`c`) in `mode` 0, 1 or 2.
- *
- * # Safety
- * The arguments are those of `vka_spv_spec_freeze`; `c` must be that function.
- */
-uint32_t *pn_pso_sh_spec_freeze(PnPsoSpecFreezeFn c,
-                                const uint32_t *w,
-                                size_t nw,
-                                uint32_t spec_id,
-                                uint32_t value,
-                                size_t *out_nw,
-                                int mode);
-
-/**
- * `vka_spv_dual_src` (`c`) in `mode` 0, 1 or 2.
- *
- * # Safety
- * The arguments are those of `vka_spv_dual_src`; `c` must be that function.
- */
-uint32_t *pn_pso_sh_dual_src(PnPsoDualSrcFn c,
-                             const uint32_t *w,
-                             size_t nw,
-                             size_t *out_nw,
-                             char *err,
-                             size_t errn,
-                             int mode);
-
-/**
  * `vka_spv_pool_fb` (`c`) in `mode` 0, 1 or 2: the texture pool's read feedback (`crate::pool_fb`). `mode` comes
- * second here (the others take it last) so the C call keeps its line's statements where they were.
+ * second here (the others take it last) so the C call keeps its line's statements where they were. With
+ * `DM_VK_POS_INVARIANT` (the init's bit 2, value 4, [`crate::pn_pso_relay_init`]) a module with a position output
+ * is first given [`crate::pos_invariant`]: the pool feedback rewrites those words, and when it leaves them (no pool
+ * reads, or refused: `err` keeps why, logged here for the first 8 as the C logs a refusal) they are returned as
+ * they are, with no sites and no early tests.
  *
  * # Safety
  * The arguments are those of `vka_spv_pool_fb`; `c` must be that function. `sites` and `early` may be null.
@@ -430,30 +418,6 @@ uint32_t *pn_pso_sh_pfb(PnPsoPoolFbFn c,
 
 /**
  * A pixel shader module's scans in one call: its output components into `fcomp` (when not null), as
- * [`pn_pso_sh_fout_comps`] with `c` = `vka_spv_fout_comps` in `mode` 0, 1 or 2, and, when `note`, its facts for the
- * pass planner under `key` ([`crate::pn_pso_facts_note`]). Returns what the output components call returns (0
- * without `fcomp`).
- *
- * # Safety
- * As [`pn_pso_sh_fout_comps`]; `fcomp` may be null.
- */
-int pn_pso_sh_fs_scan(PnPsoFoutCompsFn c,
-                      const uint32_t *w,
-                      size_t nw,
-                      uint8_t *fcomp,
-                      uint64_t key,
-                      bool note,
-                      int mode);
-
-/**
- * `vka_spv_fout_comps` (`c`) in `mode` 0, 1 or 2.
- *
- * # Safety
- * The arguments are those of `vka_spv_fout_comps`; `c` must be that function.
- */
-int pn_pso_sh_fout_comps(PnPsoFoutCompsFn c, const uint32_t *w, size_t nw, uint8_t *comp, int mode);
-
-/**
  * `vka_spv_precise_depth` (`c`) in `mode` 0, 1 or 2.
  *
  * # Safety
@@ -482,22 +446,6 @@ uint32_t *pn_pso_sh_vin_retype(PnPsoVinRetypeFn c,
                                int mode);
 
 /**
- * `vka_spv_subgroup_rows` (`c`) in `mode` 0, 1 or 2.
- *
- * # Safety
- * The arguments are those of `vka_spv_subgroup_rows`; `c` must be that function.
- */
-int pn_pso_sh_subgroup_rows(PnPsoSubgroupRowsFn c, const uint32_t *w, size_t nw, int mode);
-
-/**
- * `vka_spv_has_cap` (`c`) in `mode` 0, 1 or 2.
- *
- * # Safety
- * The arguments are those of `vka_spv_has_cap`; `c` must be that function.
- */
-int pn_pso_sh_has_cap(PnPsoHasCapFn c, const uint32_t *w, size_t nw, uint32_t cap, int mode);
-
-/**
  * The shadow's counts as one line for the replay's pipeline summary, into `out` (`n` bytes, NUL-terminated, cut to
  * fit); an empty string when nothing was compared or made in Rust. Returns the length written.
  *
@@ -506,6 +454,35 @@ int pn_pso_sh_has_cap(PnPsoHasCapFn c, const uint32_t *w, size_t nw, uint32_t ca
  */
 size_t pn_pso_shadow_line(char *out,
                           size_t n);
+
+/**
+ * Returns a module owned by the caller (release with free), or null.
+ * # Safety
+ * w must contain nw readable words. Non-null outputs must be writable for their stated sizes.
+ */
+uint32_t *pn_pso_spec_freeze_alloc(const uint32_t *w,
+                                   size_t nw,
+                                   uint32_t spec_id,
+                                   uint32_t value,
+                                   size_t *out_nw);
+
+/**
+ * Returns a module owned by the caller (release with free), or null.
+ * # Safety
+ * w must contain nw readable words. Non-null outputs must be writable for their stated sizes.
+ */
+uint32_t *pn_pso_dual_src_alloc(const uint32_t *w,
+                                size_t nw,
+                                size_t *out_nw,
+                                char *err,
+                                size_t errn);
+
+/**
+ * Record fragment facts even when no component mask was requested.
+ * # Safety
+ * w must contain nw readable words and fcomp must be null or writable for eight bytes.
+ */
+int pn_pso_fs_scan(const uint32_t *w, size_t nw, uint8_t *fcomp, uint64_t key, bool note);
 
 /**
  * C ABI of [`spec_freeze`]. Writes the rewritten module into `out` (room for `out_cap` words; the result is never

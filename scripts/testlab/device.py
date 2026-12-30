@@ -18,7 +18,6 @@ from .baselines import (
     find_preflight_baseline,
     short_commit,
     timestamp_now,
-    is_desktop_report_info,
 )
 from .doctor import _ndk_host_tag, find_android_sdk, parse_adb_devices
 from .errors import EnvironmentProblem, InputError
@@ -184,8 +183,8 @@ def build_device_cli(
             "AR_aarch64_linux_android": str(ar),
             "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS": (
                 "-C link-arg=-Wl,-z,max-page-size=16384 "
-                "-C link-arg=-Wl,-z,common-page-size=16384"
-            ),
+                "-C link-arg=-Wl,-z,common-page-size=16384 --cfg aes_armv8"
+            ),   # the flags app/build.gradle builds with (nxRustAndroid): other flags make cargo build the shared target folder again
         }
     )
     _write_log(log_path, "\n=== cargo rust static lib (aarch64-linux-android) ===\n")
@@ -490,7 +489,7 @@ def cmd_run_device(args: argparse.Namespace) -> int:
                 )
             try:
                 info = report_info(tmp_report)
-                if is_desktop_report_info(info):
+                if info["is_desktop"]:
                     tmp_report.unlink(missing_ok=True)
                     raise InputError(
                         "desktop/software reports are correctness-only and cannot be "
@@ -577,7 +576,7 @@ def cmd_run_device(args: argparse.Namespace) -> int:
                 )
             else:
                 saved_info = report_info(report_path)
-                if is_desktop_report_info(saved_info):
+                if saved_info["is_desktop"]:
                     raise InputError(
                         "refusing to save a desktop/software report as a device baseline; "
                         "desktop reports are correctness-only and never device baselines"

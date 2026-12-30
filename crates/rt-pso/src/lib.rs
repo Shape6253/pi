@@ -10,6 +10,7 @@ pub mod facts;
 pub mod fout_comps;
 pub mod has_cap;
 pub mod pool_fb;
+pub mod pos_invariant;
 pub mod precise_depth;
 pub mod relay_cache;
 pub mod shadow;
@@ -30,6 +31,7 @@ pub use pool_fb::{
     pn_pso_relay_pixel, pn_pso_relay_plan, pn_pso_relay_vertex, pool_fb, relay_pixel, relay_plan,
     relay_vertex,
 };
+pub use pos_invariant::{PnPsoCsmFn, pn_pso_pos_csm, pos_invariant};
 pub use precise_depth::{pn_pso_precise_depth, precise_depth};
 pub use relay_cache::{
     PnPsoDropModuleFn, PnPsoMakeModuleFn, PnPsoModuleInfo, PnPsoStageInfo, pn_pso_relay_forget,
@@ -37,10 +39,10 @@ pub use relay_cache::{
     pn_pso_twin_pick, pn_pso_twin_take, relay_kept,
 };
 pub use shadow::{
-    pn_pso_sh_dual_src, pn_pso_sh_fout_comps, pn_pso_sh_fs_scan, pn_pso_sh_has_cap, pn_pso_sh_pfb,
-    pn_pso_sh_precise_depth, pn_pso_sh_spec_freeze, pn_pso_sh_subgroup_rows, pn_pso_sh_vin_retype,
+    pn_pso_dual_src_alloc, pn_pso_fs_scan, pn_pso_sh_pfb,
+    pn_pso_sh_precise_depth, pn_pso_spec_freeze_alloc, pn_pso_sh_vin_retype,
     pn_pso_shadow_line,
 };
-pub use spec_freeze::{pn_pso_spec_freeze, spec_freeze, spec_set};
+pub use spec_freeze::{pn_pso_spec_freeze, spec_fold, spec_freeze, spec_set};
 pub use subgroup_rows::{pn_pso_subgroup_rows, subgroup_rows};
 pub use vin_retype::{pn_pso_vin_retype, vin_retype};

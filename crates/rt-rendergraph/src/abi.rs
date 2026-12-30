@@ -19,7 +19,7 @@ use crate::shadow::PnRgProgramFacts;
 use crate::vk_bits::*;
 
 pub const PN_RG_ABI_MAJOR: u32 = 1;
-pub const PN_RG_ABI_MINOR: u32 = 7;
+pub const PN_RG_ABI_MINOR: u32 = 8;
 
 /// Rule bits for `PnRgConfig::rule_mask`. Only L1 and L2 have planner code for load and store ops
 /// (`pn_rg_plan_*`, ABI 1.2), B3 for the pass end's barrier (`pn_rg_plan_quiet`, ABI 1.4); with
@@ -56,6 +56,16 @@ pub const PN_RG_RULE_L7_DS_NONE: u32 = 1 << 10;
 /// its records with every draw a condition may skip counted as drawn, so more of its draws are
 /// loud, never fewer; none with a transform feedback end in the submission.
 pub const PN_RG_RULE_B3_EARLY: u32 = 1 << 11;
+/// ABI 1.8: no comparison (`DM_VK_RG_SHADOW` off): a submission is planned once, when it is
+/// submitted, as far as the rules need it; at its end only the render conditions' outcomes are
+/// taken (the queue goes on under them), and nothing is planned again or compared.
+pub const PN_RG_RULE_NO_COMPARE: u32 = 1 << 12;
+/// ABI 1.8: for rule B3 a shader before the pixel shader that only reads buffer memory (storage
+/// and texel buffers, raw global memory: `PN_RG_USE_BUF_READS`) reads nothing a pass before it may
+/// have written: a pass writes its render targets, which live in images of their own and reach
+/// buffer memory only through copies and dispatches, which settle a pending pass end; a pass
+/// whose shaders wrote memory is never left narrow (`gbar.rs`). Images and textures stay loud.
+pub const PN_RG_RULE_B3_BUFFERS: u32 = 1 << 13;
 /// ABI 1.5: the rules every GPU applies while `DM_VK_RG_RULES` is -1, its default (`pn_rg_rules`):
 /// B1, B2 and B3, measured neutral on Adreno and faster on Mali against none.
 pub const PN_RG_RULES_DEFAULT: u32 =
@@ -64,8 +74,12 @@ pub const PN_RG_RULES_DEFAULT: u32 =
 /// What a shader's bindings use (`pn_rg_shader_use`): it writes memory (the replay's
 /// `draw_writes`).
 pub const PN_RG_USE_WRITES: u32 = 1 << 0;
-/// ... it reads an image or memory: any binding but a uniform buffer or a sampler.
+/// ... it reads an image or memory: any binding but a uniform buffer, a sampler or (ABI 1.8) a
+/// buffer read only.
 pub const PN_RG_USE_READS: u32 = 1 << 1;
+/// ABI 1.8: ... it reads buffer memory without writing it (storage and texel buffers, raw global
+/// memory).
+pub const PN_RG_USE_BUF_READS: u32 = 1 << 2;
 
 /// Flags for `PnRgConfig::flags`.
 pub const PN_RG_FLAG_POISON: u32 = 1 << 0;
@@ -1319,6 +1333,10 @@ pub unsafe extern "C" fn pn_rg_plan_ds(
 /// memory a pass may write: uniform buffers (cbuf, c1, the driver's and the support buffer) and
 /// samplers (by slot, texture slot, ID, uniform, c2 array, pool, the fallback array).
 const KINDS_QUIET: [u8; 11] = [1, 2, 3, 4, 11, 12, 13, 15, 17, 19, 24];
+/// Kinds that read buffer memory: storage buffers (by slot, by address in a uniform buffer, a
+/// compute uniform read as one), buffer textures, the raw global memory table, the fallback array
+/// of buffer textures (`DMSH_VK_KIND_SBUF`, `SBUF_UBO`, `UBO_PTR`, `TBUF`, `GMEM_MAP`, `TEX_DYN`).
+const KINDS_BUFFER: [u8; 6] = [5, 6, 7, 9, 20, 23];
 /// Kinds that write: the raw-memory write log, and a binding not placed (`DMSH_VK_KIND_GMEM_LOG`,
 /// `DMSH_VK_KIND_UNKNOWN`); flags that write: `DMSH_VK_BF_RW`, `DMSH_VK_BF_ATOMIC`.
 const KINDS_WRITE: [u8; 2] = [21, 255];
@@ -1356,10 +1374,27 @@ pub unsafe extern "C" fn pn_rg_shader_use(
         u | if w { PN_RG_USE_WRITES } else { 0 }
             | if KINDS_QUIET.contains(&kind) {
                 0
+            } else if !w && KINDS_BUFFER.contains(&kind) {
+                PN_RG_USE_BUF_READS
             } else {
                 PN_RG_USE_READS
             }
     })
+}
+
+/// ABI 1.8: whether a shader before the pixel shader with the uses `use_` (`pn_rg_shader_use`)
+/// makes its draws loud for rule B3 under the rules `rules` (a buffer read only with
+/// `PN_RG_RULE_B3_BUFFERS` among them is not).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_rg_use_loud(use_: u32, rules: u32) -> bool {
+    let loud = PN_RG_USE_WRITES
+        | PN_RG_USE_READS
+        | if rules & PN_RG_RULE_B3_BUFFERS != 0 {
+            0
+        } else {
+            PN_RG_USE_BUF_READS
+        };
+    use_ & loud != 0
 }
 
 /// Returns `true` if the plan for `sub` schedules a command buffer part split before `op_seq`.
@@ -2220,10 +2255,25 @@ mod tests {
             |r: &[[u8; 4]]| unsafe { pn_rg_shader_use(r.as_ptr().cast(), 0, 2, 4, r.len() as u32) };
         // uniform buffers and samplers only
         assert_eq!(call(&[rec(1, 0), rec(4, 0), rec(11, 0), rec(24, 0)]), 0);
-        // a texture, a texture pool, a storage buffer read
-        for k in [8, 18, 5] {
+        // a texture, a texture pool, a storage image read
+        for k in [8, 18, 10] {
             assert_eq!(call(&[rec(1, 0), rec(k, 0)]), PN_RG_USE_READS, "kind {k}");
         }
+        // buffer memory read only: storage buffers, buffer textures, raw global memory
+        for k in [5, 6, 7, 9, 20, 23] {
+            assert_eq!(
+                call(&[rec(1, 0), rec(k, 0)]),
+                PN_RG_USE_BUF_READS,
+                "kind {k}"
+            );
+        }
+        // rule B3 takes a buffer read only as quiet with B3_BUFFERS among its rules
+        let b = PN_RG_RULE_B3_BUFFERS;
+        assert!(pn_rg_use_loud(PN_RG_USE_BUF_READS, 0));
+        assert!(!pn_rg_use_loud(PN_RG_USE_BUF_READS, b));
+        assert!(pn_rg_use_loud(PN_RG_USE_BUF_READS | PN_RG_USE_READS, b));
+        assert!(pn_rg_use_loud(PN_RG_USE_WRITES, b));
+        assert!(!pn_rg_use_loud(0, 0));
         // written: by flag, the write log, a binding not placed
         let rw = PN_RG_USE_READS | PN_RG_USE_WRITES;
         assert_eq!(call(&[rec(5, 1)]), rw);

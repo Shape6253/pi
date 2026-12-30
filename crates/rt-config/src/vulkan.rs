@@ -706,7 +706,7 @@ pub struct PnShaderConfig {
     pub fout_comps: bool,
     /// `DM_VK_GS_CLAIM`: wrap geometry shader memory writes in per-primitive claim (default `true`).
     pub gs_claim: bool,
-    /// `DM_VK_SPV_RT`: the replay's SPIR-V rewrites (`crates/rt-pso`): `0` = C (default), `1` = C, with the Rust
+    /// `DM_VK_SPV_RT`: vertex input conversion, precise depth and pool feedback: `0` = C (default), `1` = C, with the Rust
     /// twin made too and compared (shadow), `2` = Rust.
     pub spv_rt: i32,
     /// `DM_VK_POOL_RELAY`: on a device without vertex-pipeline stores, a vertex module's texture pool reads are passed
@@ -715,6 +715,15 @@ pub struct PnShaderConfig {
     /// `DM_VK_ALPHA_FREEZE`: a pipeline with the alpha test on takes its pixel module with the test's function folded
     /// in instead of a specialization constant (`crates/rt-pso` relay cache; default `true`).
     pub alpha_freeze: bool,
+    /// `DM_VK_SPEC_FOLD`: every stage given a VkSpecializationInfo takes its module with those values folded in (the
+    /// vertex stages' GL depth constant too; `crates/rt-pso` relay cache; default `false`).
+    pub spec_fold: bool,
+    /// `DM_VK_POS_INVARIANT`: every module's position output is decorated `Invariant`, so pipelines sharing a vertex
+    /// shader give the same depth (`crates/rt-pso` pos_invariant, in every module the module hook makes; default `false`).
+    pub pos_invariant: bool,
+    /// The relay cache's bits from the switches above (`pn_pso_relay_init`): value 1 `alpha_freeze`, 2 `spec_fold`,
+    /// 4 `pos_invariant`.
+    pub fold: i32,
 }
 
 impl Default for PnShaderConfig {
@@ -741,6 +750,9 @@ impl Default for PnShaderConfig {
             spv_rt: 0,
             pool_relay: 0,
             alpha_freeze: true,
+            spec_fold: false,
+            pos_invariant: false,
+            fold: 1,
         }
     }
 }

@@ -2663,7 +2663,7 @@ typedef struct PnShaderConfig {
      */
     bool gs_claim;
     /**
-     * `DM_VK_SPV_RT`: the replay's SPIR-V rewrites (`crates/rt-pso`): `0` = C (default), `1` = C, with the Rust
+     * `DM_VK_SPV_RT`: vertex input conversion, precise depth and pool feedback: `0` = C (default), `1` = C, with the Rust
      * twin made too and compared (shadow), `2` = Rust.
      */
     int32_t spv_rt;
@@ -2677,6 +2677,21 @@ typedef struct PnShaderConfig {
      * in instead of a specialization constant (`crates/rt-pso` relay cache; default `true`).
      */
     bool alpha_freeze;
+    /**
+     * `DM_VK_SPEC_FOLD`: every stage given a VkSpecializationInfo takes its module with those values folded in (the
+     * vertex stages' GL depth constant too; `crates/rt-pso` relay cache; default `false`).
+     */
+    bool spec_fold;
+    /**
+     * `DM_VK_POS_INVARIANT`: every module's position output is decorated `Invariant`, so pipelines sharing a vertex
+     * shader give the same depth (`crates/rt-pso` pos_invariant, in every module the module hook makes; default `false`).
+     */
+    bool pos_invariant;
+    /**
+     * The relay cache's bits from the switches above (`pn_pso_relay_init`): value 1 `alpha_freeze`, 2 `spec_fold`,
+     * 4 `pos_invariant`.
+     */
+    int32_t fold;
 } PnShaderConfig;
 
 /**
