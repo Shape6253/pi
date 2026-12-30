@@ -287,7 +287,7 @@ static VkFormat class_twin(VkFormat v, int cls);
 // PEANUTS(upstream-candidate): GPU-only writes end tracking. A streamed mip mirrored into guest storage is not GPU-only.
 enum { ST_ZERO = PnTexContent_Zero, ST_FILL = PnTexContent_Fill, ST_TRACK = PnTexContent_Track, ST_SPARSE = PnTexContent_Sparse };
 int nvn_flushed(const void *p, uint64_t n);   // hle_nvn.c
-static int mem_any(const uint8_t *p, uint64_t n) { uint64_t i = 0, v; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); if (v) return 1; } for (; i < n; i++) if (p[i]) return 1; return 0; }
+static int mem_any(const uint8_t *p, uint64_t n) { return pn_tex_mem_any(p, n); }
 static uint64_t g_st_up[4], g_reup;
 // Time and bytes of uploads from guest memory (deswizzle / row copy into scratch and the copy commands), on the replay thread: the [longframe] line's "texture uploads ... MB / ms"
 // (hle_nvn.c gpb_upload_ns_take, gpb_upload_bytes; stubs that said 0 until 2026-11-03)
@@ -545,26 +545,26 @@ static uint8_t *unmapped_content(const tex_t *t) {
                                                               (unsigned long long)u, (unsigned long long)((t->L.size + 4095) >> 12), (const void *)t->mem);
     return c;
 }
-static int img_edge_ranges(const vka_img *im, uintptr_t r[2][2], uintptr_t *ia, uintptr_t *ie) {
+static int img_edge_ranges(const vka_img *im, PnTexEdgeRanges *ranges) {
     if (!im || im->vpool || !im->span || !im->mem || dm_guest_unmapped((uintptr_t)im->mem, im->L.size)) return 0;
     uintptr_t pg = nvn_dirty_block_bytes(); if (!pg) pg = (uintptr_t)getpagesize();
-    uintptr_t a = (uintptr_t)im->mem, e = a + im->L.size;
-    *ia = (a + pg - 1) & ~(pg - 1); *ie = e & ~(pg - 1);
-    if (*ie <= *ia) { r[0][0] = a; r[0][1] = e; r[1][0] = r[1][1] = 0; *ia = *ie = 0; }
-    else { r[0][0] = a; r[0][1] = *ia; r[1][0] = *ie; r[1][1] = e; }
-    return 1;
+    *ranges = pn_tex_edge_ranges((uintptr_t)im->mem, im->L.size, pg);
+    return ranges->edges[0][0] != 0;
 }
 static void img_edges_take(vka_img *im) {
-    uintptr_t r[2][2], ia, ie;
+    PnTexEdgeRanges ranges;
     if (!im) return;
     im->edged = 0;
-    if (!img_edge_ranges(im, r, &ia, &ie)) return;
+    if (!img_edge_ranges(im, &ranges)) return;
+    const size_t (*r)[2] = ranges.edges;
     for (int i = 0; i < 2; i++) im->edge_h[i] = r[i][1] > r[i][0] ? pn_tex_edge_hash((const uint8_t *)r[i][0], r[i][1] - r[i][0]) : 0;
     im->edged = !nvn_dirty_since_span(im->span, im->mem, im->L.size, im->stamp);
 }
 static int img_edges_clean(vka_img *im) {
-    uintptr_t r[2][2], ia, ie;
-    if (!im || !im->edged || !img_edge_ranges(im, r, &ia, &ie)) return 0;
+    PnTexEdgeRanges ranges;
+    if (!im || !im->edged || !img_edge_ranges(im, &ranges)) return 0;
+    const size_t (*r)[2] = ranges.edges;
+    uintptr_t ia = ranges.inner[0], ie = ranges.inner[1];
     if (ie > ia && nvn_dirty_since_span(im->span, (const void *)ia, ie - ia, im->stamp)) return 0;
     uint64_t st = nvn_dirty_now();
     nvn_dirty_protect(im->mem, im->L.size);
@@ -901,10 +901,7 @@ void vka_lrz_touch(VkCommandBuffer cb, vka_img *cur, int loads, int mode) {
 // ---------- Soft textures (rt-texture soft.rs; profile tex_soft) ----------
 // How many of the finest levels a soft texture leaves out: DM_VK_TEX_SOFT_LEVELS (live, 1 by default, 1 to 3), leaving at least two levels. Each level out quarters what
 // is left: 1 keeps a quarter of the texture, 2 a sixteenth. For a game whose textures in use alone overrun memory (Mario Kart World on a 12 GB device: 3.9 GB of images in use)
-static uint32_t soft_levels(uint32_t levels) {
-    uint32_t n = TEX_LIVE_U32(tex_soft_levels, 1u); if (n < 1) n = 1; if (n > 3) n = 3;
-    return levels > 2 && n > levels - 2 ? levels - 2 : n;
-}
+static uint32_t soft_levels(uint32_t levels) { return pn_tex_soft_levels(levels, TEX_LIVE_U32(tex_soft_levels, 1u)); }
 static uint32_t d_levels_of(const tex_t *t) { return t->d.levels ? (uint32_t)t->d.levels : 1; }
 // A large block-compressed texture from the game's files (pn_tex_soft_candidate, with content from its storage: ST_TRACK / ST_FILL) is an image from texture level 1 (img_create's base, the mechanism a sparse texture's left-out levels use): uploads deswizzle texture level image level + base (rt-vk-backend texture/upload), views, render targets and copies map texture levels through vka_img_lv / pn_tex_image_levels, and a view of level 0 starts at level 1 while a copy of level 0 is skipped.
 // What the game sees differently: softer texels where level 0 would be sampled, and a size query, an explicit level of detail or a texel fetch with a level in a shader sees the image's numbering (one level lower, half the size), as for sparse textures.
@@ -1745,7 +1742,7 @@ void vka_tex_init(void) {   // vka_dev.c, once every wrapper of a Vulkan functio
         .limit = {
             .now = now_ns, .memory = pn_hal_memory_sample, .image_heap = limit_heap, .trim = pn_hal_live_cache_trim, .cap = vka_hal_tex_cache_cap_bytes, .budget_mb = vka_hal_tex_cache_budget_mb,
             .available_mb = vka_hal_mem_avail_mb, .shared_bytes = vka_imem_zbytes, .file_backed = fb && *fb && !atoi(fb) ? NULL : vka_fileback_bytes, .movie = dm_movie_playing,
-            .gate = (int (*)(enum PnEpochGateId))tex_epoch_default, .try_lock = tex_trylock, .trim_blocks = vka_imem_trim,
+            .gate = (int (*)(enum PnEpochGateId))tex_epoch_default, .try_lock = tex_trylock, .trim_blocks = vka_imem_trim, .gw_seq = vka_tex_gw_seq,
         },
     };
     const VkPhysicalDeviceLimits *l = &V.props.limits;
@@ -2309,9 +2306,8 @@ static int dim_view_fmt_ovr(const vka_fmt *vf, uint8_t dim, int storage, VkImage
         VkFormat tw = class_twin(vf->vk, want);
         int32_t r32_v = TEX_LIVE_I32(raw32, -1);
         int r32 = pn_tex_raw32_class((r32_v < 0 ? (DM_GAME_IMAGE_RAW32) : r32_v) != 0, storage != 0, want, vf->bpb, vf->bw, vf->bh, aspect == VK_IMAGE_ASPECT_COLOR_BIT);
-        if (r32) tw = r32 == 1 ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SINT;
-        if (!tw || vf->kind > 2) return 0;
-        *ovr = tw;
+        *ovr = pn_tex_reinterpret_format(vf->kind, r32, tw);
+        if (*ovr == VK_FORMAT_UNDEFINED) return 0;
     }
     return 1;
 }
@@ -2330,13 +2326,9 @@ static int storage_subres(const treg_ent *e, const vka_img *im, uint8_t dim, uin
     uint32_t na = v && v->set_layers && v->nlayers ? v->nlayers : (a0 < dmax ? dmax - a0 : 1);
     int vt = pn_tex_dimension_view(dim);
     cube_view_layers(v, im, v && v->set_target ? v->target : e->t.d.target, vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, &a0, &na);   // PEANUTS(upstream-candidate): as view_of
-    if (l0 >= im->levels || a0 >= dmax) return 0;
-    if (a0 + na > dmax) na = dmax - a0;
-    if (vt < 0 || vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY || vt == VK_IMAGE_VIEW_TYPE_3D) return 0;
-    if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
-        if (im->w != im->h || im->layers < 6 || im->layers % 6 || na < 6) return 0;
-        if (vt == VK_IMAGE_VIEW_TYPE_CUBE) na = 6; else na -= na % 6;
-    } else if (vt == VK_IMAGE_VIEW_TYPE_2D) na = 1;
+    if (l0 >= im->levels) return 0;
+    na = pn_tex_storage_view_layers(vt, dmax, a0, na, im->w == im->h);
+    if (!na) return 0;
     *lv = l0; *ly0 = a0; *nly = na; if (vt_out) *vt_out = vt;
     return 1;
 }

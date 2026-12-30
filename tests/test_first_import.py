@@ -201,6 +201,10 @@ class Wiring(unittest.TestCase):
         self.assertIn('return r.buildDestination == null ? PeanutsPrefs.buildGameDir(this, r.titleId) : PeanutsPrefs.buildGameDir(r.buildDestination, r.titleId);', svc)
         folders = text(UP / 'Folders.java')
         self.assertIn('PackFind.candidates(picked, AppStorage.pack(a, id), game, id, PackFind.volumeRoot(game))', folders)
+        # the pack in the game's own Build destination before another build folder's: in Folders.find and in the library's scan (buildGameDirs)
+        self.assertIn("PackFind.chosen(c, picked, dest == null ? null : new File(dest, \"pack\"));", folders)
+        self.assertIn('if (chosen != null) { roots.remove(chosen); roots.add(0, chosen); }', text(OWN / 'PeanutsPrefs.java'))
+        self.assertIn('for (File dir : PeanutsPrefs.buildGameDirs(ctx, t.titleId))', text(OWN / 'ui/LibraryScanner.java'))
         ui = text(OWN / 'ui/PackImportUi.java')
         self.assertIn('File dest = chosen == null ? null : PeanutsPrefs.buildGameDir(chosen, t.titleId);', ui)
         self.assertIn('File target = dest != null ? new File(dest, "pack") : dev.peanuts.app.AppStorage.pack(a, t.titleId);', ui)
@@ -322,6 +326,15 @@ class Wiring(unittest.TestCase):
         self.assertIn('PackZip.copyToCache(', import_uri)
         self.assertIn('if (tmp != null) tmp.delete();', import_uri)
         self.assertIn('openInputStream(', import_uri)
+
+    def test_a_listed_game_goes_to_its_build_destination(self):
+        """Import pack on a game's page puts the pack where the game's next Build writes, as the import before the first build does."""
+        ui = text(UP / 'PackUi.java')
+        target = method(ui, 'private static File target(')
+        self.assertIn('PeanutsPrefs.chosenBuildDir(c, titleId)', target)
+        self.assertIn('if (dest == null) return AppStorage.pack(c, titleId);', target)
+        self.assertIn('if (chosen != null && !new File(chosen).isDirectory())', method(ui, 'private static File importSource('), 'a folder out of reach is not made anew')
+        self.assertEqual(ui.count('File target = target(app, g.titleId);'), 2, 'a file with a path and one without')
 
     def test_staged_beside_the_pack_folder(self):
         """The last step is a rename, which fails between two storages: both imports unpack beside the pack folder, which a build folder may hold."""

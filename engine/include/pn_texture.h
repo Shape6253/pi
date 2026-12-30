@@ -526,6 +526,20 @@ typedef struct PnTiledLevel {
 } PnTiledLevel;
 
 /**
+ * Half-open byte ranges for a texture sharing dirty blocks with its neighbors.
+ */
+typedef struct PnTexEdgeRanges {
+    /**
+     * Hash these partial blocks. With no whole block, hash the texture once.
+     */
+    size_t edges[2][2];
+    /**
+     * Whole blocks tracked by the dirty bitmap.
+     */
+    size_t inner[2];
+} PnTexEdgeRanges;
+
+/**
  * Callback asking whether guest page `k` starting at `pa0` was written since the image's stamp.
  */
 typedef bool (*PnPageWrittenFn)(void *ctx, size_t pa0, uint32_t k);
@@ -1666,7 +1680,7 @@ bool pn_bcn_format_info(int32_t nvn_format, struct PnBcnFormatInfo *out);
  *
  * # Safety
  * `src` must point to at least `src_len` readable bytes and `dst` must point to at least
- * `dst_len` writable bytes.
+ * `dst_len` writable bytes. The buffers must not overlap.
  */
 bool pn_bcn_decode_surface(int32_t nvn_format,
                            uint32_t width,
@@ -1680,6 +1694,22 @@ bool pn_bcn_decode_surface(int32_t nvn_format,
                            size_t dst_row_bytes);
 
 /**
+ * Decode a BCn surface with row pitches in bytes. Zero selects tightly packed rows.
+ *
+ * # Safety
+ * For valid dimensions and pitches, the non-null buffers must be disjoint and cover
+ * every full pitched row in every slice, including padding. The destination must be writable.
+ */
+bool pn_bcn_decode_pitched(int32_t nvn_format,
+                           uint32_t width,
+                           uint32_t height,
+                           uint32_t depth,
+                           const uint8_t *src,
+                           size_t src_row_bytes,
+                           uint8_t *dst,
+                           size_t dst_row_bytes);
+
+/**
  * A texture a sparse pool holds and the CPU fills (streamed ones): its content is what is mapped behind it, read through the
  * page table. A render target or shader image there is the GPU's.
  */
@@ -1687,6 +1717,15 @@ bool pn_tex_sparse_filled(int32_t target,
                           uint32_t flags,
                           int32_t samples,
                           uint8_t kind);
+
+/**
+ * Whether first use needs to upload any bytes from this mapped range.
+ *
+ * # Safety
+ * For nonzero lengths, the range must be readable for `len` bytes. Guest storage
+ * may be unaligned. The caller handles holes before passing a page here.
+ */
+bool pn_tex_mem_any(const uint8_t *data, uint64_t len);
 
 /**
  * For the test of the addresses (`engine/gfx/tex/tests/t_tex.c`) alone: where byte `x` of row `y` in slice `z` is, from the
@@ -1719,6 +1758,12 @@ int32_t pn_tex_move_tiled(struct PnTiledLevel l,
                           uint32_t end);
 
 uint64_t nvn_tiled_level_bytes(uint32_t gobs, uint32_t rows, uint32_t th);
+
+/**
+ * Split a mapped texture at dirty block boundaries. Invalid ranges return
+ * all zeros so the caller skips the edge optimization.
+ */
+struct PnTexEdgeRanges pn_tex_edge_ranges(size_t start, size_t len, size_t block);
 
 /**
  * C ABI wrapper for [`edge_hash`].
@@ -2550,6 +2595,12 @@ struct PnTexMapStamp pn_tex_map_stamp(const struct PnTexMapEpochs *epochs, uint6
 bool pn_tex_soft_candidate(const struct PnTexSoftIn *t);
 
 /**
+ * First mip to keep for a soft candidate. DM_VK_TEX_SOFT_LEVELS defaults to one.
+ * Leave at least two levels in the image, even for a short chain.
+ */
+uint32_t pn_tex_soft_levels(uint32_t levels, uint32_t requested);
+
+/**
  * Texture level `*lv` as a level of an image that starts at texture level `base` and has `n` levels. false: the image does
  * not hold it (a soft texture's level 0, a sparse texture's unmapped levels).
  *
@@ -2986,6 +3037,15 @@ int32_t pn_tex_dimension_view(uint8_t dim);
 
 int32_t pn_tex_sampler_pin(bool mip, float min, float max, bool draw);
 
+/**
+ * The format a shader binding of another numeric class views a texture in. `raw32` is `pn_tex_raw32_class`'s answer and `twin`
+ * `pn_tex_class_twin`'s: a raw storage load reads the whole texel even when a per-channel twin exists. UNDEFINED rejects the
+ * binding: a depth or stencil image (`kind` over 2), or no twin.
+ */
+int32_t pn_tex_reinterpret_format(uint8_t kind,
+                                  int32_t raw32,
+                                  int32_t twin);
+
 int32_t pn_tex_class_twin(int32_t format, int32_t class_, bool raw);
 
 /**
@@ -3023,6 +3083,16 @@ int32_t pn_tex_raw32_class(int32_t on,
                            uint32_t width,
                            uint32_t height,
                            int32_t color);
+
+/**
+ * Layer count for a storage alias copy after cube expansion. Zero rejects the view.
+ * Both the dispatch probe and the copy must cover the same subresource.
+ */
+uint32_t pn_tex_storage_view_layers(int32_t view,
+                                    uint32_t layers,
+                                    uint32_t first,
+                                    uint32_t requested,
+                                    bool square);
 
 /**
  * Convert NVN cubes to Vulkan faces (1), or expand a shader cube (2).

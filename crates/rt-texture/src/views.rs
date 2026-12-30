@@ -118,6 +118,37 @@ pub extern "C" fn pn_tex_sampler_pin(mip: bool, min: f32, max: f32, draw: bool) 
     min.clamp(0., 31.).round() as i32
 }
 
+/// The format a shader binding of another numeric class views a texture in. `raw32` is `pn_tex_raw32_class`'s answer and `twin`
+/// `pn_tex_class_twin`'s: a raw storage load reads the whole texel even when a per-channel twin exists. UNDEFINED rejects the
+/// binding: a depth or stencil image (`kind` over 2), or no twin.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_reinterpret_format(kind: u8, raw32: i32, twin: i32) -> i32 {
+    match (kind, raw32) {
+        (3.., _) => UNDEFINED,
+        (_, 1) => R32_UINT,
+        (_, 2) => R32_SINT,
+        _ => twin,
+    }
+}
+
+#[test]
+fn storage_raw32_precedes_the_channel_twin() {
+    let resolve = |vk, want, raw_views, storage: bool, color: bool, on: bool, kind| {
+        let raw32 = pn_tex_raw32_class(on.into(), storage.into(), want, 4, 1, 1, color.into());
+        pn_tex_reinterpret_format(kind, raw32, pn_tex_class_twin(vk, want, raw_views))
+    };
+    let rgba = R8G8B8A8_UNORM;
+    assert_eq!(resolve(rgba, 1, false, true, true, true, 0), R32_UINT);
+    assert_eq!(resolve(rgba, 2, false, true, true, true, 0), R32_SINT);
+    assert_eq!(resolve(rgba, 1, false, false, true, true, 0), R8G8B8A8_UINT);
+    assert_eq!(resolve(rgba, 1, false, true, false, true, 0), R8G8B8A8_UINT);
+    assert_eq!(resolve(rgba, 1, false, true, true, false, 0), R8G8B8A8_UINT);
+    let bgra = B8G8R8A8_SRGB;
+    assert_eq!(resolve(bgra, 2, false, false, true, false, 0), UNDEFINED);
+    assert_eq!(resolve(bgra, 2, true, false, true, false, 0), R32_SINT);
+    assert_eq!(resolve(bgra, 2, true, true, true, true, 3), UNDEFINED);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_tex_class_twin(format: i32, class: i32, raw: bool) -> i32 {
     const TWINS: [[i32; 3]; 9] = [
@@ -316,6 +347,55 @@ pub extern "C" fn pn_tex_raw32_class(
         want
     } else {
         0
+    }
+}
+
+/// Layer count for a storage alias copy after cube expansion. Zero rejects the view.
+/// Both the dispatch probe and the copy must cover the same subresource.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_tex_storage_view_layers(
+    view: i32,
+    layers: u32,
+    first: u32,
+    requested: u32,
+    square: bool,
+) -> u32 {
+    // Bound the count before forming an end index, even for a full-width NVN count.
+    let count = requested.min(layers.saturating_sub(first));
+    match view {
+        1 => count.min(1), // VK_IMAGE_VIEW_TYPE_2D
+        5 => count,        // VK_IMAGE_VIEW_TYPE_2D_ARRAY
+        3 | 6 if square && layers % 6 == 0 && count >= 6 => {
+            // A cube takes exactly six faces. An array takes only complete cubes.
+            if view == 3 { 6 } else { count - count % 6 }
+        }
+        _ => 0,
+    }
+}
+
+#[test]
+fn storage_layer_bounds() {
+    let layers = pn_tex_storage_view_layers;
+    assert_eq!(layers(1, 8, 2, 5, false), 1);
+    assert_eq!(layers(5, 8, 2, 5, false), 5);
+    assert_eq!(layers(5, 8, 2, u32::MAX, false), 6);
+    assert_eq!(layers(1, 8, 8, 1, true), 0);
+    assert_eq!(layers(5, 8, 9, 1, true), 0);
+    for view in [-1, 0, 2, 4] {
+        assert_eq!(layers(view, 12, 0, 12, true), 0);
+    }
+}
+
+#[test]
+fn storage_cubes_need_complete_faces() {
+    let layers = pn_tex_storage_view_layers;
+    assert_eq!(layers(3, 12, 0, 12, true), 6);
+    assert_eq!(layers(6, 18, 6, 13, true), 12);
+    assert_eq!(layers(6, 18, 6, 11, true), 6);
+    for view in [3, 6] {
+        assert_eq!(layers(view, 12, 7, 6, true), 0);
+        assert_eq!(layers(view, 12, 6, 6, false), 0);
+        assert_eq!(layers(view, 11, 0, 6, true), 0);
     }
 }
 
