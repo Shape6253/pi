@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "pn_nvn_objects.h"
 #ifdef __cplusplus
 #include <atomic>
 #define PN_ATOMIC(T) std::atomic<T>
@@ -88,15 +89,46 @@
  */
 #define HOT_DEFAULT_MAX_BYTES ((8 * 1024) * 1024)
 
+#define D1 0
+
+#define D2 1
+
+#define D3 2
+
+#define D1_ARRAY 3
+
+#define D2_ARRAY 4
+
+#define D2_MS 5
+
+#define D2_MS_ARRAY 6
+
+#define CUBE 8
+
+#define CUBE_ARRAY 9
+
+#define BUFFER 10
+
 /**
  * Entries the table holds.
  */
 #define PN_TEX_RELIST_N 16
 
 /**
+ * Sampler IDs: every pool's span (Three Houses binds two pools, Dark Souls Remastered 12 of 2,304 samplers).
+ */
+#define PN_TEX_SAMPLER_IDS (4096 * 8)
+
+/**
  * Counters in [`PnTexMapEpochs`]: 1 KiB for the sequential texture serials.
  */
 #define PN_TEX_MAP_EPOCHS 256
+
+/**
+ * Elements in a row of the 2D image a buffer texture is read as: the translator reads a 1D fetch it cannot tell from a
+ * buffer read at (x & 0x3FFF, x >> 14).
+ */
+#define PN_TEX_TBUF_ROW 16384
 
 /**
  * Cumulative decision counter indices matching `engine/gfx/nvn/nvn_obj.h` `NVN_TF_N`.
@@ -168,32 +200,24 @@
  */
 #define PN_TEX_VIEW_RO 2
 
-/**
- * How the texels reach the image.
- */
-enum PnTexDecode
+enum PnBcnTargetFormat
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
-    /**
-     * The GPU reads the format itself.
-     */
-    PnTexDecode_Native = 0,
-    /**
-     * Block-compressed (BCn) blocks decoded on the CPU into an uncompressed format.
-     */
-    PnTexDecode_CpuBcn = 1,
-    /**
-     * Block-compressed (BCn) blocks transcoded on the GPU into ASTC 4x4.
-     */
-    PnTexDecode_GpuBcnToAstc = 2,
+    PnBcnTargetFormat_Rgba8Unorm = 0,
+    PnBcnTargetFormat_Rgba8Srgb = 1,
+    PnBcnTargetFormat_R8Unorm = 2,
+    PnBcnTargetFormat_R8Snorm = 3,
+    PnBcnTargetFormat_Rg8Unorm = 4,
+    PnBcnTargetFormat_Rg8Snorm = 5,
+    PnBcnTargetFormat_Rgba16Sfloat = 6,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
-typedef enum PnTexDecode PnTexDecode;
+typedef enum PnBcnTargetFormat PnBcnTargetFormat;
 #else
-typedef uint8_t PnTexDecode;
+typedef uint8_t PnBcnTargetFormat;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -253,6 +277,25 @@ typedef enum PnB2tSkipReason {
 } PnB2tSkipReason;
 
 /**
+ * What became of a region to write.
+ */
+typedef enum PnTexLinearWrite {
+    /**
+     * The region is empty.
+     */
+    PnTexLinearWrite_Empty = 0,
+    PnTexLinearWrite_Written = 1,
+    /**
+     * Not a region of a linear 2D texture with one texel per block.
+     */
+    PnTexLinearWrite_BadRegion = -1,
+    /**
+     * The rows of the storage or of the source are too short for it, or it ends past the storage.
+     */
+    PnTexLinearWrite_BadStride = -2,
+} PnTexLinearWrite;
+
+/**
  * What a view in another format gets.
  */
 typedef enum PnTexViewPlan {
@@ -284,6 +327,35 @@ enum PnTexRelistState
 typedef enum PnTexRelistState PnTexRelistState;
 #else
 typedef uint8_t PnTexRelistState;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * How the texels reach the image.
+ */
+enum PnTexDecode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint8_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+    /**
+     * The GPU reads the format itself.
+     */
+    PnTexDecode_Native = 0,
+    /**
+     * Block-compressed (BCn) blocks decoded on the CPU into an uncompressed format.
+     */
+    PnTexDecode_CpuBcn = 1,
+    /**
+     * Block-compressed (BCn) blocks transcoded on the GPU into ASTC 4x4.
+     */
+    PnTexDecode_GpuBcnToAstc = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PnTexDecode PnTexDecode;
+#else
+typedef uint8_t PnTexDecode;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -331,6 +403,16 @@ typedef struct PnTexWbQueue PnTexWbQueue;
  */
 typedef struct PnUploadPlan PnUploadPlan;
 
+typedef struct PnBcnFormatInfo {
+    PnBcnTargetFormat target_format;
+    uint8_t bytes_per_pixel;
+    uint8_t block_bytes;
+    bool is_srgb;
+} PnBcnFormatInfo;
+
+/**
+ * One level of a layer in block-linear storage. Sizes and offsets are in bytes, `rows` in rows of blocks.
+ */
 typedef struct PnTiledLevel {
     uint64_t base;
     uint32_t bpb;
@@ -340,41 +422,15 @@ typedef struct PnTiledLevel {
     uint32_t gobs;
     uint32_t th;
     uint32_t td;
+    /**
+     * The order inside a GOB: 0 the Tegra X1's, 1 the Switch 2's.
+     */
+    uint32_t is_switch2;
+    /**
+     * Levels of fewer bytes are copied a row at a time.
+     */
+    uint32_t band_min;
 } PnTiledLevel;
-
-/**
- * A device's optimal-tiling `VkFormatFeatureFlags` for a VkFormat.
- */
-typedef uint32_t (*PnTexFeatsFn)(void *ctx, int32_t vk_format);
-
-/**
- * One NVN format's plan on this device (`vka_fmt` in C).
- */
-typedef struct PnFormatPlan {
-    /**
-     * The image's VkFormat.
-     */
-    int32_t vk;
-    /**
-     * The view's VkFormat (the sRGB twin of `vk` for an sRGB format).
-     */
-    int32_t view;
-    /**
-     * 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil.
-     */
-    uint8_t kind;
-    /**
-     * Stored as UNORM, viewed and cleared as sRGB.
-     */
-    uint8_t srgb;
-    /**
-     * Bytes per block, block width and height (1 and 1 when uncompressed, also after a decode).
-     */
-    uint8_t bpb;
-    uint8_t bw;
-    uint8_t bh;
-    PnTexDecode decode;
-} PnFormatPlan;
 
 /**
  * Inputs for validating and planning a GPU BCn-to-ASTC 4x4 compute dispatch.
@@ -831,6 +887,28 @@ typedef struct PnMirrorMipIn {
 } PnMirrorMipIn;
 
 /**
+ * A region in texels.
+ */
+typedef struct PnTexRegion {
+    uint32_t level;
+    uint32_t layer;
+    int x;
+    int y;
+    int z;
+    int width;
+    int height;
+    int depth;
+} PnTexRegion;
+
+/**
+ * The rows of both sides: bytes from one to the next.
+ */
+typedef struct PnTexStrides {
+    size_t storage;
+    size_t source;
+} PnTexStrides;
+
+/**
  * The live images. All zero is the empty list.
  */
 typedef struct PnTexLive {
@@ -990,6 +1068,36 @@ typedef uint64_t (*PnTexGwrEpochFn)(const void *owner, void *ctx);
 typedef int32_t (*PnTexHoldsFn)(size_t obj, uint64_t serial);
 
 /**
+ * What an NVN format is on this device (`vka_fmt` in C).
+ */
+typedef struct PnFormatPlan {
+    /**
+     * The image's VkFormat (8-bit sRGB formats are stored as their UNORM twin: the present and copies move raw bytes, views
+     * add the sRGB decode).
+     */
+    int32_t vk;
+    /**
+     * The VkFormat views and clears use (the sRGB twin of `vk` for an sRGB format).
+     */
+    int32_t view;
+    /**
+     * 0 float / unorm / snorm, 1 uint, 2 sint, 3 depth, 4 stencil, 5 depth-stencil.
+     */
+    uint8_t kind;
+    /**
+     * Stored as UNORM, viewed and cleared as sRGB.
+     */
+    uint8_t srgb;
+    /**
+     * Bytes per block, block width and height (1 and 1 when uncompressed, also after a decode).
+     */
+    uint8_t bpb;
+    uint8_t bw;
+    uint8_t bh;
+    PnTexDecode decode;
+} PnFormatPlan;
+
+/**
  * The cache's bookkeeping in an image, at its start; all zero in a new image. Written only by this crate.
  */
 typedef struct PnTexImgLink {
@@ -1011,21 +1119,102 @@ typedef struct PnTexImgLink {
     uint32_t map_n;
 } PnTexImgLink;
 
+/**
+ * The parameters of an NVN sampler (`nvn_obj.h` `samp_par`, read in place); the enums are NVN's.
+ */
+typedef struct PnTexSampler {
+    uint8_t min;
+    uint8_t mag;
+    uint8_t wrap[3];
+    uint8_t compare_mode;
+    uint8_t compare_func;
+    uint8_t reduction;
+    float lod_min;
+    float lod_max;
+    float lod_bias;
+    float aniso;
+    float border[4];
+} PnTexSampler;
+
+/**
+ * A texture and the region of it the game reads.
+ */
+typedef struct PnTexRead {
+    uint64_t serial;
+    /**
+     * The storage, null = none; its bytes and a layer's.
+     */
+    const uint8_t *mem;
+    uint64_t size;
+    uint64_t layer_size;
+    /**
+     * The sparse pool the storage is in, null = none, and what copies from one, unmapped pages as zeros.
+     */
+    const void *sparse_pool;
+    uint64_t (*sparse_copy)(const void*, void *dst, uint64_t addr, uint64_t len);
+    int32_t target;
+    int32_t format;
+    int32_t flags;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t layers;
+    uint32_t level;
+    uint32_t layer;
+    /**
+     * The region (`NVNcopyRegion`): its corner and its size, in texels.
+     */
+    int32_t at[3];
+    int32_t extent[3];
+    /**
+     * Bytes from one row of a linear texture to the next, `UINT64_MAX` = packed.
+     */
+    uint64_t linear_pitch;
+    /**
+     * Where the level is in a layer of block-linear storage.
+     */
+    struct PnTiledLevel tiled;
+} PnTexRead;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
 
-extern int32_t nvn_gob_switch2;
+bool pn_bcn_is_nvn_format(int32_t nvn_format);
 
-extern uint32_t nvn_band_min_bytes;
+/**
+ * Queries target Vulkan-equivalent format metadata for an NVN BC1-BC7 format code.
+ *
+ * # Safety
+ * `out` must be a valid, aligned, non-null pointer.
+ */
+bool pn_bcn_format_info(int32_t nvn_format, struct PnBcnFormatInfo *out);
 
-uint64_t nvn_bl_offset(uint32_t x,
-                       uint32_t y,
-                       uint32_t z,
-                       uint32_t row_bytes,
-                       uint32_t rows,
-                       uint32_t th,
-                       uint32_t td);
+/**
+ * Decodes a BC1-BC7 surface into an uncompressed RGBA8/R8/RG8/RGBA16F destination buffer.
+ *
+ * # Safety
+ * `src` must point to at least `src_len` readable bytes and `dst` must point to at least
+ * `dst_len` writable bytes.
+ */
+bool pn_bcn_decode_surface(int32_t nvn_format,
+                           uint32_t width,
+                           uint32_t height,
+                           uint32_t depth,
+                           const uint8_t *src,
+                           size_t src_len,
+                           size_t src_row_bytes,
+                           uint8_t *dst,
+                           size_t dst_len,
+                           size_t dst_row_bytes);
+
+/**
+ * Where byte `x` of row `y` in slice `z` is, from the start of the level.
+ *
+ * # Safety
+ * `l` must point to a level.
+ */
+uint64_t nvn_bl_offset(const struct PnTiledLevel *l, uint32_t x, uint32_t y, uint32_t z);
 
 /**
  * Copy only the requested rows in each slice. Small levels favor a row walk;
@@ -1044,19 +1233,6 @@ int32_t pn_tex_move_tiled(struct PnTiledLevel l,
                           bool decode,
                           uint32_t first,
                           uint32_t end);
-
-/**
- * Compute block dimensions for a mip using NVN's format and layout queries.
- * Zero bytes per block marks an unsupported level.
- */
-struct PnTiledLevel pn_tex_tiled_level(struct PnTiledLevel l,
-                                       int32_t target,
-                                       uint32_t w,
-                                       uint32_t h,
-                                       uint32_t depth,
-                                       uint32_t level,
-                                       uint32_t bw,
-                                       uint32_t bh);
 
 uint64_t nvn_tiled_level_bytes(uint32_t gobs, uint32_t rows, uint32_t th);
 
@@ -1077,20 +1253,6 @@ int32_t pn_tex_tiled_bands(struct PnTiledLevel l, uint32_t *rows, uint64_t *byte
  * reads.
  */
 uint64_t pn_tex_edge_hash(const uint8_t *ptr, size_t len);
-
-/**
- * NVN format `nvn_format`'s plan (`format::plan`) to `*out`: true when it has one. False with
- * `out->vk` the VkFormat this device has no use for (the caller logs it), and false on a null
- * pointer or a panic. `feats(ctx, vk)` answers the device's features for a VkFormat.
- *
- * # Safety
- * `out` is null or valid; `feats` may be called with `ctx` any number of times.
- */
-bool pn_tex_format_plan(int32_t nvn_format,
-                        bool bcn_fallback,
-                        PnTexFeatsFn feats,
-                        void *ctx,
-                        struct PnFormatPlan *out);
 
 /**
  * The sRGB VkFormat viewing a UNORM one, itself when it has none (`format::srgb_twin`).
@@ -1878,6 +2040,125 @@ int32_t pn_tex_linear_wb_split(uint64_t mem,
  * `input` must be null or valid; `out_la0` and `out_nz` are null or valid writable pointers.
  */
 bool pn_tex_mirror_mip_ok(const struct PnMirrorMipIn *input, uint32_t *out_la0, uint32_t *out_nz);
+
+/**
+ * An NVN format's bytes per block, 0 for an unknown one. `width` and `height`, which may be null, take a block's texels.
+ *
+ * # Safety
+ * `width` and `height` must be null or writable.
+ */
+int pn_tex_block(int format,
+                 int *width,
+                 int *height);
+
+/**
+ * The texture's storage; every field of `out` is written. `is_switch2`: the bytes inside a GOB are in the Switch 2's order,
+ * as in the textures of its games.
+ *
+ * # Safety
+ * `d` must point to a description; `out` must be writable.
+ */
+void pn_tex_layout(const PnNvnTexDesc *d,
+                   bool is_switch2,
+                   PnNvnTexLayout *out);
+
+/**
+ * A level of a layer for the copies: [`tiled_level`].
+ *
+ * # Safety
+ * `d` and `l` must point to a description and its layout.
+ */
+struct PnTiledLevel pn_tex_tiled_level(const PnNvnTexDesc *d,
+                                       const PnNvnTexLayout *l,
+                                       uint32_t at,
+                                       uint32_t layer);
+
+/**
+ * Where a level starts in its layer; 0 for a texture that is not block-linear.
+ *
+ * # Safety
+ * `d` must point to a description.
+ */
+uint64_t pn_tex_level_offset(const PnNvnTexDesc *d, uint32_t at);
+
+/**
+ * The GOB columns a level is laid out with: its width in GOBs, padded to whole 64 KB tiles in a sparse texture's tiled
+ * levels; 0 for a texture that is not block-linear.
+ *
+ * # Safety
+ * `d` must point to a description.
+ */
+uint32_t pn_tex_level_gobs(const PnNvnTexDesc *d,
+                           uint32_t at);
+
+/**
+ * The block a level uses, as log2 of its GOBs: it shrinks with the level's block rows and slices.
+ *
+ * # Safety
+ * `d` must point to a description; `height` and `depth` must be writable.
+ */
+void pn_tex_level_block(const PnNvnTexDesc *d, uint32_t at, uint32_t *height, uint32_t *depth);
+
+/**
+ * Whether `c`, whose storage starts `offset` bytes into `p`'s, lies over levels of `p`; `at` takes the first of them, from 1.
+ *
+ * # Safety
+ * `p` and `c` must point to descriptions; `at` must be writable.
+ */
+bool pn_tex_level_of(const PnNvnTexDesc *p,
+                     const PnNvnTexDesc *c,
+                     uint64_t offset,
+                     uint32_t *at);
+
+/**
+ * Where level `at` starts in a texture of `c`'s shape 2^at times larger, with `at` levels more: a candidate for
+ * [`pn_tex_level_of`] lies that many bytes before `c`'s storage. 0: none.
+ *
+ * # Safety
+ * `c` must point to a description.
+ */
+uint64_t pn_tex_parent_offset(const PnNvnTexDesc *c,
+                              uint32_t at);
+
+/**
+ * How many levels of a sparse texture are tiled, those before its mip tail, and one 64 KB tile in texels; 0 and no tile for
+ * a texture that is not sparse.
+ *
+ * # Safety
+ * `d` must point to a description; `width`, `height` and `depth` must be writable.
+ */
+int pn_tex_sparse_tiles(const PnNvnTexDesc *d,
+                        uint32_t *width,
+                        uint32_t *height,
+                        uint32_t *depth);
+
+/**
+ * The bytes from one row to the next of a linear texture: the game's stride, or the layout's. For any other texture
+ * `fallback`.
+ *
+ * # Safety
+ * `d` and `l` must point to a description and its layout.
+ */
+size_t pn_tex_linear_stride(const PnNvnTexDesc *d,
+                            const PnNvnTexLayout *l,
+                            size_t fallback);
+
+/**
+ * Copies a region's texels from `from`, whose rows are `strides.source` bytes apart (0: tightly packed), into a linear
+ * texture's storage. `prepare`, which may be null, is called with the bytes about to be written. `strides` takes both once
+ * the region is one.
+ *
+ * # Safety
+ * `d` and `l` must point to a description and its layout, `storage` to `l.size` writable bytes, `from` to the region's rows,
+ * and `strides` must be writable.
+ */
+enum PnTexLinearWrite pn_tex_write_linear(const PnNvnTexDesc *d,
+                                          const PnNvnTexLayout *l,
+                                          struct PnTexRegion region,
+                                          uint8_t *storage,
+                                          const uint8_t *from,
+                                          struct PnTexStrides *strides,
+                                          void (*prepare)(void *at, size_t n));
 
 /**
  * Adds `im`, whose storage starts at `mem` (null: none), to the list and to its address's chain. false: the list could

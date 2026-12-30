@@ -15,3 +15,27 @@ function	heavy_add			moved	crates/rt-gpu-hal/src/heavy.rs::pn_heavy_add	crates/r
 function	heavy_has			moved	crates/rt-gpu-hal/src/heavy.rs::pn_heavy_has	crates/rt-gpu-hal/src/heavy.rs::long_shaders_are_kept_in_the_file_once	
 function	pso_heavy_ms			gone			replaced by the constant PN_PSO_GATE_HEAVY_MS it returned, read by pso_heavy_ns
 function	vkf_int_class			moved	crates/rt-pso/src/zonly.rs::pn_pso_vk_int_class	crates/rt-pso/src/zonly.rs::integer_formats_by_class	
+function	layout_slow			moved	crates/rt-vk-backend/src/pipeline/layouts.rs::pn_vkb_layout_make	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+branch	if (push_cfg < 0 && vka_hal_defaults()->push_desc_force_off)	layout_slow		moved	crates/rt-vk-backend/src/pipeline/layouts.rs::create	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	pc_write_atomic			moved	crates/rt-pso/src/cache_files.rs::write_whole	crates/rt-pso/src/cache_files.rs::a_failed_write_leaves_the_old_file_and_no_other	
+function	pck_hash_of			moved	crates/rt-vk-backend/src/pipeline/cache.rs::content	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	save_now			moved	crates/rt-vk-backend/src/pipeline/cache.rs::save	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	saver_main			moved	crates/rt-vk-backend/src/pipeline/cache.rs::saver	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	prep_depth_count			moved	crates/rt-pso/src/prewarm/mod.rs::pn_prewarm_depth_zero	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	pw_append			moved	crates/rt-pso/src/prewarm/list.rs::add	crates/rt-pso/src/prewarm/list.rs::a_list_comes_back_from_its_file	
+function	pw_load			moved	crates/rt-pso/src/prewarm/mod.rs::read_list	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	pw_mark_bad			moved	crates/rt-pso/src/prewarm/list.rs::drop_at	crates/rt-pso/src/prewarm/list.rs::a_list_comes_back_from_its_file	
+function	pw_save			moved	crates/rt-pso/src/prewarm/mod.rs::save_list	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	pw_set_add			moved	crates/rt-pso/src/prewarm/hashes.rs::add	crates/rt-pso/src/prewarm/hashes.rs::once_each_and_found_after_growing	
+function	pw_size			moved	crates/rt-pso/src/prewarm/record.rs::read	crates/rt-pso/src/prewarm/list.rs::a_list_comes_back_from_its_file	
+function	pw_take			moved	crates/rt-pso/src/prewarm/list.rs::take	crates/rt-pso/src/prewarm/list.rs::a_list_comes_back_from_its_file	
+function	sw_load			moved	crates/rt-pso/src/prewarm/mod.rs::pn_prewarm_open	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_load_now			moved	crates/rt-pso/src/prewarm/mod.rs::read_used	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_order			moved	crates/rt-pso/src/prewarm/mod.rs::plan	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_path			moved	crates/rt-pso/src/prewarm/mod.rs::pn_prewarm_open	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_run_add			moved	crates/rt-pso/src/prewarm/mod.rs::use_one	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_save			moved	crates/rt-pso/src/prewarm/mod.rs::save_used	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_tf_note			moved	crates/rt-pso/src/prewarm/mod.rs::made_capture	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+function	sw_tf_save			moved	crates/rt-pso/src/prewarm/mod.rs::save_used	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	
+branch	if (!pn_pso_prewarm_save(g_pw_buf, g_pw_len, PSO_LIVE_GET(prewarm_keep, 16384u), out + sizeof(pwhdr2), &len, &n))	pw_save		moved	crates/rt-pso/src/prewarm/list.rs::file	crates/rt-pso/src/prewarm/list.rs::a_list_comes_back_from_its_file	
+branch	if (dm_vk_prewarm_seed_len && PSO_CFG_GET(prewarm_seed, true))	pw_load		moved	crates/rt-pso/src/prewarm/mod.rs::read_list	tests/test_vk_backend_c_pipeline.py::CPipeline.test_todays_c_makes_the_old_sums	

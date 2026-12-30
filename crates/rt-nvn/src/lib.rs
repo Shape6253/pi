@@ -3,12 +3,17 @@
 //! `rt-nvn`: the NVN front end, part by part as it leaves `engine/gfx/nvn`. It knows a game's NVN objects and the records
 //! its commands become; it knows no Vulkan, and never depends on `rt-vk-backend`, which reads those records.
 //!
-//! - [`cmd_rooms`]: rooms for command memory grants from an empty pool (`nvn_cmdmem.c`).
+//! - [`cmd_memory`]: the segments command buffers record into, and the memory the host lends (`nvn_cmdmem.c`).
+//! - [`cmd_rooms`]: rooms for command memory grants from an empty pool (`cmd_memory`).
+//! - [`cmd_stats`]: how much command memory recording takes, for the log (`nvn_cmdmem.c`).
 //! - [`desc_pools`]: the descriptor pools' ranges in the host's texture and sampler tables (`nvn_dpool.c`).
 //! - [`device_info`]: what `nvnDeviceGetInteger` answers (`nvn_device.c`).
-//! - [`flush_index`]: the registered textures by address, for a flush of CPU-written memory (`nvn_texture.c`).
+//! - [`flushed_textures`]: the textures the CPU fills in place, until a flush says so (`nvn_texture.c`).
+//! - [`frame_stats`]: what a frame took, for the log (`nvn_present.c`).
+//! - [`memory_pools`]: the census of the memory pools and their alignment, for the log (`nvn_pool.c`).
 //! - [`programs`]: a stage's shader key, the keys kept by a program's serial, and the copy of a program a bind names
 //!   (`nvn_program.c`).
+//! - [`shader_pools`]: which uses of a shader-code pool the GPU needs its memory for (`nvn_shpool.c`).
 //!
 //! The two NVN generations share all of it. What sets them apart is described in `generation`, one file each.
 //!
@@ -16,10 +21,14 @@
 //!
 //! The C side reaches this crate through `engine/include/pn_nvn.h`.
 
+pub mod cmd_memory;
 pub mod cmd_rooms;
+pub mod cmd_stats;
 pub mod desc_pools;
 pub mod device_info;
-pub mod flush_index;
+pub mod flushed_textures;
+pub mod frame_stats;
 mod generation;
-mod log;
+pub mod memory_pools;
 pub mod programs;
+pub mod shader_pools;

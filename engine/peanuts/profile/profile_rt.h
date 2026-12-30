@@ -94,7 +94,7 @@ typedef struct {
     dm_pf_fps_steps_t fps_steps[DM_PROFILE_FPS_STEPS_CAP];
     uint32_t ndrs_ctl;
     dm_pf_drs_ctl_t drs_ctl[DM_PROFILE_DRS_CTL_CAP];
-    uint32_t push_desc_qcom_old_off;   // game.tsv push_desc_qcom_old off (vka_pso.c layout_slow)
+    uint32_t push_desc_qcom_old_off;   // game.tsv push_desc_qcom_old off (rt-vk-backend pipeline/layouts.rs)
     uint32_t avc_low_latency;   // game.tsv avc_low_latency (movie_avc_android.c)
     uint32_t movie_nv12_colorspace;   // game.tsv movie_nv12_colorspace (hle_movie.c)
     uint32_t sb_gw;   // game.tsv sb_gw on (vka_draw.c stage_writes)
@@ -139,7 +139,7 @@ const char *profile_rt_load(const char *path);
 // (env-<title ID>.txt; unset: the profile's value). Call right after profile_rt_load. Writes "KEY=v ..." for what it changed into msg ("" for nothing)
 void profile_rt_env_overrides(char *msg, size_t n);
 
-// The prewarm seed (engine/gfx/vk_android/vka_pwlist.h), loaded the same way instead of being compiled in as vk_prewarm_seed.h (game.py seed <id>.seed.bin,
+// The prewarm seed (crates/rt-pso/src/prewarm), loaded the same way instead of being compiled in as vk_prewarm_seed.h (game.py seed <id>.seed.bin,
 // a verbatim copy of the title's vk_prewarm.bin, empty when it has none). Sets dm_vk_prewarm_seed / dm_vk_prewarm_seed_len below - the same symbol names
 // vka_pso.c already uses from the compiled vk_prewarm_seed.h, so engine/peanuts/profile/vk_prewarm_seed_generic.h (the generic build's stand-in for that
 // header) needs no per-call-site edit there, only this one load call at host start (nxhost_main, beside profile_rt_load()). NULL on success (including

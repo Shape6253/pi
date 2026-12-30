@@ -132,24 +132,9 @@ class CoreRtStructuralTests(unittest.TestCase):
         )
         self.assertEqual(lint_res.returncode, 0, lint_res.stdout + lint_res.stderr)
 
-    def test_hle_nvn_ft_del_range_cleanup(self) -> None:
-        tex_src = (ROOT / "engine/gfx/nvn/nvn_texture.c").read_text(encoding="utf-8")
+    def test_a_finalized_pools_textures_leave_the_flush_table(self) -> None:
+        # what leaves, and the cases at the address space's end: crates/rt-nvn/src/flushed_textures.rs a_pool_that_goes_takes_the_textures_in_it
         pool_src = (ROOT / "engine/gfx/nvn/nvn_pool.c").read_text(encoding="utf-8")
-
-        m_fn = re.search(
-            r"(?:static )?void ft_del_range\(const void \*base, size_t size\)\s*\{.*?\n\}",
-            tex_src,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(m_fn, "ft_del_range() definition missing")
-        fn_body = m_fn.group(0)
-        self.assertIn("if (!base || !size) return;", fn_body)
-        self.assertIn("uintptr_t", fn_body)
-        self.assertIn("pthread_mutex_lock(&g_ft_mu);", fn_body)
-        self.assertIn("pthread_mutex_unlock(&g_ft_mu);", fn_body)
-        self.assertIn("ft_remove(i);", fn_body)
-        self.assertIn("m0 < b1 && b0 < m1", fn_body)
-
         m_fin = re.search(
             r"NVN_SHARED\(nvnMemoryPoolFinalize, void, NVNmemoryPool \*p\)\s*\{.*?\n\}",
             pool_src,
@@ -157,11 +142,11 @@ class CoreRtStructuralTests(unittest.TestCase):
         )
         self.assertIsNotNone(m_fin, "nvnMemoryPoolFinalize() missing")
         fin_body = m_fin.group(0)
-        self.assertIn("ft_del_range(", fin_body)
+        self.assertIn("pn_nvn_ft_forget_range(", fin_body)
         self.assertLess(
             fin_body.index("pthread_rwlock_unlock(&g_pl_use);"),
-            fin_body.index("ft_del_range("),
-            "ft_del_range must run after releasing g_pl_use",
+            fin_body.index("pn_nvn_ft_forget_range("),
+            "the textures must leave after releasing g_pl_use",
         )
 
     def test_idle_coop_local_play_fix(self) -> None:
@@ -379,7 +364,7 @@ class CoreRtStructuralTests(unittest.TestCase):
         self.assertIn("PN_QUIRK_NO_MIDPASS_SPLIT", (ROOT / "crates/rt-gpu-hal/src/hal.rs").read_text(encoding="utf-8"))
         self.assertIn("pn_hal_evaluate(", hal_c)
         self.assertIn("vka_hal_no_midpass_split()", exec_c)
-        self.assertIn("pn_pso_dual_src_alloc", shader_c)
+        self.assertIn("PN_MODULE_DUAL_SOURCE", (ROOT / "crates/rt-vk-backend/src/pipeline/modules.rs").read_text(encoding="utf-8"))
         self.assertIn("vka_shader_has_dual", shader_c)
         self.assertIn("return variant == PN_VKB_FS_DUAL && vka_shader_has_dual(fs);", draw_c)   # asked by crates/rt-vk-backend/src/key.rs
 
@@ -415,7 +400,7 @@ class CoreRtStructuralTests(unittest.TestCase):
     def test_nvn_bind_program_host_arena_and_cb_enabled(self) -> None:
         rec_c = (ROOT / "engine/gfx/nvn/nvn_record.c").read_text(encoding="utf-8")
         cmd_c = (ROOT / "engine/gfx/nvn/nvn_cmdmem.c").read_text(encoding="utf-8")
-        obj_h = (ROOT / "engine/gfx/nvn/nvn_obj.h").read_text(encoding="utf-8")
+        obj_h = (ROOT / "engine/include/pn_nvn_objects.h").read_text(encoding="utf-8")
 
         self.assertIn("uint8_t cb_disabled;", obj_h)
 

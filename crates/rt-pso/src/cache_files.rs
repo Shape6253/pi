@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
 //! Vulkan cache headers, numbered parts and NXVKPW2 prewarm records.
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::io::Write;
 
 /// # Safety
 /// For a file larger than 32 bytes, header and uuid must point to at least
@@ -83,14 +85,14 @@ pub unsafe extern "C" fn pn_pso_shard_index(suffix: *const c_char, limit: u32) -
     if index < limit { index as i32 } else { -1 }
 }
 
-// pwrec followed by its eight-byte aligned graphics key. The C caller
-// checks the offsets and header size against the live ABI.
+// A record (prewarm/record.rs) with its eight-byte aligned key.
 fn record(input: &[u8]) -> Option<(&[u8], &[u8])> {
     let len = u32::from_le_bytes(input.get(4..8)?.try_into().ok()?) as usize;
     input.split_at_checked(48usize.checked_add(len.checked_add(7)? & !7)?)
 }
 
-fn retain_newest(
+/// Copies the newest usable records of a prewarm list in their order, 0: all; the bytes and records written.
+pub(crate) fn retain_newest(
     mut input: &[u8],
     out: &mut [std::mem::MaybeUninit<u8>],
     keep: u32,
@@ -125,40 +127,80 @@ fn retain_newest(
     Some((written, count))
 }
 
-/// Copy the newest usable records in original order. A zero keep means unlimited.
-/// # Safety
-/// input and out are disjoint buffers of len bytes (input may be null for
-/// zero length). written and count point to separate writable outputs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pn_pso_prewarm_save(
-    input: *const u8,
-    len: usize,
-    keep: u32,
-    out: *mut u8,
-    written: *mut usize,
-    count: *mut u32,
-) -> bool {
-    // SAFETY: caller owns the buffers under the list lock. Output from malloc
-    // is uninitialized, so only write whole records into it.
-    unsafe {
-        let src = if len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(input, len)
-        };
-        let dst = std::slice::from_raw_parts_mut(out.cast::<std::mem::MaybeUninit<u8>>(), len);
-        let Some((bytes, n)) = retain_newest(src, dst, keep) else {
-            return false;
-        };
-        *written = bytes;
-        *count = n;
+/// `data` as the whole of the file at `path`, by way of `<path>.tmp`: on disk before it takes the old one's place, so a
+/// power loss leaves no empty or torn file. `false`: the old file is as it was, and no other is left.
+pub fn write_whole(path: &str, data: &[u8]) -> bool {
+    let tmp = format!("{path}.tmp");
+    let write = || {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    let written = write().is_ok();
+    if !written {
+        _ = std::fs::remove_file(&tmp);
     }
-    true
+    written
+}
+
+/// [`write_whole`] of `len` bytes; null: nothing is written.
+///
+/// # Safety
+/// `path` is a terminated string, `data` null or `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_pso_write_whole(
+    path: *const c_char,
+    data: *const c_void,
+    len: usize,
+) -> bool {
+    if data.is_null() {
+        return false;
+    }
+    // SAFETY: per contract.
+    let (path, data) = unsafe {
+        (
+            CStr::from_ptr(path),
+            std::slice::from_raw_parts(data.cast::<u8>(), len),
+        )
+    };
+    path.to_str().is_ok_and(|p| write_whole(p, data))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("write-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.bin").to_str().unwrap().to_owned();
+        let tmp = format!("{path}.tmp");
+        std::fs::write(&tmp, "left by a run that was killed").unwrap();
+        assert!(write_whole(&path, b"old"));
+        assert!(std::fs::metadata(&tmp).is_err());
+        // no temporary file can be made
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(!write_whole(&path, b"new"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        std::fs::remove_dir(&tmp).unwrap();
+        // a full disk
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+            assert!(!write_whole(&path, b"new"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            assert!(std::fs::symlink_metadata(&tmp).is_err());
+        }
+        // it cannot take the old one's place
+        let taken = dir.join("taken").to_str().unwrap().to_owned();
+        std::fs::create_dir_all(format!("{taken}/in use")).unwrap();
+        assert!(!write_whole(&taken, b"new"));
+        assert!(std::fs::metadata(format!("{taken}.tmp")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cache_header_needs_matching_device_and_declared_size() {
@@ -246,21 +288,14 @@ mod tests {
             (1, data[160..224].to_vec(), 1),
             (2, data[104..224].to_vec(), 2),
         ] {
-            let mut out = vec![0u8; data.len()];
-            let (mut bytes, mut count) = (0, 0);
-            // SAFETY: separate equally sized buffers and writable outputs.
-            assert!(unsafe {
-                pn_pso_prewarm_save(
-                    data.as_ptr(),
-                    data.len(),
-                    keep,
-                    out.as_mut_ptr(),
-                    &mut bytes,
-                    &mut count,
-                )
-            });
-            assert_eq!(count, n);
-            assert_eq!(out[..bytes], expected);
+            let mut out = vec![std::mem::MaybeUninit::new(0u8); data.len()];
+            assert_eq!(
+                retain_newest(&data, &mut out, keep),
+                Some((expected.len(), n))
+            );
+            // SAFETY: every byte is initialized.
+            let out: Vec<u8> = out.iter().map(|b| unsafe { b.assume_init() }).collect();
+            assert_eq!(out[..expected.len()], expected);
         }
         let mut out = vec![std::mem::MaybeUninit::uninit(); data.len()];
         assert_eq!(retain_newest(&[], &mut out, 0), Some((0, 0)));

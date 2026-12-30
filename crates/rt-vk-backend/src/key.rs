@@ -9,50 +9,9 @@ use crate::diag;
 use crate::facts::*;
 use crate::state::{Blend, Color, PnVkbState, Polygon};
 use crate::vertex::{PnVkbKeyVertex, PnVkbVertex};
+pub use rt_pso::prewarm::record::{PnVkbKey, PnVkbKeyBlend};
 use rt_rendergraph::draw_texture::pn_rg_topology_class;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
-
-/// The first part of `vka_gkey` (`vka_gkey.h`), written in place: what does not come from the vertex input.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PnVkbKey {
-    pub cfmt: [u32; 8],
-    pub dfmt: u32,
-    pub sfmt: u32,
-    pub ncolor: u8,
-    pub samples: u8,
-    pub topo: u8,
-    pub poly_mode: u8,
-    pub depth_clamp: u8,
-    pub a2c: u8,
-    pub logic_en: u8,
-    pub logic_op: u8,
-    pub gl_depth: u8,
-    pub fs_variant: u8,
-    pub alpha_func: u8,
-    pub gs_fx: u8,
-    pub vin_u: u32,
-    pub vin_s: u32,
-    pub patch_cp: u8,
-    pub pad_tess: [u8; 3],
-    pub tex_u: [u64; 5],
-    pub tex_s: [u64; 5],
-    pub att: [PnVkbKeyBlend; 8],
-}
-
-/// One colour target's blend state and write mask in a [`PnVkbKey`], as `VkBlendFactor` and `VkBlendOp`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PnVkbKeyBlend {
-    pub en: u8,
-    pub src: u8,
-    pub dst: u8,
-    pub op: u8,
-    pub srca: u8,
-    pub dsta: u8,
-    pub opa: u8,
-    pub mask: u8,
-}
 
 /// The pixel shader's module in [`PnVkbKey::fs_variant`]: the library's base module (`DMSH_VK_MOD_BASE`).
 pub const PN_VKB_FS_BASE: u8 = 0;
@@ -173,7 +132,7 @@ impl Mix {
         let straight = blend.not_premultiplied();
         if factors[0] == 0 || blend.overlap() != 0 || (straight && !matches!(factors[0], O | Z)) {
             static SAID: AtomicI32 = AtomicI32::new(0);
-            diag::red_once(&SAID, || {
+            diag::red_once(&SAID, move || {
                 format!(
                     "advanced blend mode {mode:#x} has no fixed-function equivalent: the state's blend functions are used"
                 )
@@ -220,6 +179,8 @@ struct Targets {
 /// The pixel shader.
 struct Pixel<'a> {
     f: &'a PnVkbFacts,
+    shader: &'a PnVkbShader,
+    entry: &'a PnVkbEntry,
 }
 
 impl Pixel<'_> {
@@ -227,11 +188,11 @@ impl Pixel<'_> {
         // SAFETY: the replay's callback, for the shader it gave.
         self.f
             .module
-            .is_some_and(|f| unsafe { f(self.f.shader, variant, uint, sint) })
+            .is_some_and(|f| unsafe { f(self.shader, variant, uint, sint) })
     }
 
     fn output(&self, target: usize) -> u32 {
-        u32::from(self.f.fout_types) >> (2 * target) & 3
+        u32::from(self.entry.fout_types) >> (2 * target) & 3
     }
 
     /// The module it runs as (`peanuts-docs/development/android/SHADERS.md` "Variants"). The alpha test is a specialization
@@ -240,13 +201,13 @@ impl Pixel<'_> {
         if self.f.flags & PN_VKB_DRAW_FRAG_MOVED != 0 {
             return PN_VKB_FS_BASE; // its moved inputs are in no other module, and it writes no colour
         }
-        let written = u32::from(self.f.fout_mask);
+        let written = u32::from(self.entry.fout_mask);
         let (uint, sint) = (targets.uint & written, targets.sint & written);
         if uint != 0 {
             if uint == targets.all & written && self.has(PN_VKB_FS_UINT, 0, 0) {
                 return PN_VKB_FS_UINT;
             }
-            if uint == u32::from(self.f.uint_mask) && self.has(PN_VKB_FS_UINT_MIXED, 0, 0) {
+            if uint == u32::from(self.entry.uint_mask) && self.has(PN_VKB_FS_UINT_MIXED, 0, 0) {
                 return PN_VKB_FS_UINT_MIXED;
             }
         }
@@ -271,7 +232,7 @@ impl Pixel<'_> {
 
     /// How `variant` writes a target of `class`.
     fn output_of(&self, variant: u8, target: usize, class: u32) -> u32 {
-        let mixed = self.f.uint_mask >> target & 1 != 0;
+        let mixed = self.entry.uint_mask >> target & 1 != 0;
         match (variant, self.output(target)) {
             (PN_VKB_FS_UINT, _) => UINT,
             (PN_VKB_FS_UINT_MIXED, _) if mixed => UINT,
@@ -285,12 +246,13 @@ impl Pixel<'_> {
     fn fits(&self, variant: u8, target: usize, class: u32) -> bool {
         let output = self.output_of(variant, target, class);
         if output != class {
+            let key = self.shader.key;
             static SAID: AtomicI32 = AtomicI32::new(0);
-            diag::red(&SAID, 4, || {
+            diag::red(&SAID, 4, move || {
                 let name = |class| ["float", "sint", "uint"][(class as usize).min(2)];
                 format!(
                     "fragment shader {:016x} writes a {} output to a {} target {target}: that target is not written",
-                    self.f.frag,
+                    key,
                     name(output),
                     name(class)
                 )
@@ -347,27 +309,28 @@ fn fill(k: &mut PnVkbKey, f: &PnVkbFacts, pass: &PnVkbPass, state: &PnVkbState) 
     k.gl_depth = u8::from(!has(PN_VKB_DRAW_DEPTH_ZERO));
     k.gs_fx = u8::from(has(PN_VKB_DRAW_GS_CLAIM));
     let mut targets = Targets::default();
-    let formats = pass.cf.iter().zip(&pass.ckind).zip(&mut k.cfmt);
-    for (i, ((format, kind), cfmt)) in formats.take(pass.ncolor as usize).enumerate() {
-        let used = u32::from(*format != 0) << i;
-        *cfmt = *format;
+    for i in 0..(pass.ncolor as usize).min(8) {
+        let used = u32::from(pass.cf[i] != 0) << i;
+        k.cfmt[i] = pass.cf[i];
         targets.all |= used;
-        targets.uint |= if *kind == 1 { used } else { 0 };
-        targets.sint |= if *kind == 2 { used } else { 0 };
+        targets.uint |= if pass.ckind[i] == 1 { used } else { 0 };
+        targets.sint |= if pass.ckind[i] == 2 { used } else { 0 };
     }
     // with the rasterizer off no pixel shader runs and nothing is written: the masks stay 0
-    if f.shader.is_null() {
+    let Some(shader) = f.pixel().filter(|_| state.rast_discard == 0) else {
         return;
-    }
-    let pixel = Pixel { f };
+    };
+    // SAFETY: a shader's entry, in the library, which stays.
+    let entry = unsafe { &*shader.entry };
+    let pixel = Pixel { f, shader, entry };
     let variant = pixel.variant(&targets, state);
     k.fs_variant = variant;
-    if has(PN_VKB_DRAW_ALPHA_TEST) && color.alpha_func() != NVN_ALWAYS {
+    if entry.flags & PN_VKB_ENTRY_ALPHA_TEST != 0 && color.alpha_func() != NVN_ALWAYS {
         k.alpha_func = color.alpha_func() as u8;
     }
     let mut second_source_zero = false;
     // a target the shader does not write stays as it was, as on Maxwell
-    for target in bits(targets.all & u32::from(f.fout_mask)) {
+    for target in bits(targets.all & u32::from(entry.fout_mask)) {
         let class = match pass.ckind[target] {
             1 => UINT,
             2 => SINT,
@@ -379,7 +342,7 @@ fn fill(k: &mut PnVkbKey, f: &PnVkbFacts, pass: &PnVkbPass, state: &PnVkbState) 
         let mask = (state.chmask >> (4 * target) & 0xf) as u8;
         // and so do the components of an output it does not write
         let plain = PnVkbKeyBlend {
-            mask: mask & f.fcomp[target],
+            mask: mask & shader.fcomp[target],
             ..Default::default()
         };
         k.att[target] = plain;
@@ -403,10 +366,10 @@ fn fill(k: &mut PnVkbKey, f: &PnVkbFacts, pass: &PnVkbPass, state: &PnVkbState) 
     }
     if second_source_zero {
         static SAID: AtomicI32 = AtomicI32::new(0);
-        diag::red(&SAID, 16, || {
+        diag::red(&SAID, 16, move || {
             format!(
                 "fragment shader {:016x}: a SRC1 blend factor with no dual-source module (MOD_DUAL; add its key to the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero",
-                f.frag
+                shader.key
             )
         });
     }
@@ -442,7 +405,6 @@ pub unsafe extern "C" fn pn_vkb_key(k: *mut PnVkbKey, v: *mut PnVkbVertex, f: *c
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::c_void;
 
     fn key(d: &mut Draw) -> PnVkbKey {
         let mut k = PnVkbKey::default();
@@ -492,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_float_output_is_retyped_for_an_integer_target_or_not_written() {
-        unsafe extern "C" fn none(_: *mut c_void, _: u8, _: u32, _: u32) -> bool {
+        unsafe extern "C" fn none(_: *const PnVkbShader, _: u8, _: u32, _: u32) -> bool {
             false
         }
         let mut d = Draw::new();
@@ -507,7 +469,7 @@ mod tests {
     #[test]
     fn with_the_rasterizer_off_nothing_is_written() {
         let mut d = Draw::new();
-        d.facts.shader = std::ptr::null_mut();
+        d.state.rast_discard = 1;
         d.state.color |= 1;
         let k = key(&mut d);
         assert_eq!(k.att, [PnVkbKeyBlend::default(); 8]);

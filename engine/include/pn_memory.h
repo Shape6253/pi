@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "pn_nvn_objects.h"
 /* The texture cache's calls into the lifetime table (DM_VK_MEM_SHADOW, DM_VK_MEM_LIFETIME): PN_MEM_SH_IF(on, statements...) runs them when on is
  * true, and is nothing in a build without librt_memory.a (PN_HAS_RT_MEMORY unset). */
 #if defined(PN_HAS_RT_MEMORY) && PN_HAS_RT_MEMORY
@@ -644,6 +645,21 @@ typedef uint8_t PnSaResult;
 #endif // __cplusplus
 
 /**
+ * What became of a sparse pool's requests.
+ */
+typedef enum PnMemVpMapped {
+    /**
+     * The pool is not sparse: [`pn_mem_vp_alias`] takes them.
+     */
+    PnMemVpMapped_NotSparse,
+    PnMemVpMapped_Mapped,
+    /**
+     * One was refused, and those after it were not looked at.
+     */
+    PnMemVpMapped_Refused,
+} PnMemVpMapped;
+
+/**
  * Opaque handle behind `PnGmemRadix *`.
  */
 typedef struct PnGmemRadix PnGmemRadix;
@@ -1234,6 +1250,18 @@ typedef struct PnTexDeferRange {
 } PnTexDeferRange;
 
 /**
+ * Pages in a row with the same protection.
+ */
+typedef struct PnMemProtRun {
+    uint64_t lo;
+    uint64_t hi;
+    /**
+     * `PROT_*`, or -1: not mapped.
+     */
+    int32_t prot;
+} PnMemProtRun;
+
+/**
  * Decision returned by [`SegLinger::on_release`].
  */
 typedef struct PnSegLingerDecision {
@@ -1405,6 +1433,16 @@ typedef struct PnSaCounts {
      */
     uint64_t unused_max;
 } PnSaCounts;
+
+/**
+ * Whether the CPU wrote a range after a stamp (`nvn_dirty_since`).
+ */
+typedef int (*PnMemVpWrittenFn)(const void*, size_t, uint64_t);
+
+/**
+ * Protects a range, to see the CPU's next write to it (`nvn_dirty_protect`).
+ */
+typedef void (*PnMemVpProtectFn)(const void*, size_t);
 
 #ifdef __cplusplus
 extern "C" {
@@ -2650,6 +2688,27 @@ size_t pn_mem_tex_defer_drain(struct PnTexDeferRange *out, size_t out_cap);
 void pn_mem_tex_defer_clear(void);
 
 /**
+ * The protections of `[lo, hi)` as `/proc/self/maps` has them, in order and without a gap, into `out`; how many runs, or 0
+ * when the text could not be read or there are more than `max`. `lines` counts the lines read.
+ *
+ * # Safety
+ * `out` points to `max` runs and `lines` to a counter.
+ */
+size_t pn_mem_prot_runs(uint64_t lo,
+                        uint64_t hi,
+                        struct PnMemProtRun *out,
+                        size_t max,
+                        uint64_t *lines);
+
+/**
+ * One line of `/proc/self/maps` as a run into `out`; false: it is not such a line.
+ *
+ * # Safety
+ * `text` is NUL-terminated, `out` is valid.
+ */
+bool pn_mem_prot_line(const char *text, struct PnMemProtRun *out);
+
+/**
  * Records that placed segment `[lo, hi)` dropped `refs 1 -> 0` at `now_ns`.
  * Strict leaf lock: never acquires host or Vulkan locks.
  *
@@ -2667,6 +2726,13 @@ struct PnSegLingerDecision pn_mem_linger_on_release(uint64_t lo,
  * Claims a lingering segment whose reference count just transitioned `0 -> 1`.
  */
 bool pn_mem_linger_claim(uint64_t lo);
+
+/**
+ * Whether a lingering segment overlaps `[lo, hi)`: it is placed, but no pool holds it, so a pool made over it since must
+ * take it before the GPU is given an address there.
+ */
+bool pn_mem_linger_over(uint64_t lo,
+                        uint64_t hi);
 
 /**
  * Returns `true` when a lingering (`refs == 0`) segment `[seg_lo, seg_hi)` overlaps
@@ -2702,6 +2768,21 @@ size_t pn_mem_linger_sweep(uint64_t now_ns,
  * Each pointer is null or valid writable storage.
  */
 void pn_mem_linger_stats(uint64_t *hits, uint64_t *misses, uint64_t *bytes, uint32_t *count);
+
+/**
+ * The CPU flushed the `size` bytes at `at`.
+ */
+void pn_mem_flushed_add(uint64_t at, uint64_t size);
+
+/**
+ * The pool of `size` bytes at `at` is finalized.
+ */
+void pn_mem_flushed_drop(uint64_t at, uint64_t size);
+
+/**
+ * Whether the CPU flushed any of the `size` bytes at `at`.
+ */
+bool pn_mem_flushed_any(uint64_t at, uint64_t size);
 
 /**
  * Pure shape predicate: returns `1` if a texture may share an allocation with its resolution
@@ -2855,6 +2936,45 @@ void pn_mem_if_bind_fail(struct PnMemIfHeaps *t, uint64_t h);
  * `t` must be null or a valid exclusive pointer to [`PnMemIfHeaps`].
  */
 int32_t pn_mem_if_heap_use(struct PnMemIfHeaps *t, uint64_t h, uint64_t size, int32_t can_all);
+
+/**
+ * `nvnMemoryPoolInitialize`: writes the pool object and gives its serial. A reader of a pool initialized again without a
+ * `Finalize` sees its new fields only with its new serial.
+ *
+ * # Safety
+ * `pool` must point to the game's `NVNmemoryPool`.
+ */
+uint64_t pn_mem_pool_init(PnNvnMemoryPool *pool,
+                          uint32_t flags,
+                          uint8_t *mem,
+                          uint64_t size);
+
+/**
+ * A pool object the host made itself (the frame replayer).
+ */
+void pn_mem_pool_note(const PnNvnMemoryPool *pool);
+
+/**
+ * `nvnMemoryPoolFinalize`, before anything of the pool is released.
+ */
+void pn_mem_pool_gone(const PnNvnMemoryPool *pool);
+
+/**
+ * How often a live pool went, by a `Finalize` or a new `Initialize` at its address: while it is the same, every pool that was
+ * live still is.
+ */
+uint64_t pn_mem_pool_gone_count(void);
+
+/**
+ * A live pool's serial, its flags and whether it reads through a page table; 0 and zeros when it is not live. `flags` and
+ * `sparse` may be null.
+ *
+ * # Safety
+ * `flags` and `sparse` must be null or writable. `pool` may be any address: only a live pool's is read.
+ */
+uint64_t pn_mem_pool_live(const PnNvnMemoryPool *pool,
+                          uint32_t *flags,
+                          int *sparse);
 
 /**
  * Tracker block size at `count` maps of `max` (`base`: first block size, 64 KiB on Android).
@@ -3435,6 +3555,119 @@ uint32_t pn_mem_tl_cold_plan(const struct PnEvictCand *cands,
                              uint64_t cold_frames,
                              uint32_t max_pick,
                              uint32_t *out_order);
+
+/**
+ * `nvnMemoryPoolInitialize` of a virtual pool: its own address range, which becomes its storage. One larger than `app_pool`,
+ * the application pool, is sparse at once. When no range is to be had, the pool stays without storage.
+ *
+ * # Safety
+ * `o` must point to the game's `NVNmemoryPool`, just initialized.
+ */
+void pn_mem_vp_reserve(PnNvnMemoryPool *o,
+                       uint64_t app_pool);
+
+/**
+ * `nvnMemoryPoolFinalize` of a virtual pool.
+ *
+ * # Safety
+ * `o` must point to the game's `NVNmemoryPool`.
+ */
+void pn_mem_vp_release(PnNvnMemoryPool *o);
+
+/**
+ * `nvnMemoryPoolMapVirtual`: decides what an undecided pool is, and maps the requests of a sparse one.
+ *
+ * # Safety
+ * `o` must point to the game's `NVNmemoryPool` and `requests` to `n` requests, each naming a pool or none.
+ */
+enum PnMemVpMapped pn_mem_vp_map(PnNvnMemoryPool *o,
+                                 const PnNvnMappingRequest *requests,
+                                 int n);
+
+/**
+ * The requests of a pool that is not sparse: its storage becomes the physical pool's. `false` when one does not fit that.
+ *
+ * # Safety
+ * As for [`pn_mem_vp_map`].
+ */
+bool pn_mem_vp_alias(PnNvnMemoryPool *o,
+                     const PnNvnMappingRequest *requests,
+                     int n);
+
+/**
+ * Whether there is a virtual pool with a range of its own.
+ */
+bool pn_mem_vp_any_pool(void);
+
+/**
+ * Changes with every mapping, and when a sparse pool goes; 0 while there was no mapping.
+ */
+uint64_t pn_mem_vp_generation(void);
+
+/**
+ * Whether `[a, a + n)` touches a virtual pool's own range, which is inaccessible whatever the table maps.
+ */
+bool pn_mem_vp_touches(uint64_t a,
+                       uint64_t n);
+
+/**
+ * The bytes from `a` on, at most `n`, whose memory is one physical run, and where that starts; 0 for an address that is in no
+ * virtual pool or not mapped.
+ *
+ * # Safety
+ * `physical` must be writable.
+ */
+uint64_t pn_mem_vp_run(uint64_t a,
+                       uint64_t n,
+                       uint64_t *physical);
+
+/**
+ * The first `max` runs of every virtual pool: from, to, and the physical memory. How many there are.
+ *
+ * # Safety
+ * `from`, `to` and `physical` must each take `max` values.
+ */
+int pn_mem_vp_runs(uint64_t *from,
+                   uint64_t *to,
+                   uint64_t *physical,
+                   int max);
+
+/**
+ * Copies `[a, a + n)` of a pool; what is not mapped is 0. How many bytes were not.
+ *
+ * # Safety
+ * `to` must take `n` bytes. `object` may be any address.
+ */
+uint64_t pn_mem_vp_copy(const PnNvnMemoryPool *object, uint8_t *to, uint64_t a, uint64_t n);
+
+/**
+ * Whether the content of `[a, a + n)` may have changed since an upload: a page mapped after `generation`, or a physical page
+ * behind it written after `stamp`.
+ */
+bool pn_mem_vp_since(const PnNvnMemoryPool *object,
+                     uint64_t a,
+                     uint64_t n,
+                     uint64_t generation,
+                     uint64_t stamp,
+                     PnMemVpWrittenFn written);
+
+/**
+ * Protects the physical pages behind `[a, a + n)`, before an upload, as for any texture.
+ */
+void pn_mem_vp_protect(const PnNvnMemoryPool *object,
+                       uint64_t a,
+                       uint64_t n,
+                       PnMemVpProtectFn protect);
+
+/**
+ * Whether every page of `[a, a + n)` has memory behind it.
+ */
+bool pn_mem_vp_mapped(const PnNvnMemoryPool *object, uint64_t a, uint64_t n);
+
+/**
+ * Whether some page of `[a, a + n)` has memory behind it.
+ */
+bool pn_mem_vp_any(const PnNvnMemoryPool *object, uint64_t a, uint64_t n);
 
 /**
  * Returns the maximum image size eligible for zero-sharing (`0` means no upper limit).

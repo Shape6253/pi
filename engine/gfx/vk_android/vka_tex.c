@@ -1,6 +1,6 @@
 // NVN textures as Vulkan images, and the texture / sampler pools as update-after-bind descriptor arrays.
 // An image lives in its own device memory, not over the pool: Vulkan's optimal tiling is not the Tegra block-linear layout. A texture the CPU filled (packaged data, WriteTexels,
-// a CPU write the dirty tracker saw: gpb_tex_cpu_written) is deswizzled from its pool storage (nvn_tex.c layout, rt-texture/src/deswizzle.rs) into scratch memory and copied in;
+// a CPU write the dirty tracker saw: gpb_tex_cpu_written) is deswizzled from its pool storage (rt-texture/src/layout.rs, deswizzle.rs) into scratch memory and copied in;
 // every other texture starts cleared to zero and is GPU content from then on (render targets, copy destinations), as nvn_mtl.m's private textures are.
 // Images are found by the texture's serial (the game copies texture objects by value). A texture over the same storage and shape as a live one shares its image, so a clear through
 // one object and a present through another meet. Every image stays in VK_IMAGE_LAYOUT_GENERAL after its first use: no layout tracking until the draw path needs it
@@ -48,15 +48,7 @@ __attribute__((weak)) int dm_movie_playing(void) { return 0; }
 uint64_t vka_frame(void);
 
 // ---------- Formats ----------
-static VkFormatFeatureFlags feats(VkFormat f) {
-    static struct { VkFormat f; VkFormatFeatureFlags ff; } cache[128]; static int n; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mu);
-    for (int i = 0; i < n; i++) if (cache[i].f == f) { VkFormatFeatureFlags ff = cache[i].ff; pthread_mutex_unlock(&mu); return ff; }
-    VkFormatProperties p; vk.vkGetPhysicalDeviceFormatProperties(V.pd, f, &p);
-    if (n < 128) cache[n++].f = f, cache[n - 1].ff = p.optimalTilingFeatures;
-    pthread_mutex_unlock(&mu);
-    return p.optimalTilingFeatures;
-}
+static VkFormatFeatureFlags feats(VkFormat f) { return pn_vkb_tex_image_features(f); }
 static inline int tex_epoch_default(uint32_t gate_id) {
     return vka_rt_cfg() ? vka_rt_epoch_active(gate_id) : 1;
 }
@@ -111,46 +103,6 @@ static inline const char *tex_temp_dir_or(const char *fallback) { return fallbac
 static inline int tex_sparse_plain_all_on(void) {
     int32_t v = TEX_CFG_I32(tex.sparse_plain_all, -1);
     return v >= 0 ? (v != 0) : sparse_plain_all_default(DM_GAME_SPARSE_PLAIN_ALL);
-}
-static int fmt_of_slow(int nf, vka_fmt *o);
-// By NVN format, answered once (the draws ask for every target and texture view: ~3% of the replay thread in format lookups and the feature cache's lock)
-int vka_fmt_of(int nf, vka_fmt *o) {
-    if (vka_bcn_is_nvn(nf)) {
-        static _Atomic uint8_t bcn_st[2][16];
-        static vka_fmt bcn_memo[2][16];
-        int fb = (vka_hal_bcn_needs_fallback(nf) || ((vka_hal_quirks() & PN_QUIRK_NO_NATIVE_BCN) && !vka_hal_bcn_native())) ? 1 : 0;
-        int idx = nf - 0x41;
-        int k = atomic_load_explicit(&bcn_st[fb][idx], memory_order_acquire);
-        if (k == 1) { *o = bcn_memo[fb][idx]; return 1; }
-        if (k == 2) return 0;
-        vka_fmt f; int ok = fmt_of_slow(nf, &f);
-        if (ok) { bcn_memo[fb][idx] = f; *o = f; }
-        atomic_store_explicit(&bcn_st[fb][idx], ok ? 1 : 2, memory_order_release);
-        return ok;
-    }
-    static _Atomic uint8_t st[512]; static vka_fmt memo[512];   // st: 0 unknown, 1 has a format (memo), 2 none
-    if (nf >= 0 && nf < 512) {
-        int k = atomic_load_explicit(&st[nf], memory_order_acquire);
-        if (k == 1) { *o = memo[nf]; return 1; }
-        if (k == 2) return 0;
-        vka_fmt f; int ok = fmt_of_slow(nf, &f);
-        if (ok) { memo[nf] = f; *o = f; }
-        atomic_store_explicit(&st[nf], ok ? 1 : 2, memory_order_release);
-        return ok;
-    }
-    return fmt_of_slow(nf, o);
-}
-static uint32_t fmt_feats(void *ctx, int32_t f) { (void)ctx; return (uint32_t)feats((VkFormat)f); }
-static int fmt_of_slow(int nf, vka_fmt *o) {
-    int bcn_fb_need = vka_hal_bcn_needs_fallback(nf) || ((vka_hal_quirks() & PN_QUIRK_NO_NATIVE_BCN) && !vka_hal_bcn_native());
-    PnFormatPlan p;
-    if (!pn_tex_format_plan(nf, bcn_fb_need, fmt_feats, NULL, &p)) {
-        static uint64_t logged[4]; unsigned b = (unsigned)nf & 255;
-        if (!(__atomic_fetch_or(&logged[b >> 6], 1ull << (b & 63), __ATOMIC_RELAXED) >> (b & 63) & 1)) VRED("NVN format %#x has no Vulkan format on this device (VkFormat %d)", nf, p.vk);
-        return 0;
-    }
-    *o = (vka_fmt){(VkFormat)p.vk, (VkFormat)p.view, p.kind, p.srgb, p.bpb, p.bw, p.bh};
-    return 1;
 }
 static VkImageAspectFlags aspect_of(int kind) { return kind == 3 ? VK_IMAGE_ASPECT_DEPTH_BIT : kind == 4 ? VK_IMAGE_ASPECT_STENCIL_BIT : kind == 5 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 static int compressed(const vka_fmt *f) { return f->bw > 1 || f->bh > 1; }
@@ -311,7 +263,7 @@ void vka_tex_alias_stats(char *b, size_t n) {
 // Image replacement and retirement still invalidate every bucket, since an image can have several serials.
 static PnTexMapEpochs g_tmap_gen;
 static inline int map_stamp_valid(PnTexMapStamp s) { return s.value == atomic_load_explicit(&g_tmap_gen.n[s.bucket], memory_order_acquire); }   // (without the lock)
-static _Atomic uint32_t g_tgen, *g_tver, *g_sver;   // the recording thread's view memo: see unref_locked
+static _Atomic uint32_t g_tgen, *g_tver; static const _Atomic uint32_t *g_sver;   // the recording thread's view memo: see unref_locked (g_sver: pn_vkb_samp_versions)
 static _Atomic uint8_t *g_tisbuf;                   // per texture ID: registered as a buffer texture (vka_tex_id_is_buffer)
 static smap_ent *map_get(uint64_t s) { return pn_tex_map_get(&g_smap, s); }
 static void map_put(uint64_t s, vka_img *im) { pn_tex_map_put(&g_smap, s, im); }   // (no memory for a new key: the texture has no entry, so its next lookup makes its image again; the old image goes when its refs do)
@@ -1084,7 +1036,7 @@ static void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t va
         if (kind != GW_UPDATE) pn_tex_gw_note_other(g);
         return;
     }
-    vka_tbuf_wrote(dst, n);   // (images of buffer textures over it are copied again at their next use)
+    pn_vkb_tbuf_wrote(dst, n);   // (images of buffer textures over it are copied again at their next use)
     pthread_mutex_lock(&g_tmu);
     pn_tex_gw_add(g, (uint32_t)kind, dst, n, src, value, (const uint8_t *)data);
     pthread_mutex_unlock(&g_tmu);
@@ -1461,7 +1413,7 @@ static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb,
         uint32_t bx = (w + f->bw - 1) / f->bw, by = (h + f->bh - 1) / f->bh; size_t pitch = (size_t)bx * f->bpb;
         uint32_t tl = lv + im->base;   // (the texture's level: image level lv is texture level lv + base, a soft texture's)
         uint32_t band_rows = by; uint64_t band_bytes = 0;
-        if (nvn_deswizzle_block_rows(d, tl) != (int)by || nvn_deswizzle_bands(d, tl, &band_rows, &band_bytes)) band_rows = by, band_bytes = 0;
+        if (nvn_deswizzle_block_rows(d, &im->L, tl) != (int)by || nvn_deswizzle_bands(d, &im->L, tl, &band_rows, &band_bytes)) band_rows = by, band_bytes = 0;
         for (uint32_t ly = 0; ly < im->layers; ly++) {
             uint64_t off, len; sub_range(d, &im->L, tl, ly, &off, &len);
             if (!len || off + len <= lo || off >= hi) continue;
@@ -1483,7 +1435,7 @@ static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb,
                 uint32_t y0 = k * band_rows, y1 = k1 * band_rows < by ? k1 * band_rows : by;
                 size_t sz = (size_t)(y1 - y0) * pitch;
                 vka_span s; if (!vka_scratch(sz, 16, &s)) { free(bst); return 0; }
-                if (nvn_deswizzle_rows(d, tl, ly, t->mem, (void *)((uintptr_t)s.ptr - (size_t)y0 * pitch), pitch, y0, y1)) {
+                if (nvn_deswizzle_rows(d, &t->L, tl, ly, t->mem, (void *)((uintptr_t)s.ptr - (size_t)y0 * pitch), pitch, y0, y1)) {
                     VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(bst); return 0; }
                 uint32_t py0 = y0 * f->bh, py1 = y1 * f->bh > h ? h : y1 * f->bh;
                 VkBufferImageCopy cp = {s.off, bx * f->bw, (y1 - y0) * f->bh, {im->aspect, lv, ly, 1}, {0, (int32_t)py0, 0}, {w, py1 - py0, 1}};
@@ -1584,7 +1536,7 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
         size_t pitch = (size_t)bx * bpb_eff;
         // Bands: block rows and storage bytes of each (a 3D level: one band of all of it)
         uint32_t band_rows = by; uint64_t band_bytes = 0;
-        if (is3d || nvn_deswizzle_block_rows(d, lv) != (int)by || nvn_deswizzle_bands(d, lv, &band_rows, &band_bytes)) band_rows = by, band_bytes = 0;
+        if (is3d || nvn_deswizzle_block_rows(d, &im->L, lv) != (int)by || nvn_deswizzle_bands(d, &im->L, lv, &band_rows, &band_bytes)) band_rows = by, band_bytes = 0;
         for (uint32_t ly = 0; ly < im->layers && cb; ly++) {
             uint64_t off, len; sub_range(d, &im->L, lv, ly, &off, &len);
             if (!len || (!all && !nvn_sparse_since(im->vpool, mem + off, len, gen, stamp))) continue;
@@ -1639,7 +1591,7 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
                         desw_dst = dec_src;
                     }
                     // the deswizzler reads level lv of layer ly at its offset in the whole storage, and writes row y at y * pitch: part holds just this run's bytes
-                    if (nvn_deswizzle_rows(d, lv, ly, (const uint8_t *)((uintptr_t)part - (uintptr_t)so), (void *)((uintptr_t)desw_dst - (size_t)y0 * pitch), pitch, y0, y1)) {
+                    if (nvn_deswizzle_rows(d, &im->L, lv, ly, (const uint8_t *)((uintptr_t)part - (uintptr_t)so), (void *)((uintptr_t)desw_dst - (size_t)y0 * pitch), pitch, y0, y1)) {
                         VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)im->serial, d->format, d->target); goto out; }
                     if (bcn_fb) vka_bcn_fallback_decode(d->format, w, py1 - py0, dz, dec_src, pitch, s.ptr, dpitch);
                     up += sz;
@@ -2886,12 +2838,12 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
 // and layer) are cut into runs of block rows (nvn_deswizzle_rows, at least ~64 KB each) that the helpers and the calling thread take in turn; the copies are recorded after
 // all of them, in the same order as before (with DM_VK_UPLOAD_MT_BCN also BCn the GPU cannot sample, each part decoded too). Only uploads of at least DM_VK_UPLOAD_MT_MIN bytes (default 256 KB): the first uploads of a level's textures came in loading
 // frames, 1-93 textures a frame, all deswizzled on the replay thread one after another
-typedef struct { const nvn_texdesc *d; const uint8_t *src; uint8_t *dst; size_t pitch; uint32_t lv, ly, y0, y1; _Atomic int *bad; int nf; uint32_t w, h; size_t dpitch; } up_part;   // bad: its piece's flag; nf: a BCn format decoded into dst's texel rows of dpitch (DM_VK_UPLOAD_MT_BCN)
+typedef struct { const tex_t *t; const uint8_t *src; uint8_t *dst; size_t pitch; uint32_t lv, ly, y0, y1; _Atomic int *bad; int nf; uint32_t w, h; size_t dpitch; } up_part;   // bad: its piece's flag; nf: a BCn format decoded into dst's texel rows of dpitch (DM_VK_UPLOAD_MT_BCN)
 static int up_part_do(const up_part *q) {   // nonzero: not deswizzled or not decoded (BCn: its block rows into a buffer of its own, then decoded by rt-texture)
-    if (!q->nf) return nvn_deswizzle_rows(q->d, q->lv, q->ly, q->src, q->dst, q->pitch, q->y0, q->y1);
+    if (!q->nf) return nvn_deswizzle_rows(&q->t->d, &q->t->L, q->lv, q->ly, q->src, q->dst, q->pitch, q->y0, q->y1);
     size_t n = (size_t)(q->y1 - q->y0) * q->pitch;
     uint8_t *tmp = malloc(n ? n : 1);
-    int bad = !tmp || nvn_deswizzle_rows(q->d, q->lv, q->ly, q->src, (void *)((uintptr_t)tmp - (size_t)q->y0 * q->pitch), q->pitch, q->y0, q->y1)
+    int bad = !tmp || nvn_deswizzle_rows(&q->t->d, &q->t->L, q->lv, q->ly, q->src, (void *)((uintptr_t)tmp - (size_t)q->y0 * q->pitch), q->pitch, q->y0, q->y1)
               || !pn_tex_bcn_decode_rows(q->nf, q->w, q->h, q->y0, q->y1, tmp, q->pitch, q->dst, q->dpitch);
     free(tmp);
     return bad;
@@ -2958,7 +2910,7 @@ static int up_parallel(up_part *p, uint32_t n, int *fail) {
     pthread_mutex_unlock(&g_up_one);
     return 1;
 }
-static int32_t up_rows(void *d, uint32_t level) { return nvn_deswizzle_block_rows(d, level); }   // a texture level's block rows (pn_tex_upload_plan_new)
+static int32_t up_rows(void *t, uint32_t level) { return nvn_deswizzle_block_rows(&((const tex_t *)t)->d, &((const tex_t *)t)->L, level); }   // a texture level's block rows (pn_tex_upload_plan_new)
 // A big block-linear texture's pieces as rt-texture plans them (upload.rs), deswizzled (BCn the GPU cannot sample, decoded too) in parallel and copied; 0: the serial path
 static int upload_mt(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *nbytes) {
     const nvn_texdesc *d = &t->d; const vka_fmt *f = &im->f;
@@ -2967,7 +2919,7 @@ static int upload_mt(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *
                      .threads = TEX_LIVE_I32(upload_mt, 3), .bw = f->bw, .bh = f->bh, .bpb = f->bpb, .bcn_bpb = bcn ? (uint8_t)nvn_fmt_bpb(d->format, NULL, NULL) : 0,
                      .is3d = d->target == NVN_TEXTURE_TARGET_3D, .bcn = bcn, .bcn_mt = pn_mem_switch_on(TEX_LIVE_I32(upload_mt_bcn, -1), vka_hal_get()->upload_mt_bcn),
                      .refused = vka_nan_on() || im->is_video || (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || f->kind >= 3};
-    PnUploadPlan *pl = pn_tex_upload_plan_new(&in, up_rows, (void *)d);
+    PnUploadPlan *pl = pn_tex_upload_plan_new(&in, up_rows, (void *)t);
     if (!pl) return 0;
     size_t npc = 0, npt = 0;
     const PnUploadPiece *pp = pn_tex_upload_plan_pieces(pl, &npc);
@@ -2978,7 +2930,7 @@ static int upload_mt(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *
     while (k < npc && vka_scratch(pp[k].bytes, 16, &pc[k].s)) k++;   // (no scratch: as the serial path, the pieces before it are uploaded)
     for (size_t i = 0; i < npt && pt[i].piece < k; i++) {
         const PnUploadPiece *q = &pp[pt[i].piece];
-        parts[np++] = (up_part){d, t->mem, pc[pt[i].piece].s.ptr, pt[i].src_pitch, q->level + im->base, q->layer, pt[i].y0, pt[i].y1, &pc[pt[i].piece].bad,
+        parts[np++] = (up_part){t, t->mem, pc[pt[i].piece].s.ptr, pt[i].src_pitch, q->level + im->base, q->layer, pt[i].y0, pt[i].y1, &pc[pt[i].piece].bad,
                                 pt[i].decode ? d->format : 0, q->w, q->h, q->pitch};
     }
     int fail = 0;
@@ -3102,7 +3054,7 @@ static void astc_demote_fill_locked(vka_img *im, VkCommandBuffer cb, const char 
     if (!cb) return;
     if (!im->gpu_owned && im->mem && !img_pool_dead(im)) {
         tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
-        nvn_tex_layout(&t.d, &t.L);
+        nvn_tex_layout(&t.d, t.L.is_switch2, &t.L);
         if (im->track) upload_tracked(im, &t, cb);
         else upload_fill(im, &t, cb);
         im->cap_gen++;
@@ -3179,7 +3131,7 @@ static int astc_copy_slice(const vka_img *im, const tex_t *t, int linear, uint32
         if (lv_off > t->L.size || lv_len > t->L.size - lv_off || spiece > lv_len)
             return 0;
     }
-    return nvn_deswizzle(d, lv + im->base, ly, src, dst, spitch) == 0;
+    return nvn_deswizzle(d, &t->L, lv + im->base, ly, src, dst, spitch) == 0;
 }
 static uint64_t g_astc_up_batch, g_astc_up_blocks;
 enum { ASTC_BATCH_BLOCKS = 16384u };
@@ -3364,11 +3316,11 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
                 size_t spiece = spitch * sby * z;
                 if (spiece > part_cap) { uint8_t *np = realloc(part, spiece); if (!np) { free(part); return; } part = np; part_cap = spiece; }
                 if (linear) { size_t st = im->d.stride ? im->d.stride : d->stride ? d->stride : spitch; for (uint32_t y = 0; y < sby; y++) memcpy(part + y * spitch, src + y * st, spitch); }
-                else if (nvn_deswizzle(d, lv + im->base, ly, src, part, spitch)) { VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(part); return; }
+                else if (nvn_deswizzle(d, &t->L, lv + im->base, ly, src, part, spitch)) { VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(part); return; }
                 vka_bcn_fallback_decode(d->format, w, h, z, part, spitch, s.ptr, pitch);
             } else {
                 if (linear) { for (uint32_t y = 0; y < by; y++) memcpy(s.ptr + y * pitch, src + y * stride, pitch); }
-                else if (nvn_deswizzle(d, lv + im->base, ly, src, s.ptr, pitch)) { VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(part); return; }   // (image level lv is texture level lv + base: a soft texture's; a sparse pool's go above)
+                else if (nvn_deswizzle(d, &t->L, lv + im->base, ly, src, s.ptr, pitch)) { VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(part); return; }   // (image level lv is texture level lv + base: a soft texture's; a sparse pool's go above)
             }
             if (d->format >= 0x79 && d->format <= 0x94 && vka_nan_on()) {   // DM_VK_NANSCAN: all-zero blocks of ASTC textures (an all-zero ASTC block is an error block)
                 uint64_t zb = 0, nb = piece / 16; for (uint64_t k = 0; k < nb; k++) if (!mem_any(s.ptr + 16 * k, 16)) zb++;
@@ -3621,14 +3573,14 @@ typedef struct {
     VkDeviceSize doff;
     int geom_ok, addr_ok;
 } wb_geom;
-static void wb_geom_fill(wb_geom *g, const nvn_texdesc *d, const uint8_t *mem, uint64_t sz, uint32_t lv, uint32_t ly, uint32_t ibpb) {
+static void wb_geom_fill(wb_geom *g, const nvn_texdesc *d, const nvn_texlayout *L, const uint8_t *mem, uint32_t lv, uint32_t ly, uint32_t ibpb) {
     *g = (wb_geom){0};
-    PnTiledLevel l = nvn_tiled_level(d, lv, ly);
+    PnTiledLevel l = nvn_tiled_level(d, L, lv, ly);
     if (!l.bpb) return;
     g->geom_ok = 1; g->row = l.row_bytes; g->rows = l.rows; g->sl = l.slices; g->base = l.base;
     g->th = l.th; g->td = l.td; g->bpb = l.bpb; g->gobs = l.gobs;
     g->bytes = nvn_tiled_level_bytes(g->gobs, g->rows, g->th);
-    if (!g->td && g->sl == 1 && g->bpb == ibpb && !(g->base % 4) && g->bpb && g->gobs && g->bytes <= sz && g->base <= sz - g->bytes)
+    if (!g->td && g->sl == 1 && g->bpb == ibpb && !(g->base % 4) && g->bpb && g->gobs && g->bytes <= L->size && g->base <= L->size - g->bytes)
         g->addr_ok = vka_addr((uint64_t)(uintptr_t)mem + g->base, g->bytes, &g->dst, &g->doff, NULL) && g->dst;
 }
 static int wb_bind_descs(VkCommandBuffer cb, VkBuffer sb, VkDeviceSize sbase, VkDeviceSize ssz, VkBuffer db, VkDeviceSize dbase, VkDeviceSize dsz) {
@@ -3653,11 +3605,11 @@ static uint32_t tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels
     for (uint32_t lv = 0; lv < im->levels && lv < 32; lv++) {
         if (!(levels & (UINT32_C(1) << lv))) continue;
         wb_geom g;
-        wb_geom_fill(&g, &im->d, im->mem, im->L.size, lv, 0, im->f.bpb);
+        wb_geom_fill(&g, &im->d, &im->L, im->mem, lv, 0, im->f.bpb);
         lin[n_in++] = (PnTiledWbLevelIn){lv, g.row, g.rows, g.sl, g.td, g.bpb, g.base, g.gobs, g.th, g.bytes, g.geom_ok != 0, g.addr_ok != 0, (uint64_t)(uintptr_t)g.dst, g.doff};
     }
     if (!n_in) return 0;
-    PnTiledWbPlanIn cfg = {im->f.bpb, im->L.size, V.props.limits.minStorageBufferOffsetAlignment, V.props.limits.maxStorageBufferRange, V.props.limits.maxComputeWorkGroupCount[0], (uint32_t)nvn_gob_switch2};
+    PnTiledWbPlanIn cfg = {im->f.bpb, im->L.size, V.props.limits.minStorageBufferOffsetAlignment, V.props.limits.maxStorageBufferRange, V.props.limits.maxComputeWorkGroupCount[0], im->L.is_switch2};
     PnTiledWbLevelPlan lv_p[32];
     PnTiledWbGroupPlan gp_p[32];
     PnTiledWbPlanOut out;
@@ -3729,7 +3681,7 @@ int vka_tex_b2t_mirror(VkCommandBuffer cb, const vka_img *im, const tex_t *t, un
                      !(pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) &&
                      r && !r->xoffset && !r->yoffset && !(row % 4) && !(soff % 4);
         // PEANUTS(upstream-candidate): the level alone, not all of the texture: what a lazily placed pool has placed in one piece
-        if (pre_ok) wb_geom_fill(&g, &t->d, t->mem, t->L.size, level, layer, ibpb);
+        if (pre_ok) wb_geom_fill(&g, &t->d, &t->L, t->mem, level, layer, ibpb);
     }
     PnB2tMirrorIn in = {
         sbuf != VK_NULL_HANDLE, im && t, im && im->par, im && im->astc_transcode, t && t->mem && t->pool,
@@ -3740,7 +3692,7 @@ int vka_tex_b2t_mirror(VkCommandBuffer cb, const vka_img *im, const tex_t *t, un
         r ? r->xoffset : 0, r ? r->yoffset : 0, r ? r->width : 0, r ? r->height : 0,
         g.gobs, g.th, g.bytes, t ? t->L.size : 0, row, soff, span,
         V.props.limits.minStorageBufferOffsetAlignment, V.props.limits.maxStorageBufferRange,
-        V.props.limits.maxComputeWorkGroupCount[0], (uint32_t)nvn_gob_switch2, g.addr_ok != 0, g.doff};
+        V.props.limits.maxComputeWorkGroupCount[0], t ? t->L.is_switch2 : 0, g.addr_ok != 0, g.doff};
     PnB2tMirrorPlan plan;
     if (!pn_tex_b2t_mirror_plan(&in, &plan)) {
         if (plan.reason == PnB2tSkipReason_PartialRegion && atomic_fetch_add(&partial_log, 1) < 16)
@@ -4130,16 +4082,74 @@ void gpb_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
     pthread_mutex_unlock(&g_tmu);
 }
 
+// ---------- Samplers and buffer textures: crates/rt-vk-backend src/texture ----------
+static void tex_log(const char *line) { VLOG("%s", line); }
+static void tex_red(const char *line) { VRED("%s", line); }
+static int tex_red_repeat(void) { return vka_red_repeat(); }
+static int tex_bcn_fallback(int nf) { return vka_hal_bcn_needs_fallback(nf) || ((vka_hal_quirks() & PN_QUIRK_NO_NATIVE_BCN) && !vka_hal_bcn_native()); }
+void vka_mem_describe(uint64_t addr, char *out, size_t n);
+static void *read_hold(uint64_t serial, uint32_t level, PnVkbTexReadImage *o) {
+    vka_img *im = vka_ok() ? vka_tex_acquire(serial) : NULL;
+    if (!im) return NULL;
+    int bw, bh, bpb = nvn_fmt_bpb(im->d.format, &bw, &bh);
+    *o = (PnVkbTexReadImage){im->f.vk, level, im->layers, im->gpu_owned != 0, false};
+    o->same_bytes = vka_img_lv(im, &o->level) && im->samples <= 1 && !(im->aspect & ~(VkImageAspectFlags)VK_IMAGE_ASPECT_COLOR_BIT) &&
+                    bpb == im->f.bpb && bw == im->f.bw && bh == im->f.bh;
+    return im;
+}
+static void read_drop(void *im) { vka_tex_drop(im); }
+static int read_image(void *p, int32_t *r, uint64_t *handle) {   // under vka_rs_mu, which a change of scale on the recording thread only tries to take
+    const vka_img *im = p;
+    pthread_mutex_lock(&vka_rs_mu);
+    *handle = (uint64_t)(uintptr_t)im->img;
+    return !im->rsc ? 0 : vka_rs_rect(im, &r[0], &r[1], &r[2], &r[3]) ? 1 : -1;
+}
+static void read_recorded(void) { pthread_mutex_unlock(&vka_rs_mu); }
+static int read_submit(void *cmd, uint64_t fence) {
+    VkCommandBuffer cb = cmd; VkFence fe = (VkFence)(uintptr_t)fence;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    pthread_mutex_lock(&V.qmu);
+    VkResult r = vk.vkQueueSubmit(V.q, 1, &si, fe);
+    pthread_mutex_unlock(&V.qmu);
+    return !r && !vk.vkWaitForFences(V.dev, 1, &fe, VK_TRUE, vka_hang_ns());
+}
+void vka_tex_init(void) {   // vka_dev.c, at the end of the device's setup
+    static const PnVkbTexHost host = {
+        .log = tex_log, .red = tex_red, .red_repeat = tex_red_repeat, .frame = vka_frame, .after = vka_after, .retire_fence = vka_retire_fence, .barrier = (void (*)(void *, const char *, int))vka_barrier_at,
+        .memory_type = vka_mem_type, .gpu_run = (uint64_t (*)(uint64_t, uint64_t, uint64_t *, uint64_t *))vka_gpu_addr_run, .segments = (const uint32_t *)&vka_seg_gen,
+        .describe_memory = vka_mem_describe, .gpu_writes = vka_tex_gw_opaque, .bcn_fallback = tex_bcn_fallback, .buffer_texture = vka_tex_id_buffer,
+        .hold_image = read_hold, .drop_image = read_drop, .read_image = read_image, .read_recorded = read_recorded, .queue_idle = vka_queue_idle, .submit_and_wait = read_submit,
+    };
+    const VkPhysicalDeviceLimits *l = &V.props.limits;
+#define FN(f) (PnVkbFn)vk.f
+    const PnVkbTexDevice dev = {
+        .device = V.dev, .physical = V.pd, .queue_family = V.qf, .live = vka_rt_live(), .max_samplers = l->maxSamplerAllocationCount, .max_aniso = l->maxSamplerAnisotropy,
+        .max_lod_bias = l->maxSamplerLodBias, .max_image_1d = l->maxImageDimension1D, .max_image_2d = l->maxImageDimension2D, .max_texel_elements = l->maxTexelBufferElements,
+        .texel_buffer_align = l->minTexelBufferOffsetAlignment, .minmax = V.minmax != 0,
+        .fns = {
+            .format_properties = FN(vkGetPhysicalDeviceFormatProperties), .create_sampler = FN(vkCreateSampler), .create_buffer_view = FN(vkCreateBufferView),
+            .destroy_buffer_view = FN(vkDestroyBufferView), .create_image = FN(vkCreateImage), .destroy_image = FN(vkDestroyImage),
+            .image_requirements = FN(vkGetImageMemoryRequirements), .allocate_memory = FN(vkAllocateMemory), .free_memory = FN(vkFreeMemory),
+            .bind_image_memory = FN(vkBindImageMemory), .create_image_view = FN(vkCreateImageView), .destroy_image_view = FN(vkDestroyImageView),
+            .cmd_pipeline_barrier = FN(vkCmdPipelineBarrier), .cmd_copy_buffer_to_image = FN(vkCmdCopyBufferToImage),
+            .create_buffer = FN(vkCreateBuffer), .destroy_buffer = FN(vkDestroyBuffer), .buffer_requirements = FN(vkGetBufferMemoryRequirements),
+            .bind_buffer_memory = FN(vkBindBufferMemory), .map_memory = FN(vkMapMemory), .create_command_pool = FN(vkCreateCommandPool),
+            .allocate_command_buffers = FN(vkAllocateCommandBuffers), .create_fence = FN(vkCreateFence), .reset_fences = FN(vkResetFences),
+            .reset_command_buffer = FN(vkResetCommandBuffer), .begin_command_buffer = FN(vkBeginCommandBuffer), .end_command_buffer = FN(vkEndCommandBuffer),
+            .cmd_blit_image = FN(vkCmdBlitImage), .cmd_copy_image_to_buffer = FN(vkCmdCopyImageToBuffer),
+        },
+    };
+#undef FN
+    if (!pn_vkb_tex_init(&host, &dev)) VRED("textures: a Vulkan function is missing: no formats, samplers, buffer textures or reads of images");
+    g_sver = (const _Atomic uint32_t *)pn_vkb_samp_versions();
+    vka_rs_init();
+}
+
 // ---------- Descriptor tables ----------
 // One update-after-bind set: binding 0 the texture pool (sampled images, up to 2^20), 1 the sampler pool (up to 4096), 2 images (storage). A registration writes its slot at the next
 // submission. Nothing draws yet, so no command buffer holds the set while it is written
-static samp_par *g_sreg; static int g_nsreg;
-static int *g_sdirty; static int g_nsd, g_sdcap;
-static uint8_t *g_sdflag;
 static VkDescriptorSetLayout g_dsl; static VkDescriptorPool g_dpool; static VkDescriptorSet g_set;
 static uint32_t g_ntex_slots, g_nsamp_slots, g_nimg_slots;
-typedef struct { samp_par p; VkSampler s; } samp_ent; static samp_ent *g_samp; static int g_nsamp;
-static VkSampler (*g_sres)[2]; static int g_nsres;   // PEANUTS: registered sampler and its nearest-only variant, found once per registration
 static VkImageView g_null_view;
 
 // ---------- Texture pool reads (DM_VK_POOL_FB) ----------
@@ -4295,7 +4305,7 @@ static void bindless_init_once(void) {
 VkDescriptorSet vka_bindless_set(void) { return g_set; }
 uint32_t vka_bindless_tex_slots(void) { return g_set ? g_ntex_slots : 0; }   // PEANUTS: the sampled table's length (vka_shader.c tabpool clamps the IDs a module loads to it)
 VkDescriptorSetLayout vka_bindless_layout(void) { return g_dsl; }
-// PEANUTS: the tables made before the first pipeline layout (vka_pso.c layout_slow). They were made at the first frame's textures (vka_tex_prepare), so a layout made
+// PEANUTS: the tables made before the first pipeline layout (rt-vk-backend pipeline/layouts.rs). They were made at the first frame's textures (vka_tex_prepare), so a layout made
 // before the game's first frame (the startup prewarm, the preparing step) had set 0 alone: another layout than the same shaders' at a draw of a later run, and the
 // pipelines and shader parts compiled with it were never found in the driver's cache again (Super Mario Odyssey, 2026-11-20: 9 of 267 fetches in the run after the
 // one that prepared them)
@@ -4342,57 +4352,10 @@ int vka_tex_id_is_buffer(int id) {   // PEANUTS(upstream-candidate): The lock-fr
 }
 void gpb_reg_tex(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 0); }
 void gpb_reg_image(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 1); }
-void gpb_reg_samp(int id, const samp_par *p) {
-    if (id < 0 || id >= 4096 * 8) return;   // PEANUTS(upstream-candidate): 32,768 sampler IDs, every pool's span (bindless_init_once)
-    pthread_mutex_lock(&g_tmu);
-    if (id >= g_nsreg) { int n = g_nsreg ? g_nsreg : 256; while (n <= id) n *= 2; g_sreg = realloc(g_sreg, (size_t)n * sizeof *g_sreg); memset(g_sreg + g_nsreg, 0, (size_t)(n - g_nsreg) * sizeof *g_sreg); g_nsreg = n; }
-    if (id < g_nsres) memset(g_sres[id], 0, sizeof g_sres[id]);   // PEANUTS: invalidate both variants
-    g_sreg[id] = *p; dirty(&g_sdirty, &g_nsd, &g_sdcap, &g_sdflag, 4096 * 8, id);
-    // PEANUTS: DM_VK_SAMP_LOG=1 (diagnostic, live): every sampler registration (ID with its pool's base, NVN wrap modes, filters, lod range), to tell a slot the game registers again from one it never changes
-    if (TEX_DBG_LIVE_BOOL(TEX_DBG_BIT_SAMP_LOG, samp_log, 0)) VLOG("sampler registered: ID %d wrap %d,%d,%d filter min %d mag %d lod %g..%g aniso %g compare %d", id, p->ws, p->wt, p->wr, p->minf, p->magf, p->lod_min, p->lod_max, p->aniso, p->cmp_mode);
-    if (!g_sver) g_sver = calloc(4096 * 8, sizeof *g_sver);
-    if (g_sver) atomic_fetch_add_explicit(&g_sver[id], 1, memory_order_release);
-    pthread_mutex_unlock(&g_tmu);
-}
+_Static_assert(sizeof(PnTexSampler) == sizeof(samp_par) && offsetof(PnTexSampler, lod_min) == offsetof(samp_par, lod_min), "PnTexSampler is samp_par");
+void gpb_reg_samp(int id, const samp_par *p) { pn_vkb_samp_register(id, (const PnTexSampler *)p); }
 void gpb_set_tex_pool_n(int n) { (void)n; }
 
-static VkSamplerAddressMode wrap(int w) {
-    switch (w) {
-    case NVN_WRAP_MODE_REPEAT: return VK_SAMPLER_ADDRESS_MODE_REPEAT; case NVN_WRAP_MODE_MIRRORED_REPEAT: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-    case NVN_WRAP_MODE_CLAMP_TO_BORDER: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    case NVN_WRAP_MODE_MIRROR_CLAMP: case NVN_WRAP_MODE_MIRROR_CLAMP_TO_EDGE: case NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
-    default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    }
-}
-static VkSampler sampler_of(const samp_par *p) {
-    for (int i = 0; i < g_nsamp; i++) if (!memcmp(&g_samp[i].p, p, sizeof *p)) return g_samp[i].s;
-    // PEANUTS: direct descriptors use these sampler objects too, even when no bindless sampler table was allocated.
-    if ((uint32_t)g_nsamp >= V.props.limits.maxSamplerAllocationCount) { VRED_ONCE("guest sampler cache reached the device sampler limit (%u)", V.props.limits.maxSamplerAllocationCount); return VK_NULL_HANDLE; }
-    int mip = p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST;
-    float aniso = p->aniso > 1 ? (p->aniso < V.props.limits.maxSamplerAnisotropy ? p->aniso : V.props.limits.maxSamplerAnisotropy) : 1;
-    float bias = p->lod_bias, bl = V.props.limits.maxSamplerLodBias; if (bias > bl) bias = bl; if (bias < -bl) bias = -bl;
-    int white = p->border[0] > 0.5f && p->border[3] > 0.5f, opaque = p->border[3] > 0.5f;
-    VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = p->magf == NVN_MAG_FILTER_LINEAR ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .minFilter = p->minf == NVN_MIN_FILTER_LINEAR || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .mipmapMode = p->minf == NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU = wrap(p->ws), .addressModeV = wrap(p->wt), .addressModeW = wrap(p->wr), .mipLodBias = bias,
-        .anisotropyEnable = aniso > 1, .maxAnisotropy = aniso, .compareEnable = p->cmp_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE,
-        .compareOp = p->cmp_func >= 1 && p->cmp_func <= 8 ? (VkCompareOp)(p->cmp_func - 1) : VK_COMPARE_OP_NEVER,
-        .minLod = p->lod_min, .maxLod = mip ? p->lod_max : (p->lod_min < 0.25f ? 0.25f : p->lod_min),
-        .borderColor = white ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : opaque ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
-    // Reduction: a filtered sample takes the min or max of the texels it covers instead of their weighted average (NVN 1 min, 2 max: Vulkan's own numbers).
-    // samplerFilterMinmax guarantees it for the depth formats and R32_SFLOAT among others (Vulkan 1.2, "Required Format Support"), the formats depth pyramids use
-    VkSamplerReductionModeCreateInfo red = {VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, .reductionMode = (VkSamplerReductionMode)p->reduction};
-    if (p->reduction == 1 || p->reduction == 2) {
-        if (V.minmax) ci.pNext = &red;
-        else VRED_ONCE("sampler reduction mode %d not applied: the device has no samplerFilterMinmax", p->reduction);
-    } else if (p->reduction) VRED_ONCE("sampler reduction mode %d not applied: not an NVN reduction mode", p->reduction);
-    VkSampler s = VK_NULL_HANDLE;
-    if (vk.vkCreateSampler(V.dev, &ci, NULL, &s)) return VK_NULL_HANDLE;
-    g_samp = realloc(g_samp, (size_t)(g_nsamp + 1) * sizeof *g_samp); g_samp[g_nsamp++] = (samp_ent){*p, s};
-    return s;
-}
 static VkComponentSwizzle swz1(int n) { return n >= 0 && n <= 5 ? (VkComponentSwizzle)(n + 1) : VK_COMPONENT_SWIZZLE_IDENTITY; }   // NVN ZERO ONE R G B A = Vulkan's minus 1
 
 // The view a registered texture ID stands for: its view_t (levels, layers, format, target, swizzle, depth-stencil mode) over the texture's image. vt: the view type, or -1 for
@@ -4407,18 +4370,8 @@ void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) { g_nf
 // the level above the one it renders" in peanuts-docs/reference/rendering.md). The cut above assumes the pass downsamples. An upsample pass renders level n and reads level n + 1,
 // chosen by its sampler's LOD clamp (n + 1..n + 1); in the view of the levels below n Vulkan clamps that read to level n - 1, a sharper level, and the chain adds it back up:
 // Breath of the Wild's Sheikah glow came out blocky. GitHub issue #170
-// The level a sampler lets a draw read, counted from the view's base, or -1: with a mip filter, a minimum and maximum LOD that are the same whole number pin every fetch to
-// that level, whatever LOD the shader asks for (bias and anisotropy too: Vulkan clamps after them)
-static int sampler_pin(const samp_par *p, int draw) {
-    return pn_tex_sampler_pin(p->minf >= NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST, p->lod_min, p->lod_max, draw);
-}
 // The sampler a sampled view is read through (vka_tex_id_view_samp_rec; 0 = not known), on the recording thread
 static _Thread_local int t_view_sid;
-static int fb_pin_of(int sid) {
-    if (sid <= 0) return -1;
-    pthread_mutex_lock(&g_tmu); int pin = sid < g_nsreg ? sampler_pin(&g_sreg[sid], false) : -1; pthread_mutex_unlock(&g_tmu);
-    return pin;
-}
 // PEANUTS(upstream-candidate) end
 // PEANUTS: a sampled view that still holds an attached level of the open pass after the cuts below (a single-level view of that level, a view starting at it) is a real
 // feedback loop, which the draw announces (vka_draw.c, VK_EXT_attachment_feedback_loop_dynamic_state) so that a tiling driver renders the pass in system memory.
@@ -4440,7 +4393,6 @@ static int cube_view_layers(const view_t *v, const vka_img *im, int tgt, int sha
     return how;
 }
 // PEANUTS(upstream-candidate) end
-static VkSampler samp_id(int id, VkFormat fmt, int *pin);
 static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int storage, VkFormat ovr, int strict, VkFormat *actual, vka_draw_source *source) {   // PEANUTS
     vka_fmt f; const view_t *v = e->has_v ? &e->v : NULL;
     int view_nvn_fmt = v && v->set_format ? v->format : e->t.d.format;
@@ -4464,7 +4416,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
         if (l0 >= tl) return VK_NULL_HANDLE;
         if (nl > tl - l0) nl = tl - l0;
         int pin = -1;
-        source->sampler = samp_id(t_view_sid, e->img ? f.vk : f.view, &pin);
+        source->sampler = (VkSampler)(uintptr_t)pn_vkb_samp_for_view(t_view_sid, e->img ? f.vk : f.view, &pin);
         if (!source->sampler) return VK_NULL_HANDLE;
         // Select the guest mip before sparse / soft images drop levels and level children add their offset.
         if (pin >= 0) { l0 += (uint32_t)pin < nl ? (uint32_t)pin : nl - 1; nl = 1; }
@@ -4483,7 +4435,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     // PEANUTS(upstream-candidate) begin: the pinned level alone, else the levels below (pn_tex_feedback_levels; upstream cut to the levels below only)
     if (vt_want >= 0 && !storage) for (int i = 0, pin = -2; i < g_nfb; i++) if (g_fb_im[i] == im) {
         uint32_t ol0 = l0, onl = nl;
-        if (pin == -2) pin = fb_pin_of(t_view_sid);   // (once a view, and only for a pass's own target)
+        if (pin == -2) pin = pn_vkb_samp_pin(t_view_sid);   // (once a view, and only for a pass's own target)
         int how = pn_tex_feedback_levels(&l0, &nl, g_fb_lv[i], pin);
         if (how == 1) { static _Atomic int n; if (!atomic_exchange(&n, 1)) VLOG("a pass samples the texture it renders (serial %llu level %u) through levels %u+%u, its sampler pinned to level %u: sampled through that level alone", (unsigned long long)im->serial, g_fb_lv[i], ol0, onl, l0); }
         if (how == 2) { static _Atomic int n; if (!atomic_exchange(&n, 1)) VLOG("a pass samples the texture it renders (serial %llu level %u) through levels %u+%u: sampled through the levels below it", (unsigned long long)im->serial, g_fb_lv[i], ol0, onl); }
@@ -4495,7 +4447,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     if (storage) nl = 1;
     else {
         if (v && v->set_swizzle) m = (VkComponentMapping){swz1(v->swz[0]), swz1(v->swz[1]), swz1(v->swz[2]), swz1(v->swz[3])};
-        else if (e->t.set_swz) m = (VkComponentMapping){swz1(e->t.swz & 7), swz1(e->t.swz >> 3 & 7), swz1(e->t.swz >> 6 & 7), swz1(e->t.swz >> 9 & 7)};
+        else if (e->t.modes & PN_NVN_TEX_SWIZZLED) m = (VkComponentMapping){swz1(e->t.swz & 7), swz1(e->t.swz >> 3 & 7), swz1(e->t.swz >> 6 & 7), swz1(e->t.swz >> 9 & 7)};
         else { int fmt = view_nvn_fmt; if (fmt == 0x37 || fmt == 0x6D || fmt == 0x6E || fmt == 0x6F || fmt == 0x70 || (fmt >= 0x71 && fmt <= 0x78) || fmt == 0x99 || fmt == 0x9B) m.a = VK_COMPONENT_SWIZZLE_ONE; }
         if (im->astc_transcode) {
             uint8_t gs[4] = {(uint8_t)m.r, (uint8_t)m.g, (uint8_t)m.b, (uint8_t)m.a}, os[4];
@@ -4517,7 +4469,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
         if (vt == VK_IMAGE_VIEW_TYPE_CUBE) na = 6; else na -= na % 6;
     } else if (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_2D) na = 1;
     else if (vt == VK_IMAGE_VIEW_TYPE_3D) { a0 = 0; na = 1; }
-    VkImageAspectFlags asp = im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : e->t.stencil || (v && v->set_dsmode && v->dsmode) ? VK_IMAGE_ASPECT_STENCIL_BIT : im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+    VkImageAspectFlags asp = im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : e->t.modes & PN_NVN_TEX_STENCIL || (v && v->set_dsmode && v->dsmode) ? VK_IMAGE_ASPECT_STENCIL_BIT : im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     if (source) source->range = (VkImageSubresourceRange){asp, l0, nl, a0, na};
     return image_view(im, ovr ? ovr : e->img || storage ? f.vk : f.view, vt, asp, l0, nl, a0, na, storage ? NULL : &m, strict, actual);   // PEANUTS
 }
@@ -4917,15 +4869,6 @@ int vka_tex_id_texel(int id, VkFormat *vk) {
 // bytes they take and the format they are read in. want: the numeric class the shader declares (0 float, 1 uint, 2 sint; a texture of another class of the same texel size is read
 // through its class twin, as a texture's view is). 0 when the ID is no buffer texture (a 1D or 2D texture there reads as unbound), the format has no texel buffer use, or it is not
 // whole texels of guest memory
-static VkFormatFeatureFlags buf_feats(VkFormat f) {   // PEANUTS: texel buffer use of a format (cached)
-    static struct { VkFormat f; VkFormatFeatureFlags ff; } cache[64]; static int n; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mu);
-    for (int i = 0; i < n; i++) if (cache[i].f == f) { VkFormatFeatureFlags ff = cache[i].ff; pthread_mutex_unlock(&mu); return ff; }
-    VkFormatProperties p; vk.vkGetPhysicalDeviceFormatProperties(V.pd, f, &p);
-    if (n < 64) cache[n++].f = f, cache[n - 1].ff = p.bufferFeatures;
-    pthread_mutex_unlock(&mu);
-    return p.bufferFeatures;
-}
 int vka_tex_id_tbuf(int id, int want, int storage, uint64_t *addr, uint64_t *bytes, VkFormat *fmt, uint32_t *texel) {
     int ok = 0;
     pthread_mutex_lock(&g_tmu);
@@ -4936,7 +4879,7 @@ int vka_tex_id_tbuf(int id, int want, int storage, uint64_t *addr, uint64_t *byt
             int have = f.kind == 1 ? 1 : f.kind == 2 ? 2 : 0; VkFormat vf = f.vk;
             if (want != have) vf = class_twin(f.vk, want);
             uint64_t n = (uint64_t)e->t.d.width * f.bpb; if (e->t.L.size && n > e->t.L.size) n = e->t.L.size / f.bpb * f.bpb;
-            if (vf != VK_FORMAT_UNDEFINED && n && (buf_feats(vf) & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) {
+            if (vf != VK_FORMAT_UNDEFINED && n && (pn_vkb_tex_buffer_features(vf) & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) {
                 *addr = (uint64_t)(uintptr_t)e->t.mem; *bytes = n; *fmt = vf; *texel = f.bpb; ok = 1; }
         }
     }
@@ -5360,7 +5303,7 @@ void vka_tex_id_dump(int id) {
     vka_fmt f; if (!e.t.mem || !vka_fmt_of(e.t.d.format, &f)) return;
     uint32_t bx = (e.t.d.width + f.bw - 1) / f.bw, by = (e.t.d.height + f.bh - 1) / f.bh; size_t pitch = (size_t)bx * f.bpb, n = pitch * by;
     uint8_t *buf = malloc(n); if (!buf) return;
-    nvn_pool_use(1); int bad = treg_dead(id, &e) || (e.t.pool && !nvn_pool_live(e.t.pool, NULL, NULL)) || nvn_deswizzle(&e.t.d, 0, 0, e.t.mem, buf, pitch); nvn_pool_use(0);   // (a finalized pool's storage is not read)
+    nvn_pool_use(1); int bad = treg_dead(id, &e) || (e.t.pool && !nvn_pool_live(e.t.pool, NULL, NULL)) || nvn_deswizzle(&e.t.d, &e.t.L, 0, 0, e.t.mem, buf, pitch); nvn_pool_use(0);   // (a finalized pool's storage is not read)
     if (!bad) {
         char fn[512]; snprintf(fn, sizeof fn, "%s/nan-now-%llu.blk", tex_temp_dir_or("/data/local/tmp"), (unsigned long long)e.t.serial);
         FILE *fo = fopen(fn, "wb"); if (fo) { fwrite(buf, 1, n, fo); fclose(fo); VLOG("NaN scan: texture ID %d serial %llu storage %p (pool flags %#x, layout %d): level 0 as it is now written to %s", id, (unsigned long long)e.t.serial, (void *)e.t.mem, pool_flags(e.t.pool), e.t.has_layout, fn); }
@@ -5478,45 +5421,6 @@ int vka_tex_id_pending(int id) {
     pthread_mutex_unlock(&g_tmu);
     return r;
 }
-// PEANUTS begin: a direct combined descriptor pairs a guest sampler with a particular image view. Linear magnification, minification AND mip interpolation require
-// FILTER_LINEAR for ordinary non-comparison sampling (04553/04770), or FILTER_MINMAX for min/max reduction (09598/09599). Comparison filtering is independent.
-// Unpaired samplers, including the separate bindless pool, retain their guest state. One sampler ID can still filter other views in the very same draw.
-_Static_assert(0x1000 == VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT && 0x10000 == VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT, "rt-texture filter feature bits");
-static VkSampler samp_id(int id, VkFormat fmt, int *pin) {
-    if (id <= 0 || id >= 4096 * 8) return VK_NULL_HANDLE;   // every pool's span
-    static struct { int id; uint32_t ver; VkFormat fmt; VkSampler s; int pin; } memo[2048];
-    typeof(memo[0]) *m = &memo[((unsigned)id + 31u * (unsigned)fmt) & 2047];   // PEANUTS(upstream-candidate)
-    int use_memo = g_sver && TEX_LIVE_BOOL(tex_memo, 1);
-    uint32_t ver = use_memo ? atomic_load_explicit(&g_sver[id], memory_order_acquire) : 0;
-    if (use_memo && m->id == id && m->ver == ver && m->fmt == fmt && m->s) {
-        if (pin) *pin = m->pin;
-        return m->s;
-    }
-    int level = -1;
-    pthread_mutex_lock(&g_tmu);
-    VkSampler s = VK_NULL_HANDLE;
-    if (id < g_nsreg) {   // PEANUTS: sampler chosen by the view format
-        if (id >= g_nsres) { int n = g_nsreg; g_sres = realloc(g_sres, (size_t)n * sizeof *g_sres); memset(g_sres + g_nsres, 0, (size_t)(n - g_nsres) * sizeof *g_sres); g_nsres = n; }
-        const samp_par *p = &g_sreg[id];   // PEANUTS: sampler chosen by the view format
-        level = sampler_pin(p, true);
-        unsigned required = fmt == VK_FORMAT_UNDEFINED ? 0 : pn_tex_filter_feature(p->minf, p->magf, p->aniso, p->reduction, p->cmp_mode, V.minmax);
-        int nearest = required && !(feats(fmt) & required);
-        if (!(s = g_sres[id][nearest])) {
-            if (nearest) {
-                samp_par n = *p;
-                n.minf = pn_tex_nearest_min(n.minf); n.magf = NVN_MAG_FILTER_NEAREST; n.aniso = 1;
-                s = sampler_of(&n);
-                static unsigned notes; if (s && notes < 8) { notes++; VLOG("sampler ID %d: VkFormat %d does not support its filter (min %u, mag %u); nearest sampling for this view", id, fmt, p->minf, p->magf); }
-            } else s = sampler_of(p);
-            g_sres[id][nearest] = s;
-        }
-    }
-    pthread_mutex_unlock(&g_tmu);
-    if (use_memo) *m = (typeof(*m)){id, ver, fmt, s, level};
-    if (pin) *pin = level;
-    return s;
-}
-VkSampler vka_samp_id_rec(int id, VkFormat fmt) { return samp_id(id, fmt, NULL); }
 // PEANUTS: combined image+sampler descriptor memo for the recording thread (avoids separate buffer check, view lookup, frame/fence queries, and sampler lookup on cache hit)
 typedef struct { int tid, sid; uint8_t dim; uint32_t tver, sver, gen; vka_img *im; VkImageView v; VkSampler s; PnTexMapStamp stamp; } ismemo;
 static ismemo g_ism[4096];
@@ -5549,16 +5453,6 @@ int vka_tex_img_samp_rec(int tid, int sid, VkCommandBuffer cb, uint8_t dim, uint
     return 1;
 }
 // PEANUTS end
-// PEANUTS: DM_VK_TEX_PEEK: the registered sampler's wrap modes (NVN enums: 0 clamp 1 repeat 2 mirror clamp 3 mirror clamp to edge 4 mirror clamp to border 5 clamp to border 6 mirrored repeat
-// 7 clamp to edge), filters, lod range and border as the replay resolves the ID now, with the registration's version
-void vka_samp_peek(int id, char *out, size_t n) {
-    pthread_mutex_lock(&g_tmu);
-    if (id > 0 && id < g_nsreg) { const samp_par *p = &g_sreg[id];
-        snprintf(out, n, "wrap %d,%d,%d filter min %d mag %d lod %g..%g bias %g aniso %g border %g,%g,%g,%g version %u cached %s", p->ws, p->wt, p->wr, p->minf, p->magf, p->lod_min, p->lod_max, p->lod_bias, p->aniso,
-                 p->border[0], p->border[1], p->border[2], p->border[3], g_sver ? (unsigned)g_sver[id] : 0u, id < g_nsres && (g_sres[id][0] || g_sres[id][1]) ? "yes" : "no"); }   // PEANUTS
-    else snprintf(out, n, "sampler ID %d not registered (default clamp sampler)", id);
-    pthread_mutex_unlock(&g_tmu);
-}
 // PEANUTS: DM_VK_IMG_DUMP=<w>x<h>[,<VkFormat number>] (live, with a ctl `screenshot`): level 0 of every live image of that size (and format) is copied to a host buffer outside a render pass
 // (vka_tex_dump_record, on the present's command buffer, as the screenshot's copy) and written by vka_tex_dump_done as imgdump-<serial>-<w>x<h>-vk<format>.bin beside the screenshot: the raw
 // blocks (compressed formats) or texels, rows top to bottom, no padding. At most 24 images and 64 MiB
@@ -5614,14 +5508,6 @@ void vka_tex_dump_done(VkFence fence, const char *dir) {   // after the present'
     g_idump.buf = VK_NULL_HANDLE; g_idump.mem = VK_NULL_HANDLE; g_idump.map = NULL;
 }
 #include "vka_readback.inc"   // PEANUTS: texture readback for the companion runtime (it reads this file's table lock and live list)
-VkSampler vka_samp_default(void) {
-    static VkSampler s;
-    if (!s) { VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.25f};
-              vk.vkCreateSampler(V.dev, &ci, NULL, &s); }
-    return s;
-}
-
 // PEANUTS: DM_VK_REUP_SAME (live, default 1; 0 = off): the written pages of a tracked texture that hold the same bytes as the image are not uploaded again. A game
 // can rewrite unchanged data into a texture's pages every frame: Batman: Arkham Asylum stores the same bytes into about 1 MB of two 2048x2048 BC textures' storage at
 // every frame (serials 3753 and 3756, 2.7 MB each with their levels; DM_VK_REUP_LOG: 100 % the same bytes), and in Killer Croc's lair into 1024x1024 textures whose storage
@@ -5784,7 +5670,7 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {   // PEANUTS: image r
         if (im->gpu_owned || img_pool_dead(im)) continue;
         if (im->tf && tf_skip_locked(im)) continue;   // (texture follow)
         tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
-        nvn_tex_layout(&t.d, &t.L);
+        nvn_tex_layout(&t.d, t.L.is_switch2, &t.L);
         if (im->vtrack) {
             sparse_refresh(im, cb);
             im->cap_gen++;
@@ -5982,7 +5868,7 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {   // PEANUTS: image r
     reup_print();   // PEANUTS: DM_VK_REUP_LOG
     { void nvn_dirty_fault_sites_tick(void); nvn_dirty_fault_sites_tick(); }   // PEANUTS: DM_DIRTY_FAULT_SITES (nvn_dirty.c)
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)
-    if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, 1 << 20); if (g_sdflag) memset(g_sdflag, 0, 4096 * 8); pthread_mutex_unlock(&g_tmu); return; }   // PEANUTS(upstream-candidate): the 32,768 sampler dirty flags
+    if (!g_set) { g_ntd = 0; if (g_tdflag) memset(g_tdflag, 0, 1 << 20); pn_vkb_samp_forget(); pthread_mutex_unlock(&g_tmu); return; }
     enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; int nw = 0;
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
@@ -5992,15 +5878,14 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {   // PEANUTS: image r
         if (nw == BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
     }
     g_ntd = 0;
-    for (int k = 0; k < g_nsd; k++) {
-        int id = g_sdirty[k]; g_sdflag[id] = 0;
-        if (id >= (int)g_nsamp_slots) { VRED_ONCE("sampler ID %d beyond the table (%u)", id, g_nsamp_slots); continue; }
-        VkSampler s = sampler_of(&g_sreg[id]); if (!s) continue;
-        ii[nw] = (VkDescriptorImageInfo){s, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-        w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = 1, .dstArrayElement = (uint32_t)id, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &ii[nw]};
-        if (++nw == BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
+    PnVkbSamplerSlot ss[BATCH];
+    for (uint32_t ns; (ns = pn_vkb_samp_take(g_nsamp_slots, ss, BATCH));) {
+        for (uint32_t k = 0; k < ns; k++) {
+            ii[nw] = (VkDescriptorImageInfo){(VkSampler)(uintptr_t)ss[k].sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = 1, .dstArrayElement = ss[k].id, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &ii[nw]};
+            if (++nw == BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
+        }
     }
-    g_nsd = 0;
     if (nw) vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL);
     pthread_mutex_unlock(&g_tmu);
 }
@@ -6019,13 +5904,8 @@ int vka_cap_treg(int index, tex_t *t, view_t *v, uint8_t *has_v, uint8_t *img, i
     return ok;
 }
 int vka_cap_sreg(int id, samp_par *p, int *n) {
-    static const samp_par zero;
-    pthread_mutex_lock(&g_tmu);
-    if (n) *n = g_nsreg;
-    int ok = id >= 0 && id < g_nsreg && memcmp(&g_sreg[id], &zero, sizeof zero);
-    if (ok) *p = g_sreg[id];
-    pthread_mutex_unlock(&g_tmu);
-    return ok;
+    if (n) *n = pn_vkb_samp_count();
+    return pn_vkb_samp_get(id, (PnTexSampler *)p);
 }
 int vka_cap_cpuw(uint64_t serial) {
     pthread_mutex_lock(&g_tmu);
@@ -6042,143 +5922,16 @@ vka_img *vka_cap_shared(const tex_t *t) {
     pthread_mutex_unlock(&g_tmu);
     return im;
 }
-// ---------- CPU texel reads (nvnTextureReadTexels; the Mac's is gpb_read_texels in nvn_mtl.m) ----------
-// The game reads a texture's texels into its own memory. Two sources:
-// - the GPU never wrote it: its guest storage holds the content, read (and de-swizzled) there;
-// - the GPU wrote it (render target, copy destination, shader image): copied back from its Vulkan image.
-// Android used to leave the destination unwritten: Pokémon Pokopia's sky was black (it reads back a GPU-written 30x16 texture).
-static pthread_mutex_t g_rtmu = PTHREAD_MUTEX_INITIALIZER;
-static VkCommandPool g_rtpool; static VkCommandBuffer g_rtcb; static VkFence g_rtfe; static VkBuffer g_rtbuf; static VkDeviceMemory g_rtmem; static void *g_rtmap; static VkDeviceSize g_rtsize;
-static int rt_buf(VkDeviceSize n) {   // the host-visible buffer the GPU copies into, grown to n bytes (under g_rtmu)
-    if (g_rtsize >= n) return 1;
-    if (g_rtbuf) { vk.vkDestroyBuffer(V.dev, g_rtbuf, NULL); vk.vkFreeMemory(V.dev, g_rtmem, NULL); g_rtbuf = VK_NULL_HANDLE; g_rtmem = VK_NULL_HANDLE; g_rtsize = 0; }
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    if (vk.vkCreateBuffer(V.dev, &bi, NULL, &g_rtbuf)) { g_rtbuf = VK_NULL_HANDLE; return 0; }
-    VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, g_rtbuf, &mr);
-    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
-    if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &g_rtmem) || vk.vkBindBufferMemory(V.dev, g_rtbuf, g_rtmem, 0) || vk.vkMapMemory(V.dev, g_rtmem, 0, VK_WHOLE_SIZE, 0, &g_rtmap)) {
-        if (g_rtmem) vk.vkFreeMemory(V.dev, g_rtmem, NULL);
-        vk.vkDestroyBuffer(V.dev, g_rtbuf, NULL); g_rtbuf = VK_NULL_HANDLE; g_rtmem = VK_NULL_HANDLE; return 0;
-    }
-    g_rtsize = n; return 1;
-}
-// Copies region r of the image's level / layers into dst: one copy submitted once the queue is idle (so the GPU's writes are done), then waited for. 0 = not done
-static int rt_gpu(vka_img *im, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img, size_t wb, size_t hb, int nz) {
-    uint32_t lv = level;
-    if (!vka_img_lv(im, &lv) || im->samples > 1 || (im->aspect & ~(VkImageAspectFlags)VK_IMAGE_ASPECT_COLOR_BIT)) return 0;
-    int bw, bh, gbpb = nvn_fmt_bpb(im->d.format, &bw, &bh);
-    if (gbpb != im->f.bpb || bw != im->f.bw || bh != im->f.bh) return 0;   // the image is not in the guest's bytes (a substituted format)
-    int is3d = im->d.target == NVN_TEXTURE_TARGET_3D;
-    VkDeviceSize n = (VkDeviceSize)wb * hb * nz;
-    pthread_mutex_lock(&g_rtmu);
-    int ok = 0;
-    if (!g_rtpool) { VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
-                     if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_rtpool)) g_rtpool = VK_NULL_HANDLE; }
-    if (g_rtpool && !g_rtcb) { VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_rtpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-                               if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_rtcb)) g_rtcb = VK_NULL_HANDLE; }
-    if (!g_rtfe) { VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; if (vk.vkCreateFence(V.dev, &fi, NULL, &g_rtfe)) g_rtfe = VK_NULL_HANDLE; }
-    VkCommandBuffer cb = g_rtcb; VkFence fe = g_rtfe;
-    if (cb && fe && rt_buf(n) && vka_queue_idle()) {
-        if (!vk.vkResetCommandBuffer(cb, 0) && !vk.vkResetFences(V.dev, 1, &fe)) {
-            VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-            vk.vkBeginCommandBuffer(cb, &bi);
-            VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-            VkBufferImageCopy c[64]; int nc = 0;
-            for (int z = 0; z < nz && nc < 64; z++) {
-                uint32_t sl = is3d ? 0 : layer0 + (uint32_t)r->zoffset + (uint32_t)z;
-                if (!is3d && sl >= im->layers) break;
-                c[nc++] = (VkBufferImageCopy){(VkDeviceSize)z * wb * hb, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, lv, sl, 1},
-                                              {r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0}, {(uint32_t)r->width, (uint32_t)(r->height > 0 ? r->height : 1), 1}};
-            }
-            // PEANUTS begin: a scaled image (vka_resscale.inc: one level, one layer) is read through a 1x scratch image: the region blitted to the texture's size, then
-            // copied as before. Its size, scale and handle are read under vka_rs_mu, which a change of scale on the recording thread only tries to take
-            int rs_lock = vka_rs_on(); VkImage rsrc = VK_NULL_HANDLE;
-            if (rs_lock) pthread_mutex_lock(&vka_rs_mu);
-            if (im->rsc) {
-                int32_t sx = r->xoffset, sy = r->yoffset, sw = r->width, sh = r->height > 0 ? r->height : 1, rw = sw, rh = sh;
-                VkImage si = nc == 1 && nz == 1 && vka_rs_rect(im, &sx, &sy, &sw, &sh) ? rs_rt_scratch(im->f.vk, (uint32_t)rw, (uint32_t)rh) : VK_NULL_HANDLE;
-                if (si) {
-                    VkImageSubresourceLayers l0 = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                    VkImageBlit bl = {l0, {{sx, sy, 0}, {sx + sw, sy + sh, 1}}, l0, {{0, 0, 0}, {rw, rh, 1}}};
-                    vka_img_barrier(cb, si, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-                    vk.vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, si, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, feats(im->f.vk) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-                    VkMemoryBarrier sb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-                    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &sb, 0, NULL, 0, NULL);
-                    c[0].imageSubresource = l0; c[0].imageOffset = (VkOffset3D){0, 0, 0};
-                    rsrc = si;
-                } else nc = 0;   // (no scratch image, or nothing of the region inside: the read falls back to the storage, as any GPU read that fails)
-            }
-            if (nc) vk.vkCmdCopyImageToBuffer(cb, rsrc ? rsrc : im->img, VK_IMAGE_LAYOUT_GENERAL, g_rtbuf, (uint32_t)nc, c);
-            if (rs_lock) pthread_mutex_unlock(&vka_rs_mu);
-            // PEANUTS end
-            VkMemoryBarrier hb_ = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb_, 0, NULL, 0, NULL);
-            vk.vkEndCommandBuffer(cb);
-            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-            pthread_mutex_lock(&V.qmu); VkResult sr = vk.vkQueueSubmit(V.q, 1, &si, fe); pthread_mutex_unlock(&V.qmu);
-            if (nc == nz && !sr && !vk.vkWaitForFences(V.dev, 1, &fe, VK_TRUE, vka_hang_ns())) {
-                for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)g_rtmap + ((size_t)z * hb + y) * wb, wb);
-                ok = 1;
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_rtmu);
-    return ok;
-}
-// (hle_nvn.c read_texels: the game has waited for the GPU, as NVN requires; row and img are dst's pitches)
+// nvnTextureReadTexels (nvn_texture.c read_texels): row and img are dst's pitches. crates/rt-vk-backend src/texture/read.rs
 void gpb_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     if (!t || !r || !dst) return;
-    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
-    int nz = r->depth > 0 ? r->depth : 1, is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
-    if (!bpb || r->width <= 0) return;
-    int rh = r->height > 0 ? r->height : 1;
-    size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(rh + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = (size_t)r->yoffset / bh;
-    uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1, lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
-    size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
-    int inside = r->xoffset >= 0 && r->yoffset >= 0 && r->zoffset >= 0 && r->height >= 0 && r->depth >= 0 &&
-                 (uint64_t)r->xoffset / bw + ((uint64_t)r->width + bw - 1) / bw <= lp / bpb && (uint64_t)r->yoffset / bh + ((uint64_t)rh + bh - 1) / bh <= lr &&
-                 (is3d ? (uint64_t)r->zoffset + nz <= lz : (uint64_t)layer0 + r->zoffset + nz <= t->L.layers);
-    vka_img *im = inside && vka_ok() ? vka_tex_acquire(t->serial) : NULL;
-    int gpu = im && im->gpu_owned, done = 0; const char *how = "storage";
-    if (gpu && !(r->xoffset % bw) && !(r->yoffset % bh) && (!(r->width % bw) || (uint64_t)r->xoffset + r->width >= lw) && (!(rh % bh) || (uint64_t)r->yoffset + rh >= lh)) {
-        NVNcopyRegion g = *r;
-        if ((uint64_t)g.xoffset + g.width > lw) g.width = (int)(lw - (uint32_t)g.xoffset);
-        g.height = (uint64_t)g.yoffset + rh > lh ? (int)(lh - (uint32_t)g.yoffset) : rh;
-        done = rt_gpu(im, level, layer0, &g, dst, row, img, wb, hb, nz);
-    }
-    if (gpu) how = done ? "image (GPU-written)" : "storage (the GPU-written image could not be copied back)";
-    if (!done && inside && t->mem) {   // from guest storage
-        const uint8_t *mem = t->mem; uint8_t *part = NULL;
-        if (t->pool && pool_sparse(t->pool)) {   // through the page table, unmapped pages as 0 (the range itself may be inaccessible)
-            if ((part = malloc(t->L.size ? t->L.size : 1))) { nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); mem = part; }
-        }
-        if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) {   // rows at the texture's pitch (level 0, as the uploads take it)
-            size_t pitch = nvn_tex_linear_stride(&t->d, &t->L, lp);
-            if (level == 0 && !is3d && pitch >= lp) {
-                for (int z = 0; z < nz; z++) { uint64_t lo = (uint64_t)(layer0 + r->zoffset + z) * t->L.layer_size;
-                    for (size_t y = 0; y < hb; y++) { uint64_t so = lo + (y0 + y) * pitch + x0; if (so + wb <= t->L.size) memcpy(dst + z * img + y * row, mem + so, wb); else memset(dst + z * img + y * row, 0, wb); } }
-                done = 1;
-            }
-        } else if (mem) {   // block-linear: the whole level de-swizzled, then the region's rows copied
-            uint8_t *lin = malloc(lp * lr * lz); done = lin != NULL;
-            for (int z = 0; z < nz && lin; z++) {
-                unsigned layer = is3d ? 0 : layer0 + (unsigned)r->zoffset + (unsigned)z;
-                if ((is3d && z == 0) || !is3d) if (nvn_deswizzle(&t->d, level, layer, mem, lin, lp)) { done = 0; break; }
-                const uint8_t *src = lin + (is3d ? (size_t)(r->zoffset + z) * lp * lr : 0);
-                for (size_t y = 0; y < hb && y0 + y < lr; y++) memcpy(dst + z * img + y * row, src + (y0 + y) * lp + x0, wb);
-            }
-            free(lin);
-        }
-        free(part);
-    }
-    if (!done) memset(dst, 0, img * (size_t)(nz - 1) + row * (hb - 1) + wb);   // zeros rather than whatever dst held
-    static _Atomic int nl; if (atomic_fetch_add(&nl, 1) < 8)
-        VLOG("%sReadTexels: texture serial %llu %ux%ux%u target %d format %#x flags %#x level %u layer %u, region %d,%d,%d %dx%dx%d: read from its %s%s", done ? "" : "[RED] ",
-             (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.target, t->d.format, t->d.flags, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth,
-             done ? how : "nothing readable", done ? "" : ": zeros");
-    if (im) vka_tex_drop(im);
+    PnTexRead q = {
+        .serial = t->serial, .mem = t->mem, .size = t->L.size, .layer_size = t->L.layer_size, .layers = t->L.layers,
+        .sparse_pool = t->pool && pool_sparse(t->pool) ? t->pool : NULL, .sparse_copy = nvn_sparse_copy,
+        .target = t->d.target, .format = t->d.format, .flags = t->d.flags, .width = t->d.width, .height = t->d.height, .depth = t->d.depth,
+        .level = level, .layer = layer0, .at = {r->xoffset, r->yoffset, r->zoffset}, .extent = {r->width, r->height, r->depth},
+        .linear_pitch = nvn_tex_linear_stride(&t->d, &t->L, SIZE_MAX), .tiled = nvn_tiled_level(&t->d, &t->L, level, 0),
+    };
+    pn_vkb_tex_read(&q, dst, row, img);
 }
 #endif

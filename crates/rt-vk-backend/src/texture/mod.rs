@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 davdxpx
+//! The textures' Vulkan objects: samplers ([`samplers`]) and buffer textures ([`buffers`]), and what the device makes of a
+//! format ([`formats`]); and what the game reads back from a texture ([`read`]).
+//!
+//! What to make, and what is kept of it, `rt-texture` decides; here it is made, recorded and given back. The replay hands
+//! over the device once ([`pn_vkb_tex_init`]).
+
+mod buffers;
+mod formats;
+mod read;
+mod samplers;
+mod vk;
+
+pub use buffers::*;
+pub use formats::*;
+pub use read::*;
+pub use samplers::*;
+pub use vk::{PnVkbFn, PnVkbTexFns};
+
+use rt_config::PnLiveControls;
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use vk::{Handle, Vk};
+
+/// What the textures ask the replay for. No callback may be null; each is callable from any thread.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PnVkbTexHost {
+    /// One log line.
+    pub log: unsafe extern "C" fn(line: *const c_char),
+    /// One line about something the replay cannot do as the game asks.
+    pub red: unsafe extern "C" fn(line: *const c_char),
+    /// How often each such line is repeated (`DM_VK_RED_REPEAT`).
+    pub red_repeat: unsafe extern "C" fn() -> c_int,
+    /// The frame being replayed.
+    pub frame: unsafe extern "C" fn() -> u64,
+    /// `done(arg)` once the GPU is past `fence`.
+    pub after: unsafe extern "C" fn(
+        fence: u64,
+        done: Option<unsafe extern "C" fn(*mut c_void)>,
+        arg: *mut c_void,
+    ),
+    /// The fence an object still in use by what is being recorded goes after.
+    pub retire_fence: unsafe extern "C" fn() -> u64,
+    /// A full memory barrier into `cmd`; the site names it in `DM_VK_GPUPROF`'s report.
+    pub barrier: unsafe extern "C" fn(cmd: *mut c_void, file: *const c_char, line: c_int),
+    /// The memory type among `types` with the properties `want` and none of `avoid`, `UINT32_MAX` = none.
+    pub memory_type: unsafe extern "C" fn(types: u32, want: u32, avoid: u32) -> u32,
+    /// The `VkBuffer` over guest memory from `addr` on, `addr`'s offset in it and how many of the `len` bytes it holds.
+    pub gpu_run:
+        unsafe extern "C" fn(addr: u64, len: u64, buffer: *mut u64, offset: *mut u64) -> u64,
+    /// Raised when a `VkBuffer` over guest memory was destroyed: an atomic, read where it is.
+    pub segments: *const u32,
+    /// How guest memory around `addr` is placed, in words.
+    pub describe_memory: unsafe extern "C" fn(addr: u64, out: *mut c_char, size: usize),
+    /// Shaders may write these bytes of guest memory in what is being recorded.
+    pub gpu_writes: unsafe extern "C" fn(addr: u64, len: u64),
+    /// Whether `NVNformat` `format`, a BCn one, is decoded on the CPU here: the driver has none or takes it wrongly.
+    pub bcn_fallback: unsafe extern "C" fn(nvn_format: c_int) -> c_int,
+    /// The buffer texture registered as `id`: where its elements are, how many and their `NVNformat`; 0 = there is none.
+    pub buffer_texture: unsafe extern "C" fn(
+        id: c_int,
+        addr: *mut u64,
+        elems: *mut u32,
+        nvn_format: *mut c_int,
+    ) -> c_int,
+    /// The image of the texture `serial` and its level `level` in it, kept alive until `drop_image`; null = it has none.
+    pub hold_image:
+        unsafe extern "C" fn(serial: u64, level: u32, out: *mut PnVkbTexReadImage) -> *mut c_void,
+    pub drop_image: unsafe extern "C" fn(image: *mut c_void),
+    /// The `VkImage` of a held image, the same until `read_recorded`. 0; or 1 when it is a scaled one, with `rect` (x, y,
+    /// width, height of the texture's level 0) in its pixels; -1 when nothing of that lies in it.
+    pub read_image:
+        unsafe extern "C" fn(image: *mut c_void, rect: *mut i32, handle: *mut u64) -> c_int,
+    pub read_recorded: unsafe extern "C" fn(),
+    /// Waits for everything submitted; 0 = it did not end.
+    pub queue_idle: unsafe extern "C" fn() -> c_int,
+    /// Submits `cmd` and waits for its `fence`; 0 = it was not done.
+    pub submit_and_wait: unsafe extern "C" fn(cmd: *mut c_void, fence: u64) -> c_int,
+}
+
+/// The device, once it is set up.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PnVkbTexDevice {
+    pub device: *mut c_void,
+    pub physical: *mut c_void,
+    /// The queue family everything is submitted to.
+    pub queue_family: u32,
+    /// The switches that change while a game runs; they live as long as the process.
+    pub live: *const PnLiveControls,
+    pub max_samplers: u32,
+    pub max_aniso: f32,
+    pub max_lod_bias: f32,
+    pub max_image_1d: u32,
+    pub max_image_2d: u32,
+    pub max_texel_elements: u32,
+    pub texel_buffer_align: u64,
+    /// `samplerFilterMinmax`.
+    pub minmax: bool,
+    pub fns: PnVkbTexFns,
+}
+
+struct Tex {
+    host: PnVkbTexHost,
+    dev: PnVkbTexDevice,
+    vk: Vk,
+}
+
+static TEX: AtomicPtr<Tex> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The device, None before [`pn_vkb_tex_init`].
+fn tex() -> Option<&'static Tex> {
+    // SAFETY: null or what `pn_vkb_tex_init` leaked.
+    unsafe { TEX.load(Ordering::Acquire).as_ref() }
+}
+
+/// Hands over the replay's callbacks and its device, before anything here is asked for a Vulkan object. false = a function
+/// is missing.
+///
+/// # Safety
+///
+/// Both point to what their types say; the device's functions are the Vulkan ones they are named after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_tex_init(
+    host: *const PnVkbTexHost,
+    dev: *const PnVkbTexDevice,
+) -> bool {
+    // SAFETY: as documented.
+    let (host, dev) = unsafe { (*host, *dev) };
+    // SAFETY: as documented.
+    let Some(vk) = (unsafe { Vk::load(&dev.fns) }) else {
+        return false;
+    };
+    // kept for good: another thread may be using the one before, and a process sets up one device
+    TEX.store(
+        Box::into_raw(Box::new(Tex { host, dev, vk })),
+        Ordering::Release,
+    );
+    true
+}
+
+impl Tex {
+    fn device(&self) -> Handle {
+        self.dev.device
+    }
+
+    fn live(&self) -> Option<&PnLiveControls> {
+        // SAFETY: null or the process's controls, which are atomics.
+        unsafe { self.dev.live.as_ref() }
+    }
+
+    fn frame(&self) -> u64 {
+        // SAFETY: a plain query, as the others here.
+        unsafe { (self.host.frame)() }
+    }
+
+    #[cold]
+    fn log(&self, line: String) {
+        if let Ok(line) = CString::new(line) {
+            // SAFETY: a NUL-terminated text that outlives the call.
+            unsafe { (self.host.log)(line.as_ptr()) }
+        }
+    }
+
+    /// The first `times` calls with one `said` log what the replay cannot do.
+    #[cold]
+    #[inline(never)]
+    fn red(&self, said: &AtomicI32, times: i32, line: impl FnOnce() -> String) {
+        if said.fetch_add(1, Ordering::Relaxed) < times
+            && let Ok(line) = CString::new(line())
+        {
+            // SAFETY: as `log`.
+            unsafe { (self.host.red)(line.as_ptr()) }
+        }
+    }
+
+    /// [`Self::red`] for a line that is logged once, or as often as `DM_VK_RED_REPEAT` asks.
+    #[cold]
+    fn red_once(&self, said: &AtomicI32, line: impl FnOnce() -> String) {
+        // SAFETY: a plain query.
+        self.red(said, unsafe { (self.host.red_repeat)() }, line);
+    }
+
+    /// `done(arg)` once the GPU is past what is being recorded.
+    fn retire(&self, done: unsafe extern "C" fn(*mut c_void), arg: *mut c_void) {
+        // SAFETY: the callback takes the argument it is given here.
+        unsafe { (self.host.after)((self.host.retire_fence)(), Some(done), arg) }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

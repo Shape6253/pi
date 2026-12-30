@@ -2,27 +2,12 @@
 // Copyright (C) 2026 davdxpx
 //! Replay ABI (vka_shlib.h). All table pointers borrow the checked image.
 //! Only open owns a mapping. The caller closes it after the last lookup.
-use super::{error, pn_shlib_check, pn_shlib_decode, pn_shlib_match, u32_at, u64_at};
+use super::{View, error, pn_shlib_check, pn_shlib_decode, pn_shlib_match, u32_at, u64_at};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::ptr::{self, null};
-
-#[repr(C)]
-#[derive(Default)]
-pub struct View {
-    base: *const u8,
-    size: usize,
-    header: *const u8,
-    entries: *const u8,
-    bindings: *const u8,
-    modules: *const u8,
-    blob: *const u8,
-    mapped: i32,
-    by_abi: i32,
-    differs: u32,
-}
 
 pub type Compat = unsafe extern "C" fn(*const c_char) -> i32;
 pub type Decode = unsafe extern "C" fn(*mut c_void, usize, *const c_void, usize) -> usize;
@@ -164,8 +149,8 @@ pub unsafe extern "C" fn vka_shlib_open_abi(
 /// # Safety
 /// `path` and optional string pointers must be NUL-terminated; non-null `err`
 /// must cover `cap` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vka_shlib_candidate_abi(
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn vka_shlib_candidate_abi(
     path: *const c_char,
     chain: *const c_char,
     vk: *const c_char,
@@ -212,8 +197,7 @@ pub unsafe extern "C" fn vka_shlib_candidate_abi(
 
 /// # Safety
 /// Non-null `view` must point to a valid initialized `View`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vka_shlib_advise_drop(view: *const View) {
+pub unsafe fn vka_shlib_advise_drop(view: *const View) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(v) = unsafe { view.as_ref() }.filter(|v| {
         v.mapped != 0 && !v.base.is_null() && v.size != 0 && (v.base as usize & 4095) == 0

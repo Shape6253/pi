@@ -75,8 +75,8 @@ Status column: **done** is implemented on Android in this milestone; **stub** lo
 | `crash.c`, `probe.c`, `hle_count.c`, `hle_cheats.c` | `sys_icache_invalidate` | `__builtin___clear_cache` | done |
 | `crash.c`, `probe.c`, `hle_thread.c` | `uc_mcontext->__ss` / `__ns` / `__es` | `uc_mcontext.regs` / `sp` / `pc` / `pstate`; the `fpsimd_context` and `esr_context` records of `__reserved` (`PLAT_UC_*`, `plat_uc_fpsimd`, `plat_uc_esr`) | done |
 | `loader.c`, `hle.c`, `nvn_slots.c` | `getsectiondata(&_mh_execute_header, "__DATA", …)` | ELF sections `swhle`, `swforce`, `swnvn` bounded by `__start_` / `__stop_` (`plat_table`) | done |
-| `loader.c`, `hle_ro.c`, `save_sync.c`, `nvn_program.c` | CommonCrypto SHA-256 | a FIPS 180-4 implementation in `plat_android.c` (`plat_sha256_*`). No AES or other hash is used by the host | done |
-| `nvn_program.c` | `CFDictionary` (program keys) | an open-addressing pointer map (`plat_ptrmap_*`) | done |
+| `loader.c`, `hle_ro.c`, `save_sync.c`, `nvn_program.c` | CommonCrypto SHA-256 | a FIPS 180-4 implementation in `plat_android.c` (`plat_sha256_*`); the program keys: the `sha2` crate (`crates/rt-nvn/src/programs.rs`). No AES or other hash is used by the host | done |
+| `nvn_program.c` | `CFDictionary` (program keys) | a table by the program's serial (`crates/rt-nvn/src/programs.rs`) | done |
 | `hle_uemalloc.c` | `malloc_create_zone`, `malloc_zone_*`, `malloc_size`, `malloc_good_size` | the process heap (Scudo) and `malloc_usable_size` (`plat_zone_*`) | done |
 | `hle_audio.c`, `tests/t_audio_spsc.c` | `dispatch_semaphore` | POSIX `sem_t`, `sem_clockwait` (`plat_sem_*`) | done |
 | `hle_cheats.c` | `dispatch_queue` with blocks | a worker thread with a job list; the blocks became functions with a context (`plat_queue_*`) | done |
@@ -191,7 +191,7 @@ The keyboard applet (`hle_swkbd.c`: `ShowKeyboard`, and the inline keyboard's `A
 | `vka.h` | the internal interface between the files below |
 | `vka_dev.c` | instance, device (Vulkan 1.3, every supported feature but robustness), the one graphics + compute queue, the timeline semaphore that fences submissions, the completion thread, scratch memory |
 | `vka_mem.c` | guest RAM as placed Vulkan memory, the pool table, `gpb_addr`, the `hle_svc.c` hooks |
-| `vka_tex.c`, `vka_tex_*.c` | NVN formats → `VkFormat` (`vka_tex_fmt.c`), images by texture serial (`vka_tex.c`), uploads from guest memory (`vka_tex_upload.c`; `nvn_tex.c` layout, `rt-texture/src/deswizzle.rs`), the update-after-bind texture / sampler / image tables (`vka_tex_desc.c`) |
+| `vka_tex.c`, `vka_tex_*.c` | NVN formats → `VkFormat` (`vka_tex_fmt.c`), images by texture serial (`vka_tex.c`), uploads from guest memory (`vka_tex_upload.c`; `rt-texture/src/layout.rs` and `deswizzle.rs`), the update-after-bind texture / sampler / image tables (`vka_tex_desc.c`) |
 | `vka_exec.c` | `gpb_sub_begin` / `gpb_exec` / `gpb_sub_commit`: the record walk, clears, copies, events, counters, fences, per-queue state |
 | `vka_shlib.c`, `vka_bind.c` | the shader library reader and the binding walker (what each binding record is filled from, the driver segments): plain C, unit-tested on the Mac (`t_android_shlib`) |
 | `vka_shader.c` | the game's library, its modules, programs resolved per stage |

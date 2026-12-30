@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 davdxpx
+"""Makes sums.txt: check sums of all that vka_shader.c did with the libraries of library.py on the devices and switches of inputs.c, before the
+modules' words, the modules and the shader tables moved to Rust: every module's words, handle and end, every answer, every log line, in order.
+
+The whole file is built as it was in BASE, with BASE's own Rust crates below it, against the stand-ins of stubs.c. Needs git with BASE in its
+history, cargo, and gcc or clang on x86_64 Linux (CC names another one).
+
+  generate.py             write sums.txt
+  generate.py --check     exit 1 if sums.txt is not what the C of BASE does
+  generate.py --new LIB   exit 1 if today's vka_shader.c does something else, with today's librt_host.a LIB
+  --base DIR              BASE's tree unpacked in DIR, its librt_host.a built in DIR/target/debug: no git and cargo needed
+  --trace N               print the events of configuration N instead"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from library import changed, library, packs
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+BASE = '8f0bce3c80'
+VKA = 'engine/gfx/vk_android'
+CONFIGURATIONS = 210 + 72   # inputs.c: devices and switches, then pack folders
+CHAIN, VK_CHAIN, GAME, ABI = 'chain', 'vk-chain', 'HARNESS', 'harness-abi1'   # a new version of the chains changes no sum
+DEFINES = ('__ANDROID__=1', '_GNU_SOURCE', 'DM_NUP_ZSTD', 'PN_HAS_RT_CONFIG=1', 'PN_HAS_RT_GPU_HAL=1', 'PN_HAS_RT_MEMORY=1', 'PN_HAS_RT_SCHEDULER=1')
+INCLUDES = ('crates/desktop-host/include', 'engine/peanuts/profile', 'engine/include', 'engine/gfx/nvn/include', 'third_party/vulkan-headers/include',
+            'engine/host', VKA, 'engine/gfx/nvn')
+
+
+def unpacked(to: Path) -> Path:
+    """BASE's tree in to, with its library"""
+    tar = subprocess.run(['git', 'archive', BASE, 'crates', 'engine', 'third_party/vulkan-headers'], cwd=ROOT, capture_output=True, check=True).stdout
+    subprocess.run(['tar', 'x', '-C', str(to)], input=tar, check=True)
+    subprocess.run(['cargo', 'build', '--locked', '--manifest-path', str(to / 'crates/Cargo.toml'), '-p', 'rt-host', '--target-dir', str(to / 'target')], check=True)
+    return to
+
+
+def shaders(tree: Path, tmp: Path) -> str:
+    """The C to build: the stand-ins, vka_shader.c and what is asked of it"""
+    return ''.join(f'#include "{p}"\n' for p in (HERE / 'stubs.c', tmp / 'vk/vka_shader.c', HERE / 'inputs.c'))
+
+
+def run(tree: Path, lib: Path, tmp: Path, trace: int | None, new: bool = False, sources=shaders, configurations: int = CONFIGURATIONS) -> str:
+    shutil.copy(tree / 'engine/peanuts/profile/game_profile_generic.h', tmp / 'game_profile.h')
+    (tmp / 'nvn').mkdir()
+    (tmp / 'nvn/dmsh_chain.h').write_text(f'#undef DMSH_CHAIN\n#define DMSH_CHAIN "{CHAIN}"\n')
+    (tmp / 'nvn/dmsh_chain_vk.h').write_text(f'#undef DMSH_VK_CHAIN\n#undef DMSH_VK_ABI\n#define DMSH_VK_CHAIN "{VK_CHAIN}"\n#define DMSH_VK_ABI "{ABI}"\n')
+    (tmp / 'vk').mkdir()
+    for name in ('vka_shader.c', 'vka_pso.c'):
+        shutil.copy(tree / VKA / name, tmp / 'vk')   # (beside those headers)
+    shutil.copy(tree / 'engine/peanuts/profile/vk_prewarm_seed_generic.h', tmp / 'vk_prewarm_seed.h')
+    for part in (0, 1, 2):
+        (tmp / f'{part}.lib').write_bytes(library(ROOT, *(n.encode() for n in (CHAIN, VK_CHAIN, GAME, ABI)), part))
+    handles = (tmp / '2.lib').read_bytes()
+    packs(tmp / 'packs', handles, VK_CHAIN)
+    (tmp / 'other.lib').write_bytes(changed(handles, game=b'OTHER'))
+    (tmp / 'aligned.lib').write_bytes(changed(handles, align=b'\x10'))
+    source, exe = tmp / 'shader.c', tmp / 'shader'
+    source.write_text('#define NEW 1\n' * new + sources(tree, tmp), encoding='utf-8')
+    subprocess.run([os.environ.get('CC', 'cc'), '-w', '-O1', '-g', '-std=gnu11', '-funsigned-char', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                    '-include', 'stdbool.h', '-include', str(tree / 'crates/desktop-host/include/desktop_compat.h'), f'-I{tmp}',
+                    *(f'-D{d}' for d in DEFINES), *(f'-I{tree / i}' for i in INCLUDES), str(source), str(tree / VKA / 'vka_memu_spv.c'), str(tree / VKA / 'vka_bind.c'),
+                    str(tree / VKA / 'vka_tf.c'), str(lib), '-o', str(exe), '-lm', '-lpthread', '-ldl'], check=True)
+
+    def some(first: int, last: int) -> str:
+        return subprocess.run([str(exe), '0.lib', '1.lib', '2.lib', str(first), str(last)], cwd=tmp, stdout=subprocess.PIPE, check=True).stdout.decode('utf-8')
+    if trace is not None:
+        os.environ['TRACE'] = '1'
+        return some(trace, trace + 1)
+    step = 15
+    with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        return ''.join(pool.map(lambda at: some(at, min(at + step, configurations)), range(0, configurations, step)))
+
+
+def main(text: str = __doc__, here: Path = HERE, **what) -> int:
+    a = argparse.ArgumentParser(description=text, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument('--check', action='store_true')
+    a.add_argument('--new', type=Path)
+    a.add_argument('--base', type=Path)
+    a.add_argument('--trace', type=int)
+    o = a.parse_args()
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        if o.new:
+            out = run(ROOT, o.new, tmp, o.trace, True, **what)
+        else:
+            tree = o.base or tmp / 'base'
+            if not o.base:
+                tree.mkdir()
+                unpacked(tree)
+            out = run(tree, tree / 'target/debug/librt_host.a', tmp, o.trace, **what)
+    path = here / 'sums.txt'
+    if o.trace is not None:
+        print(out, end='')
+        return 0
+    if not o.check and not o.new:
+        path.write_text(out, encoding='utf-8', newline='\n')
+        return 0
+    was, now = path.read_text(encoding='utf-8').splitlines(), out.splitlines()
+    other = [w for w, n in zip(was, now) if w != n]
+    print('sums.txt: ' + ('ok' if was == now else f'{len(other)} of {len(was)} configurations differ, first: {other[0] if other else "their number"}'))
+    return 0 if was == now else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

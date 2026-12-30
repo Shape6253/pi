@@ -46,6 +46,40 @@ def desc_pools(read, new: bool) -> str:
     return whole(read(f'{NVN}/nvn_dpool.c'))
 
 
+def memory_pools(read, new: bool) -> str:
+    shared = between(read(f'{NVN}/nvn_internal.h'), '// nvn_shpool.c: shader-code pools', '#endif')
+    text = whole(read(f'{NVN}/nvn_shpool.c')) + whole(read(f'{NVN}/nvn_pool.c'))
+    return shared + re.sub(r'(?m)^__attribute__\(\(weak\)\) .*\n', '', text)
+
+
+def virtual_pools(read, new: bool) -> str:
+    return whole(read(f'{NVN}/nvn_vpool.c'))
+
+
+def cmd_memory(read, new: bool) -> str:
+    return re.sub(r'(?m)^__attribute__\(\(weak\)\) .*\n', '', whole(read(f'{NVN}/nvn_cmdmem.c')))
+
+
+def tex_layout(read, new: bool) -> str:
+    if new:   # the order inside a GOB is no part of the answers
+        return '#undef nvn_tex_layout\n#define nvn_tex_layout(d, l) pn_tex_layout(d, false, l)\n'
+    return re.sub(r'(?m)^#include .*\n', '', read(f'{NVN}/nvn_tex.c'))
+
+
+def flushed_textures(read, new: bool) -> str:
+    return between(read(f'{NVN}/nvn_texture.c'), '// Textures the CPU fills in place', '__attribute__((weak)) int dm_codec_is_video_mem')
+
+
+def earlier(commit: str, header: str) -> str:
+    """A header as it was before that commit took it away"""
+    return subprocess.run(['git', 'show', f'{commit}^:{NVN}/{header}'], cwd=ROOT, capture_output=True, check=True).stdout.decode('utf-8').replace('#pragma once\n', '')
+
+
+def present(read, new: bool) -> str:
+    # the host's functions these stand in for when it is not linked are stubs.c's
+    return re.sub(r'(?m)^__attribute__\(\(weak\)\) \w+ (dm_brightness_now|dm_guest_wait_take|dm_fs_time|dm_movie_playing|dm_fps_(target|target_gen|lock_engine|lock_floor|limit_step))\(.*\n', '', whole(read(f'{NVN}/nvn_present.c')))
+
+
 def device_info(read, new: bool) -> str:
     return re.sub(r'(?m)^__attribute__\(\(weak\)\) int dm_.*\n', '', whole(read(f'{NVN}/nvn_device.c')))
 
@@ -55,6 +89,17 @@ SETS = {
     'programs': (programs, ['', 'diagnostics']),
     'desc_pools': (desc_pools, ['1 300 0 0 0 0', '2 6000 0 0 0 0', '3 6000 2 1 0 0', '4 1500 8 2 1 0', '5 6000 8 0 1 0', '6 40 8 1 1 0', '7 3 2 3 1 0',
                                 '8 300 8 1 1 16384', '9 6000 0 0 0 16384', '10 1500 2 2 1 512', '11 3 2 0 1 4096']),
+    'memory_pools': (memory_pools, ['1 60 1024 8 - - -', '2 60 1024 8 0 1 1', '3 60 1024 8 1 1 -', '4 1300 64 1 - - 1', '5 1400 64 0 0 1 -', '6 400 256 10 - 1 1',
+                                    '7 20 2048 13 1 - 1']),
+    'virtual_pools': (virtual_pools, ['1 2 20 2', '2 12 24 2', '3 40 24 2', '4 40 10 8', '5 160 28 1', '6 6 28 0']),
+    'cmd_memory': (cmd_memory, ['1 4 40000 200 2 - - 0', '2 24 40000 400 2 1 1 0', '3 24 40000 200 0 - - 0', '4 64 40000 2000 1 1 - 0', '5 12 40000 600 2 1 1 1',
+                                '6 64 400000 200 0 - - 0']),
+    'tex_layout': (tex_layout, ['-', '0']),
+    'flushed_textures': (flushed_textures, ['1 60 4096 0 1', '2 3000 65536 0 1', '3 3000 65536 1 0', '4 800 2048 1 2', '5 4000 1000000 1 1', '6 10 64 0 0']),
+    'present': (present, ['1 3000 - 0 1 0 -', '2 3000 DM_SLOWFRAME=1 30 1 0 -', '3 2000 DM_NVN_TSV_CALLS=1;DM_NVN_PROF=1 0 1 0 TSV', '4 2500 DM_SLOWFRAME=1;DM_FPS_HOLD=on 0 1 1 TSV',
+                          '5 2000 DM_NVN_FRAMES=0;DM_LONGFRAME=0;DM_SLOWFRAME=1;DM_NVN_TSV_CALLS=0 0 0 1 TSV', '6 1200 DM_DETCLOCK=16666667;DM_DETCLOCK_PACE=1;DM_MARK_DRAWS=1000 0 1 0 -',
+                          '7 1200 DM_TEST_PRESENT_LAG=7,9;400,30,3;DM_PRESENT_INTERVAL=display;DM_THERMAL_CAP=1 60 1 1 -', '8 20000 DM_THERMAL_CAP=1;DM_LONGFRAME=0 0 1 1 -',
+                          '9 6000 DM_FPS_HOLD=off;DM_PRESENT_HZ=0;DM_LONGFRAME=0 0 1 1 -', '10 6000 DM_PRESENT_INTERVAL=display;DM_LONGFRAME=0 0 1 0 -']),
     'device_info': (device_info, ['']),
 }
 
@@ -69,22 +114,27 @@ def generate(name: str, lib: str | None) -> str:
             tar = subprocess.run(['git', 'archive', BASE, NVN, 'engine/include', PLAT], cwd=ROOT, capture_output=True, check=True).stdout
             with tarfile.open(fileobj=io.BytesIO(tar)) as t:
                 t.extractall(tree, filter='data')
-        text = ''.join(['#define NEW 1\n' if new else '', (here / 'stubs.c').read_text(encoding='utf-8'),
+        stubs = (here / 'stubs.c').read_text(encoding='utf-8')
+        if not new and 'OLD_RULES\n' in stubs:
+            stubs = stubs.replace('OLD_RULES\n', earlier('45065ac86e', 'nvn_fstep.h') + earlier('6b44744891', 'nvn_pace.h'))
+        text = ''.join(['#define NEW 1\n' if new else '', stubs,
                         part(lambda path: (tree / path).read_text(encoding='utf-8'), new), (here / 'inputs.c').read_text(encoding='utf-8')])
         src, exe = Path(os.environ.get('KEEP') or tmp) / f'{name}.c', Path(tmp) / name
         src.write_text(text, encoding='utf-8')
         subprocess.run([os.environ.get('CC', 'cc'), '-w', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
-                        *(f'-I{i}' for i in (tree / NVN, tree / NVN / 'include', tree / 'engine/include', here)), str(src), *([lib] if lib else []),
+                        *(f'-I{i}' for i in (tree / NVN, tree / NVN / 'include', tree / 'engine/include', here)), str(src), *([lib] if lib else []), *re.findall(r'(?m)^// link: (.*)$', text),
                         '-o', str(exe), '-lm', '-lpthread', '-ldl'], check=True)
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}   # what the crate keeps lives as long as the process
         out = ''
         started = []
         for i, args in enumerate(runs):
             files = [open(Path(tmp) / f'{i}.{end}', 'w+b') for end in ('out', 'log')]
-            started.append((args, subprocess.Popen([str(exe), *args.split()], stdout=files[0], stderr=files[1], env=env), files))
+            started.append((args, subprocess.Popen([str(exe), *(f'{tmp}/{i}.tsv' if a == 'TSV' else a for a in args.split())], stdout=files[0], stderr=files[1], env=env), files))
         for args, run, files in started:
             code = run.wait()
             made, log = (f.seek(0) or f.read() for f in files)
+            log = log.replace(b'(nil)', b'0x0')   # a null pointer as Android's libc prints it
+            log = re.sub(rb'(?<=cb=)0x[1-9a-f][0-9a-f]*', b'the callback', log)
             if code:
                 raise SystemExit(f'{name} {args}: exit {code}\n{log[-3000:].decode("utf-8", "replace")}')
             if keep := os.environ.get('KEEP'):

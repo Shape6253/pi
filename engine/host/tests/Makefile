@@ -93,10 +93,8 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_dgate
 	$(B)/t_android_presentpin   # the present's pin only on a serial miss (vka_presentpin.h)
 	$(B)/t_android_imgdecl   # the declared-format scan (vka_imgdecl.h)
-	$(B)/t_android_dynsrc
 	$(B)/t_android_tbstatic   # static texel buffers (vka_tbuf.h vktb_static_step)
 	$(B)/t_android_imgfam   # image families (vka_imgfam.h)
-	$(B)/t_nvn_shpcache
 # A BindProgram record's own copy of the program and its keys (nvn_progsnap.h)
 	$(B)/t_nvn_progsnap
 	$(B)/t_android_t2tpath
@@ -108,9 +106,7 @@ run: $(B)/t_motion $(B)/t_hid $(B)/t_touch $(B)/t_gesture $(B)/t_sf $(B)/t_vorbi
 	$(B)/t_android_raw32
 # uncompressed SPARSE plain-pool tracking and 2D_ARRAY mip mirroring (profile sparse_plain_all)
 	$(B)/t_android_sparse_plain
-	$(B)/t_nvn_levelof
 	$(B)/t_android_pckeep
-	$(B)/t_android_pwlist
 # cross-format compute storage aliasing
 	$(B)/t_android_csalias
 # cube views' layers, NVN cubes as Vulkan faces
@@ -229,10 +225,8 @@ no-host-build: $(addprefix $(B)/,$(NO_HOST_BUILD)) fs-directory audio-device res
 	$(B)/t_android_dgate
 	$(B)/t_android_presentpin   # PEANUTS(upstream-candidate): the present's pin only on a serial miss (vka_presentpin.h)
 	$(B)/t_android_imgdecl   # PEANUTS: the declared-format scan (vka_imgdecl.h)
-	$(B)/t_android_dynsrc
 	$(B)/t_android_tbstatic   # static texel buffers (vka_tbuf.h vktb_static_step)
 	$(B)/t_android_imgfam   # image families (vka_imgfam.h)
-	$(B)/t_nvn_shpcache
 # A BindProgram record's own copy of the program and its keys (nvn_progsnap.h)
 	$(B)/t_nvn_progsnap
 	$(B)/t_android_t2tpath
@@ -243,9 +237,7 @@ no-host-build: $(addprefix $(B)/,$(NO_HOST_BUILD)) fs-directory audio-device res
 	$(B)/t_android_raw32
 # PEANUTS: uncompressed SPARSE plain-pool tracking and 2D_ARRAY mip mirroring (profile sparse_plain_all)
 	$(B)/t_android_sparse_plain
-	$(B)/t_nvn_levelof
 	$(B)/t_android_pckeep
-	$(B)/t_android_pwlist
 # PEANUTS: cross-format compute storage aliasing
 	$(B)/t_android_csalias
 # PEANUTS(upstream-candidate): cube views' layers, NVN cubes as Vulkan faces
@@ -599,7 +591,7 @@ coverage:
 	@$(call cov_export,$(B)/cov)
 # t_android_texcontent joins the list below
 # The Android host's pure parts (engine/host/android): resampler, channel map, SPS size, MediaCodec picture layouts; gamepad / touch / sensor mapping
-run: $(B)/t_android_av $(B)/t_android_input $(B)/t_android_shlib $(B)/t_android_spvpatch $(B)/t_android_imgmem $(B)/t_android_zshare $(B)/t_android_mapbudget $(B)/t_android_psogate $(B)/t_android_psoguard $(B)/t_android_ppcover $(B)/t_android_wbfollow $(B)/t_android_pckeep $(B)/t_android_pwlist $(B)/t_android_ovl $(B)/t_android_pace $(B)/t_android_skipwarn $(B)/t_android_gmem $(B)/t_android_fpenv $(B)/t_android_qsched $(B)/t_android_poolslot $(B)/t_android_prepass $(B)/t_android_tlsig $(B)/t_android_texown $(B)/t_android_texcontent $(B)/t_android_memu $(B)/t_android_auto $(B)/t_android_dgate $(B)/t_android_presentpin $(B)/t_android_glattr $(B)/t_android_imgdecl $(B)/t_android_dynsrc   # PEANUTS: t_android_glattr, t_android_imgdecl $(B)/t_android_compwake
+run: $(B)/t_android_av $(B)/t_android_input $(B)/t_android_shlib $(B)/t_android_spvpatch $(B)/t_android_imgmem $(B)/t_android_zshare $(B)/t_android_mapbudget $(B)/t_android_psogate $(B)/t_android_psoguard $(B)/t_android_ppcover $(B)/t_android_wbfollow $(B)/t_android_pckeep $(B)/t_android_ovl $(B)/t_android_pace $(B)/t_android_skipwarn $(B)/t_android_gmem $(B)/t_android_fpenv $(B)/t_android_qsched $(B)/t_android_poolslot $(B)/t_android_prepass $(B)/t_android_tlsig $(B)/t_android_texown $(B)/t_android_texcontent $(B)/t_android_memu $(B)/t_android_auto $(B)/t_android_dgate $(B)/t_android_presentpin $(B)/t_android_glattr $(B)/t_android_imgdecl   # PEANUTS: t_android_glattr, t_android_imgdecl $(B)/t_android_compwake
 $(B)/t_android_av: t_android_av.c ../android/av_android.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(WEAK_HOST) -o $@ t_android_av.c
 # plat/movie_avc_android.c on Linux against a stand-in MediaCodec (stub_media/): the measured H.264 reorder bound
@@ -652,10 +644,6 @@ run: $(B)/t_android_pwquiesce
 # The preparing step's pairs without the pixel-input cover pairs (rt-pso/src/ppcover.rs; vka_pso.c pcl_open)
 $(B)/t_android_ppcover: t_android_ppcover.c ../../include/pn_pso.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_ppcover.c $(call RT_LINK,pso)
-# The shader-code pool lookup's remembered answers against a plain search (nvn_shpcache.h; nvn_shpool.c shp_find)
-$(B)/t_nvn_shpcache: t_nvn_shpcache.c ../../gfx/nvn/nvn_shpcache.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_nvn_shpcache.c
-run: $(B)/t_nvn_shpcache
 # A BindProgram record keeps its own copy of the program and its stage keys: the game may finalize the program and reuse its memory before the replay reads the record (nvn_progsnap.h)
 $(B)/t_nvn_progsnap: t_nvn_progsnap.c ../../gfx/nvn/nvn_progsnap.h ../../gfx/nvn/nvn_obj.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I../../gfx/nvn/include -o $@ t_nvn_progsnap.c
@@ -672,10 +660,6 @@ run: $(B)/t_android_depth_resolve
 $(B)/t_android_cmdhandle: t_android_cmdhandle.c $(VKA)/vka_cmdhandle.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_cmdhandle.c
 run: $(B)/t_android_cmdhandle
-# A texture over the mip levels of another is those levels (nvn_tex.c nvn_tex_level_of; vka_tex.c level children)
-$(B)/t_nvn_levelof: t_nvn_levelof.c ../../gfx/nvn/nvn_tex.c ../../gfx/nvn/nvn_tex.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_nvn_levelof.c ../../gfx/nvn/nvn_tex.c
-run: $(B)/t_nvn_levelof
 # The background pipeline compiles' gate: slots by MemAvailable and the maps' headroom, the frame's compiles before prewarm's and the optimizer's (vka_psogate.h; vka_pso.c gate_enter)
 # A tracked texture the GPU wrote follows the CPU's writes again once its copy-back into the storage has run (rt-texture/src/writeback.rs; vka_tex_sync.c, the prepare's scan)
 $(B)/t_android_wbfollow: t_android_wbfollow.c ../../include/pn_texture.h $(RT_LIB) | $(B)
@@ -709,19 +693,13 @@ $(B)/t_android_presentpin: t_android_presentpin.c $(VKA)/vka_presentpin.h | $(B)
 # the storage image formats a module declares, by set 0 binding (vka_imgdecl.h vkid_spv_scan)
 $(B)/t_android_imgdecl: t_android_imgdecl.c $(VKA)/vka_imgdecl.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_imgdecl.c
-# Where a shader's dynamic texture handles come from (vka_dynsrc.h vkds_prove): the replay loads Ryujinx's fallback arrays only for handles from c2's tables
-$(B)/t_android_dynsrc: t_android_dynsrc.c $(VKA)/vka_dynsrc.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_dynsrc.c
 # the colour targets a draw that writes no colour is given on Qualcomm's driver (rt-pso/src/zonly.rs; vka_pso.c DM_VK_DEPTH_ONLY_BLEND)
 $(B)/t_android_zonly: t_android_zonly.c ../../include/pn_pso.h $(RT_LIB) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_zonly.c $(call RT_LINK,pso)
 run: $(B)/t_android_zonly
-# The pipeline cache stamp: which file a run reads after a shader library update (rt-pso/src/stamp.rs; vka_pso.c pc_open_once)
+# The pipeline cache stamp: which file a run reads after a shader library update (rt-pso/src/stamp.rs; rt-vk-backend/src/pipeline/cache.rs)
 $(B)/t_android_pckeep: t_android_pckeep.c $(RT_LIB) ../../include/pn_pso.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_pckeep.c $(call RT_LINK,pso)
-# The prewarm list's records and the profiles' seed lists (vka_pwlist.h; vka_pso.c pw_*): a seed of another key layout fails here, not silently on the phone
-$(B)/t_android_pwlist: t_android_pwlist.c $(RT_LIB) ../../include/pn_pso.h $(VKA)/vka_pwlist.h $(VKA)/vka_gkey.h $(wildcard ../../games/*/vk_prewarm.bin) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -DGAMES_DIR='"$(abspath ../../../games)"' -o $@ t_android_pwlist.c $(call RT_LINK,pso)
 # cross-format compute storage aliasing (vka_csalias.h; vka_draw.c cs_img_alias_prep)
 run: $(B)/t_android_csalias
 $(B)/t_android_csalias: t_android_csalias.c $(VKA)/vka_csalias.h | $(B)
@@ -1144,22 +1122,6 @@ peanuts-audren-svc: $(B)/t_peanuts_audren_svc
 peanuts-host: peanuts-audren-svc
 $(B)/t_peanuts_audren_svc: t_peanuts_audren_svc.c ../hle_audren_svc.c ../hle_sf.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -fsanitize=address,undefined $(PN_ASIF) -D_GNU_SOURCE -I.. $(GINC) -o $@ t_peanuts_audren_svc.c -lpthread -lm
-# t_peanuts_swhot: Smoother next start's file of the pipelines a game's runs used (engine/peanuts/peanuts_swhot.h, vka_pso.c sw_*): the set, the file's check, the save's
-# merge (this run first, the runs before by age, aged out, at most PN_SW_MAX) and the prewarm's order (the runs' records first, mesh records in front)
-.PHONY: peanuts-swhot
-peanuts-swhot: $(B)/t_peanuts_swhot
-	$(B)/t_peanuts_swhot
-peanuts-host: peanuts-swhot
-$(B)/t_peanuts_swhot: t_peanuts_swhot.c ../../peanuts/peanuts_swhot.h | $(B)
-	$(CLANG) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ t_peanuts_swhot.c
-# t_peanuts_swtf: its file of the transform feedback capture pipelines (engine/peanuts/peanuts_swtf.h, vka_pso.c sw_tf_*): an entry's check, the file's, the run's table,
-# the save's choice (the entries the .hot file keeps) and a variant made ahead checked at its first use against the layout of this run's control section (rt-pso)
-.PHONY: peanuts-swtf
-peanuts-swtf: $(B)/t_peanuts_swtf
-	$(B)/t_peanuts_swtf
-peanuts-host: peanuts-swtf
-$(B)/t_peanuts_swtf: t_peanuts_swtf.c ../../peanuts/peanuts_swtf.h ../../peanuts/peanuts_swhot.h $(VKA)/vka_pwlist.h $(VKA)/vka_gkey.h $(VKA)/vka_tf.h $(RT_LIB) ../../include/pn_pso.h | $(B)
-	$(CLANG) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined -o $@ t_peanuts_swtf.c $(call RT_LINK,pso)
 # SetThreadActivity / GetThreadContext3 against a guest thread blocked in a native wait (h_oe_PopMsg / dm_host_lock)
 .PHONY: pause-native-wait
 pause-native-wait: $(B)/t_pause_native_wait

@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 davdxpx
+// What the texture code cut out of vka_tex.c and vka_tbuf.c uses of the replay, small enough to run without one (generate.py)
+#define _GNU_SOURCE
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <vulkan/vulkan_core.h>
+#include "nvn_obj.h"
+#include "../tex/nvn_deswizzle.h"
+#include "dmsh_abi_vk.h"
+#include "pn_engine_config.h"
+#include "pn_gpu_hal.h"
+#include "pn_texture.h"
+#ifdef NEW
+#include "pn_vk_backend.h"
+#endif
+
+// The check sum of all that is made: 32-bit words
+static uint64_t sum = 0xcbf29ce484222325, said;   // the log lines have a sum of their own: they are in order among themselves, not among the Vulkan calls
+static void put(uint32_t w) {
+    sum = (sum ^ w) * 0x100000001b3;
+    sum ^= sum >> 32;
+}
+static void put64(uint64_t w) { put((uint32_t)w); put((uint32_t)(w >> 32)); }
+static void put_float(float f) {
+    uint32_t w;
+    memcpy(&w, &f, 4);
+    put(w);
+}
+static void put_text(const char *s) {
+    for (; *s; s++) put((uint8_t)*s);
+    put(0);
+}
+static void log_line(char kind, const char *format, ...) {
+    char text[1024];
+    va_list a;
+    va_start(a, format);
+    vsnprintf(text, sizeof text, format, a);
+    va_end(a);
+    uint64_t calls = sum;
+    sum = said;
+    put(kind);
+    put_text(text);
+    said = sum;
+    sum = calls;
+}
+#define VLOG(...) log_line('L', __VA_ARGS__)
+#define VRED(...) log_line('R', __VA_ARGS__)
+static int vka_red_repeat(void) { return 3; }
+#define VRED_ONCE(...) do { static _Atomic int once_; if (atomic_fetch_add(&once_, 1) < vka_red_repeat()) VRED(__VA_ARGS__); } while (0)
+
+// The configuration
+static struct PnLiveControls live;
+static struct PnLiveControls *vka_rt_live(void) { return &live; }
+#define LIVE(f) atomic_load_explicit(&live.f, memory_order_relaxed)
+#define TEX_LIVE_BOOL(f, def) ((int)LIVE(f))
+#define TBUF_LIVE_BOOL(f, def) ((int)LIVE(f))
+#define TBUF_LIVE_I32(f, def) ((int)LIVE(f))
+#define TEX_DBG_LIVE_BOOL(bit, f, def) ((LIVE(debug_flags) & (bit)) && LIVE(f))
+#define TEX_DBG_BIT_SAMP_LOG (UINT64_C(1) << 24)
+
+// The replay around it. In it these are in other files than the code cut out: not inlined here either, for the times
+#define ELSEWHERE static __attribute__((noinline))
+static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t frame = 1, retire_fence = 1, memory_seed;
+static _Atomic uint32_t vka_seg_gen;
+static uint64_t mix(uint64_t x) {
+    x = (x ^ memory_seed) * 0x9e3779b97f4a7c15;
+    return x ^ x >> 29;
+}
+ELSEWHERE uint64_t vka_frame(void) { return frame; }
+ELSEWHERE uint64_t vka_retire_fence(void) { return retire_fence; }
+static struct { void (*done)(void *); void *arg; } pending[1 << 14];
+static uint32_t npending;
+static void run_pending(void) {
+    for (uint32_t i = 0; i < npending; i++) pending[i].done(pending[i].arg);
+    npending = 0;
+}
+ELSEWHERE void vka_after(uint64_t fence, void (*done)(void *), void *arg) {
+    put(1);
+    put64(fence);
+    if (npending == sizeof pending / sizeof *pending) run_pending();
+    pending[npending].done = done;
+    pending[npending++].arg = arg;
+}
+static void vka_barrier_at(VkCommandBuffer cb, const char *file, int at) { put(2); put64((uintptr_t)cb); }
+#define vka_barrier(cb) vka_barrier_at(cb, "", 0)
+ELSEWHERE uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {
+    put(3);
+    put(bits);
+    put(want);
+    put(avoid);
+    return want ? (bits & 1 ? 0 : UINT32_MAX) : bits ? (uint32_t)__builtin_ctz(bits) : UINT32_MAX;
+}
+ELSEWHERE uint64_t vka_gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {   // some memory is not placed, some only in part, some at an odd offset
+    uint64_t m = mix(addr >> 16);
+    *buf = (VkBuffer)(uintptr_t)(0x1000 + m % 7);
+    *off = (addr & 0xfffff) + (m >> 8 & 15 ? 0 : 4);
+    return m >> 16 & 15 ? len + (m >> 24 & 1) : m >> 20 & 1 ? 0 : len / 2;
+}
+static void vka_mem_describe(uint64_t addr, char *out, size_t n) { snprintf(out, n, "segment %llx", (unsigned long long)mix(addr)); }
+static void vka_tex_gw_opaque(uint64_t addr, uint64_t n) { put(4); put64(addr); put64(n); }
+static uint32_t device_features;   // which device this process has: what it can do with a format is asked once
+static int bcn_quirk;   // can come after the first use of a format
+ELSEWHERE int vka_bcn_is_nvn(int f) { return f >= 0x41 && f <= 0x50; }
+ELSEWHERE int vka_hal_bcn_needs_fallback(int f) { return vka_bcn_is_nvn(f) && bcn_quirk >> (f & 7) & 1; }
+ELSEWHERE uint32_t vka_hal_quirks(void) { return bcn_quirk & 256 ? PN_QUIRK_NO_NATIVE_BCN : 0; }
+ELSEWHERE int vka_hal_bcn_native(void) { return bcn_quirk >> 9 & 1; }
+
+// The registered buffer textures, by ID
+enum { TEXTURES = 1024 };
+static struct { uint64_t addr; uint32_t elems; int format; } textures[TEXTURES];
+ELSEWHERE int vka_tex_id_buffer(int id, uint64_t *addr, uint32_t *elems, int *format) {
+    if (id <= 0 || id >= TEXTURES || !textures[id].addr) return 0;
+    *addr = textures[id].addr;
+    *elems = textures[id].elems;
+    *format = textures[id].format;
+    return 1;
+}
+ELSEWHERE int vka_tex_id_is_buffer(int id) { return id > 0 && id < TEXTURES && textures[id].addr; }
+
+// Vulkan: each call is its number and its arguments; now and then one fails
+static struct { VkPhysicalDevice pd; VkDevice dev; VkPhysicalDeviceProperties props; int minmax; uint32_t qf; VkQueue q; pthread_mutex_t qmu; } V = {
+    (VkPhysicalDevice)0x10, (VkDevice)0x20, .qf = 3, .q = (VkQueue)0x50, .qmu = PTHREAD_MUTEX_INITIALIZER};
+static uint64_t ncalls, handles = 0x100, count[8];
+static uint32_t fail_every;
+static int steady;   // every memory type will do
+static VkDescriptorSet g_set = (VkDescriptorSet)0x30;
+static VkResult made(uint64_t *out, VkResult failure) {
+    if (fail_every && ++ncalls % fail_every == 0) return failure;
+    *out = ++handles;
+    return VK_SUCCESS;
+}
+static void next_list(const void *next) {
+    const VkImageFormatListCreateInfo *l = next;
+    if (!l) { put(0); return; }
+    put(l->sType);
+    if (l->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) { put(((const VkSamplerReductionModeCreateInfo *)next)->reductionMode); return; }
+    for (uint32_t i = 0; i < l->viewFormatCount; i++) put(l->pViewFormats[i]);
+}
+static void format_properties(VkPhysicalDevice pd, VkFormat f, VkFormatProperties *p) {
+    uint32_t m = (f * 0x9e3779b1u) ^ (device_features * 0x85ebca77u);   // no part of the sums: how often it is asked is not
+    m ^= m >> 15;
+    VkFormatFeatureFlags image = (m & 7 ? 0x8001 : m >> 3 & 1 ? 0x8000 : 0) | (m >> 4 & 3 ? 0x1000 : 0) | (m >> 6 & 1 ? 0x10000 : 0) | (m >> 7 & 1 ? 2 : 0);
+    if (f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_X8_D24_UNORM_PACK32) image = device_features & 1 ? 0 : 0x8201;
+    *p = (VkFormatProperties){0, image, m >> 8 & 7 ? 0x18 : m >> 11 & 1 ? 0x8 : 0};
+}
+static VkResult create_sampler(VkDevice d, const VkSamplerCreateInfo *i, const VkAllocationCallbacks *a, VkSampler *o) {
+    put(11);
+    put(i->sType); next_list(i->pNext); put(i->flags); put(i->magFilter); put(i->minFilter); put(i->mipmapMode); put(i->addressModeU); put(i->addressModeV); put(i->addressModeW);
+    put_float(i->mipLodBias); put(i->anisotropyEnable); put_float(i->maxAnisotropy); put(i->compareEnable); put(i->compareOp); put_float(i->minLod); put_float(i->maxLod);
+    put(i->borderColor); put(i->unnormalizedCoordinates);
+    count[0]++;
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+static VkResult create_buffer_view(VkDevice d, const VkBufferViewCreateInfo *i, const VkAllocationCallbacks *a, VkBufferView *o) {
+    put(12);
+    put(i->sType); next_list(i->pNext); put(i->flags); put64((uintptr_t)i->buffer); put(i->format); put64(i->offset); put64(i->range);
+    count[1]++;
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+static void destroy_buffer_view(VkDevice d, VkBufferView v, const VkAllocationCallbacks *a) { put(13); put64((uintptr_t)v); count[2]++; }
+static VkResult create_image(VkDevice d, const VkImageCreateInfo *i, const VkAllocationCallbacks *a, VkImage *o) {
+    put(14);
+    put(i->sType); next_list(i->pNext); put(i->flags); put(i->imageType); put(i->format); put(i->extent.width); put(i->extent.height); put(i->extent.depth); put(i->mipLevels);
+    put(i->arrayLayers); put(i->samples); put(i->tiling); put(i->usage); put(i->sharingMode); put(i->queueFamilyIndexCount); put64((uintptr_t)i->pQueueFamilyIndices);
+    put(i->initialLayout);
+    count[3]++;
+    return made((uint64_t *)o, VK_ERROR_FORMAT_NOT_SUPPORTED);
+}
+static void destroy_image_(VkDevice d, VkImage v, const VkAllocationCallbacks *a) { put(15); put64((uintptr_t)v); count[4]++; }
+static void image_requirements(VkDevice d, VkImage v, VkMemoryRequirements *r) {
+    put(16);
+    put64((uintptr_t)v);
+    uint64_t m = mix((uintptr_t)v);
+    *r = (VkMemoryRequirements){(m & 0xffffff) + 1, 256, steady ? 15 : (uint32_t)(m >> 32 & 15)};
+}
+static VkResult allocate_memory(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *o) {
+    put(17);
+    put(i->sType); next_list(i->pNext); put64(i->allocationSize); put(i->memoryTypeIndex);
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+static uint64_t gone;   // what is given back: in which order is no part of the sums
+static void free_memory(VkDevice d, VkDeviceMemory v, const VkAllocationCallbacks *a) { gone += mix((uintptr_t)v); }
+static VkResult bind_image_memory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize off) {
+    uint64_t unused;
+    put(19);
+    put64((uintptr_t)i); put64((uintptr_t)m); put64(off);
+    return made(&unused, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+static void put_range(const VkImageSubresourceRange *r) { put(r->aspectMask); put(r->baseMipLevel); put(r->levelCount); put(r->baseArrayLayer); put(r->layerCount); }
+static VkResult create_image_view(VkDevice d, const VkImageViewCreateInfo *i, const VkAllocationCallbacks *a, VkImageView *o) {
+    put(20);
+    put(i->sType); next_list(i->pNext); put(i->flags); put64((uintptr_t)i->image); put(i->viewType); put(i->format); put(i->components.r); put(i->components.g); put(i->components.b);
+    put(i->components.a); put_range(&i->subresourceRange);
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+static void destroy_image_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { put(21); put64((uintptr_t)v); }
+// Reading texels back: one buffer at a time, filled when the copy into it is submitted
+static uint8_t *mapped;
+static uint64_t mapped_size;
+static uint32_t begun, waited;
+static VkResult create_buffer(VkDevice d, const VkBufferCreateInfo *i, const VkAllocationCallbacks *a, VkBuffer *o) {
+    put(40);
+    put(i->sType); next_list(i->pNext); put(i->flags); put64(i->size); put(i->usage); put(i->sharingMode); put(i->queueFamilyIndexCount); put64((uintptr_t)i->pQueueFamilyIndices);
+    mapped_size = i->size;
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+static void destroy_buffer(VkDevice d, VkBuffer v, const VkAllocationCallbacks *a) { gone += mix((uintptr_t)v); }
+static void buffer_requirements(VkDevice d, VkBuffer v, VkMemoryRequirements *r) {
+    put(41);
+    put64((uintptr_t)v);
+    uint64_t m = mix((uintptr_t)v);
+    *r = (VkMemoryRequirements){mapped_size + (m & 255), 256, steady || m >> 32 & 7 ? 15 : 14};
+}
+static VkResult bind_buffer_memory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize off) {
+    uint64_t unused;
+    put(42);
+    put64((uintptr_t)b); put64((uintptr_t)m); put64(off);
+    return made(&unused, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+static VkResult map_memory(VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize n, VkMemoryMapFlags f, void **p) {
+    uint64_t unused;
+    put(43);
+    put64((uintptr_t)m); put64(off); put64(n); put(f);
+    free(mapped);
+    *p = mapped = malloc(mapped_size);
+    return made(&unused, VK_ERROR_MEMORY_MAP_FAILED);
+}
+static VkResult create_command_pool(VkDevice d, const VkCommandPoolCreateInfo *i, const VkAllocationCallbacks *a, VkCommandPool *o) {
+    put(44);
+    put(i->sType); next_list(i->pNext); put(i->flags); put(i->queueFamilyIndex);
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+static VkResult allocate_command_buffers(VkDevice d, const VkCommandBufferAllocateInfo *i, VkCommandBuffer *o) {
+    put(45);
+    put(i->sType); next_list(i->pNext); put64((uintptr_t)i->commandPool); put(i->level); put(i->commandBufferCount);
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+static VkResult create_fence(VkDevice d, const VkFenceCreateInfo *i, const VkAllocationCallbacks *a, VkFence *o) {
+    put(46);
+    put(i->sType); next_list(i->pNext); put(i->flags);
+    return made((uint64_t *)o, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+static VkResult reset_fences(VkDevice d, uint32_t n, const VkFence *f) { put(47); put(n); put64((uintptr_t)*f); return VK_SUCCESS; }
+static VkResult reset_command_buffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) { put(48); put64((uintptr_t)cb); put(f); return VK_SUCCESS; }
+static VkResult begin_command_buffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *i) {
+    put(49);
+    put64((uintptr_t)cb); put(i->sType); next_list(i->pNext); put(i->flags); put64((uintptr_t)i->pInheritanceInfo);
+    begun++;
+    return VK_SUCCESS;
+}
+static VkResult end_command_buffer(VkCommandBuffer cb) { put(50); put64((uintptr_t)cb); return VK_SUCCESS; }
+static void put_layers(const VkImageSubresourceLayers *l) { put(l->aspectMask); put(l->mipLevel); put(l->baseArrayLayer); put(l->layerCount); }
+static void put_offset(const VkOffset3D *o) { put(o->x); put(o->y); put(o->z); }
+static void cmd_blit_image(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageBlit *b, VkFilter f) {
+    put(51);
+    put64((uintptr_t)cb); put64((uintptr_t)s); put(sl); put64((uintptr_t)d); put(dl); put(n); put(f);
+    put_layers(&b->srcSubresource); put_offset(b->srcOffsets); put_offset(b->srcOffsets + 1); put_layers(&b->dstSubresource); put_offset(b->dstOffsets); put_offset(b->dstOffsets + 1);
+}
+static void cmd_copy_image_to_buffer(VkCommandBuffer cb, VkImage i, VkImageLayout l, VkBuffer b, uint32_t n, const VkBufferImageCopy *c) {
+    put(52);
+    put64((uintptr_t)cb); put64((uintptr_t)i); put(l); put64((uintptr_t)b); put(n);
+    for (; n--; c++) {
+        put64(c->bufferOffset); put(c->bufferRowLength); put(c->bufferImageHeight); put_layers(&c->imageSubresource); put_offset(&c->imageOffset);
+        put(c->imageExtent.width); put(c->imageExtent.height); put(c->imageExtent.depth);
+    }
+}
+static uint64_t nreads;
+static VkResult queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *i, VkFence f) {
+    put(53);
+    put64((uintptr_t)q); put(n); put(i->sType); next_list(i->pNext); put(i->waitSemaphoreCount); put(i->commandBufferCount); put64((uintptr_t)*i->pCommandBuffers); put(i->signalSemaphoreCount);
+    put64((uintptr_t)f);
+    if (nreads % 97 == 5) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (uint64_t k = 0; k < mapped_size; k++) mapped[k] = (uint8_t)(mix(k / 8 ^ nreads << 32) >> k % 8 * 8);
+    return VK_SUCCESS;
+}
+static VkResult wait_for_fences(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t ns) {
+    put(54);
+    put(n); put64((uintptr_t)*f); put(all); put64(ns);
+    waited++;
+    return nreads % 89 == 7 ? VK_TIMEOUT : VK_SUCCESS;
+}
+static void cmd_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb,
+                                 const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i) {
+    put(22);
+    put64((uintptr_t)cb); put(src); put(dst); put(f); put(nm); put(nb); put(ni);
+    for (; nm--; m++) { put(m->sType); put64((uintptr_t)m->pNext); put(m->srcAccessMask); put(m->dstAccessMask); }
+    for (; ni--; i++) {
+        put(i->sType); put64((uintptr_t)i->pNext); put(i->srcAccessMask); put(i->dstAccessMask); put(i->oldLayout); put(i->newLayout); put(i->srcQueueFamilyIndex);
+        put(i->dstQueueFamilyIndex); put64((uintptr_t)i->image); put_range(&i->subresourceRange);
+    }
+}
+static void cmd_copy_buffer_to_image(VkCommandBuffer cb, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy *c) {
+    put(23);
+    put64((uintptr_t)cb); put64((uintptr_t)b); put64((uintptr_t)i); put(l); put(n);
+    for (; n--; c++) {
+        put64(c->bufferOffset); put(c->bufferRowLength); put(c->bufferImageHeight); put(c->imageSubresource.aspectMask); put(c->imageSubresource.mipLevel);
+        put(c->imageSubresource.baseArrayLayer); put(c->imageSubresource.layerCount); put(c->imageOffset.x); put(c->imageOffset.y); put(c->imageOffset.z);
+        put(c->imageExtent.width); put(c->imageExtent.height); put(c->imageExtent.depth);
+    }
+    count[5]++;
+}
+static void update_descriptor_sets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    put(24);
+    put(n);
+    for (; n--; w++) {
+        put64((uintptr_t)w->dstSet); put(w->dstBinding); put(w->dstArrayElement); put(w->descriptorCount); put(w->descriptorType); put64((uintptr_t)w->pImageInfo->sampler);
+        put64((uintptr_t)w->pImageInfo->imageView); put(w->pImageInfo->imageLayout);
+    }
+}
+static const struct {
+    PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties;
+    PFN_vkCreateSampler vkCreateSampler;
+    PFN_vkCreateBufferView vkCreateBufferView;
+    PFN_vkDestroyBufferView vkDestroyBufferView;
+    PFN_vkCreateImage vkCreateImage;
+    PFN_vkDestroyImage vkDestroyImage;
+    PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements;
+    PFN_vkAllocateMemory vkAllocateMemory;
+    PFN_vkFreeMemory vkFreeMemory;
+    PFN_vkBindImageMemory vkBindImageMemory;
+    PFN_vkCreateImageView vkCreateImageView;
+    PFN_vkDestroyImageView vkDestroyImageView;
+    PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
+    PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage;
+    PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets;
+    PFN_vkCreateBuffer vkCreateBuffer;
+    PFN_vkDestroyBuffer vkDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements;
+    PFN_vkBindBufferMemory vkBindBufferMemory;
+    PFN_vkMapMemory vkMapMemory;
+    PFN_vkCreateCommandPool vkCreateCommandPool;
+    PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
+    PFN_vkCreateFence vkCreateFence;
+    PFN_vkResetFences vkResetFences;
+    PFN_vkResetCommandBuffer vkResetCommandBuffer;
+    PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+    PFN_vkEndCommandBuffer vkEndCommandBuffer;
+    PFN_vkCmdBlitImage vkCmdBlitImage;
+    PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer;
+    PFN_vkQueueSubmit vkQueueSubmit;
+    PFN_vkWaitForFences vkWaitForFences;
+} vk = {
+    format_properties, create_sampler, create_buffer_view, destroy_buffer_view, create_image, destroy_image_, image_requirements, allocate_memory, free_memory, bind_image_memory,
+    create_image_view, destroy_image_view, cmd_pipeline_barrier, cmd_copy_buffer_to_image, update_descriptor_sets, create_buffer, destroy_buffer, buffer_requirements,
+    bind_buffer_memory, map_memory, create_command_pool, allocate_command_buffers, create_fence, reset_fences, reset_command_buffer, begin_command_buffer, end_command_buffer,
+    cmd_blit_image, cmd_copy_image_to_buffer, queue_submit, wait_for_fences,
+};

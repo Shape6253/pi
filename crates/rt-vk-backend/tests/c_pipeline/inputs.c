@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 davdxpx
+// The devices, switches and draws the harness makes pipelines for (generate.py). Every configuration runs in processes of its own, again over the
+// files the run before left: the first ones twice, the next ones three times, shorter, with the files or the shader library changed in between,
+// and the last ones with the pipelines of the lists made ahead and what the runs before used (Smoother next start), some of it damaged or of
+// another driver. Nothing here is asynchronous: what several threads do has no one order to compare.
+static int keep_pct = 50;
+static uint64_t by_stage[8][1024];
+static uint32_t nstage[8];
+static uint64_t of_stage(int stage) { return nstage[stage] ? by_stage[stage][below(nstage[stage])] : 0; }
+
+static void pipeline_device(uint32_t at) {
+    V.push_desc = !one_in(4); V.max_push = one_in(3) ? 8 : 32; V.vin_dyn = !one_in(3); V.fb_loop = below(2); V.depth_clamp = below(2); V.cache_ctl = below(2);
+    V.props.vendorID = 0x5143; V.props.deviceID = 0x43051401; V.props.driverVersion = 512 << 22 | 744 << 12;
+    memset(V.props.pipelineCacheUUID, 0x5a, 16);
+    vk.vkCreateDescriptorSetLayout = make_set_layout; vk.vkCreatePipelineLayout = make_layout; vk.vkDestroyPipelineLayout = drop_layout;
+    vk.vkCreatePipelineCache = make_cache; vk.vkDestroyPipelineCache = drop_cache; vk.vkGetPipelineCacheData = cache_data; vk.vkMergePipelineCaches = merge_caches;
+    vk.vkCreateGraphicsPipelines = make_graphics; vk.vkCreateComputePipelines = make_compute; vk.vkDestroyPipeline = drop_pipeline;
+    vk.vkGetPhysicalDeviceFormatProperties = format_properties; vk.vkGetPhysicalDeviceProperties2 = device_properties; vk.vkGetDeviceProcAddr = device_function;
+    classic = one_in(4);
+    defaults.push_desc_force_off = one_in(4); defaults.push_desc_profile_off = one_in(4); defaults.depth_only_blend = below(2); defaults.terrain_normal_centroid = below(2);
+    defaults.prewarm_threads = 0; defaults.cs_warm = 0;
+    has_live = !one_in(4); has_cfg = 1;
+    if (has_live) atomic_store(&live.push_desc, switched());
+    atomic_store(&live.skip_ndve, below(2));
+    cfg.pso.prewarm = 0; cfg.pso.cs_warm = 0; cfg.pso.pso_async = 0; cfg.pso.pso_prep = 0; cfg.pso.cs_lane = 0;
+    cfg.pso.depth_only_blend = switched(); cfg.pso.pcache_disabled = one_in(10); cfg.pso.prewarm_why = (int)below(2) * 64;
+    guest_fp = one_in(12); str_tag = at % 3 ? NULL : "turnip";
+}
+static int shaders_of_a_draw(vka_shader *sh[VKA_NSTAGE]) {
+    static const int nvn[8] = {0, 3, 4, 2, 1, 5, 6, 7};   // by DMSH_VK_STAGE_*
+    memset(sh, 0, VKA_NSTAGE * sizeof *sh);
+    int mesh = V.mesh && one_in(4), stages[4] = {mesh ? DMSH_VK_STAGE_MS : DMSH_VK_STAGE_VS, one_in(8) ? -1 : DMSH_VK_STAGE_FS, -1, -1};
+    if (mesh) stages[2] = one_in(2) ? DMSH_VK_STAGE_TS : -1;
+    else if (one_in(4)) stages[2] = DMSH_VK_STAGE_GS;
+    else if (one_in(5)) { stages[2] = DMSH_VK_STAGE_TCS; stages[3] = DMSH_VK_STAGE_TES; }
+    for (int i = 0; i < 4; i++) {
+        if (stages[i] < 0) continue;
+        vka_shader *s = NULL;
+        for (int t = 0; t < 12 && !s; t++) s = vka_shader_by_key(of_stage(stages[i]));
+        if (!s) return i > 1;
+        sh[nvn[stages[i]]] = s;
+    }
+    return 1;
+}
+static void state_of_a_draw(vka_shader *const sh[VKA_NSTAGE], vka_gkey *k) {
+    static const uint32_t formats[] = {37, 44, 97, 98, 76, 41, 122, 95, 13, 20, 109, 0}, depths[] = {0, 126, 129, 130, 124};
+    memset(k, 0, sizeof *k);
+    k->ncolor = below(9);
+    int masked = one_in(4);
+    for (int i = 0; i < k->ncolor; i++) {
+        k->cfmt[i] = formats[below(12)];
+        k->att[i].en = below(2); k->att[i].src = below(19); k->att[i].dst = below(19); k->att[i].op = below(5); k->att[i].srca = below(19); k->att[i].dsta = below(19); k->att[i].opa = below(5);
+        k->att[i].mask = masked ? 0 : below(16);
+    }
+    k->dfmt = depths[below(5)]; k->sfmt = k->dfmt > 126 ? k->dfmt : 0;
+    k->samples = 1u << below(3); k->topo = below(11); k->poly_mode = one_in(5) ? below(3) : 0; k->depth_clamp = below(2); k->a2c = one_in(4);
+    k->logic_en = one_in(8); k->logic_op = below(16); k->gl_depth = below(2);
+    k->fs_variant = one_in(3) ? below(5) : 0; k->alpha_func = one_in(3) ? below(9) : 0;
+    k->gs_fx = sh[2] && sh[2]->gs_fx > 0 && below(2);
+    if (one_in(5)) { k->vin_u = some(7); k->vin_s = some(15) & ~k->vin_u; }
+    if (sh[3] || sh[4]) k->patch_cp = below(5);
+    if (one_in(5)) for (int i = 0; i < 5; i++) { k->tex_u[i] = some(7); k->tex_s[i] = some(15) & ~k->tex_u[i]; }
+    k->vin_static = !V.vin_dyn;
+    if (k->vin_static) {
+        for (int i = 0; i < 32; i++) if (one_in(6)) { k->va[i].used = 1; k->va[i].fmt = formats[below(11)]; k->va[i].offset = 4 * below(32); k->va[i].binding = below(33); }
+        for (int i = 0; i < 33; i++) if (one_in(6)) { k->vb[i].used = 1; k->vb[i].stride = 4 * below(64); k->vb[i].divisor = below(4); }
+    }
+}
+static void said_layout(const char *what, int ok, const vka_layout *l) {
+    said("%s %d: %llu, set %llu, push %d, %u descriptors", what, ok, (unsigned long long)(uintptr_t)l->layout, (unsigned long long)(uintptr_t)l->set0, l->push, l->ndesc);
+}
+static void said_files(const char *dir) {
+    static const char *const names[] = {"own.bin", "own.bin.lib", "own.bin.keys", "vk_pipelines.bin", "vk_pipelines.bin.lib", "vk_pipelines-fp0.bin.tmp", "vk_pipelines-fp0.bin.lib.tmp", "vk_pipelines-fp0.bin", "vk_pipelines-fp0.bin.lib", "vk_pipelines-turnip-fp0.bin", "vk_pipelines-turnip-fp0.bin.lib", "vk_pipelines.keys", "vk_pipelines.keys.system.hot", "vk_pipelines.keys.system.tf",
+        "vk_pipelines.keys.turnip.hot", "vk_pipelines.keys.turnip.tf"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        char path[256];
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        static uint8_t all[1 << 22];
+        size_t n = fread(all, 1, sizeof all, f);
+        fclose(f);
+        said("file %s: %zu bytes %016llx", names[i], n, (unsigned long long)of(all, n));
+    }
+}
+// What another run finds: the files as they are or damaged, and the same shader library, another version of it or a mod's
+static char own[80];
+static void changed_since(uint32_t at, int run, const char *dir) {
+    rng = (at * 8 + (uint32_t)run) * 0x9E3779B97F4A7C15 + 7;
+    static const char *const libs[] = {"0.lib", "0.lib", "carried.lib", "half.lib", "1.lib"};
+    static const int keeps[] = {50, 50, 0, 10, 200};
+    str_lib = libs[below(5)];
+    keep_pct = keeps[below(5)];
+    cache_grows = one_in(4) ? (int)below(5) : 0; cache_refuses = one_in(8) ? 1 + (int)below(2) : 0;
+    snprintf(own, sizeof own, "%s/own.bin", dir);
+    str_cache = at % 5 == 0 ? own : at % 11 == 0 ? "0" : NULL;
+    char file[128], stamp[136];
+    snprintf(file, sizeof file, "%s/%s", dir, at % 5 == 0 ? "own.bin" : at % 3 ? "vk_pipelines-fp0.bin" : "vk_pipelines-turnip-fp0.bin");
+    snprintf(stamp, sizeof stamp, "%s.lib", file);
+    switch (run ? below(10) : 9) {
+    case 0: truncate(file, 40); break;
+    case 1: truncate(file, 20); break;
+    case 2: { FILE *f = fopen(file, "r+b"); if (f) { fseek(f, 9, SEEK_SET); fputc(0x77, f); fclose(f); } break; }
+    case 3: unlink(stamp); break;
+    case 4: truncate(stamp, 17); break;   // an older host's: the library alone
+    case 5: { FILE *f = fopen(stamp, "wb"); if (f) { fputs("no stamp\n", f); fclose(f); } break; }
+    case 6: chmod(dir, 0500); break;
+    case 7: snprintf(file, sizeof file, "%s/vk_pipelines%s.bin", dir, at % 3 ? "" : "-turnip"); { FILE *f = fopen(file, "wb"); if (f) { fputs("an older generation", f); fclose(f); } } break;
+    default: break;
+    }
+}
+// What a run makes ahead and what it learns
+static struct { int threads, learning, mesh_first, other_input, seeded; uint32_t keep; } plan;
+static void damaged(const char *file) {
+    uint8_t all[4096];
+    FILE *f = fopen(file, "r+b");
+    if (!f) return;
+    size_t n = fread(all, 1, sizeof all, f);
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    switch (below(7)) {
+    case 0: fclose(f); truncate(file, size - (long)below(60)); return;
+    case 1: fclose(f); truncate(file, below(30)); return;
+    case 2: if (n > 20) { fseek(f, 16, SEEK_SET); fputc(all[16] ^ 1, f); } break;   // another layout
+    case 3: fputs("BAD", f); fseek(f, 0, SEEK_SET); fputs("NO", f); break;
+    case 4: if (n > 24 + 90) { fseek(f, 24 + 48 + 40, SEEK_SET); fputc(200, f); } break;   // a first record of 200 colours
+    case 5: if (n > 25) { fseek(f, 24, SEEK_SET); fputc(3, f); } break;   // of an unknown kind
+    default: if (n > 13) { fseek(f, 12, SEEK_SET); fputc(all[12] + 1, f); } break;   // a record more than there are
+    }
+    fclose(f);
+}
+static void planned(uint32_t at, int run, const char *dir) {
+    rng = (at * 8 + (uint32_t)run) * 0x9E3779B97F4A7C15 + 7;
+    static const char *const names[] = {"vk_pipelines.keys", "vk_pipelines.keys.system.hot", "vk_pipelines.keys.system.tf", "vk_pipelines.keys.turnip.hot"};
+    char file[128];
+    cache_grows = cache_refuses = 0; str_cache = NULL; keep_pct = 50; str_lib = run && one_in(6) ? "half.lib" : "0.lib";
+    plan.threads = (int)below(4); plan.learning = !one_in(4); plan.other_input = run && one_in(8); plan.keep = one_in(4) ? 1 + below(8) : 16384; plan.mesh_first = below(2);
+    static const char *const digits[] = {"0", "1", "2", "3"};
+    str_prewarm = digits[plan.threads];
+    if (run == 2 && one_in(3)) { str_prewarm = NULL; plan.threads = -1; }   // this driver's default: only what the runs before used
+    plan.seeded = run && one_in(3);
+    dm_vk_prewarm_seed = NULL; dm_vk_prewarm_seed_len = 0;
+    if (plan.seeded) {   // the last run's list comes with the profile
+        snprintf(file, sizeof file, "%s/%s", dir, names[0]);
+        FILE *f = fopen(file, "rb");
+        static uint8_t seed[1 << 20];
+        if (f) { dm_vk_prewarm_seed_len = fread(seed, 1, sizeof seed, f); dm_vk_prewarm_seed = seed; fclose(f); }
+        if (one_in(5) && dm_vk_prewarm_seed_len > 17) seed[16] ^= 1;
+        if (one_in(2)) unlink(file);
+        else if (dm_vk_prewarm_seed_len > 200) truncate(file, (long)(dm_vk_prewarm_seed_len / 2));
+    }
+    if (run && one_in(3)) { snprintf(file, sizeof file, "%s/%s", dir, names[below(4)]); damaged(file); }
+    if (run && one_in(6)) chmod(dir, 0500);
+}
+static vka_shader *capturing(vka_shader *s) {   // a vertex shader's capture variant for a layout of its own
+    vka_tf_layout l = {0};
+    l.stride[0] = 16; l.n[0] = 1; l.loc[0][0] = 0; l.comp[0][0] = 4;
+    vka_shader *v = s ? vka_tf_learned(s, &l) : NULL;
+    return v ? v : s;
+}
+static void watched(void) {
+    int out[5];
+    vka_pso_watch(out);
+    said("watched %d %d %d %d %d, progress %lld", out[0], out[1], out[2], out[3], out[4], (long long)nxhost_prewarm_progress());
+}
+static void draws(uint32_t at, const char *dir, int asked_) {
+    rng = at * 0x9E3779B97F4A7C15 + 1;
+    sum = 0xcbf29ce484222325;
+    str_temp = dir;
+    device(at); switches(); pipeline_device(at); cfg.pso.pcache_keep_pct = keep_pct;
+    if (at >= 210) {
+        str_tag = plan.mesh_first && at % 7 == 0 ? "turnip" : NULL; V.xfb = below(2); classic = 0; guest_fp = 0;
+        cfg.pso.pcache_disabled = false; cfg.pso.prewarm = plan.threads; cfg.pso.shaderwatch = plan.learning; cfg.pso.prewarm_seed = !one_in(5);
+        if (one_in(4)) cfg.pso.prewarm_max = 6;
+        defaults.prewarm_startup = below(2);
+        if (plan.other_input) V.vin_dyn = !V.vin_dyn;
+        has_live = 1; live.prewarm_keep = plan.keep;
+    }
+    if (at >= 210 && at % 2) {   // the quick menu asks before the configuration is there: it must not decide the switches
+        has_cfg = 0;
+        watched();
+        has_cfg = 1;
+    }
+    opened();
+    if (at >= 210) {
+        watched();
+        if (!one_in(4)) vka_pso_prepare_launch();
+        watched();
+    }
+    struct { vka_shader *sh[VKA_NSTAGE]; vka_gkey k; } drawn[32];
+    int n = 0;
+    for (int i = 0; i < asked_; i++) {
+        if (i % 16 == 5) { vka_pso_save(0); vka_pso_cache_note_made(i % 32 == 5 ? 2000000000 : 1000); }
+        vka_shader *sh[VKA_NSTAGE];
+        vka_layout l;
+        if (one_in(4)) {
+            vka_shader *c = vka_shader_by_key(of_stage(DMSH_VK_STAGE_CS));
+            if (!c) continue;
+            memset(sh, 0, sizeof sh);
+            sh[5] = c;
+            int ok = vka_layout_of(sh, 1, &l);
+            said_layout("compute layout", ok, &l);
+            if (!ok) continue;
+            said("compute %llu", (unsigned long long)(uintptr_t)vka_cs_pipeline(c, &l));
+            uint64_t u = some(0x3ff), s = some(0x3ff) & ~u, f = some(0x3ff) & ~u & ~s;
+            said("retyped %llu", (unsigned long long)(uintptr_t)vka_cs_pipeline_img(c, &l, u, s, f, f & some(0x3ff), 0));
+            said("dispatched %llu, pending %d", (unsigned long long)(uintptr_t)vka_cs_pipeline_frame(c, &l), vka_pso_last_pending());
+            continue;
+        }
+        vka_gkey k;
+        if (n && one_in(4)) { int j = (int)below((uint32_t)(n < 32 ? n : 32)); memcpy(sh, drawn[j].sh, sizeof sh); k = drawn[j].k; }
+        else {
+            if (!shaders_of_a_draw(sh)) continue;
+            state_of_a_draw(sh, &k);
+            memcpy(drawn[n % 32].sh, sh, sizeof sh); drawn[n++ % 32].k = k;
+        }
+        if (at >= 210) {
+            if (V.xfb && !sh[7] && one_in(4)) sh[0] = capturing(sh[0]);
+            if (i % 7 == 6) watched();
+            if (i == 9 && one_in(3)) { vka_pso_watch_learn(one_in(3) ? 0 : 1); watched(); }
+        }
+        int ok = vka_layout_of(sh, 0, &l);
+        said_layout("layout", ok, &l);
+        if (!ok) continue;
+        said("drawn with %llu, pending %d", (unsigned long long)(uintptr_t)vka_gfx_pipeline(sh, &l, &k), vka_pso_last_pending());
+        if (i == 40) vka_pso_save(1);
+    }
+    run_threads();
+    vka_pso_save(1);
+    said_files(dir);
+    if (at >= 210) watched();
+    char line[4096] = "";
+    gpb_pso_line(line, sizeof line);
+    said("%s", line);
+    uint64_t lib, made_;
+    gpb_create_stats(&lib, &made_);
+    said("%llu on the frame path", (unsigned long long)made_);
+}
+
+int main(int argc, char **argv) {
+    char err[256];
+    if (argc != 6 || !vka_shlib_open(&game, argv[1], NULL, NULL, NULL, NULL, err, sizeof err) || !vka_shlib_open(&mods, argv[2], NULL, NULL, NULL, NULL, err, sizeof err)) return 2;
+    for (uint32_t i = 0; i < game.h->entry_count; i++) {
+        int s = game.ent[i].stage;
+        if (nstage[s] < 1024) by_stage[s][nstage[s]++] = game.ent[i].key;
+    }
+    str_lib = argv[1];
+    snprintf(g_profile.id, sizeof g_profile.id, "%s", "HARNESS");
+    trace = getenv("TRACE") != NULL;
+    for (uint32_t at = (uint32_t)atoi(argv[4]); at < (uint32_t)atoi(argv[5]); at++) {
+        char dir[64];
+        snprintf(dir, sizeof dir, "files-%u", at);
+        mkdir(dir, 0777);
+        for (int run = 0; run < (at < 120 ? 2 : 3); run++) {
+            if (at >= 210) planned(at, run, dir);
+            else if (at >= 120) changed_since(at, run, dir);
+            fflush(stdout);
+            pid_t child = fork();
+            if (!child) {
+                draws(at, dir, at < 120 ? 80 : 24);
+                printf("%u.%d %lu %016llx\n", at, run, events, (unsigned long long)sum);
+                fflush(stdout);
+                _exit(0);
+            }
+            int end;
+            waitpid(child, &end, 0);
+            chmod(dir, 0777);
+            if (end) printf("%u.%d died of %#x\n", at, run, end);
+        }
+    }
+    return 0;
+}

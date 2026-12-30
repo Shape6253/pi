@@ -4,6 +4,9 @@
 //!
 //! - [`format`]: the format plan, one per NVN format and device: the Vulkan format an image is
 //!   made in, the one it is viewed in, its block, and whether its blocks are decoded on the CPU.
+//! - [`layout`]: how a texture lies in the game's memory: its size, and where its levels start.
+//! - [`linear`]: linear textures in it: their rows, and `WriteTexels` into them.
+//! - [`bcn`]: the software BC1 to BC7 decoder, for the formats a driver cannot sample.
 //! - [`pool`]: whether vertex-pipeline modules report the textures they read through the pool.
 //! - [`upload`]: the parallel texture upload's plan: whether the upload helper threads take a
 //!   texture, its pieces and the runs of block rows they deswizzle (and decode, for BCn).
@@ -11,11 +14,14 @@
 //!   takes in its format list, learned from the views the game asks for, kept across runs.
 //! - [`gpu_writes`]: pending GPU writes into guest memory: ledger, chunk bloom filter, 4-KiB
 //!   span index, newest-first overlay, content reconstruction, and done-write draining.
+//! - [`read_texels`]: `nvnTextureReadTexels`: the region in blocks, and its texels from the storage.
 //! - [`region_writes`]: pending `WriteTexels` region-write queue, alignment validator, coalescer,
 //!   and prepare-time texel-overlap tracker.
 //! - [`texfollow`]: texture-follow policy (`DM_VK_TEX_FOLLOW`) and GPU-written guest range set.
 //! - [`texown`]: texture-serial ownership map and image-retirement fence helper.
 //! - [`live_images`]: the texture cache's live images: the list and its chains by storage address.
+//! - [`sampler`]: what an NVN sampler is in Vulkan's terms, and the sampler IDs the game registered.
+//! - [`tbuf`]: buffer textures: how their elements lie in an image, and which views and images of them are kept.
 //! - [`serial_map`]: the texture cache's map from a texture's serial to its image, and its serial sets.
 //! - [`view_formats`]: an image's format list: the formats its views may take besides its own.
 //! - [`relist`]: images remade with a view format their list lacks, once per format.
@@ -27,18 +33,24 @@
 /// cbindgen:ignore
 pub mod astc_spv;
 pub mod astc_state;
+pub mod bcn;
 pub mod deswizzle;
 pub mod edge_hash;
 pub mod ffi;
 pub mod format;
 pub mod gpu_writes;
 pub mod hot_tbuf;
+pub mod layout;
+pub mod linear;
 pub mod live_images;
 pub mod pool;
+pub mod read_texels;
 pub mod region_writes;
 pub mod relist;
+pub mod sampler;
 pub mod serial_map;
 pub mod soft;
+pub mod tbuf;
 pub mod texfollow;
 pub mod texown;
 pub mod upload;
@@ -68,6 +80,7 @@ pub use region_writes::{
     PnRwDrainItem, PnRwPushResult, PnRwValidateIn, PnTexRwQueue, RW_COALESCE_MAX, RW_COALESCE_MIN,
     RW_SMALL, coalesce_limit,
 };
+pub use sampler::PnTexSampler;
 pub use texfollow::{
     PN_TF_FIRST, PN_TF_FIRST_EMPTY, PN_TF_FIRST_GPU, PN_TF_FIRST_KEY, PN_TF_FLUSH_GPU,
     PN_TF_FLUSH_NEW, PN_TF_FLUSH_REDO, PN_TF_N, PN_TF_REUP, PN_TF_SKIP_GPU, PnTexGwr,

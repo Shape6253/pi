@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+typedef struct PnEngineConfig PnEngineConfig;   // pn_engine_config.h
+typedef struct PnBackendDefaults PnBackendDefaults;   // pn_gpu_hal.h
+
 /**
  * Bit offset for integer-to-float vertex input conversion masks (replaces `VKA_VIN_CVT`).
  */
@@ -39,6 +42,61 @@
 #define PN_PSO_UNBOUNDED_IMAGE 2
 
 /**
+ * The library's module `variant`, or `VKA_MOD_CENTROID_INPUT`.
+ */
+#define PN_MODULE_LIBRARY 0
+
+/**
+ * The dual-source module made from the base one, for a library without it.
+ */
+#define PN_MODULE_DUAL_SOURCE 1
+
+/**
+ * Specialization constants folded, the GL depth one as `gl`.
+ */
+#define PN_MODULE_FOLDED 2
+
+/**
+ * Float vertex inputs at `u` / `s` as uint / int.
+ */
+#define PN_MODULE_INPUTS 3
+
+/**
+ * Float colour outputs at `u` / `s` as uint / int.
+ */
+#define PN_MODULE_OUTPUTS 4
+
+/**
+ * A geometry shader's memory writes made by one run per primitive; without `claim` they are only counted.
+ */
+#define PN_MODULE_CLAIMED 5
+
+/**
+ * A geometry shader's outputs added for a pixel shader's inputs, over the claimed module with `claim`.
+ */
+#define PN_MODULE_LINKED 6
+
+/**
+ * Compute images retyped: `u`, `s`, `f`, `h4`, `h2`.
+ */
+#define PN_MODULE_IMAGES 7
+
+/**
+ * Textures retyped (`u`, `s`) over `variant`, the vertex inputs, the pixel outputs and `gl`.
+ */
+#define PN_MODULE_TEXTURES 8
+
+/**
+ * Pixel inputs moved or made constant by `map`.
+ */
+#define PN_MODULE_REMAPPED 9
+
+/**
+ * The words a task or mesh shader's compute form is made from.
+ */
+#define PN_MODULE_COMPUTE_FORM 10
+
+/**
  * The device has vertexPipelineStoresAndAtomics: vertex, tessellation and geometry modules may take the code
  * (`VKA_PFB_VTX_STORES`).
  */
@@ -48,6 +106,16 @@
  * A pixel shader whose tests give the same result early gets EarlyFragmentTests (`VKA_PFB_EARLY`).
  */
 #define PN_PSO_PFB_EARLY 2
+
+/**
+ * What a record makes: a vertex pipeline (keys: vertex, fragment, geometry, tess control, tess evaluation), a compute
+ * pipeline (its shader), a mesh pipeline (mesh, fragment, task or 0).
+ */
+#define PN_PREWARM_GRAPHICS 0
+
+#define PN_PREWARM_COMPUTE 1
+
+#define PN_PREWARM_MESH 2
 
 /**
  * Sync miss reason: draw renders into a small target (up to 64x64, or 128x128 layered).
@@ -232,16 +300,181 @@ typedef struct PnPsoFsFacts {
     uint8_t unbounded_reads;
 } PnPsoFsFacts;
 
-typedef struct PnPwCursor {
-    size_t offset;
-    uint32_t remaining;
-    uint32_t key_size;
-} PnPwCursor;
+/**
+ * The device, the switches and the profile, read once, and the replay's functions. The words go out as `malloc` memory.
+ */
+typedef struct PnModuleHost {
+    /**
+     * Lanes of a subgroup, the range the device may vary them in, and `VkShaderStageFlags` with subgroup operations and
+     * of the stages a pipeline may pin the size in.
+     */
+    uint32_t subgroup_size;
+    uint32_t subgroup_min;
+    uint32_t subgroup_max;
+    uint32_t subgroup_stages;
+    uint32_t subgroup_req_stages;
+    /**
+     * `maxComputeSharedMemorySize`
+     */
+    uint32_t shared_memory;
+    /**
+     * Quad operations in subgroups.
+     */
+    bool subgroup_quad;
+    bool geometry;
+    bool tessellation;
+    /**
+     * Task and mesh shaders, and whether mesh draws go through compute instead.
+     */
+    bool task;
+    bool mesh;
+    bool mesh_compute;
+    /**
+     * Invocations of a compute, a task and a mesh workgroup.
+     */
+    uint32_t compute_invocations;
+    uint32_t task_invocations;
+    uint32_t mesh_invocations;
+    /**
+     * `PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP`
+     */
+    bool texel_atomics;
+    /**
+     * The startup configuration (null: every switch at its default) and the driver's defaults.
+     */
+    const PnEngineConfig *cfg;
+    const PnBackendDefaults *defaults;
+    /**
+     * The profile's `subgroup_one_lane` keys.
+     */
+    const uint64_t *one_lane;
+    uint32_t one_lane_count;
+    /**
+     * The profile's `centroid_input` rows, key and location, and their words.
+     */
+    const uint64_t *centroid;
+    uint32_t centroid_count;
+    /**
+     * The zstd decompressor.
+     */
+    size_t (*decode)(void*, size_t, const void*, size_t);
+    /**
+     * The length of the texture pool's table, made first if it is not there yet (0: none), and in `reads` whether a
+     * module's pool reads are reported.
+     */
+    uint32_t (*pool)(bool *reads);
+    /**
+     * A handle table's record made its sampler's (`vka_tabpool_record`).
+     */
+    void (*table_record)(void *record);
+    /**
+     * Per-primitive inputs of a pixel shader made flat (`vka_memu_fs_flat`), null: as it is, or refused with `err`.
+     */
+    uint32_t *(*flat_inputs)(const uint32_t*, size_t, size_t*, char*, size_t);
+    /**
+     * The capture a transform feedback variant's words get (`vka_tf_words`), null for every other key.
+     */
+    uint32_t *(*capture)(uint64_t, const uint32_t*, size_t, size_t*);
+    /**
+     * One log line, and one about something the replay cannot do as the game asks.
+     */
+    void (*log)(const char *line);
+    void (*red)(const char *line);
+} PnModuleHost;
 
 /**
- * The driver's vkCreateShaderModule (or the next hook under it), as the module hook passes it on.
+ * A shader as the replay names it: its library, its entry there (or the one [`pn_module_records`] gave), its key, and
+ * the texel atomics its base module was given as storage buffers.
  */
-typedef int32_t (*PnPsoCsmFn)(void*, const void*, const void*, void*);
+typedef struct PnModuleShader {
+    const void *lib;
+    const void *entry;
+    uint64_t key;
+    uint64_t atomics;
+} PnModuleShader;
+
+/**
+ * Which module of a shader: the `PN_MODULE_*` kind and what that kind reads.
+ */
+typedef struct PnModuleRecipe {
+    uint32_t kind;
+    /**
+     * `DMSH_VK_MOD_*`
+     */
+    int32_t variant;
+    /**
+     * Locations or bindings retyped as uint and as int.
+     */
+    uint64_t u;
+    uint64_t s;
+    /**
+     * Integer images made float, and of them the raw RGBA16F and RG16F ones.
+     */
+    uint64_t f;
+    uint64_t h4;
+    uint64_t h2;
+    uint64_t map;
+    uint32_t vin_u;
+    uint32_t vin_s;
+    uint32_t fout_u;
+    uint32_t fout_s;
+    /**
+     * The GL depth constant, -1: not folded.
+     */
+    int32_t gl;
+    bool claim;
+    /**
+     * The vertex and the pixel shader of a linked geometry module.
+     */
+    uint64_t vs;
+    uint64_t fs;
+} PnModuleRecipe;
+
+/**
+ * What [`pn_module_words`] tells beside the words.
+ */
+typedef struct PnModuleMade {
+    size_t bytes;
+    uint64_t atomics;
+    int32_t writes;
+    uint32_t moved;
+    uint32_t constant;
+    /**
+     * The colour components a new pixel shader writes, where they were read (`outputs_read`).
+     */
+    uint8_t outputs[8];
+    bool outputs_read;
+    /**
+     * The module was refused; `why` says it, or is empty.
+     */
+    bool refused;
+    char why[256];
+} PnModuleMade;
+
+/**
+ * Where the libraries are and what they must be made with (engine/gfx/nvn/dmsh_chain.h, dmsh_chain_vk.h,
+ * vka_abi_compat.h).
+ */
+typedef struct PnPlayedSource {
+    /**
+     * The pack folder; `DM_VK_SHLIB` and `DM_VK_SHLIB_MODS`, null or empty when unset.
+     */
+    const char *folder;
+    const char *file;
+    const char *mods;
+    const char *chain;
+    const char *vk_chain;
+    const char *abi;
+    const char *game;
+    /**
+     * What a library of an older ABI does otherwise, -1: it is not one this host plays.
+     */
+    int32_t (*compat)(const char *abi);
+    /**
+     * `minStorageBufferOffsetAlignment`
+     */
+    uint64_t buffer_align;
+} PnPlayedSource;
 
 /**
  * Open-addressing hash table entry tracking a shader key, occurrence count, and flag.
@@ -251,6 +484,45 @@ typedef struct PnPsoPpcoverEnt {
     uint32_t n;
     uint32_t flag;
 } PnPsoPpcoverEnt;
+
+/**
+ * The list's file and what belongs to it.
+ */
+typedef struct PnPrewarmHost {
+    /**
+     * The list, "": this run keeps none. The custom driver's name, null: the system's.
+     */
+    const char *list;
+    const char *driver;
+    /**
+     * The profile's own list, which a first start makes ahead, and whether it is used (`DM_VK_PREWARM_SEED`).
+     */
+    const uint8_t *seed;
+    size_t seed_len;
+    bool use_seed;
+    /**
+     * The shader library played.
+     */
+    uint64_t library;
+    /**
+     * The device has no vertex input dynamic state; mesh draws go through compute.
+     */
+    bool static_input;
+    bool mesh_compute;
+    /**
+     * How often a line is said that is said once (`DM_VK_RED_REPEAT`).
+     */
+    uint32_t repeat;
+} PnPrewarmHost;
+
+/**
+ * What there is to make ahead: the list's records, those the runs before used, and their capture pipelines.
+ */
+typedef struct PnPrewarmKnown {
+    uint32_t records;
+    uint32_t used;
+    uint32_t captures;
+} PnPrewarmKnown;
 
 /**
  * Each worker range starts with the pipelines used in previous runs, the last run's first.
@@ -271,7 +543,51 @@ typedef struct PnPrewarmOrder {
 } PnPrewarmOrder;
 
 /**
- * One entry of the `.hot` file (`pn_sw_ent`).
+ * A record of the list for the thread that makes it.
+ */
+typedef struct PnPrewarmRecord {
+    /**
+     * `PN_PREWARM_*`, and whether it can be made at all.
+     */
+    uint8_t kind;
+    bool usable;
+    uint32_t len;
+    uint64_t shaders[5];
+    /**
+     * What [`pn_prewarm_used`] is told at the pipeline's first use, 0 with learning off.
+     */
+    uint64_t hash;
+    /**
+     * `len` bytes of the key, or a compute pipeline's masks.
+     */
+    const uint8_t *key;
+} PnPrewarmRecord;
+
+/**
+ * Also stored verbatim in PNSWTF01. Unused slots must be zero for byte comparisons.
+ */
+typedef struct PnTfLayout {
+    uint16_t stride[4];
+    uint8_t n[4];
+    uint8_t loc[4][32];
+    uint8_t comp[4][32];
+} PnTfLayout;
+
+/**
+ * A capture pipeline the runs before made: its shaders, whole key and capture layout.
+ */
+typedef struct PnPrewarmCapture {
+    uint64_t shaders[5];
+    uint64_t hash;
+    /**
+     * A `vka_gkey`.
+     */
+    const void *key;
+    const struct PnTfLayout *layout;
+} PnPrewarmCapture;
+
+/**
+ * One entry of the `.hot` file ([`crate::prewarm::used`]).
  */
 typedef struct PnLearnedPipeline {
     /**
@@ -326,16 +642,6 @@ typedef struct PnPsoStageInfo {
     const void *p_spec;
 } PnPsoStageInfo;
 
-/**
- * Also stored verbatim in PNSWTF01. Unused slots must be zero for byte comparisons.
- */
-typedef struct PnTfLayout {
-    uint16_t stride[4];
-    uint8_t n[4];
-    uint8_t loc[4][32];
-    uint8_t comp[4][32];
-} PnTfLayout;
-
 typedef struct PnGmemBindings {
     uint64_t cbuf;
     uint64_t sbuf;
@@ -364,6 +670,110 @@ typedef struct PnTabPool {
     uint32_t off;
     uint32_t sampler_binding;
 } PnTabPool;
+
+/**
+ * A shader as its pipeline layout sees it.
+ */
+typedef struct PnLayoutShader {
+    /**
+     * Its `dmsh_vk_bind` records.
+     */
+    const void *binds;
+    uint32_t bind_count;
+    /**
+     * `VkShaderStageFlagBits`
+     */
+    uint32_t stage_bit;
+    /**
+     * The texel buffer bindings its module reads as storage buffers, counted in the range of this `DMSH_VK_STAGE_*`.
+     */
+    uint64_t atomics;
+    uint8_t atomics_stage;
+    /**
+     * A task or mesh shader drawn through compute: 1 its compute form, 2 its vertex shader, 0 neither.
+     */
+    uint8_t mesh_form;
+    /**
+     * A geometry shader whose memory writes are made under a claim.
+     */
+    bool claims;
+} PnLayoutShader;
+
+/**
+ * One colour target's blend state and write mask in a [`PnVkbKey`], as `VkBlendFactor` and `VkBlendOp`.
+ */
+typedef struct PnVkbKeyBlend {
+    uint8_t en;
+    uint8_t src;
+    uint8_t dst;
+    uint8_t op;
+    uint8_t srca;
+    uint8_t dsta;
+    uint8_t opa;
+    uint8_t mask;
+} PnVkbKeyBlend;
+
+/**
+ * The first part of `vka_gkey` (engine/gfx/vk_android/vka_gkey.h), written in place at a draw: what does not come from the
+ * vertex input.
+ */
+typedef struct PnVkbKey {
+    uint32_t cfmt[8];
+    uint32_t dfmt;
+    uint32_t sfmt;
+    uint8_t ncolor;
+    uint8_t samples;
+    uint8_t topo;
+    uint8_t poly_mode;
+    uint8_t depth_clamp;
+    uint8_t a2c;
+    uint8_t logic_en;
+    uint8_t logic_op;
+    uint8_t gl_depth;
+    uint8_t fs_variant;
+    uint8_t alpha_func;
+    uint8_t gs_fx;
+    uint32_t vin_u;
+    uint32_t vin_s;
+    uint8_t patch_cp;
+    uint8_t pad_tess[3];
+    uint64_t tex_u[5];
+    uint64_t tex_s[5];
+    struct PnVkbKeyBlend att[8];
+} PnVkbKey;
+
+typedef struct PnVkbKeyAttribute {
+    uint32_t fmt;
+    uint32_t offset;
+    uint8_t binding;
+    uint8_t used;
+    uint8_t pad[2];
+} PnVkbKeyAttribute;
+
+typedef struct PnVkbKeyBinding {
+    uint32_t stride;
+    uint32_t divisor;
+    uint8_t used;
+    uint8_t pad[3];
+} PnVkbKeyBinding;
+
+/**
+ * The vertex input in a `vka_gkey`, behind its [`PnVkbKey`]: only without vertex input dynamic
+ * state, and stored in the prewarm list as these bytes.
+ */
+typedef struct PnVkbKeyVertex {
+    uint32_t vin_static;
+    /**
+     * By location.
+     */
+    struct PnVkbKeyAttribute va[32];
+    /**
+     * By slot.
+     */
+    struct PnVkbKeyBinding vb[33];
+} PnVkbKeyVertex;
+
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -413,17 +823,12 @@ size_t pn_pso_cache_file_bytes(const char *path,
 int32_t pn_pso_shard_index(const char *suffix, uint32_t limit);
 
 /**
- * Copy the newest usable records in original order. A zero keep means unlimited.
+ * [`write_whole`] of `len` bytes; null: nothing is written.
+ *
  * # Safety
- * input and out are disjoint buffers of len bytes (input may be null for
- * zero length). written and count point to separate writable outputs.
+ * `path` is a terminated string, `data` null or `len` readable bytes.
  */
-bool pn_pso_prewarm_save(const uint8_t *input,
-                         size_t len,
-                         uint32_t keep,
-                         uint8_t *out,
-                         size_t *written,
-                         uint32_t *count);
+bool pn_pso_write_whole(const char *path, const void *data, size_t len);
 
 /**
  * C ABI of [`clip_dist_scan`]: 0 when unused or invalid.
@@ -475,15 +880,6 @@ uint32_t *pn_pso_cs_img_ubo(const uint32_t *w,
                             size_t *out_nw,
                             char *err,
                             size_t errn);
-
-/**
- * C ABI of [`demote_early_kill`]: returns a `malloc`'d buffer when rewritten (caller releases
- * with `free`), or null when `has_demote` is false, the module is unchanged, or inputs are null.
- *
- * # Safety
- * `w` must be null or point to `nw` readable words; `out_nw` must be null or writable.
- */
-uint32_t *pn_pso_demote_kill_alloc(const uint32_t *w, size_t nw, bool has_demote, size_t *out_nw);
 
 /**
  * C ABI of [`dual_src`]. Writes the rewritten module into `out` (room for `out_cap` words: `nw + 4` is always
@@ -618,17 +1014,6 @@ uint32_t *pn_pso_gs_link_alloc(const uint32_t *gw,
                                size_t errn);
 
 /**
- * C ABI of [`guarded_log2()`]. Returns a `malloc`'d module (release with `free`), or null when nothing changed.
- *
- * # Safety
- * `w` must be null or point to `nw` readable words. Non-null outputs must be writable.
- */
-uint32_t *pn_pso_guarded_log2_alloc(const uint32_t *w,
-                                    size_t nw,
-                                    size_t *out_nw,
-                                    int32_t *out_sites);
-
-/**
  * C ABI of [`has_cap`]: 1 or 0 (also for a null `w` or a panic).
  *
  * # Safety
@@ -687,33 +1072,114 @@ uint32_t *pn_pso_input_remap_alloc(const uint32_t *w,
                                    size_t errn);
 
 /**
- * A driver this game has not run on yet has no `.hot` file, and its pipeline cache is empty too:
- * the newest one of another driver beside the list says what the game uses. Writes its path to
- * `hot` and the path of its transform feedback file to `tf`; false when there is none or a path
- * does not fit. Records of the other vertex input form are dropped by the prewarm.
+ * Hands over the device (once, before any module is made; later calls change nothing).
  *
  * # Safety
- * `list` and `own` are NUL-terminated strings; `hot` and `tf` each hold `cap` writable bytes.
+ * `host` is readable, what it points to is as [`PnModuleHost`] says, and its functions may be called from any thread.
  */
-bool pn_pso_learned_other(const char *list, const char *own, char *hot, char *tf, size_t cap);
+void pn_module_open(const struct PnModuleHost *host);
 
 /**
- * Return VKA_PW_OK, SHORT, FORMAT or LAYOUT as defined in vka_pwlist.h.
- * # Safety
- * data must cover len readable bytes and out must be writable and disjoint.
+ * The subgroup size pipelines of a stage (`DMSH_VK_STAGE_*`) pin for a shader with subgroup operations, 0: none.
  */
-int32_t pn_pw_open(const uint8_t *data,
-                   size_t len,
-                   uint32_t key_size,
-                   uint32_t layout,
-                   struct PnPwCursor *out);
+uint32_t pn_module_subgroup_pin(int stage);
 
 /**
- * # Safety
- * Null inputs return null. Otherwise data must cover len readable bytes
- * and cursor must be an exclusive initialized cursor disjoint from data.
+ * The profile's `centroid_input` location of a pixel shader, -1: none.
  */
-const uint8_t *pn_pw_next(const uint8_t *data, size_t len, struct PnPwCursor *cursor);
+int pn_module_centroid(uint64_t key);
+
+/**
+ * The library module (`DMSH_VK_MOD_*`) a compute pipeline of `shader` is made from. `one_lane` (may be null): whether
+ * it takes the base module because it runs as one lane.
+ *
+ * # Safety
+ * `shader` is readable and as [`PnModuleShader`] says; `one_lane` null or writable.
+ */
+int pn_module_compute_variant(const struct PnModuleShader *shader,
+                              bool *one_lane);
+
+/**
+ * The entry and binding records a shader of `lib`'s `entry` is drawn with, where they are not the library's: handle
+ * tables read through the texture pool, a compute shader's bindless images resolved. They stay for the process.
+ *
+ * # Safety
+ * `lib` is a checked `vka_shlib` that stays mapped, `entry` one of its entries; both pointers to pointers are writable.
+ */
+void pn_module_records(const void *lib,
+                       const void **entry,
+                       const void **records);
+
+/**
+ * The words of a shader's module by `recipe`, in `malloc` memory that is the caller's; null: `out` says why, or there is
+ * nothing to make. `vs` and `fs`: the pair of a `PN_MODULE_LINKED` one, else null. `raw`: a new shader's base words as
+ * the library has them (`raw_words` of them), else null.
+ *
+ * # Safety
+ * The shaders are readable and as [`PnModuleShader`] says, `recipe` readable, `out` writable, `raw` null or `raw_words` words.
+ */
+uint32_t *pn_module_words(const struct PnModuleShader *shader,
+                          const struct PnModuleRecipe *recipe,
+                          const struct PnModuleShader *vs,
+                          const struct PnModuleShader *fs,
+                          const uint32_t *raw,
+                          size_t raw_words,
+                          struct PnModuleMade *out);
+
+/**
+ * Chooses and opens the libraries at the first call; false: there is none to play, for the whole run (said in the log).
+ *
+ * # Safety
+ * `source` is readable, its strings null or terminated. After [`crate::module::pn_module_open`].
+ */
+bool pn_played_open(const struct PnPlayedSource *source);
+
+/**
+ * The game's library (a `vka_shlib`), null: none is played.
+ */
+const void *pn_played_game(void);
+
+/**
+ * The file played, "" without one.
+ */
+const char *pn_played_path(void);
+
+/**
+ * The library played as one number, 0 without one: FNV-1a of its header (chains, game, profile inputs, table sizes, blob
+ * size, ABI), which every rebuild or shader update changes.
+ */
+uint64_t pn_played_id(void);
+
+/**
+ * The entry of `key` in the game's library or a mod's, and that library in `lib`; null: in none.
+ *
+ * # Safety
+ * `lib` is null or writable.
+ */
+const void *pn_played_find(uint64_t key, const void **lib);
+
+/**
+ * The content hash of the game's shader `key`, 0: not in its library.
+ */
+uint64_t pn_played_content(uint64_t key);
+
+/**
+ * Gives the libraries' pages back; they are read again when they are next used.
+ */
+void pn_played_advise_drop(void);
+
+/**
+ * Whether this device can run the shader of `entry` in `lib`; if not, why in `why` (`cap` bytes).
+ *
+ * # Safety
+ * `lib` is a checked `vka_shlib`, `entry` one of its entries, `why` has `cap` writable bytes.
+ */
+bool pn_played_runs(const void *lib, const void *entry, char *why, size_t cap);
+
+/**
+ * Shaders with dynamic texture handle arrays: proven to read them from c2's tables, or not (refused).
+ */
+uint32_t pn_played_handles(bool proven);
 
 /**
  * C ABI of [`pool_fb`]. Returns 1 with the rewritten module in `out`, its length in `*out_nw`, the reads given the
@@ -815,20 +1281,6 @@ int32_t pn_pso_relay_pixel(const uint32_t *w,
                            size_t errn);
 
 /**
- * C ABI for the module hook's modules that skip the pool feedback's rewrite: `next(d, ci, a, m)`, with `ci`'s words
- * given [`pos_invariant`] first when `DM_VK_POS_INVARIANT` is on; returns `next`'s result.
- *
- * # Safety
- * The arguments are those of vkCreateShaderModule and `next` must be it; `ci` must be null or point to a readable
- * `PnPsoModuleInfo` (a `VkShaderModuleCreateInfo`) whose `p_code` is null or points to `code_size` readable bytes.
- */
-int32_t pn_pso_pos_csm(PnPsoCsmFn next,
-                       void *d,
-                       const void *ci,
-                       const void *a,
-                       void *m);
-
-/**
  * C ABI of [`ppcover_key`].
  *
  * Returns `0` when `pd` is null, `half` is not `0` or `1`, or the byte offset overflows.
@@ -874,6 +1326,139 @@ int32_t pn_pso_precise_depth(const uint32_t *w,
                              uint32_t *out,
                              size_t out_cap,
                              size_t *out_nw);
+
+/**
+ * Whether Smoother next start learns; `on` is the switch's value at the first call (`PN_SHADERWATCH`).
+ */
+bool pn_prewarm_learning(bool on);
+
+/**
+ * [`pn_prewarm_learning`] turned while the game runs.
+ */
+void pn_prewarm_learn(bool on);
+
+/**
+ * Reads the list, the profile's and, with learning on, what the runs before used. Once.
+ *
+ * # Safety
+ * `host` is readable, its strings null or terminated, `seed` null or `seed_len` bytes.
+ */
+void pn_prewarm_open(const struct PnPrewarmHost *host);
+
+/**
+ * The list is read and its prewarm planned: [`pn_prewarm_watch`] has numbers from now.
+ */
+void pn_prewarm_ready(void);
+
+/**
+ * Whether [`pn_prewarm_ready`] was called. Until then no switch may be read for [`pn_prewarm_watch`]: the configuration
+ * may not be there yet, and the first value [`pn_prewarm_learning`] is given holds for the run.
+ */
+bool pn_prewarm_is_ready(void);
+
+struct PnPrewarmKnown pn_prewarm_known(void);
+
+/**
+ * Orders the records to make ahead, at most `most`: mesh pipelines first, and in each part those the runs before used,
+ * the last run's first. `only`: no others. Once.
+ */
+struct PnPrewarmOrder pn_prewarm_plan(uint32_t most,
+                                      bool only);
+
+/**
+ * The record at place `i` of the plan.
+ *
+ * # Safety
+ * `out` is writable. What it points to lives as long as the process.
+ */
+bool pn_prewarm_record(uint32_t i, struct PnPrewarmRecord *out);
+
+/**
+ * The record at place `i` cannot be made any more: dropped at the next save.
+ */
+void pn_prewarm_broken(uint32_t i);
+
+/**
+ * Capture pipeline `i` of the runs before.
+ *
+ * # Safety
+ * `out` is writable. What it points to lives as long as the process.
+ */
+bool pn_prewarm_capture(uint32_t i, struct PnPrewarmCapture *out);
+
+/**
+ * A pipeline made while the game ran, by its `kind`, shaders and `len` key bytes: into the list unless it is there.
+ * `capture`: it is one of its vertex shader's transform feedback variant with that layout, which the list never takes.
+ *
+ * # Safety
+ * `shaders` holds five keys, `key` `len` bytes, `capture` is null or readable.
+ */
+void pn_prewarm_made(uint8_t kind,
+                     const uint64_t *shaders,
+                     const uint8_t *key,
+                     uint32_t len,
+                     const struct PnTfLayout *capture);
+
+/**
+ * The first use of a pipeline made ahead from the record of `hash` ([`PnPrewarmRecord::hash`], or a capture's).
+ */
+void pn_prewarm_used(uint64_t hash);
+
+/**
+ * Whether what the run used waits for a save.
+ */
+bool pn_prewarm_due(void);
+
+/**
+ * Writes the list, its newest `keep` records (0: all), and what the runs used, as far as they changed. The records
+ * written, 0: the list did not change, -1: it could not be written.
+ */
+int32_t pn_prewarm_save(uint32_t keep,
+                        uint64_t library);
+
+/**
+ * Says why a pipeline that took `ms` was not made ahead, for the first `most` of them (`DM_VK_PREWARM_WHY`).
+ *
+ * # Safety
+ * As [`pn_prewarm_made`]; `path` is terminated.
+ */
+void pn_prewarm_explain(uint8_t kind,
+                        const uint64_t *shaders,
+                        const uint8_t *key,
+                        uint32_t len,
+                        double ms,
+                        bool linked,
+                        const char *path,
+                        int32_t most);
+
+/**
+ * The numbers of the Peanuts tab (dev.peanuts.shaders.HostWatch):
+ *
+ * - `out[0]` 1 this run keeps a list, 0 it keeps none, -1 it is not read yet;
+ * - `out[1]` the pipelines made while the game ran, which the next start makes first; with learning off those new to the
+ *   list;
+ * - `out[2]` what the next start makes ahead on this driver, at most `most`; `ahead`: it makes the list (else, unless
+ *   that was `set`, what the runs used);
+ * - `out[3]` the list's records, every driver's;
+ * - `out[4]` those of the runs before this start made ahead: `made`.
+ *
+ * # Safety
+ * `out` has room for five.
+ */
+void pn_prewarm_watch(bool ahead,
+                      bool set,
+                      uint32_t most,
+                      uint32_t made,
+                      int32_t *out);
+
+/**
+ * The depth mode a list's graphics pipelines were made in, by majority: 1 near is 0, 0 near is -w, -1 it says nothing.
+ *
+ * # Safety
+ * `data` is null or `len` readable bytes.
+ */
+int32_t pn_prewarm_depth_zero(const uint8_t *data,
+                              size_t len);
 
 /**
  * Returns a static NUL-terminated label describing a `PN_PSO_SYNC_*` miss reason.
@@ -934,38 +1519,6 @@ int32_t pn_pso_sync_miss_reason(bool writes,
  * `why == PN_PSO_SYNC_BUDGET`, returning `last_pending` for budget builds and `0` otherwise.
  */
 int32_t pn_pso_sync_miss_finish(int32_t why, uint64_t elapsed_ns, int32_t last_pending);
-
-/**
- * C ABI of [`blob_hash`]: returns `0` when `data` is null or `len == 0`.
- *
- * # Safety
- * `data` must be null or point to `len` readable bytes.
- */
-uint64_t pn_pso_cache_blob_hash(const uint8_t *data, size_t len);
-
-/**
- * C ABI of [`should_save_blob`]: returns `true` when the blob should be written and stores its
- * hash in `*out_hash` (when non-null). Requires both `prev_hash == hash` and `prev_len == len`
- * to skip a write.
- *
- * # Safety
- * `data` must be null or point to `len` readable bytes; `out_hash` must be null or writable.
- */
-bool pn_pso_cache_should_save(uint64_t prev_hash,
-                              size_t prev_len,
-                              const uint8_t *data,
-                              size_t len,
-                              uint64_t *out_hash);
-
-/**
- * C ABI of [`mark_post_prewarm_save_due`].
- */
-void pn_pso_cache_mark_post_prewarm_save(void);
-
-/**
- * C ABI of [`take_post_prewarm_save_due`].
- */
-bool pn_pso_cache_take_post_prewarm_save(void);
 
 /**
  * C ABI of [`prewarm_cap_for_ram`].
@@ -1058,21 +1611,6 @@ bool pn_pso_gate_may_enter(const struct PnPsoGateState *s, int32_t slots, bool f
  * Returns `true` when `avail_mb` is known (non-zero) and strictly below `floor_mb` (non-zero).
  */
 bool pn_pso_prep_low_mem(uint64_t avail_mb, uint64_t floor_mb);
-
-/**
- * C ABI of [`one_lane()`]. Returns a `malloc`'d module (release with `free`), or null when nothing changed. `err` says
- * why a rewrite was refused and may be filled with a module returned: the other rewrite's.
- *
- * # Safety
- * `w` must be null or point to `nw` readable words. Non-null outputs must be writable for their stated sizes.
- */
-uint32_t *pn_pso_one_lane_alloc(const uint32_t *w,
-                                size_t nw,
-                                bool quad,
-                                size_t *out_nw,
-                                int *sites,
-                                char *err,
-                                size_t errn);
 
 /**
  * C ABI of [`quad_shfl`]. Returns a `malloc`'d module (release with `free`), or null.
@@ -1206,19 +1744,7 @@ uint32_t *pn_pso_dual_src_alloc(const uint32_t *w,
                                 size_t errn);
 
 /**
- * Record fragment facts even when no component mask was requested.
- * # Safety
- * w must contain nw readable words and fcomp must be null or writable for eight bytes.
- */
-int pn_pso_fs_scan(const uint32_t *w, size_t nw, uint8_t *fcomp, uint64_t key, bool note);
-
-/**
- * Texture pool feedback. With
- * `DM_VK_POS_INVARIANT` (the init's bit 2, value 4, [`crate::pn_pso_relay_init`]) a module with a position output
- * is first given [`crate::pos_invariant`]: the pool feedback rewrites those words, and when it leaves them (no pool
- * reads, or refused: `err` keeps why, logged here for the first 8 as the C logs a refusal) they are returned as
- * they are, with no sites and no early tests.
- * Returns a module owned by the caller (release with free), or null.
+ * [`pool_reads`] for C. Returns a module owned by the caller (release with free), or null.
  * # Safety
  * module must contain word_count readable words. Non-null outputs must be writable for their stated lengths.
  */
@@ -1585,23 +2111,6 @@ uint32_t *pn_pso_table_pool_alloc(const uint32_t *w,
                                   size_t errn);
 
 /**
- * C ABI of [`rewrite_tbuf_atomics_base`] for a shader stage ID (`dmsh_abi_vk.h`).
- *
- * Returns a `malloc`'d buffer owned by the caller (release with `free`) when rewritten,
- * populating `*out_nwords` and `*out_mask` (when non-null). Returns null when unchanged,
- * on fast-path skip, on null/empty input, or on error/panic.
- *
- * # Safety
- * `words` must be null or point to `nwords` readable `u32` words. Non-null outputs
- * (`out_nwords`, `out_mask`) must be writable.
- */
-uint32_t *pn_pso_tbuf_atomic_stage_alloc(const uint32_t *words,
-                                         size_t nwords,
-                                         uint8_t stage,
-                                         size_t *out_nwords,
-                                         uint64_t *out_mask);
-
-/**
  * Maps `VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER` (5) to `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER` (7)
  * when `binding` is inside `stage`'s 64-slot window and its bit is set in `mask`.
  */
@@ -1632,25 +2141,6 @@ int32_t pn_pso_tbuf_atomic_rewrite(const uint32_t *words,
  * ctl is null or readable for n bytes. out is writable and disjoint from ctl.
  */
 int32_t pn_pso_tf_layout_read(const uint8_t *ctl, size_t n, struct PnTfLayout *out);
-
-/**
- * # Safety
- * layout points to a readable capture layout.
- */
-bool pn_pso_tf_layout_valid(const struct PnTfLayout *layout);
-
-/**
- * C ABI of [`vin_format`]: returns the numeric `VkFormat` value (`0` = `VK_FORMAT_UNDEFINED`).
- *
- * # Safety
- * `changed`, `retype`, and `cvt` must each be null or point to a writable `i32`.
- */
-uint32_t pn_pso_vin_format(int32_t fmt,
-                           int32_t want,
-                           bool vin_scaled_cvt,
-                           int32_t *changed,
-                           int32_t *retype,
-                           int32_t *cvt);
 
 /**
  * C ABI of [`vin_retype`]. Returns 1 with the rewritten module in `out` and its length in `*out_nw`; 0 when

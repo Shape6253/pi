@@ -182,7 +182,6 @@ class TestMaliHalShadow(unittest.TestCase):
         tex_src = (VKA_DIR / "vka_tex.c").read_text(encoding="utf-8")
         for sym in (
             "vka_bcn_is_nvn(",
-            "pn_tex_format_plan(",
             "vka_bcn_fallback_decode(",
             "vka_hal_bcn_needs_fallback(",
             "vka_shadow_note_write(",
@@ -251,7 +250,7 @@ class TestMaliHalShadow(unittest.TestCase):
             tmp_dir = Path(tmp)
             test_c = ROOT / "tests/native/t_hal_bcn.c"
             exe = tmp_dir / ("host_test.exe" if os.name == "nt" else "host_test")
-            # vka_hal.c has no C classification and vka_bcn_fallback.c no decoder of their own: link the host build of the Rust core (rt-gpu-hal in rt-host)
+            # vka_hal.c has no C classification and vka_bcn_fallback.c no decoder of their own: link the host build of the Rust core (rt-gpu-hal and rt-texture in rt-host)
             hal_lib = host_hal_lib()
             cmd = [
                 HOST_CC,

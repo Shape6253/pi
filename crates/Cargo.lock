@@ -688,12 +688,15 @@ name = "rt-memory"
 version = "0.3.0-alpha.1"
 dependencies = [
  "libc",
+ "rt-config",
+ "rt-ir",
 ]
 
 [[package]]
 name = "rt-nvn"
 version = "0.3.0-alpha.1"
 dependencies = [
+ "rt-config",
  "rt-ir",
  "sha2",
 ]
@@ -703,6 +706,8 @@ name = "rt-pso"
 version = "0.3.0-alpha.1"
 dependencies = [
  "libc",
+ "rt-config",
+ "rt-gpu-hal",
  "serde_json",
 ]
 
@@ -718,6 +723,7 @@ name = "rt-scheduler"
 version = "0.3.0-alpha.1"
 dependencies = [
  "libc",
+ "rt-config",
 ]
 
 [[package]]
@@ -725,7 +731,7 @@ name = "rt-texture"
 version = "0.3.0-alpha.1"
 dependencies = [
  "rt-config",
- "rt-gpu-hal",
+ "rt-ir",
 ]
 
 [[package]]
@@ -737,6 +743,7 @@ dependencies = [
  "rt-ir",
  "rt-pso",
  "rt-rendergraph",
+ "rt-texture",
 ]
 
 [[package]]

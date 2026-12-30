@@ -8,6 +8,195 @@
 #include <stdbool.h>
 
 /**
+ * A texture as the game describes it (`NVNtextureBuilder`, `NVNtexture`).
+ */
+typedef struct PnNvnTexDesc {
+    /**
+     * `NVNtextureTarget`, `NVNformat`, `NVNtextureFlags`, and the samples (0 or 1: one).
+     */
+    int32_t target;
+    int32_t format;
+    int32_t flags;
+    int32_t samples;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t levels;
+    uint32_t stride;
+    /**
+     * 0: no packaged layout. Else its byte 0 (low nibble log2 of the block height, high nibble of the block depth) + 1, and in
+     * bits 16 to 23 its byte 1, log2 of a 64 KB tile's width in GOBs for a texture packaged in tiles.
+     */
+    int32_t pkg_block_h;
+} PnNvnTexDesc;
+
+/**
+ * Where such a texture's bytes lie (`rt-texture` `layout`).
+ */
+typedef struct PnNvnTexLayout {
+    /**
+     * Bytes in all, and of one layer.
+     */
+    uint64_t size;
+    uint64_t layer_size;
+    uint32_t align;
+    uint32_t layers;
+    /**
+     * Bytes per block of the format.
+     */
+    uint32_t bpb;
+    /**
+     * log2 of the first level's block height and depth in GOBs.
+     */
+    uint32_t tileH;
+    uint32_t tileD;
+    /**
+     * The order of the bytes inside a GOB: 0 the Tegra X1's, 1 the Switch 2's.
+     */
+    uint32_t is_switch2;
+} PnNvnTexLayout;
+
+/**
+ * `NVNmemoryPool`.
+ */
+typedef struct PnNvnMemoryPool {
+    uint32_t magic;
+    uint32_t flags;
+    /**
+     * The storage. A virtual pool's is an address range of its own, or a physical pool's.
+     */
+    uint8_t *mem;
+    uint64_t size;
+    /**
+     * A virtual pool with an address range of its own: where it starts (`rt-memory` `virtual_pools`); null for any other.
+     */
+    void *vp;
+    /**
+     * A virtual pool: 0 not mapped yet, 1 an alias of one physical pool, 2 sparse.
+     */
+    int32_t vmode;
+} PnNvnMemoryPool;
+
+/**
+ * `NVNtexture`. Newer SDKs (NVN 55, Super Mario Bros. Wonder) give it 0x80 bytes (allocated from main+0x978c3c, initialized at
+ * 0x978cd4); the former 0x88 wrote past the object's end and corrupted the adjacent heap block's free list.
+ */
+typedef struct PnNvnTexture {
+    uint32_t magic;
+    struct PnNvnTexDesc d;
+    /**
+     * Whether it was built with a packaged layout, which `layout` has.
+     */
+    uint8_t has_layout;
+    /**
+     * [`Self::SWIZZLED`], [`Self::STENCIL`].
+     */
+    uint8_t modes;
+    /**
+     * `SetSwizzle`: r | g << 3 | b << 6 | a << 9, by NVN's channels (0 zero, 1 one, 2 R, 3 G, 4 B, 5 A).
+     */
+    uint16_t swz;
+    struct PnNvnTexLayout L;
+    uint8_t *mem;
+    struct PnNvnMemoryPool *pool;
+    int64_t off;
+    uint8_t layout[8];
+    /**
+     * Of its `Initialize`: the replay finds the image by it (the game may copy the object by value).
+     */
+    uint64_t serial;
+} PnNvnTexture;
+/**
+ * `SetSwizzle` was called.
+ */
+#define PnNvnTexture_SWIZZLED 1
+/**
+ * It reads the stencil of its depth-stencil storage, as a stencil-mode view does.
+ */
+#define PnNvnTexture_STENCIL 2
+
+/**
+ * `NVNcommandBuffer`: where its commands are written. They go into the command memory the game gives
+ * (`nvnCommandBufferAddCommandMemory`); when that runs out, the game is asked for more.
+ */
+typedef struct PnNvnCommandBuffer {
+    uint32_t magic;
+    /**
+     * 0 no recording, 1 one with records, 2 one that has none yet.
+     */
+    uint32_t recording;
+    /**
+     * Where the next record goes in the current segment; null: no segment yet.
+     */
+    uint8_t *cur;
+    /**
+     * Left to the game: its inlined NVN header code writes byte 1 here after `AddCommandMemory` and before `BeginRecording`
+     * or `CallCommands` (an internal flag of the real NVN; Super Mario Bros. Wonder main+0x4da5c, main+0xb8dec). This was
+     * once the low byte of `end`: rewritten to 01 it cut the segment by up to 254 bytes, and that game's material setup
+     * handles (512-byte blocks at least) kept overflowing into host segments.
+     */
+    uint64_t nvn_flag10;
+    /**
+     * The current segment's end.
+     */
+    uint8_t *end;
+    /**
+     * The recording's first record, which is its handle.
+     */
+    uint8_t *begin;
+    /**
+     * The game's memory callback and what it is given.
+     */
+    void *cb;
+    void *cb_data;
+    void *dev;
+    /**
+     * Bytes written since the game last added command memory, across recordings and host segments, with the JUMPs between
+     * segments (`GetCommandMemoryUsed`).
+     */
+    uint64_t used;
+    /**
+     * The host table's bases of the texture and the sampler pool it last bound (`pn_nvn_dp_base`; 0: the first pool).
+     */
+    int32_t tex_base;
+    int32_t samp_base;
+    /**
+     * Bytes of the last control memory block of the game; the host records no control commands.
+     */
+    size_t ctl_size;
+    /**
+     * The last `SetCopyRowStride` and `SetCopyImageStride` recorded, for the bytes a copy between a buffer and a texture
+     * names (`nvn_record.c` `copy_span`); 0: tightly packed.
+     */
+    int64_t copy_row;
+    int64_t copy_img;
+    /**
+     * `GetCommandMemorySize`: `used` and the free bytes as of the last segment switch, then the same until the next one, as
+     * on NVN. One aligned store per switch: another thread may read it while one records.
+     */
+    uint64_t mem_size;
+    /**
+     * `SetCommandMemoryCallbackEnabled(false)`: the callback is not asked.
+     */
+    uint8_t cb_disabled;
+} PnNvnCommandBuffer;
+
+/**
+ * `NVNmappingRequest`: maps `size` bytes of a physical pool, from `poff`, into a virtual pool at `voff`.
+ */
+typedef struct PnNvnMappingRequest {
+    /**
+     * Null: unmaps the range.
+     */
+    const struct PnNvnMemoryPool *phys;
+    int64_t poff;
+    int64_t voff;
+    uint64_t size;
+    int32_t storage_class;
+    int32_t reserved;
+} PnNvnMappingRequest;
+
+/**
  * `NVNshaderData`: one stage's code address and its control section.
  */
 typedef struct PnNvnShaderData {
@@ -43,3 +232,15 @@ typedef struct PnNvnProgramCopy {
 } PnNvnProgramCopy;
 
 #endif  /* PN_NVN_OBJECTS_H */
+
+#ifndef __cplusplus
+_Static_assert(sizeof(PnNvnShaderData) == 16 && offsetof(PnNvnShaderData, control) == 8, "PnNvnShaderData");
+_Static_assert(sizeof(PnNvnMemoryPool) == 40 && offsetof(PnNvnMemoryPool, vmode) == 32, "PnNvnMemoryPool");
+_Static_assert(sizeof(PnNvnMappingRequest) == 0x28, "PnNvnMappingRequest");
+_Static_assert(sizeof(PnNvnTexDesc) == 40 && offsetof(PnNvnTexDesc, pkg_block_h) == 36, "PnNvnTexDesc");
+_Static_assert(sizeof(PnNvnTexLayout) == 40 && offsetof(PnNvnTexLayout, tileD) == 32, "PnNvnTexLayout");
+_Static_assert(sizeof(PnNvnTexture) == 0x80 && offsetof(PnNvnTexture, L) == 48 && offsetof(PnNvnTexture, serial) == 120, "PnNvnTexture");
+_Static_assert(sizeof(PnNvnCommandBuffer) == 120 && offsetof(PnNvnCommandBuffer, nvn_flag10) == 16, "PnNvnCommandBuffer");
+_Static_assert(sizeof(PnNvnProgram) == 112 && offsetof(PnNvnProgram, sd) == 8 && offsetof(PnNvnProgram, serial) == 104, "PnNvnProgram");
+_Static_assert(sizeof(PnNvnProgramCopy) == 168 && offsetof(PnNvnProgramCopy, key) == 112 && offsetof(PnNvnProgramCopy, ok) == 160, "PnNvnProgramCopy");
+#endif

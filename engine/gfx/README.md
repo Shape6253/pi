@@ -59,23 +59,23 @@ Binding conventions followed during translation (the NVN driver's layout, the sa
 | `nvn/nvn_internal.h` | What the interface layer's files share: the `NVN()` macros, the helpers and variables more than one file uses |
 | `nvn/nvn_slots.c` | Interface layer: the NVN takeover (`nvnBootstrapLoader`), the name table and its slots, the unimplemented stub, the empty implementations, the big host stack, `DM_NVN_PROF` |
 | `nvn/nvn_device.c` | The device, the API version and device info, handles, timestamps, object serials |
-| `nvn/nvn_pool.c` | Memory pools, the live-pool table, the pool census, flushed ranges, buffer objects and pool queries |
-| `nvn/nvn_shpool.c` | Shader-code pools (`DM_VK_PLACE_SHADER_POOLS`, `DM_VK_SHPOOL_LOG`) |
-| `nvn/nvn_vpool.c` | Virtual and sparse pools, `MapVirtual`, the sparse API the replay reads |
+| `nvn/nvn_pool.c` | Memory pools, buffer objects and pool queries (the live pools and flushed ranges: `crates/rt-memory`; the census: `crates/rt-nvn`) |
+| `nvn/nvn_shpool.c` | Shader-code pools: the switches (`DM_VK_PLACE_SHADER_POOLS`, `DM_VK_SHPOOL_LOG`) and what a use places (the table: `crates/rt-nvn`) |
+| `nvn/nvn_vpool.c` | `MapVirtual`, and the calls the replay reads a virtual pool with (the page tables: `crates/rt-memory`) |
 | `nvn/nvn_dpool.c` | Texture and sampler pools, `DM_NVN_TEXPOOL_RANGE` |
 | `nvn/nvn_texture.c` | Textures, views and samplers, flush-tracked textures, read and write texels, copy mirrors, native images |
 | `nvn/nvn_program.c` | Programs and their shader keys |
 | `nvn/nvn_sync.c` | Syncs, events and queue objects |
-| `nvn/nvn_cmdmem.c` | Command memory: host-lent segments, command arena rooms, the memory callback, copied and called command lists |
+| `nvn/nvn_cmdmem.c` | Room for a record, the memory callback, copied and called command lists (the segments and what the host lends: `crates/rt-nvn`) |
 | `nvn/nvn_record.c` | Every recorded command and state object |
-| `nvn/nvn_present.c` | Submit and present: the suspend gate, the window, pacing, the frame step and thermal cap, per-frame timing |
+| `nvn/nvn_present.c` | Submit and present: the suspend gate, the window, pacing on the frame rate `rt-scheduler` decides, the readings of a frame for `rt-nvn` |
 | `nvn/nvn_gpu.h` | The interface between the two layers (`gpb_*`), which the Vulkan replay implements |
 | `nvn/nvn_obj.h` | Host-side object layouts and the command record format, shared by both layers |
 | `nvn/nvn_entry.S`, `nvn/nvn_thunks.S` | Entries for the unimplemented stub and the timing wrapper, per-function thunks |
-| `nvn/nvn_tex.c`, `nvn/nvn_tex.h` | Storage size, alignment and per-level offsets of block-linear textures (ported from deko3d) |
+| `nvn/nvn_tex.h` | The C names for the texture storage of `crates/rt-texture` (`layout.rs`, `linear.rs`): size, alignment and level offsets |
 | `nvn/nvn_dirty.c`, `nvn/nvn_dirty.h` | Tracks dirty pages of game memory with write protection, to decide whether texture contents have changed and need re-uploading |
 | `nvn/nvn_capture.c`, `nvn/nvn_capture.h` | The frame capture file format and record relocation, shared by the capture (`vk_android/vka_capture.c`) and the replayer on the phone (`vk_android/vka_replay.c`) |
-| `nvn/nvn_hmap.h`, `nvn/nvn_shpcache.h` | Hash table, the shader-code pool lookup's remembered answers |
+| `nvn/nvn_hmap.h` | Hash table |
 | `nvn/dmsh_abi.h`, `nvn/dmsh_abi_vk.h`, `nvn/dmsh_chain.h`, `nvn/dmsh_chain_vk.h` | The shader library ABI and the chain versions (see above) |
 | `nvn/include/nvn.h` | NVN interface declarations (third party; for the license see the file header) |
 | `nvn/names.txt` | The NVN API name list. The per-game tables described above belong to the game profile `games/<id>/`, the three large ones in the store (see above). The profile is named after the base game's title ID; tools pick it with `DM_GAME`, make with `GAME`; there is no default game |
@@ -106,7 +106,6 @@ The tests in `engine/gfx/tests` compile the production code in directly; on Linu
 | Test | What it checks |
 |---|---|
 | `t_hmap` | Hash table |
-| `t_sparse_layout`, `t_tex_layout` | Texture storage sizes and layouts (`nvn_tex.c`) against what the original driver and the games' packaged data give |
 | `t_nvn`, `t_capture`, `t_dirty_*`, `t_gfx_suspend`, `t_thermal`, `t_host_stubs`, `t_present_rescue_focus` | Kept as sources, not run (see `NOT_RUN`) |
 
 ## Common run-time switches

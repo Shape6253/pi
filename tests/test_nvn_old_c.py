@@ -24,6 +24,24 @@ class NvnOldC(unittest.TestCase):
     def test_desc_pools(self):
         self.old_sums('desc_pools')
 
+    def test_memory_pools(self):
+        self.old_sums('memory_pools')
+
+    def test_virtual_pools(self):
+        self.old_sums('virtual_pools')
+
+    def test_cmd_memory(self):
+        self.old_sums('cmd_memory')
+
+    def test_tex_layout(self):
+        self.old_sums('tex_layout')
+
+    def test_flushed_textures(self):
+        self.old_sums('flushed_textures')
+
+    def test_present(self):
+        self.old_sums('present')
+
     def test_device_info(self):
         self.old_sums('device_info')
 

@@ -40,13 +40,13 @@ static void log_layout(const tex_builder_t *b, const nvn_texlayout *L) {
             b->layout[3], b->layout[4], b->layout[5], b->layout[6], b->layout[7], L->tileH, L->size);
 }
 NVN(nvnTextureBuilderGetStorageSize, size_t, const NVNtextureBuilder *b) {
-    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, &L);
+    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, 0, &L);
     if (!L.bpb) LOG("[RED] TextureBuilderGetStorageSize unknown format %#x", ((const tex_builder_t *)b)->d.format);
     log_layout((const tex_builder_t *)b, &L);
     return L.size;
 }
 NVN(nvnTextureBuilderGetStorageAlignment, size_t, const NVNtextureBuilder *b) {
-    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, &L); return L.align;
+    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, 0, &L); return L.align;
 }
 // The tiled levels of a sparse texture and its tile size (nvn_tex_sparse_tiles). OCTOPATH TRAVELER (Unreal Engine 4 on SDK 3.5.1) sizes a sparse texture's mip tail as storage(all
 // levels) − storage(numTiledLevels levels) and allocates it from its heap at boot (main+0x1f1a688); unimplemented, the count was stack garbage and it asked for the whole 1.75 GB texture twice
@@ -56,84 +56,15 @@ static void sparse_layout(const nvn_texdesc *d, NVNtextureSparseTileLayout *o) {
 }
 NVN(nvnTextureBuilderGetSparseTileLayout, void, const NVNtextureBuilder *b, NVNtextureSparseTileLayout *o) { sparse_layout(&((const tex_builder_t *)b)->d, o); }
 #define TX(t) ((tex_t *)(t))
-// Textures the CPU fills in place (profile tex_flush_upload): Tears of the Kingdom streams its textures (TexToGo, already in the GPU's block-linear layout) straight into
-// CPU-cached memory pools and publishes each with nvnMemoryPoolFlushMappedRange (9,436 calls at boot), without a packaged layout or WriteTexels. They stayed GPU-only
-// textures with content 0, and the G-buffer's base colour came out black. Textures that can hold such data (not render targets, not linear, no packaged layout, in a pool
-// the CPU can write) are registered by address range; a flush that covers part of one marks it CPU-written (gpb_tex_cpu_written: uploaded from guest memory, re-uploaded
-// when its pages change). Off by default: in another game a flushed range could cover an image a shader writes, whose GPU content the upload would replace
-// Texture follow (Android vka_texfollow.h, DM_VK_TEX_FOLLOW, on by default there): the registration below runs for every game while the rule is on, and a flush marks a texture
-// through gpb_tex_flushed (the rule's checks against GPU-written storage) unless the profile's tex_flush_upload is in force (tfu_key: mode 2 ignores it)
+// Textures the CPU fills in place, marked CPU-written by the flush that publishes them: crates/rt-nvn/src/flushed_textures.rs. The profile's tex_flush_upload is off by default: in another game
+// a flushed range could cover an image a shader writes, whose GPU content the upload would replace. Texture follow (Android vka_texfollow.h, DM_VK_TEX_FOLLOW, on by default there): textures are
+// registered for every game while the rule is on, and a flush marks one through gpb_tex_flushed (the rule's checks against GPU-written storage) unless tex_flush_upload is in force (tfu_key: mode 2 ignores it)
 static int tfu_key(void) { return DM_GAME_TEX_FLUSH_UPLOAD && nvn_tex_follow() < 2; }
 static int ft_on(void) { return tfu_key() || nvn_tex_follow(); }
-static _Atomic uint64_t g_ft_marks;   // flushes that marked a registered texture (either path): nvn_ft_stats
-typedef struct { const uint8_t *mem; uint64_t size; tex_t t; } flush_tex;
-static flush_tex *g_ft; static size_t g_nft, g_cft; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
-static PnNvnFlushIndex *g_ftix;   // g_ft's positions by address (crates/rt-nvn/src/flush_index.rs), kept in step with it under g_ft_mu; made with the first entry
-static uint64_t ft_lo(size_t i) { return (uint64_t)(uintptr_t)g_ft[i].mem; }
-static void ft_remove(size_t i) {   // g_ft[i] leaves: the last entry takes its place
-    pn_nvn_fi_remove(g_ftix, i);
-    g_ft[i] = g_ft[--g_nft];
-}
-static void ft_add(const tex_t *t) {
-    // Buffer textures are views onto the pool buffer the GPU reads directly (vka_tex.c); an upload would push Age of Calamity's 1,048,576-texel R32F one through tex_desc, past the 2D size limit
-    // A sparse pool's addresses are no memory the CPU writes or flushes, and no range nvn_dirty tracks, so they read as dirty at once: every texture in one, a render target too, came out CPU-written at its first
-    // use in a profile with tex_dirty_upload. What the CPU wrote into the physical pages behind one is seen through the page table instead (tex_from_storage, sparse_look)
-    if (!ft_on() || !t->mem || !t->pool || t->pool->vp || t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
-        (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE))) return;
-    pthread_mutex_lock(&g_ft_mu);
-    if (g_nft == g_cft && !(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft))) die("flush_tex allocation failed");
-    g_ft[g_nft++] = (flush_tex){t->mem, t->L.size, *t};
-    if (!g_ftix) g_ftix = pn_nvn_fi_new();
-    pn_nvn_fi_add(g_ftix, ft_lo(g_nft - 1), t->L.size);
-    pthread_mutex_unlock(&g_ft_mu);
-}
-static void ft_del(uint64_t serial) {
-    if (!serial) return;   // (any mode: an entry registered before a live change of DM_VK_TEX_FOLLOW goes too)
-    pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { ft_remove(i); break; }
-    pthread_mutex_unlock(&g_ft_mu);
-}
-void ft_del_range(const void *base, size_t size) {
-    if (!base || !size) return;
-    uintptr_t b0 = (uintptr_t)base;
-    uintptr_t b1 = size > (size_t)(UINTPTR_MAX - b0) ? UINTPTR_MAX : b0 + size;
-    pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft;) {
-        uintptr_t m0 = ft_lo(i);
-        uintptr_t m1 = g_ft[i].t.L.size > (uint64_t)(UINTPTR_MAX - m0) ? UINTPTR_MAX : m0 + (uintptr_t)g_ft[i].t.L.size;
-        if (g_ft[i].t.L.size && m0 < b1 && b0 < m1) {
-            ft_remove(i);
-        } else {
-            i++;
-        }
-    }
-    pthread_mutex_unlock(&g_ft_mu);
-}
-int nvn_ft_tracked(uint64_t serial) {   // registered and not resolved yet: its storage holds whatever the CPU has written (nvn_tex_mirror_b2t / nvn_tex_mirror_t2t)
-    if (!ft_on() || !serial) return 0;
-    int r = 0; pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { r = 1; break; }
-    pthread_mutex_unlock(&g_ft_mu);
-    return r;
-}
-void ft_flush(const uint8_t *a, uint64_t n) {
-    if (!a || !n || !ft_on()) return;
-    int key = tfu_key();
-    pthread_mutex_lock(&g_ft_mu);
-    // from the highest position down, so the entry ft_remove moves into a position is one already looked at
-    size_t found; const uint32_t *at = pn_nvn_fi_find(g_ftix, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)a + n, &found);
-    for (size_t k = 0; k < found; k++) {
-        flush_tex *f = &g_ft[at[k]];
-        if (key) gpb_tex_cpu_written(&f->t); else gpb_tex_flushed(&f->t);
-        atomic_fetch_add_explicit(&g_ft_marks, 1, memory_order_relaxed);
-        ft_remove(at[k]);
-    }
-    pthread_mutex_unlock(&g_ft_mu);
-}
-void nvn_ft_stats(uint64_t *registered, uint64_t *marks) {   // textures registered now, and flushes that marked one so far
-    pthread_mutex_lock(&g_ft_mu); *registered = g_nft; pthread_mutex_unlock(&g_ft_mu);
-    *marks = atomic_load_explicit(&g_ft_marks, memory_order_relaxed);
-}
+static void ft_add(const tex_t *t) { if (ft_on()) pn_nvn_ft_add(t); }
+int nvn_ft_tracked(uint64_t serial) { return ft_on() && pn_nvn_ft_has(serial); }   // registered and not resolved yet (nvn_tex_mirror_b2t / nvn_tex_mirror_t2t)
+void ft_flush(const uint8_t *a, uint64_t n) { if (ft_on()) pn_nvn_ft_flush((uint64_t)(uintptr_t)a, n, tfu_key() ? gpb_tex_cpu_written : gpb_tex_flushed); }
+void nvn_ft_stats(uint64_t *registered, uint64_t *marks) { pn_nvn_ft_stats(registered, marks); }
 __attribute__((weak)) int dm_codec_is_video_mem(const void *mem, uint64_t size, uint32_t *stride) { (void)mem; (void)size; (void)stride; return 0; }
 __attribute__((weak)) int vka_mem_tex_pool_deferred(uint64_t size) { (void)size; return 0; }
 __attribute__((weak)) void vka_mem_tex_pool_defer_note(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
@@ -144,20 +75,21 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     if (o->magic == MAGIC('T', 'E', 'X', 0) && o->serial) { static uint64_t n; if (!n++) LOG("[nvn] TextureInitialize on a texture object that is still live (no Finalize): releasing the old host texture (first case ser=%llu)", (unsigned long long)o->serial); nvn_gl_tex_release(o->serial); gpb_tex_release(o); }   // nvn_gl_tex_release (GL interop)
     memset(o, 0, sizeof *o);
     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
-    o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
-    nvn_tex_layout(&o->d, &o->L);
+    o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->modes = s->modes; o->swz = s->swz;
+    const bool sw2 = dm_sdk_ounce() != 0;   // the order inside a GOB
+    nvn_tex_layout(&o->d, sw2, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
     uint32_t vstride = 0;
     if (o->mem && !(o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) &&
         dm_codec_is_video_mem(o->mem, o->L.size, &vstride)) {
         o->d.flags |= NVN_TEXTURE_FLAGS_LINEAR;
         if (!o->d.stride) o->d.stride = vstride ? vstride : 7680;
-        nvn_tex_layout(&o->d, &o->L);
+        nvn_tex_layout(&o->d, sw2, &o->L);
     }
     o->serial = nvn_new_serial(); gpb_tex_init(o);
     if (s->gl_name) nvn_gl_tex_bind(o->serial, s->gl_name);   // GL interop: no storage, the image is the GL texture's
-    if (o->mem) pc_use(o->pool, 't', o->off, o->L.size);
-    if (o->mem && shp_use(SHK_TEX, (uint64_t)(uintptr_t)o->mem, o->L.size, NULL, NULL) == 2 && !g_shp_place) gpb_pool_place(o->mem, o->L.size, nvn_fmt_why(o->d.format, "a texture in a shader-code pool", "a texture in a shader-code pool, block-compressed"));   // (Shader-code pools: a texture is a data use) placed, never joined (vka_mem.c gpb_pool_place)
+    if (o->mem) pn_nvn_pool_used(o->pool, PnNvnPoolUse_Texture, o->off, o->L.size);
+    if (o->mem && shp_data(SHK_TEX, (uint64_t)(uintptr_t)o->mem, o->L.size)) gpb_pool_place(o->mem, o->L.size, nvn_fmt_why(o->d.format, "a texture in a shader-code pool", "a texture in a shader-code pool, block-compressed"));   // (Shader-code pools: a texture is a data use) placed, never joined (vka_mem.c gpb_pool_place)
     if (o->mem && o->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) gpb_pool_need(o->mem, o->L.size, "a linear texture");   // its GPU content is copied back into the storage (vka_tex_writeback)
     static int tbuf_place = -1; if (tbuf_place < 0) { const char *e = pn_env_get("DM_VK_TBUF"); tbuf_place = !(e && e[0] == '0'); }   // (DM_VK_TBUF=0: buffer textures unbound, as before)
     if (o->mem && o->d.target == NVN_TEXTURE_TARGET_BUFFER && tbuf_place) {   // the GPU reads and writes a buffer texture's storage itself (vka_tbuf.c: a texel buffer view over it, or rows copied from it)
@@ -181,7 +113,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     ft_add(o);
     return 1;
 }
-NVN(nvnTextureFinalize, void, NVNtexture *t) { ft_del(TX(t)->serial); nvn_gl_tex_release(TX(t)->serial); gpb_tex_release(TX(t)); TX(t)->magic = 0; }   // nvn_gl_tex_release (GL interop)
+NVN(nvnTextureFinalize, void, NVNtexture *t) { pn_nvn_ft_forget(TX(t)->serial); nvn_gl_tex_release(TX(t)->serial); gpb_tex_release(TX(t)); TX(t)->magic = 0; }   // nvn_gl_tex_release (GL interop)
 NVN(nvnTextureGetFlags, NVNtextureFlags, const NVNtexture *t) { return (NVNtextureFlags)CTX(t)->d.flags; }
 NVN(nvnTextureGetWidth, int, const NVNtexture *t) { return (int)CTX(t)->d.width; }
 NVN(nvnTextureGetHeight, int, const NVNtexture *t) { return (int)CTX(t)->d.height; }
@@ -219,7 +151,7 @@ static size_t zcull_size(const nvn_texdesc *d) {
     return tiles ? (size_t)((tiles * 8 + 0xff) & ~0xffull) : 0x100;
 }
 NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { return zcull_size(&CTX(t)->d); }
-static unsigned tex_swz(const tex_t *t) { return t->set_swz ? t->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9; }   // the channel mapping: identity R G B A when TextureBuilderSetSwizzle was not called
+static unsigned tex_swz(const tex_t *t) { return t->modes & PN_NVN_TEX_SWIZZLED ? t->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9; }   // the channel mapping: identity R G B A when TextureBuilderSetSwizzle was not called
 // The mapping counts: BotW and Odyssey rebuild layout captures on the same storage with a new mapping, and replace the registered descriptor only if the two compare different (BotW main+0xec33f0)
 NVN(nvnTextureCompare, NVNboolean, const NVNtexture *a, const NVNtexture *b) {
     const tex_t *x = CTX(a), *y = CTX(b);
@@ -338,18 +270,21 @@ NVN(nvnSamplerCompare, NVNboolean, const NVNsampler *a, const NVNsampler *b) {
 NVN(nvnTextureBuilderSetSize2D, void, NVNtextureBuilder *b, int w, int h) { TB(b)->d.width = w; TB(b)->d.height = h; TB(b)->d.depth = 1; }
 NVN(nvnTextureBuilderSetSize3D, void, NVNtextureBuilder *b, int w, int h, int d) { TB(b)->d.width = w; TB(b)->d.height = h; TB(b)->d.depth = d; }
 NVN(nvnTextureBuilderSetSwizzle, void, NVNtextureBuilder *b, NVNtextureSwizzle r, NVNtextureSwizzle g, NVNtextureSwizzle bl, NVNtextureSwizzle a) {
-    tex_builder_t *o = (tex_builder_t *)b; o->set_swz = 1; o->swz = (uint16_t)((r & 7) | (g & 7) << 3 | (bl & 7) << 6 | (a & 7) << 9);
+    tex_builder_t *o = (tex_builder_t *)b; o->modes |= PN_NVN_TEX_SWIZZLED; o->swz = (uint16_t)((r & 7) | (g & 7) << 3 | (bl & 7) << 6 | (a & 7) << 9);
     if (r != NVN_TEXTURE_SWIZZLE_R || g != NVN_TEXTURE_SWIZZLE_G || bl != NVN_TEXTURE_SWIZZLE_B || a != NVN_TEXTURE_SWIZZLE_A) ONCE_LOG("TextureBuilderSetSwizzle not identity (%d %d %d %d): remapped with a Metal view when sampling", (int)r, (int)g, (int)bl, (int)a);
 }
 // return the stored channels, or identity after SetDefaults; a void stub leaves the caller's outputs untouched.
 NVN(nvnTextureBuilderGetSwizzle, void, const NVNtextureBuilder *b, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *bl, NVNtextureSwizzle *a) {
-    const tex_builder_t *o = (const tex_builder_t *)b; unsigned w = o->set_swz ? o->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9;
+    const tex_builder_t *o = (const tex_builder_t *)b; unsigned w = o->modes & PN_NVN_TEX_SWIZZLED ? o->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9;
     if (r) *r = (NVNtextureSwizzle)(w & 7); if (g) *g = (NVNtextureSwizzle)(w >> 3 & 7); if (bl) *bl = (NVNtextureSwizzle)(w >> 6 & 7); if (a) *a = (NVNtextureSwizzle)(w >> 9 & 7);
 }
 // STENCIL: the texture reads the stencil of its depth-stencil storage, as a stencil-mode view does (tex_by_id in nvn_mtl.m). Unreal Engine 4.27 makes its stencil shader resources this way: a second texture
 // on the depth buffer's storage, built in stencil mode (DRAGON QUEST VII Reimagined's character occlusion mask, edbfc7a088be545e, tests stencil bits 0x1 and 0x84 of two of them; read as depth, the
 // bits followed the depth values and the hero was drawn as a dithered silhouette inside a dithered square)
-NVN(nvnTextureBuilderSetDepthStencilMode, void, NVNtextureBuilder *b, NVNtextureDepthStencilMode m) { TB(b)->stencil = m == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL; }
+NVN(nvnTextureBuilderSetDepthStencilMode, void, NVNtextureBuilder *b, NVNtextureDepthStencilMode m) {
+    if (m == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL) TB(b)->modes |= PN_NVN_TEX_STENCIL;
+    else TB(b)->modes &= (uint8_t)~PN_NVN_TEX_STENCIL;
+}
 NVN(nvnTextureBuilderGetStorageClass, NVNstorageClass, const NVNtextureBuilder *b) { (void)b; return 0; }
 // Used by Bowser's Fury: the texture's channel swizzle (set by TextureBuilderSetSwizzle at build time, identity R G B A when unset) and storage class (the host has none, 0 as for the builder)
 NVN(nvnTextureGetSwizzle, void, const NVNtexture *t, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *b, NVNtextureSwizzle *a) {
@@ -378,7 +313,7 @@ NVN(nvnTextureBuilderGetHeight, int, const NVNtextureBuilder *b) { return (int)(
 NVN(nvnTextureBuilderGetDepth, int, const NVNtextureBuilder *b) { return (int)((const tex_builder_t *)b)->d.depth; }
 NVN(nvnTextureBuilderGetLevels, int, const NVNtextureBuilder *b) { return (int)((const tex_builder_t *)b)->d.levels; }
 NVN(nvnTextureBuilderGetFormat, NVNformat, const NVNtextureBuilder *b) { return (NVNformat)((const tex_builder_t *)b)->d.format; }
-NVN(nvnTextureBuilderGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtextureBuilder *b) { return ((const tex_builder_t *)b)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }   // tapionallanaire, PR #164
+NVN(nvnTextureBuilderGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtextureBuilder *b) { return ((const tex_builder_t *)b)->modes & PN_NVN_TEX_STENCIL ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }   // tapionallanaire, PR #164
 NVN(nvnTextureBuilderGetSamples, int, const NVNtextureBuilder *b) { return ((const tex_builder_t *)b)->d.samples; }
 NVN(nvnTextureBuilderGetStride, ptrdiff_t, const NVNtextureBuilder *b) { return (ptrdiff_t)((const tex_builder_t *)b)->d.stride; }
 NVN(nvnTextureViewGetFormat, NVNboolean, const NVNtextureView *v, NVNformat *f) { const view_t *w = (const view_t *)v; if (f) *f = (NVNformat)w->format; return w->set_format; }
@@ -388,7 +323,7 @@ NVN(nvnTextureViewGetSwizzle, NVNboolean, const NVNtextureView *v, NVNtextureSwi
     for (int c = 0; c < 4; c++) if (o[c]) *o[c] = (NVNtextureSwizzle)(w->set_swizzle ? w->swz[c] : NVN_TEXTURE_SWIZZLE_R + c);
     return w->set_swizzle;
 }
-NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { return ((const tex_t *)t)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
+NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { return CTX(t)->modes & PN_NVN_TEX_STENCIL ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
 
 // ---------- Native images ----------
 // A decoded video picture as a texture (nn::gs::NativeImageHandle → nvnNativeImage → nvnTextureInitializeFromNativeImage; Fire Emblem Fortune's Weave's movies, main+0x1900da8, RGBA8). These are not in
@@ -435,14 +370,13 @@ HLE_FORCE("_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage
 // Non-3D textures: only the bytes inside the region are written, by block-linear address, without decoding the whole level. Metroid Dread's minimap (main+0x160e80) calls WriteTexels once per texel (a 1×1 region);
 // previously every call decoded, patched and re-encoded the whole level, and after a few minutes the main thread spent whole frames there (frames stopped from 175 s). Returns −1 when the region is out of range or the format unsupported, falling back to the whole-level path
 static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, const uint8_t *src, size_t row, int bw, int bh, int bpb) {
-    PnTiledLevel g = nvn_tiled_level(&t->d, level, layer);
+    PnTiledLevel g = nvn_tiled_level(&t->d, &t->L, level, layer);
     if (!g.bpb || (int)g.bpb != bpb || r->xoffset < 0 || r->yoffset < 0 || r->width < 0 || r->height < 0) return -1;   // bounded WriteTexels dirty prep, #403 (0.1.8)
     uint32_t x0 = (uint32_t)(r->xoffset / bw) * (uint32_t)bpb, y0 = (uint32_t)(r->yoffset / bh);
     size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh);
     if (x0 + wb > g.row_bytes || y0 + hb > g.rows) return -1;
     if (!wb || !hb) return 0;
-    uint32_t lb = g.gobs * 64;   // includes sparse tile padding
-    uint64_t off_lo = nvn_bl_offset(x0, y0, 0, lb, g.rows, g.th, g.td);
+    uint64_t off_lo = nvn_bl_offset(&g, x0, y0, 0);
     if (hb == 1 && (x0 >> 4) == ((x0 + (uint32_t)wb - 1) >> 4)) {
         // single 16-byte GOB segment (all 1x1 texel writes): prepare and copy just those bytes
         if (g.base + off_lo + wb > t->L.size) return -1;
@@ -450,13 +384,13 @@ static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, const
         memcpy(t->mem + g.base + off_lo, src, wb);
         return 0;
     }
-    uint64_t off_hi = nvn_bl_offset(x0 + (uint32_t)wb - 1, y0 + (uint32_t)hb - 1, 0, lb, g.rows, g.th, g.td) + 1;
+    uint64_t off_hi = nvn_bl_offset(&g, x0 + (uint32_t)wb - 1, y0 + (uint32_t)hb - 1, 0) + 1;
     if (off_hi < off_lo || g.base + off_hi > t->L.size) return -1;
     dm_guest_write_prepare(t->mem + g.base + off_lo, (size_t)(off_hi - off_lo));
     for (size_t y = 0; y < hb; y++)
         for (size_t x = 0; x < wb;) {   // 16-byte runs are contiguous within a GOB
             uint32_t bx = x0 + (uint32_t)x; size_t n = 16 - bx % 16; if (n > wb - x) n = wb - x;
-            memcpy(t->mem + g.base + nvn_bl_offset(bx, y0 + (uint32_t)y, 0, lb, g.rows, g.th, g.td), src + y * row + x, n); x += n;
+            memcpy(t->mem + g.base + nvn_bl_offset(&g, bx, y0 + (uint32_t)y, 0), src + y * row + x, n); x += n;
         }
     return 0;
 }
@@ -467,22 +401,22 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     unsigned level = v && v->set_levels ? (unsigned)v->base_level : 0, layer0 = v && v->set_layers ? (unsigned)v->min_layer : 0;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D, nz = r->depth ? r->depth : 1;
     if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) {
-        size_t stride = 0, src_stride = 0;
-        int rc = nvn_tex_write_linear(&t->d, &t->L, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, nz,
-                                      row, t->mem, src, &stride, &src_stride, dm_guest_write_prepare);
-        if (rc == -1) {
+        PnTexStrides s = {.source = row};
+        PnTexRegion to = {level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, nz};
+        PnTexLinearWrite done = pn_tex_write_linear(&t->d, &t->L, to, t->mem, src, &s, dm_guest_write_prepare);
+        if (done == PnTexLinearWrite_BadRegion) {
             ONCE_LOG("[RED] WriteTexels: invalid region for linear texture format %#x target %d", t->d.format, t->d.target);
             return;
         }
-        if (rc == -2) {
+        if (done == PnTexLinearWrite_BadStride) {
             ONCE_LOG("[RED] WriteTexels: invalid linear texture stride (source %zu, storage %zu, write %zu at %zu)",
-                     src_stride, stride, (size_t)r->width * bpb, (size_t)r->xoffset * bpb);
+                     s.source, s.storage, (size_t)r->width * bpb, (size_t)r->xoffset * bpb);
             return;
         }
-        if (rc > 0) {
+        if (done == PnTexLinearWrite_Written) {
             gpb_tex_cpu_written(t);
             if (t->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE)
-                ONCE_LOG("WriteTexels: wrote a linear video texture (%ux%u, stride %zu)", t->d.width, t->d.height, stride);
+                ONCE_LOG("WriteTexels: wrote a linear video texture (%ux%u, stride %zu)", t->d.width, t->d.height, s.storage);
         }
         return;
     }
@@ -515,10 +449,10 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     int whole = !is3d && !r->xoffset && !r->yoffset && (uint32_t)r->width == lw && (uint32_t)r->height == lh;
     for (int z = 0; z < nz; z++) {
         unsigned layer = is3d ? 0 : layer0 + (unsigned)(r->zoffset + z);
-        if (((is3d && z == 0) || !is3d) && !whole) if (nvn_deswizzle(&t->d, level, layer, t->mem, lin, lp)) { ONCE_LOG("[RED] WriteTexels deswizzle failed (format %#x target %d)", t->d.format, t->d.target); free(lin); return; }
+        if (((is3d && z == 0) || !is3d) && !whole) if (nvn_deswizzle(&t->d, &t->L, level, layer, t->mem, lin, lp)) { ONCE_LOG("[RED] WriteTexels deswizzle failed (format %#x target %d)", t->d.format, t->d.target); free(lin); return; }
         uint8_t *dst = lin + (is3d ? (size_t)(r->zoffset + z) * lp * lr : 0) + (size_t)(r->yoffset / bh) * lp + (size_t)(r->xoffset / bw) * bpb;
         for (size_t y = 0; y < hb; y++) memcpy(dst + y * lp, src + (size_t)z * img + y * row, wb);
-        if (!is3d || z == nz - 1) nvn_swizzle(&t->d, level, layer, lin, lp, t->mem);
+        if (!is3d || z == nz - 1) nvn_swizzle(&t->d, &t->L, level, layer, lin, lp, t->mem);
     }
     free(lin);
     gpb_tex_cpu_written(t);
@@ -556,7 +490,7 @@ int nvn_tex_mirror_t2t(const tex_t *s, unsigned sl, unsigned ss, const NVNcopyRe
     int nz = sr->depth ? sr->depth : 1, ok = 1;
     for (int z = 0; z < nz && ok; z++) {
         unsigned layer = ds + (unsigned)(dr->zoffset + z);
-        ok = !nvn_deswizzle(&s->d, sl, ss + (unsigned)(sr->zoffset + z), s->mem, lin, lp) && !write_region_bl(d, dl, layer, dr, lin + y0 * lp + x0, lp, bw, bh, bpb);
+        ok = !nvn_deswizzle(&s->d, &s->L, sl, ss + (unsigned)(sr->zoffset + z), s->mem, lin, lp) && !write_region_bl(d, dl, layer, dr, lin + y0 * lp + x0, lp, bw, bh, bpb);
     }
     free(lin);
     return ok ? 0 : -1;

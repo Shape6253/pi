@@ -1,21 +1,39 @@
 # rt-vk-backend
 
-The Vulkan output of the replay, part by part as it leaves `engine/gfx/vk_android/vka_draw.c`. It holds:
+The Vulkan output of the replay, part by part as it leaves C. It holds:
 
 - the NVN state a queue keeps and the state records that change it (`state`), read and written in place in the replay's `vka_dstate`;
-- a draw's pipeline key (`key`), its vertex input and vertex buffers (`vertex`), its dynamic state (`dynamic`) and its index buffer (`index`), from that state, the open pass and what the replay hands over once per draw (`facts`). A draw makes two calls for them, an indexed one three: `pn_vkb_key` makes the key and describes the vertex input, `pn_vkb_dyn_draw` takes the vertex buffers and the dynamic state and answers which of them the command buffer does not hold yet, `pn_vkb_index_draw` does so for the index buffer. Where a guest address is for the GPU they ask the replay (`PnVkbVertexHost::place`), once for a stream until its address, its size or the maps change;
+- a draw's pipeline key (`key`), its vertex input and vertex buffers (`vertex`), its dynamic state (`dynamic`) and its index buffer (`index`), from that state, the open pass and what the replay hands over once per draw (`facts`). A draw makes two calls for them, an indexed one three: `pn_vkb_key` makes the key and describes the vertex input, `pn_vkb_dyn_draw` takes the vertex buffers and the dynamic state and answers which of them the command buffer does not hold yet, `pn_vkb_index_draw` does so for the index buffer. Where a guest address is for the GPU only the replay knows: it is asked for a stream (`PnVkbVertexHost::place`) when its address, its size or the maps changed, and hands over what it found for the index buffer;
+- the textures' Vulkan objects (`texture`): what the device can do with a format and what an NVN format is on it, the samplers of a pool's slots and of a draw, buffer textures as texel buffer views and as images copied on the GPU, and what the game reads back from a texture. What to make and what is kept of it `rt-texture` decides; the replay hands over the device once;
 - the draw path's diagnostics (`diag`): what the `DM_VK_*` switches for finding a wrong draw log, what they count, and the state only they use. The replay asks once per submission which are on and calls none of them for a draw, a descriptor or a pass while none is;
-- the queue of timeline values the host signals where the GPU's own signals are slow (`tlsig`): the ring in queue order and the check that a timeline's values only grow.
+- the queue of timeline values the host signals where the GPU's own signals are slow (`tlsig`): the ring in queue order and the check that a timeline's values only grow;
+- the shader modules (`pipeline`): the module functions of the replay's table (`driver.rs`: pool reads reported, early kills made demotes, 64-bit addresses lowered) and each shader's modules, made once per recipe of `rt-pso` (`modules.rs`);
+- the pipeline layouts (`pipeline/layouts.rs`), one per different set 0, found by a draw's shaders without a lock;
+- the driver's pipeline cache (`pipeline/cache.rs`): its file, the stamp beside it, and the saves on a thread of their own.
 
-The replay still records every Vulkan command itself.
+Outside `texture` the replay still records every Vulkan command itself.
+
+## How a draw's facts travel
+
+There is one `PnVkbFacts` (`facts.rs`), the replay's `DF`. Every part of a draw reads it, nothing copies it, and no field is cleared between draws: a field that only some draws have says which flag it goes with.
+
+| Filled | By | What |
+|---|---|---|
+| once per submission | `facts_begin` (`vka_draw_sub_begin`) | where the open pass, its drawn rectangle, the switches, the driver's defaults and the vertex input's device part are, and the callback for a pixel shader's modules. `g_draw_caps` holds the flags of the device and the submission, the start of each draw's `flags` |
+| once per draw, before `pn_vkb_key` | `draw_body` | the state, the vertex and the pixel shader (pointers), the draw's flags, its topology and its indices |
+| once per draw, before `pn_vkb_dyn_draw` | `draw_body` | what is known only after the pipeline and the descriptors: the state of the address maps, the pass's own attachments it samples, the query it begins, the scissor and the scale, and the flags of these |
+
+What the replay already holds is read where it is: the queue's state (`vka_dstate`), the pass (`R`), a shader (`vka_shader`, its library entry). `vka_draw.c` asserts that the layouts agree. What Rust derives goes into state it keeps (`PnVkbVertex`, `PnVkbIndex`, `PnVkbDyn`), with what it was made from, and the replay makes the Vulkan calls from there.
+
+A new part of a draw reads these fields. If it needs a fact that is not there, the fact becomes a field, written at the one place where the replay learns it, or a pointer when the replay keeps it anyway. A value only a rare case needs is not written for every draw: it is read through the pointer, or asked for by a callback.
 
 | | |
 |---|---|
 | Layer | `backend` ([`scripts/check_crate_layers.py`](../../scripts/check_crate_layers.py)) |
 | Builds as | rlib |
 | C header | `engine/include/pn_vk_backend.h` (cbindgen, checked by `tests/header.rs`) |
-| Takes the place of | the state records, the pipeline key, the vertex input, the vertex and index buffers, the dynamic state and the diagnostics in `engine/gfx/vk_android/vka_draw.c`, and `vka_tlsig.h` |
-| Switches | `DM_VK_VATTR_CLEAR` (`state.rs`), `DM_VK_BLEND_COPY` (`key.rs`), `DM_VK_VIN_SKIP`, `DM_VK_VB_FILTER` (`vertex.rs`; the second also `index.rs`), `DM_VK_DYN_FILTER`, `DM_VK_DS_PASS`, `DM_VK_DEPTH_OFF_OP`, `DM_VK_DEPTH_EQ_RELAX` (`dynamic.rs`), `DM_VK_SB_PEEK`, `DM_VK_UB_PEEK`, `DM_VK_SB_WATCH`, `DM_VK_PEEK_DUMP`, `DM_VK_GMEM_REACH` (`diag/peek.rs`), `DM_VK_TEX_PEEK`, `DM_VK_TEX_STATS_TABLE` (`diag/textures.rs`), `DM_VK_RANGE_WATCH` (`diag/watch.rs`), `DM_VK_SHADER_STATS`, `DM_VK_BISECT`, the draw lines of `DM_VK_RT_LOG` and `DM_VK_ZLOG` (`diag/draws.rs`), `DM_VK_DISP_OBJ` and the dispatch census (`diag/dispatch.rs`). `DM_VK_SKIP_FS` (`diag/draws.rs`) is a player's option as well: Hidden layers off (the Speedhack) sets it to the profile's `skip_layers`, so its check takes no lock |
+| Takes the place of | the state records, the pipeline key, the vertex input, the vertex and index buffers, the dynamic state and the diagnostics in `engine/gfx/vk_android/vka_draw.c`; the module hook, the variants and what the preparing step holds on to in `vka_shader.c`; the layouts and the pipeline cache's file in `vka_pso.c`; `vka_tlsig.h` |
+| Switches | `DM_VK_PUSH_DESC` (`pipeline/layouts.rs`), `DM_VK_PCACHE`, `DM_VK_PCACHE_KEEP`, `DM_VK_PCACHE_SAVE_S`, `DM_VK_PCACHE_SAVE_BIG_S` (`pipeline/cache.rs`), `DM_VK_VATTR_CLEAR` (`state.rs`), `DM_VK_BLEND_COPY` (`key.rs`), `DM_VK_VIN_SKIP`, `DM_VK_VB_FILTER` (`vertex.rs`; the second also `index.rs`), `DM_VK_DYN_FILTER`, `DM_VK_DS_PASS`, `DM_VK_DEPTH_OFF_OP`, `DM_VK_DEPTH_EQ_RELAX` (`dynamic.rs`), `DM_VK_SB_PEEK`, `DM_VK_UB_PEEK`, `DM_VK_SB_WATCH`, `DM_VK_PEEK_DUMP`, `DM_VK_GMEM_REACH` (`diag/peek.rs`), `DM_VK_TEX_PEEK`, `DM_VK_TEX_STATS_TABLE` (`diag/textures.rs`), `DM_VK_RANGE_WATCH` (`diag/watch.rs`), `DM_VK_SHADER_STATS`, `DM_VK_BISECT`, the draw lines of `DM_VK_RT_LOG` and `DM_VK_ZLOG` (`diag/draws.rs`), `DM_VK_DISP_OBJ` and the dispatch census (`diag/dispatch.rs`). `DM_VK_SKIP_FS` (`diag/draws.rs`) is a player's option as well: Hidden layers off (the Speedhack) sets it to the profile's `skip_layers`, so its check takes no lock |
 
 ## Tests
 
@@ -26,6 +44,12 @@ cargo test --manifest-path crates/Cargo.toml -p rt-vk-backend --locked
 `tests/c_lines/lines.txt` holds the lines the C functions printed for the inputs of `src/diag/reference.rs`; the Rust code has to print the same. `python3 crates/rt-vk-backend/tests/c_lines/generate.py --check` makes them again from the C of the commit before the move (Linux, gcc or clang).
 
 `tests/c_state/sums.txt` holds check sums of what the C made of 200,000 state records and 500,000 draws, 200,000 of them with vertex streams and indices in, across and outside placed memory that moves: every field of the state, the bytes of each key, each Vulkan call with its values and in its order, each lookup of a guest address, and each log line. `tests/c_state.rs` repeats the inputs and has to make the same sums. `python3 crates/rt-vk-backend/tests/c_state/generate.py --check` makes them again from the C before the move, and `--new target/debug/librt_host.a` from today's `vka_draw.c` with the Rust it calls (`tests/test_vk_backend_c_state.py` runs that one on Linux).
+
+`tests/modules.rs` has six threads ask for the same modules at once: one of each survives, every other one is destroyed once. What each module holds is `crates/rt-pso/tests/c_shader`.
+
+`tests/c_pipeline/sums.txt` holds check sums of what the whole `vka_pso.c` did over `vka_shader.c` and the libraries of that harness, on 330 devices and sets of switches, each played again over the files of the run before, some damaged, of another driver or with another shader library, the last ones with what the runs before made and used made ahead: every layout and pipeline with all it is made from, every answer, log line and file, in order. Its `generate.py` takes the same options (`tests/test_vk_backend_c_pipeline.py` runs `--new` on Linux). The threads of `vka_pso.c` run one after another where it waits for them: what several do at once has no one order to compare.
+
+`tests/cache.rs` has four threads ask for saves of the pipeline cache while it grows: one save at a time, every file whole.
 
 Every crate also passes `python3 scripts/rust_core_gate.py` (fmt, clippy with `-D warnings`, the whole workspace's tests, the layer and header checks).
 

@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 davdxpx
-//! `rt-vk-backend`: the Vulkan output of the replay, part by part as it leaves `engine/gfx/vk_android/vka_draw.c`.
+//! `rt-vk-backend`: the Vulkan output of the replay, part by part as it leaves C (`engine/gfx/vk_android`).
 //!
 //! [`state`] is the NVN state a queue keeps and the records that change it; [`key`], [`vertex`], [`dynamic`] and [`index`]
 //! turn it into a draw's pipeline key, vertex input, dynamic state and index buffer, from the [`facts`] the replay hands
-//! over. [`diag`] holds the draw path's diagnostics:
-//! what they log, what they count and the state only they use. [`tlsig`] is the queue of the
-//! timeline values the host signals in the GPU's place. The replay records every Vulkan command itself and reaches
-//! this crate through `engine/include/pn_vk_backend.h`.
+//! over. [`diag`] holds the draw path's diagnostics: what they log, what they count and the state only they use.
+//! [`tlsig`] is the queue of the timeline values the host signals in the GPU's place. [`pipeline`] makes the shader
+//! modules. The replay records every Vulkan command itself and reaches this crate through
+//! `engine/include/pn_vk_backend.h`.
 
 pub mod diag;
 pub mod dynamic;
 pub mod facts;
 pub mod index;
 pub mod key;
+pub mod pipeline;
 pub mod state;
+pub mod texture;
 pub mod tlsig;
 pub mod vertex;
+mod vin_format;
