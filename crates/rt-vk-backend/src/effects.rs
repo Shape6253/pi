@@ -45,6 +45,17 @@ impl Hasher for FxHasher {
 }
 
 type ReportMap = HashMap<u64, PnVkbRcEntry, BuildHasherDefault<FxHasher>>;
+type OqReportMap = HashMap<u64, PnVkbOqReport, BuildHasherDefault<FxHasher>>;
+
+/// Occlusion query metadata captured when a counted `SAMPLES_PASSED` report is recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PnVkbOqReport {
+    pub sub: u64,
+    pub q0: u64,
+    pub nq: u32,
+    pub lost: u32,
+    pub fresh: bool,
+}
 
 /// Commits that may wait for a signal; the queue scheduler keeps it to fewer (`vka_qsched.h` `QS_DEFER_MAX`).
 const COMMITS: usize = 64;
@@ -131,16 +142,24 @@ struct RcCacheSlot {
     entry: PnVkbRcEntry,
 }
 
+#[derive(Clone, Copy, Default)]
+struct OqCacheSlot {
+    addr: u64,
+    report: PnVkbOqReport,
+}
+
 #[inline]
 fn rc_cache_slot(addr: u64) -> usize {
-    let mut h = addr.wrapping_mul(FX_K);
-    h ^= h >> 32;
-    h as usize & (RC_CACHE_SIZE - 1)
+    // NVN counter reports are 16-byte aligned; fold upper bits to avoid pool-stride aliasing.
+    ((addr >> 4) ^ (addr >> 16)) as usize & (RC_CACHE_SIZE - 1)
 }
 
 struct ReportState {
     map: ReportMap,
     cache: [RcCacheSlot; RC_CACHE_SIZE],
+    staged_oq: Option<(u64, u64, u32, u32, bool)>,
+    oq_cache: [OqCacheSlot; RC_CACHE_SIZE],
+    oq_map: OqReportMap,
 }
 
 impl Default for ReportState {
@@ -148,6 +167,9 @@ impl Default for ReportState {
         Self {
             map: ReportMap::default(),
             cache: [RcCacheSlot::default(); RC_CACHE_SIZE],
+            staged_oq: None,
+            oq_cache: [OqCacheSlot::default(); RC_CACHE_SIZE],
+            oq_map: OqReportMap::default(),
         }
     }
 }
@@ -157,11 +179,197 @@ impl ReportState {
     fn clear(&mut self) {
         self.map.clear();
         self.cache.fill(RcCacheSlot::default());
+        self.staged_oq = None;
+        self.oq_cache.fill(OqCacheSlot::default());
+        self.oq_map.clear();
+    }
+
+    #[inline]
+    fn find_rc(&self, addr: u64) -> Option<PnVkbRcEntry> {
+        if addr == 0 {
+            return None;
+        }
+        let slot = self.cache[rc_cache_slot(addr)];
+        if slot.addr == addr {
+            return Some(slot.entry);
+        }
+        self.map.get(&addr).copied()
+    }
+
+    #[inline]
+    fn find_oq(&self, addr: u64) -> Option<PnVkbOqReport> {
+        if addr == 0 || self.oq_map.is_empty() {
+            return None;
+        }
+        let slot = self.oq_cache[rc_cache_slot(addr)];
+        if slot.addr == addr {
+            return Some(slot.report);
+        }
+        self.oq_map.get(&addr).copied()
     }
 }
 
+#[inline]
+fn rc_gpu_enabled() -> bool {
+    crate::exec::host().is_some_and(|h| h.cfg().is_some_and(|c| c.dev.rc_gpu))
+}
+
+fn stage_oq_report_inner(
+    state: &mut ReportState,
+    addr: u64,
+    q0: u64,
+    nq: u32,
+    lost: u32,
+    fresh: bool,
+    rc_gpu: bool,
+) {
+    if addr == 0 || !rc_gpu {
+        return;
+    }
+    state.staged_oq = Some((addr, q0, nq, lost, fresh));
+}
+
+/// Stages occlusion query metadata from `Counter::report` for the immediately following
+/// `pn_vkb_rc_note` call on the same address.
+pub(crate) fn stage_oq_report(addr: u64, q0: u64, nq: u32, lost: u32, fresh: bool) {
+    if addr == 0 || !rc_gpu_enabled() {
+        return;
+    }
+    reported(|state| stage_oq_report_inner(state, addr, q0, nq, lost, fresh, true));
+}
+
+/// Looks up the latest report entries for a condition pair `(addr_a, addr_b)` in a single
+/// `REPORTED` access, plus occlusion query metadata only when `with_oq` is true and the entry is
+/// `PN_VKB_RC_COUNTED`.
+pub(crate) fn find_rc_pair(
+    addr_a: u64,
+    addr_b: u64,
+    with_oq: bool,
+) -> ([Option<PnVkbRcEntry>; 2], [Option<PnVkbOqReport>; 2]) {
+    reported(|state| {
+        let ea = state.find_rc(addr_a);
+        let eb = state.find_rc(addr_b);
+        let qa = if with_oq && ea.is_some_and(|e| e.kind == PN_VKB_RC_COUNTED) {
+            state.find_oq(addr_a)
+        } else {
+            None
+        };
+        let qb = if with_oq && eb.is_some_and(|e| e.kind == PN_VKB_RC_COUNTED) {
+            state.find_oq(addr_b)
+        } else {
+            None
+        };
+        ([ea, eb], [qa, qb])
+    })
+}
+
+fn update_oq_map(
+    oq_cache: &mut [OqCacheSlot; RC_CACHE_SIZE],
+    oq_map: &mut OqReportMap,
+    addr: u64,
+    sub: u64,
+    staged: Option<(u64, u32, u32, bool)>,
+) {
+    let slot_idx = rc_cache_slot(addr);
+    if let Some((q0, nq, lost, fresh)) = staged {
+        let report = PnVkbOqReport {
+            sub,
+            q0,
+            nq,
+            lost,
+            fresh,
+        };
+        let full = oq_map.len() >= REPORTS;
+        let stored = match oq_map.entry(addr) {
+            Entry::Occupied(mut e) => {
+                e.insert(report);
+                true
+            }
+            Entry::Vacant(e) if !full => {
+                e.insert(report);
+                true
+            }
+            Entry::Vacant(_) => false,
+        };
+        if stored {
+            oq_cache[slot_idx] = OqCacheSlot { addr, report };
+        }
+    } else if !oq_map.is_empty() {
+        if oq_cache[slot_idx].addr == addr {
+            oq_cache[slot_idx].addr = 0;
+        }
+        oq_map.remove(&addr);
+    }
+}
+
+fn rc_note_inner(state: &mut ReportState, addr: u64, sub: u64, kind: u32, rc_gpu: bool) -> bool {
+    if addr == 0 {
+        return true;
+    }
+    let entry = PnVkbRcEntry { sub, kind };
+    let staged = if rc_gpu || state.staged_oq.is_some() {
+        state.staged_oq.take()
+    } else {
+        None
+    };
+    let oq_update = (rc_gpu && kind == PN_VKB_RC_COUNTED)
+        .then_some(staged)
+        .flatten()
+        .and_then(|(s_addr, q0, nq, lost, fresh)| {
+            (s_addr == addr).then_some((q0, nq, lost, fresh))
+        });
+    let slot_idx = rc_cache_slot(addr);
+    let slot = &mut state.cache[slot_idx];
+    if slot.addr == addr && slot.entry == entry {
+        if rc_gpu && (oq_update.is_some() || !state.oq_map.is_empty()) {
+            update_oq_map(&mut state.oq_cache, &mut state.oq_map, addr, sub, oq_update);
+        }
+        return true;
+    }
+    let full = state.map.len() >= REPORTS;
+    let ok = match state.map.entry(addr) {
+        Entry::Occupied(mut e) => {
+            e.insert(entry);
+            true
+        }
+        Entry::Vacant(e) if !full => {
+            e.insert(entry);
+            true
+        }
+        Entry::Vacant(_) => false,
+    };
+    if ok {
+        *slot = RcCacheSlot { addr, entry };
+        if rc_gpu && (oq_update.is_some() || !state.oq_map.is_empty()) {
+            update_oq_map(&mut state.oq_cache, &mut state.oq_map, addr, sub, oq_update);
+        }
+    }
+    ok
+}
+
+#[cfg(not(test))]
+struct GlobalReport(std::cell::UnsafeCell<Option<Box<ReportState>>>);
+
+// SAFETY: `pn_vkb_rc_note` and `pn_vkb_rc_find` are called only on the replay thread
+// (`vka_exec.c` and `exec/conditions.rs`), matching `bind_reuse.rs`.
+#[cfg(not(test))]
+unsafe impl Sync for GlobalReport {}
+
+#[cfg(not(test))]
+static REPORTED: GlobalReport = GlobalReport(std::cell::UnsafeCell::new(None));
+
+#[cfg(not(test))]
+#[inline]
+fn reported<T>(f: impl FnOnce(&mut ReportState) -> T) -> T {
+    // SAFETY: replay-thread-only access (no re-entrant call inside `f`).
+    let state = unsafe { &mut *REPORTED.0.get() };
+    f(state.get_or_insert_default())
+}
+
+#[cfg(test)]
 static REPORTED: Mutex<Option<Box<ReportState>>> = Mutex::new(None);
 
+#[cfg(test)]
 fn reported<T>(f: impl FnOnce(&mut ReportState) -> T) -> T {
     let mut state = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
     f(state.get_or_insert_default())
@@ -173,29 +381,8 @@ pub extern "C" fn pn_vkb_rc_note(addr: u64, sub: u64, kind: u32) -> bool {
     if addr == 0 {
         return true;
     }
-    let entry = PnVkbRcEntry { sub, kind };
-    reported(|state| {
-        let slot = &mut state.cache[rc_cache_slot(addr)];
-        if slot.addr == addr && slot.entry == entry {
-            return true;
-        }
-        let full = state.map.len() >= REPORTS;
-        let ok = match state.map.entry(addr) {
-            Entry::Occupied(mut e) => {
-                e.insert(entry);
-                true
-            }
-            Entry::Vacant(e) if !full => {
-                e.insert(entry);
-                true
-            }
-            Entry::Vacant(_) => false,
-        };
-        if ok {
-            *slot = RcCacheSlot { addr, entry };
-        }
-        ok
-    })
+    let rc_gpu = rc_gpu_enabled();
+    reported(|state| rc_note_inner(state, addr, sub, kind, rc_gpu))
 }
 
 /// Tear-free atomic slot for `(sub, fence)`. Single writer (`pn_vkb_rc_fence` on the replay thread).
@@ -255,13 +442,7 @@ pub unsafe extern "C" fn pn_vkb_rc_find(addr: u64, out: *mut PnVkbRcEntry) -> bo
     if addr == 0 {
         return false;
     }
-    let found = reported(|state| {
-        let slot = state.cache[rc_cache_slot(addr)];
-        if slot.addr == addr {
-            return Some(slot.entry);
-        }
-        state.map.get(&addr).copied()
-    });
+    let found = reported(|state| state.find_rc(addr));
     if let Some(e) = found {
         // SAFETY: as documented.
         unsafe { *out = e };
@@ -390,5 +571,63 @@ mod tests {
         state.clear();
         assert!(state.map.is_empty());
         assert_eq!(state.cache[slot].addr, 0);
+        assert!(state.staged_oq.is_none());
+        assert!(state.oq_map.is_empty());
+    }
+
+    #[test]
+    fn oq_report_staging_and_same_sub_invalidation() {
+        let mut state = ReportState::default();
+        let addr = 0xfeed_face_2000u64;
+        // When rc_gpu is disabled, staging and noting never populate oq_map or oq_cache.
+        stage_oq_report_inner(&mut state, addr, 41, 1, 0, true, false);
+        assert!(state.staged_oq.is_none());
+        assert!(rc_note_inner(&mut state, addr, 8, PN_VKB_RC_COUNTED, false));
+        assert!(state.oq_map.is_empty());
+        assert_eq!(state.find_oq(addr), None);
+
+        // When rc_gpu is enabled, direct-mapped cache and map stay in sync.
+        stage_oq_report_inner(&mut state, addr, 42, 1, 0, true, true);
+        assert!(rc_note_inner(&mut state, addr, 9, PN_VKB_RC_COUNTED, true));
+        assert_eq!(
+            state.find_oq(addr),
+            Some(PnVkbOqReport {
+                sub: 9,
+                q0: 42,
+                nq: 1,
+                lost: 0,
+                fresh: true,
+            })
+        );
+        // Same-sub overwrite with a newer staged counted report updates despite cache hit.
+        stage_oq_report_inner(&mut state, addr, 43, 1, 0, true, true);
+        assert!(rc_note_inner(&mut state, addr, 9, PN_VKB_RC_COUNTED, true));
+        assert_eq!(state.find_oq(addr).map(|r| r.q0), Some(43));
+        // Collision on the same direct-mapped slot falls back to oq_map cleanly.
+        let collide = addr + ((RC_CACHE_SIZE as u64) << 16);
+        assert_eq!(rc_cache_slot(addr), rc_cache_slot(collide));
+        stage_oq_report_inner(&mut state, collide, 99, 1, 0, true, true);
+        assert!(rc_note_inner(&mut state, collide, 9, PN_VKB_RC_COUNTED, true));
+        assert_eq!(state.find_oq(addr).map(|r| r.q0), Some(43));
+        assert_eq!(state.find_oq(collide).map(|r| r.q0), Some(99));
+        // Same-sub unstaged counted note invalidates even on cache hit.
+        assert!(rc_note_inner(&mut state, addr, 9, PN_VKB_RC_COUNTED, true));
+        assert_eq!(state.find_oq(addr), None);
+        assert_eq!(state.find_oq(collide).map(|r| r.q0), Some(99));
+        // Mismatched staged address is ignored and consumed.
+        stage_oq_report_inner(&mut state, addr + 16, 44, 1, 0, true, true);
+        assert!(rc_note_inner(&mut state, addr, 10, PN_VKB_RC_COUNTED, true));
+        assert_eq!(state.find_oq(addr), None);
+        // Non-counted report clears any previous entry.
+        stage_oq_report_inner(&mut state, addr, 45, 1, 0, true, true);
+        assert!(rc_note_inner(&mut state, addr, 11, PN_VKB_RC_COUNTED, true));
+        assert!(state.find_oq(addr).is_some());
+        assert!(rc_note_inner(&mut state, addr, 12, PN_VKB_RC_TIMESTAMP, true));
+        assert_eq!(state.find_oq(addr), None);
+        assert!(state.oq_map.len() == 1);
+        assert!(state.find_rc(addr).is_some());
+        state.clear();
+        assert!(state.oq_map.is_empty());
+        assert_eq!(state.oq_cache[rc_cache_slot(collide)].addr, 0);
     }
 }

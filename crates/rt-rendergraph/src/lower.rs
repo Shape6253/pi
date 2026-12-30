@@ -1691,6 +1691,42 @@ const fn is_state(op: u32) -> bool {
     )
 }
 
+/// Pure state records that neither pass planning nor L6/L8 analysis read.
+const fn plan_skips(op: u32) -> bool {
+    matches!(
+        op,
+        OP_ALPHA_REF
+            | OP_BIND_IMG
+            | OP_BIND_SAMP
+            | OP_BIND_TEX
+            | OP_BIND_TEX1
+            | OP_BIND_VATTR
+            | OP_BIND_VSTREAM
+            | OP_BLEND_COLOR
+            | OP_COPY_STRIDE
+            | OP_DEPTH_RANGE
+            | OP_PATCH_SIZE
+            | OP_POLY_OFFSET
+            | OP_PRIM_RESTART
+            | OP_PUSH_CONST
+            | OP_SET_SAMP_POOL
+            | OP_SET_TEX_POOL
+            | OP_STENCIL
+            | OP_TF_BIND
+    )
+}
+
+/// Whether a walk with planning or L6 enabled may skip a record before `lower_one`.
+const PLAN_STEPS_OVER: [bool; OP_MIN_SIZE.len()] = {
+    let mut t = [false; OP_MIN_SIZE.len()];
+    let mut op = 0;
+    while op < t.len() {
+        t[op] = plan_skips(op as u32);
+        op += 1;
+    }
+    t
+};
+
 /// Whether a walk for the marks alone steps over a record, by op.
 const STEPS_OVER: [bool; OP_MIN_SIZE.len()] = {
     let marks = Gather {
@@ -1958,7 +1994,10 @@ fn lower_one(
                         }
                         // set by an earlier submission: its outcome was reported there
                         None => match q.cond_outcome {
-                            Some(o) if o & COND_GPU != 0 => out.doubt(UNCERTAIN_RENDER_COND),
+                            Some(o) if o & COND_GPU != 0 => {
+                                out.l8_breaks.push(out.count);
+                                out.doubt(UNCERTAIN_RENDER_COND);
+                            }
                             Some(o) if o & runs == 0 => {
                                 out.run = false;
                                 return PlanOp::State;
@@ -2172,6 +2211,10 @@ pub(crate) fn lower_into<'a>(
             q.forget_draw_state();
             LowerError::Ir(e)
         })?;
+        if !q.stale && PLAN_STEPS_OVER.get(r.op as usize) == Some(&true) {
+            out.count += 1;
+            continue;
+        }
         if marks_only && !q.stale {
             if STEPS_OVER.get(r.op as usize) == Some(&true) {
                 out.count += 1;

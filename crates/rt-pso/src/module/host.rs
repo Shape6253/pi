@@ -26,12 +26,10 @@ pub struct PnModuleHost {
     pub subgroup_max: u32,
     pub subgroup_stages: u32,
     pub subgroup_req_stages: u32,
+    /// `VkSubgroupFeatureFlags` reported in `VkPhysicalDeviceVulkan11Properties::subgroupSupportedOperations` (0: unknown).
+    pub subgroup_ops: u32,
     /// `maxComputeSharedMemorySize`
     pub shared_memory: u32,
-    /// Quad operations in subgroups.
-    pub subgroup_quad: bool,
-    /// Ballot operations (broadcasts) in subgroups.
-    pub subgroup_ballot: bool,
     pub geometry: bool,
     pub tessellation: bool,
     /// Task and mesh shaders, and whether mesh draws go through compute instead.
@@ -83,6 +81,8 @@ pub struct Host {
     pub centroid: Vec<u64>,
     /// `DM_VK_FADD_REDUCE` (pure Rust, zero ABI churn on `PnModuleHost` / `PnEngineConfig`).
     pub fadd_reduce: bool,
+    /// `DM_VK_RAWLOAD` (pure Rust, zero ABI churn on `PnModuleHost` / `PnEngineConfig`).
+    pub rawload: u32,
 }
 
 // SAFETY: the pointers of `c` are read in `new` and never again; its functions may be called from any thread.
@@ -111,7 +111,13 @@ impl Host {
             one_lane: list(c.one_lane, c.one_lane_count),
             centroid: list(c.centroid, c.centroid_count),
             fadd_reduce: rt_config::pn_rt_config_fadd_reduce_env(),
+            rawload: rt_config::pn_rt_config_rawload_env(),
         }
+    }
+
+    /// Whether identity guest memory (`DM_VK_GIDENT`) is currently active.
+    pub fn gident_active(&self) -> bool {
+        rt_config::pn_rt_config_gident_active()
     }
 
     pub fn log(&self, line: &str) {

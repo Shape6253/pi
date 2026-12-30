@@ -10,6 +10,7 @@ use super::centroid::centroid_input;
 use super::fadd::fadd_reduce;
 use super::host::{Few, s};
 use super::library::*;
+use super::rawload::{cache_wide_raw_loads, direct_raw_loads};
 use super::subgroups::{STAGE_BIT, Stages, shuffles};
 use super::{Maker, PnModuleRecipe, hex, step};
 use crate::msaa_to_1x::meaning;
@@ -69,6 +70,7 @@ pub(super) struct Said {
     half_bcasts_refused: Few,
     half_bcasts: Few,
     fadd: Few,
+    rawload: Few,
     memu_sinks_refused: Few,
     memu_sinks: Few,
     log2: Few,
@@ -132,6 +134,13 @@ impl Maker {
     ///
     /// `DM_VK_ONE_LANE` (restart): 0 = the profile's keys off; 1 = the profile's keys on any driver; `<key>[,<key>...]` =
     /// those keys too, on any driver (where the profile's keys are off, those keys only); `1,<key>[,<key>...]` = both.
+    fn one_lane_forced_quiet(&self, key: u64) -> bool {
+        let (h, mode) = (&self.host, self.host.cfg.one_lane_mode);
+        let mine = &h.cfg.one_lane_keys[..h.cfg.one_lane_nkeys.min(16) as usize];
+        let on = mode > 0 || mode == 0 && h.defaults.one_lane_profile;
+        mine.contains(&key) || on && h.one_lane.contains(&key)
+    }
+
     fn one_lane_forced(&self, key: u64) -> bool {
         let (h, mode) = (&self.host, self.host.cfg.one_lane_mode);
         let mine = &h.cfg.one_lane_keys[..h.cfg.one_lane_nkeys.min(16) as usize];
@@ -165,7 +174,12 @@ impl Maker {
                 ));
             }
         });
-        mine.contains(&key) || on && h.one_lane.contains(&key)
+        self.one_lane_forced_quiet(key)
+    }
+
+    /// Whether the subgroup operations of `key` are rewritten in `stage`, without triggering the one-time log.
+    fn runs_one_lane_quiet(&self, key: u64, stage: u8) -> bool {
+        stage < 8 && (self.stages().one[usize::from(stage)] || self.one_lane_forced_quiet(key))
     }
 
     /// Whether the subgroup operations of `key` are rewritten in `stage`.
@@ -221,7 +235,18 @@ impl Maker {
     /// The words of `variant` with what the entry's records call for; `None`: the library has no such module.
     fn load(&self, sh: &Shader, variant: i32) -> Option<Loaded> {
         let m = Shader::module(sh.lib, sh.entry, variant)?;
-        Some(decode(sh.lib, m, self.decoder).and_then(|w| self.adapted(sh, w)))
+        let one_lane = self.runs_one_lane_quiet(sh.key, sh.entry.stage);
+        Some(
+            decode_for(
+                sh.lib,
+                m,
+                self.decoder,
+                self.host.c.subgroup_ops,
+                one_lane,
+                sh.key,
+            )
+            .and_then(|w| self.adapted(sh, w)),
+        )
     }
 
     /// The base module's words.
@@ -347,6 +372,36 @@ impl Maker {
                 h.log(&format!(
                     "compute shader {:016x}: reduced uniform-address float atomic add CAS loop(s) across subgroup (DM_VK_FADD_REDUCE=0: off)",
                     sh.key
+                ));
+            }
+        }
+        if h.rawload == 2 && h.gident_active() {
+            if let Ok(Some((o, calls, dropped))) = step(|| Ok(direct_raw_loads(&w))) {
+                w = o;
+                if self.said.rawload.within(8) {
+                    h.log(&format!(
+                        "shader {:016x}: direct raw global load across {calls} call(s){} (DM_VK_RAWLOAD=2, DM_VK_GIDENT active)",
+                        sh.key,
+                        if dropped { ", helper dropped" } else { "" }
+                    ));
+                }
+            } else if let Ok(Some((o, calls))) = step(|| Ok(cache_wide_raw_loads(&w))) {
+                w = o;
+                if self.said.rawload.within(8) {
+                    h.log(&format!(
+                        "shader {:016x}: cached wide raw global load helper across {calls} call(s) (DM_VK_RAWLOAD=2 fallback to 1)",
+                        sh.key
+                    ));
+                }
+            }
+        } else if h.rawload >= 1
+            && let Ok(Some((o, calls))) = step(|| Ok(cache_wide_raw_loads(&w)))
+        {
+            w = o;
+            if self.said.rawload.within(8) {
+                h.log(&format!(
+                    "shader {:016x}: cached wide raw global load helper across {calls} call(s) (DM_VK_RAWLOAD={})",
+                    sh.key, h.rawload
                 ));
             }
         }
@@ -502,7 +557,7 @@ impl Maker {
     fn quad_shuffles(&self, key: u64, stage: u8, w: Vec<u32>) -> Vec<u32> {
         let h = &self.host;
         if stage != FS
-            || !h.c.subgroup_quad
+            || (h.c.subgroup_ops & 0x80) == 0
             || self.runs_one_lane(key, stage)
             || !on(h.cfg.quad_shfl, h.defaults.quad_shfl)
         {
@@ -541,7 +596,7 @@ impl Maker {
         let pin = st.pin[usize::from(run_stage)];
         let runs_64 = pin == 64 || (pin == 0 && h.c.subgroup_min == 64 && h.c.subgroup_max == 64);
         if !stage_ok
-            || !h.c.subgroup_ballot
+            || (h.c.subgroup_ops & 0x08) == 0
             || st.lib_lanes != 64
             || !runs_64
             || self.runs_one_lane(key, run_stage)

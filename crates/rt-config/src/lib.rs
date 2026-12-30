@@ -39,10 +39,12 @@ pub use online::{
 pub use parse::{
     pn_engine_config_from_env, pn_rt_config_fadd_reduce_env, pn_rt_config_fd_alias_env,
     pn_rt_config_force_no_null_desc_env, pn_rt_config_force_no_vstores_env,
-    pn_rt_config_hal_force_flags_env, pn_rt_config_img_park_frames_env,
-    pn_rt_config_light_atlas_prefetch_env, pn_rt_config_lsfg_env, pn_rt_config_pool_handles_env,
-    pn_rt_config_pool_swap_late_live_env, pn_rt_config_red_repeat_env,
-    pn_rt_config_selftest_frames_env, pn_rt_config_thermal_cap_env, PnConfigParseError,
+    pn_rt_config_gident_active, pn_rt_config_gident_env, pn_rt_config_hal_force_flags_env,
+    pn_rt_config_img_park_frames_env, pn_rt_config_light_atlas_prefetch_env, pn_rt_config_lsfg_env,
+    pn_rt_config_pool_handles_env, pn_rt_config_pool_swap_late_live_env,
+    pn_rt_config_rawload_env, pn_rt_config_red_repeat_env, pn_rt_config_selftest_frames_env,
+    pn_rt_config_set_gident_active, pn_rt_config_thermal_cap_env, pn_rt_config_tu_oq_wfi2_env,
+    PnConfigParseError,
 };
 pub use policy::{
     pn_engine_config_default, pn_engine_config_for_baseline, pn_engine_config_is_zero_idle_cost,
@@ -478,9 +480,9 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<AtomicBool>(), size_of::<bool>());
         assert_eq!(align_of::<AtomicBool>(), align_of::<bool>());
 
-        // PnLiveControls layout lock (944 bytes, align 8; covers opt-in bool toggles).
+        // PnLiveControls layout lock (952 bytes, align 8; covers opt-in bool toggles).
         assert_eq!(align_of::<PnLiveControls>(), 8);
-        assert_eq!(size_of::<PnLiveControls>(), 944);
+        assert_eq!(size_of::<PnLiveControls>(), 952);
 
         assert_eq!(size_of::<PnEpochGateId>(), size_of::<u32>());
         assert_eq!(size_of::<PnEpochSubsystem>(), size_of::<u8>());

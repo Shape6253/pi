@@ -54,6 +54,8 @@ extern int g_vattr_clear;
 
 #define PN_VKB_LOOKUP_IN_PASS -1
 
+#define PN_VKB_LOOKUP_BYPASS -2
+
 /**
  * `PnVkbStageKey.draw_flags` bits.
  */
@@ -1365,6 +1367,14 @@ typedef struct PnVkbDriver {
      * It is Turnip, Mesa's Adreno driver.
      */
     bool turnip;
+    /**
+     * `meta.json` advertised `"supportsQueryWaitSkip": true` (`TU_OQ_WFI=2`).
+     */
+    bool supports_query_wait_skip;
+    /**
+     * `meta.json` advertised `"supportsHostPtrImport": true` (`VK_EXT_external_memory_host`).
+     */
+    bool supports_host_ptr_import;
 } PnVkbDriver;
 
 /**
@@ -6061,9 +6071,10 @@ void pn_vkb_bind_reuse_set_fb_imgs(const void *const *imgs, uint32_t count);
 /**
  * Looks up a stage in the cache and unpacks hits straight into `g_w` arrays and `entries_buf`.
  *
- * Returns [`PN_VKB_LOOKUP_HIT`] (`1`) on hit, [`PN_VKB_LOOKUP_MISS`] (`0`) on miss, or
+ * Returns [`PN_VKB_LOOKUP_HIT`] (`1`) on hit, [`PN_VKB_LOOKUP_MISS`] (`0`) on miss,
  * [`PN_VKB_LOOKUP_IN_PASS`] (`-1`) when a cached entry matches an attachment of the open render
- * pass (in which case callers run `stage_writes` and skip `store_vk` so the slot is preserved).
+ * pass, or [`PN_VKB_LOOKUP_BYPASS`] (`-2`) when the stage is disabled, adaptively bypassed, or
+ * uncacheable (in which case callers run `stage_writes` and skip `store_vk`).
  *
  * # Safety
  * Called on the recording thread only; buffers must be valid for `cap` entries from index `start`.
@@ -6192,13 +6203,18 @@ void pn_vkb_driver_tag(const struct PnVkbDriver *driver,
  * device is made with, and their features in front of the chain `next`. The chain's new head.
  *
  * # Safety
- * `props` holds `n` `VkExtensionProperties`; `names` has room for two more names after the `count` in it.
+ * `props` holds `n` `VkExtensionProperties`; `names` has room for three more names after the `count` in it.
  */
 void *pn_vkb_dev_extensions(const void *props,
                             uint32_t n,
                             const char **names,
                             uint32_t *count,
                             void *next);
+
+/**
+ * Whether `VK_EXT_external_memory_host` was enabled at device creation for `DM_VK_GIDENT`.
+ */
+bool pn_vkb_ext_mem_host_on(void);
 
 /**
  * Whether the device restarts triangle lists (`primitiveTopologyListRestart`).
@@ -6398,6 +6414,7 @@ double pn_vkb_conf_rss_peak(int64_t page_bytes);
 
 struct PnVkbConfMemInfo pn_vkb_conf_meminfo(void);
 
+/**
  * Degrees Celsius of the first matching zone, zero when unavailable.
  */
 double pn_vkb_conf_temp_c(void);
@@ -7081,9 +7098,14 @@ bool pn_vkb_diag_watch_commit(uint64_t fence);
 void pn_vkb_diag_watch_done(uint64_t fence);
 
 /**
- * A piece of work begins: the time for [`pn_vkb_work_ends`], never 0.
+ * A piece of work begins: the time for [`pn_vkb_work_ends`], or 0 when skipped by sampling.
  */
 uint64_t pn_vkb_work_begins(void);
+
+/**
+ * A piece of work begins for a caller that already applies the 1-in-16 [`SAMPLE_STRIDE`] gate.
+ */
+uint64_t pn_vkb_work_begins_raw(void);
 
 /**
  * The work `what` (an `OP_*` of [`PN_VKB_WORK_OPS`], or `PN_VKB_WORK_*`) that began at `began` is done.
@@ -7130,16 +7152,14 @@ void pn_vkb_draw_arena(const struct PnVkbCallHost *host,
                        uint64_t at);
 
 /**
- * The variables for the driver `library` (its file name), as a list; empty unless it is PanVK and `hints`
- * (`DM_VK_PANVK_HINTS`) is on. `note` (`cap` bytes) then gets a line about them for the log.
+ * The variables for the driver `library` (its file name), as a list: `TU_OQ_WFI=2` for Turnip when
+ * `meta.json` advertised `"supportsQueryWaitSkip": true`, or PanVK hints when `hints`
+ * (`DM_VK_PANVK_HINTS`) is on. `note` (`cap` bytes) gets or appends a line about them for the log.
  *
  * # Safety
  * `library` must be a NUL-terminated string and `note` writable for `cap` bytes.
  */
-const struct PnVkbEnv *pn_vkb_driver_env(const char *library,
-                                         bool hints,
-                                         char *note,
-                                         size_t cap);
+const struct PnVkbEnv *pn_vkb_driver_env(const char *library, bool hints, char *note, size_t cap);
 
 /**
  * Whether Turnip needs `FD_DEV_FEATURES` on the GPU of this name (the kernel's `gpu_model`), so that the system driver's version is
@@ -7291,6 +7311,23 @@ struct PnVkbChunks pn_vkb_chunks(int32_t draws,
                                  uint32_t default_first,
                                  uint32_t default_pass,
                                  bool no_midpass);
+
+/**
+ * Resolves the effective mid-pass chunk threshold and logs once when it changes.
+ */
+int32_t pn_vkb_chunk_pass(int32_t cp_set, int32_t pass_default);
+
+/**
+ * Returns the `g_stat_draws` threshold where `chunk_check()` must next run (`0` = always enter,
+ * `u64::MAX` = disabled for this part).
+ */
+uint64_t pn_vkb_chunk_next(bool always,
+                           bool has_cb,
+                           bool parts_full,
+                           uint32_t chunk_draws,
+                           uint32_t chunk_limit,
+                           int32_t pass_draws,
+                           uint64_t chunk_d0);
 
 /**
  * Hands over the replay's callbacks. The first call counts.
@@ -8378,6 +8415,45 @@ int pn_vkb_alias_gpu_works(const struct PnVkbSegDevice *dev,
                            uint32_t family,
                            PnVkbSubmit submit,
                            bool pieces);
+
+/**
+ * Evaluates whether `VK_EXT_external_memory_host` should be enabled at `vkCreateDevice` time.
+ */
+bool pn_vkb_gident_want_ext(bool has_ext);
+
+/**
+ * Queries `VkPhysicalDeviceExternalMemoryHostPropertiesEXT` and initializes `DM_VK_GIDENT`
+ * when `VK_EXT_external_memory_host` was enabled by [`crate::dev_ext::pn_vkb_dev_extensions`].
+ *
+ * # Safety
+ * `get_props2` must be `vkGetPhysicalDeviceProperties2` (or null), `pd` the physical device, and
+ * `d` valid (with `addresses` reflecting `bufferDeviceAddress`).
+ */
+bool pn_vkb_gident_setup(PnVkbFn get_props2, void *pd, const struct PnVkbSegDevice *d);
+
+/**
+ * Evaluates `DM_VK_GIDENT` against driver capabilities and updates `rt_memory::gident`.
+ *
+ * # Safety
+ * `d` may be null or point to a valid [`PnVkbSegDevice`].
+ */
+bool pn_vkb_gident_init(const struct PnVkbSegDevice *d, bool has_ext, uint64_t min_align);
+
+/**
+ * Imports `[host_ptr, host_ptr + size)` via `VK_EXT_external_memory_host`.
+ *
+ * Verifies that `vkGetBufferDeviceAddress` equals `host_ptr` (identity VA). On any failure or
+ * non-identity address, destroys any temporary Vulkan objects and returns `false` so the caller
+ * can fall back cleanly to `PlacedMap`.
+ *
+ * # Safety
+ * `d` and `out` must be valid; `host_ptr` must be mapped and aligned to
+ * `minImportedHostPointerAlignment` for `size` bytes, and stay mapped until freed.
+ */
+bool pn_vkb_gident_import(const struct PnVkbSegDevice *d,
+                          uint64_t host_ptr,
+                          uint64_t size,
+                          struct PnVkbSeg *out);
 
 /**
  * Makes a buffer of `len` bytes over its own memory of the guest's type. `fits`: the memory will be mapped over exactly those
@@ -9519,6 +9595,15 @@ void pn_vkb_swapchain_destroy(struct PnVkbPresent *present,
                               bool surface_too);
 
 /**
+ * Whether SGSR 1 present scaling is permitted (suppressed when `DM_VK_PRESENT_SCALE=device` is
+ * explicitly enabled so the hardware display scaler is used instead).
+ *
+ * # Safety
+ * `present` may be null or a valid pointer from [`pn_vkb_present_new`](super::pn_vkb_present_new).
+ */
+int pn_vkb_present_sgsr_ok(const struct PnVkbPresent *present, bool live_sgsr);
+
+/**
  * Records the active game output dimensions for `DM_VK_PRESENT_SCALE=device` and flags
  * `swapchain->renew` when the game resolution or GPU-scaler override state changes.
  *
@@ -10362,9 +10447,22 @@ bool pn_vkb_tex_end(uint64_t serial,
                     bool fresh);
 
 /**
+ * Defers non-urgent per-draw pruning out of `vka_tex_get` unless image memory exceeds the
+ * measured limit by more than 25% (hard cap); regular pruning runs in `vka_tex_prepare`.
+ *
+ * # Safety
+ * The caller holds the cache's lock.
+ */
+void pn_vkb_tex_prune_draw(void);
+
+/**
  * Images go when they are dead or the cache is over its limit, and lingering ones that are over while more linger than a
  * frame leaves to the next: every submission starts with this. `urgent`: the system asks for memory, the limit is measured now
  * and no more linger than that, used or not.
+ *
+ * Collects retired image handles under the cache's lock (`g_tmu`), releases it, and only then
+ * dispatches `host.after` / `vkDestroyImageView` / `vkDestroyImage` / `vkFreeMemory` so
+ * `g_tmu -> g_desc_mu` serialization never stalls `vk-enc`.
  *
  * # Safety
  * The caller holds the cache's lock.

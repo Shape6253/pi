@@ -185,8 +185,8 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     p_bind_handles t;
     if (!d->inited) vka_dstate_reset(d);
     switch (op) {
-    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: state_pool(d, op == OP_SET_TEX_POOL, a); break;
-    case OP_BIND_PROGRAM: state_program(d, a); break;
+    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: state_pool(d, op == OP_SET_TEX_POOL, a); return 1;
+    case OP_BIND_PROGRAM: state_program(d, a); return 1;
     case OP_BIND_TEX: a = fresh_handles(a, &t); break;
     case OP_PUSH_CONST: if (((const p_push_const *)a)->compute & PN_VKB_PUSH_CONST_DEFERRED) return pn_vkb_state_push_deferred((PnVkbState *)d, a, vka_cpu_read_gpu, plat_mem_read); break;
     }
@@ -210,7 +210,6 @@ static int statics(void) {
 // ---------- Descriptor sets that do not fit a push (per submission slot) ----------
 enum { NSLOT = 16, MAXPOOLS = 64 };
 static VkDescriptorPool g_dp[NSLOT][MAXPOOLS]; static int g_ndp[NSLOT], g_cur_dp[NSLOT];
-void vka_dyn_invalidate(void);
 static void ds_forget(void);   // PEANUTS(upstream-candidate) (below)
 static void drv_memo_reset(void);
 static void tbc_reset(void);   // PEANUTS: (below)
@@ -238,7 +237,7 @@ static void ub_trk_add(uint32_t cls, uint64_t addr, uint64_t size) {   // cls: P
 }
 static void diag_begin(void);
 static void facts_begin(void);
-static int g_ph_made, g_has_null, g_sb_unbounded = 1, g_rg_rules = -1, g_push_delta = -1, g_tbuf_mode = 1, g_ubm_hash = 1, g_zstats_on;
+static int g_ph_made, g_has_null, g_sb_unbounded = 1, g_rg_rules = -1, g_push_delta = -1, g_tbuf_mode = 1, g_ubm_hash = 1, g_zstats_on, g_ub_slot_memo;
 VkImageView placeholder(uint8_t dim, int storage);
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate();
@@ -248,6 +247,7 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_push_delta = DRAW_LIVE_I32(push_delta, -1);
     g_tbuf_mode = DRAW_LIVE_I32(tbuf_mode, 1);
     g_ubm_hash = DRAW_LIVE_BOOL(ubm_hash, 1);
+    g_ub_slot_memo = DRAW_LIVE_BOOL(ub_slot_memo, 0);
     g_zstats_on = DRAW_DBG(PN_DBG_PARTLOG) || DRAW_DBG(PN_DBG_ZLOG);
     diag_begin();
     atomic_store_explicit(&g_ub_trk_cb, cb, memory_order_release);
@@ -1222,12 +1222,12 @@ static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as th
 // before each draw: a stale address drew another chunk's vertices (stretched slabs, walls gone for a frame). DM_VK_RD_GW=0 (live): the read before this
 static int rd_cb(void *ctx, uint64_t addr, void *out, size_t n) {
     (void)ctx;
-    // PEANUTS: skip double vka_cpu_read_gpu and skip g_tmu entirely when no pending GPU writes exist
-    uint64_t done = vka_released();   // (before the bytes: what is done by then is in them)
-    if (n && DRAW_LIVE_BOOL(rd_gw, 1) && vka_tex_gw_has() && vka_cpu_read_gpu(addr, n, out)) {
-        if (vka_tex_gw_overlay(addr, n, out, done)) { if (UB.q.n) ub_apply(addr, out, n); return 1; }
-    }
-    return cpu_read(addr, out, n);
+    uint64_t done = vka_released();
+    int gpu = vka_cpu_read_gpu(addr, n, out);
+    if (gpu && n && DRAW_LIVE_BOOL(rd_gw, 1) && vka_tex_gw_has())
+        if (!vka_tex_gw_overlay(addr, n, out, done)) return cpu_read(addr, out, n);
+    int ok = gpu ? 1 : !plat_mem_read(addr, out, n);
+    if (ok && UB.q.n) ub_apply(addr, out, n); return ok;
 }
 // PEANUTS end
 int vka_cpu_read(uint64_t addr, void *out, size_t n) { return cpu_read(addr, out, n); }
@@ -1360,7 +1360,7 @@ static int ubo_desc(int st, int reg, uint64_t addr, uint64_t size, VkDescriptorB
     uint64_t asked = size;
     size = ub_bind_size(size);
     VkBuffer b; VkDeviceSize o;
-    uint64_t run = vka_ubo_addr_run(st, reg, addr, size, &b, &o);   // PEANUTS: resolve virtual pool UBOs
+    uint64_t run = g_ub_slot_memo ? vka_ubo_addr_run(st, reg, addr, size, &b, &o) : vka_gpu_addr_run(addr, size, &b, &o);   // PEANUTS: resolve virtual pool UBOs
     if (UB.q.n && ub_overlaps(addr, run ? run : size)) {   // PEANUTS
         uint64_t sz = run && run < size ? run : size;
         // PEANUTS: a shadow made earlier in this pass is reused while no update since touched its range and no other write was recorded (vka_ub_defer.h memo)

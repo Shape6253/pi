@@ -21,7 +21,8 @@ use crate::diag::{
     PnVkbEffect, pn_vkb_overlap_mark, pn_vkb_rc_last, pn_vkb_rc_report,
 };
 use crate::effects::{
-    PN_VKB_RC_CONSTANT, PN_VKB_RC_TIMESTAMP, PnVkbRcEntry, pn_vkb_rc_done, pn_vkb_rc_find,
+    PN_VKB_RC_CONSTANT, PN_VKB_RC_COUNTED, PN_VKB_RC_TIMESTAMP, PnVkbOqReport, PnVkbRcEntry,
+    find_rc_pair, pn_vkb_rc_done, pn_vkb_rc_find,
 };
 use rt_ir::objects::PnNvnTexture;
 use rt_ir::*;
@@ -111,6 +112,17 @@ pub unsafe extern "C" fn pn_vkb_condition_host(c: *const PnVkbConditionHost) {
 static CURRENT: AtomicI64 = AtomicI64::new(-1);
 /// Conditional rendering has begun in the command buffer.
 static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the current draw is already inside an active GPU render condition.
+pub(super) fn rc_active() -> bool {
+    CURRENT.load(Relaxed) >= 0 || OPEN.load(Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn set_rc_active_for_test(active: bool) {
+    CURRENT.store(if active { 1 } else { -1 }, Relaxed);
+    OPEN.store(active, Relaxed);
+}
 /// The predicates made in a submission, and its number.
 static MADE: AtomicU32 = AtomicU32::new(0);
 static MADE_IN: AtomicU64 = AtomicU64::new(0);
@@ -123,6 +135,14 @@ enum Counter {
     Unknown,
     /// One no report writes: what memory holds now, and its device address, 0 = the GPU cannot read it.
     Memory(u64, u64),
+    /// An in-flight counted occlusion query whose metadata was captured when reported.
+    Query {
+        q_seq: u64,
+        nq: u32,
+        lost: u32,
+        fresh: bool,
+        ready: bool,
+    },
 }
 
 impl Counter {
@@ -131,14 +151,67 @@ impl Counter {
         match self {
             Self::Known(v) => Some((v, None)),
             Self::Memory(v, device) => Some((v, Some(device))),
-            Self::Unknown => None,
+            Self::Unknown | Self::Query { .. } => None,
         }
     }
 }
 
 /// The condition on two counters: drawn if they are equal, or (`unequal`) if they are not. `gpu`: the GPU may decide.
-fn decided(unequal: bool, [a, b]: [Counter; 2], gpu: bool) -> PnVkbCondition {
+fn decided_at(unequal: bool, [a, b]: [Counter; 2], gpu: bool, sub: u64) -> PnVkbCondition {
     let mut c = PnVkbCondition::default();
+    if matches!(a, Counter::Query { .. }) || matches!(b, Counter::Query { .. }) {
+        let (q_seq, nq, lost, fresh, ready, k) = match (a, b) {
+            (
+                Counter::Query {
+                    q_seq,
+                    nq,
+                    lost,
+                    fresh,
+                    ready,
+                },
+                Counter::Known(k) | Counter::Memory(k, _),
+            )
+            | (
+                Counter::Known(k) | Counter::Memory(k, _),
+                Counter::Query {
+                    q_seq,
+                    nq,
+                    lost,
+                    fresh,
+                    ready,
+                },
+            ) => (q_seq, nq, lost, fresh, ready, k),
+            _ => return c,
+        };
+        if k < u64::from(lost) {
+            c.skip = !unequal;
+            return c;
+        }
+        if !fresh {
+            return c;
+        }
+        if nq == 0 {
+            c.skip = (u64::from(lost) == k) == unequal;
+            return c;
+        }
+        if nq == 1 && u64::from(lost) == k && gpu && ready {
+            let inv = !unequal;
+            let slot = (q_seq % u64::from(super::queries::RING)) as u32;
+            c.gpu = true;
+            c.skip = false;
+            c.sub = sub;
+            c.memory = [q_seq, 0];
+            c.word = super::predicate::OQ_WORD_FLAG
+                | if inv {
+                    super::predicate::OQ_WORD_INV
+                } else {
+                    0
+                }
+                | (slot * 4);
+            return c;
+        }
+        return c;
+    }
     let (Some((x, from_a)), Some((y, from_b))) = (a.parts(), b.parts()) else {
         return c;
     };
@@ -162,6 +235,11 @@ fn decided(unequal: bool, [a, b]: [Counter; 2], gpu: bool) -> PnVkbCondition {
     c
 }
 
+#[cfg(test)]
+fn decided(unequal: bool, pair: [Counter; 2], gpu: bool) -> PnVkbCondition {
+    decided_at(unequal, pair, gpu, 0)
+}
+
 /// The command buffer being recorded.
 fn cmd() -> Handle {
     // SAFETY: a plain query.
@@ -174,6 +252,13 @@ fn reported(addr: u64) -> Option<PnVkbRcEntry> {
     unsafe { pn_vkb_rc_find(addr, &mut e) }.then_some(e)
 }
 
+#[derive(Clone, Copy)]
+struct SubSnapshot {
+    sub: u64,
+    recording: Option<bool>,
+    done: Option<u64>,
+}
+
 // The callbacks take what they are given here, on the replay thread.
 impl PnVkbConditionHost {
     fn number(&self) -> u64 {
@@ -181,11 +266,34 @@ impl PnVkbConditionHost {
         unsafe { (self.submission)() }
     }
 
+    fn snapshot(&self) -> SubSnapshot {
+        SubSnapshot {
+            sub: self.number(),
+            recording: None,
+            done: None,
+        }
+    }
+
     /// Submission `sub` has completed: its reports are in memory.
     fn completed(&self, sub: u64) -> bool {
-        // SAFETY: plain queries.
-        let recorded = unsafe { (self.recording)() != 0 && sub == self.number() };
-        !recorded && pn_vkb_rc_done(sub, unsafe { (self.done)() })
+        let mut snap = self.snapshot();
+        self.completed_with(&mut snap, sub)
+    }
+
+    /// Submission `sub` has completed: its reports are in memory (shares one snapshot per condition).
+    fn completed_with(&self, snap: &mut SubSnapshot, sub: u64) -> bool {
+        let recording = *snap.recording.get_or_insert_with(|| {
+            // SAFETY: plain query.
+            unsafe { (self.recording)() != 0 }
+        });
+        if recording && sub == snap.sub {
+            return false;
+        }
+        let done = *snap.done.get_or_insert_with(|| {
+            // SAFETY: plain query.
+            unsafe { (self.done)() }
+        });
+        pn_vkb_rc_done(sub, done)
     }
 
     /// The counter in memory, and its device address.
@@ -198,20 +306,37 @@ impl PnVkbConditionHost {
         }
     }
 
-    fn counter(&self, h: &PnVkbExecHost, addr: u64) -> Counter {
-        let report = reported(addr);
-        // `DM_VK_RC_QUERY_MEM=1`: only timestamps are followed, other reports are read from memory (to compare)
-        let by_memory = h.live().is_some_and(|l| l.rc_query_mem.load(Relaxed));
+    fn counter_with(
+        &self,
+        snap: &mut SubSnapshot,
+        by_memory: bool,
+        rc_gpu_cfg: bool,
+        addr: u64,
+        report: Option<PnVkbRcEntry>,
+        oq: Option<PnVkbOqReport>,
+    ) -> Counter {
         if let Some(e) = report.filter(|e| e.kind == PN_VKB_RC_TIMESTAMP || !by_memory) {
             if e.kind == PN_VKB_RC_CONSTANT {
                 return Counter::Unknown;
             }
-            if !self.completed(e.sub) {
-                return if e.kind == PN_VKB_RC_TIMESTAMP {
-                    Counter::Known(0)
-                } else {
-                    Counter::Unknown
-                };
+            if !self.completed_with(snap, e.sub) {
+                if e.kind == PN_VKB_RC_TIMESTAMP {
+                    return Counter::Known(0);
+                }
+                if e.kind == PN_VKB_RC_COUNTED
+                    && rc_gpu_cfg
+                    && let Some(oq) = oq
+                    && oq.sub == e.sub
+                {
+                    return Counter::Query {
+                        q_seq: oq.q0,
+                        nq: oq.nq,
+                        lost: oq.lost,
+                        fresh: oq.fresh,
+                        ready: super::queries::oq_slot_ready(oq.q0),
+                    };
+                }
+                return Counter::Unknown;
             }
         }
         match self.read(addr) {
@@ -232,6 +357,15 @@ impl PnVkbConditionHost {
     fn settle(&self, c: &mut PnVkbCondition) {
         let sub = self.number();
         if !c.gpu || c.sub == sub {
+            return;
+        }
+        if (c.word & super::predicate::OQ_WORD_FLAG) != 0 {
+            if super::queries::oq_slot_ready(c.memory[0]) {
+                c.sub = sub;
+            } else {
+                c.gpu = false;
+                c.skip = false;
+            }
             return;
         }
         if MADE_IN.swap(sub, Relaxed) != sub {
@@ -294,8 +428,16 @@ pub unsafe extern "C" fn pn_vkb_rc_decide(c: *mut PnVkbCondition, record: *const
         return;
     };
     let gpu = host.on_gpu(h) && !cmd().is_null();
-    let counters = [r.addr, r.addr.wrapping_add(16)].map(|a| host.counter(h, a));
-    *c = decided(r.mode != 0, counters, gpu);
+    let by_memory = h.live().is_some_and(|l| l.rc_query_mem.load(Relaxed));
+    let rc_gpu_cfg = h.cfg().is_some_and(|c| c.dev.rc_gpu);
+    let addr_b = r.addr.wrapping_add(16);
+    let (reports, oqs) = find_rc_pair(r.addr, addr_b, rc_gpu_cfg);
+    let mut snap = host.snapshot();
+    let counters = [
+        host.counter_with(&mut snap, by_memory, rc_gpu_cfg, r.addr, reports[0], oqs[0]),
+        host.counter_with(&mut snap, by_memory, rc_gpu_cfg, addr_b, reports[1], oqs[1]),
+    ];
+    *c = decided_at(r.mode != 0, counters, gpu, snap.sub);
 }
 
 /// Has the predicate of a condition the GPU decides made in this submission: before the first draw under it, and before a
@@ -669,5 +811,154 @@ mod tests {
             b.cleared("depth", None);
         }
         assert!(b.clears == 91 && b.cleared.len() < CLEARED);
+    }
+
+    #[test]
+    fn in_flight_occlusion_queries_predicate_directly_on_gpu() {
+        let q = |q_seq, nq, lost, fresh, ready| Query {
+            q_seq,
+            nq,
+            lost,
+            fresh,
+            ready,
+        };
+        let slot_off = |q_seq: u64| ((q_seq % u64::from(crate::exec::queries::RING)) as u32) * 4;
+
+        // Draw if not equal against Memory(0, bda): non-inverted GPU predicate.
+        let c = decided_at(true, [q(17, 1, 0, true, true), Memory(0, 0x100)], true, 5);
+        assert!(c.gpu && !c.skip && c.sub == 5 && c.memory == [17, 0]);
+        assert_eq!(c.word, crate::exec::predicate::OQ_WORD_FLAG | slot_off(17));
+
+        // Draw if equal (symmetric order): inverted GPU predicate.
+        let c = decided_at(false, [Known(0), q(18, 1, 0, true, true)], true, 6);
+        assert!(c.gpu && !c.skip && c.sub == 6 && c.memory == [18, 0]);
+        assert_eq!(
+            c.word,
+            crate::exec::predicate::OQ_WORD_FLAG
+                | crate::exec::predicate::OQ_WORD_INV
+                | slot_off(18)
+        );
+
+        // Not ready yet, multi-query, non-fresh, and Query vs Query stay Unknown (draw).
+        for bad in [
+            [q(17, 1, 0, true, false), Memory(0, 0x100)],
+            [q(17, 2, 0, true, true), Memory(0, 0x100)],
+            [q(17, 1, 0, false, true), Memory(0, 0x100)],
+            [q(17, 1, 0, true, true), q(18, 1, 0, true, true)],
+        ] {
+            let c = decided_at(true, bad, true, 5);
+            assert!(!c.gpu && !c.skip);
+        }
+
+        // k < lost is resolved on CPU without a predicate.
+        assert!(decided_at(false, [q(17, 1, 3, true, true), Known(2)], true, 5).skip);
+        assert!(!decided_at(true, [q(17, 1, 3, true, true), Known(2)], true, 5).skip);
+
+        // Zero queries with fresh count is exact on CPU.
+        assert!(decided_at(true, [q(17, 0, 2, true, false), Known(2)], true, 5).skip);
+        assert!(!decided_at(false, [q(17, 0, 2, true, false), Known(2)], true, 5).skip);
+        assert!(!decided_at(true, [q(17, 0, 2, true, false), Known(3)], true, 5).skip);
+        assert!(decided_at(false, [q(17, 0, 2, true, false), Known(3)], true, 5).skip);
+    }
+
+    #[test]
+    fn condition_snapshot_fuses_callbacks_across_both_counters() {
+        use std::sync::atomic::AtomicUsize;
+
+        static SUB_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static REC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DONE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static REC_VAL: AtomicBool = AtomicBool::new(true);
+
+        unsafe extern "C" fn stub_sub() -> u64 {
+            SUB_CALLS.fetch_add(1, Relaxed);
+            77
+        }
+        unsafe extern "C" fn stub_rec() -> c_int {
+            REC_CALLS.fetch_add(1, Relaxed);
+            c_int::from(REC_VAL.load(Relaxed))
+        }
+        unsafe extern "C" fn stub_done() -> u64 {
+            DONE_CALLS.fetch_add(1, Relaxed);
+            50
+        }
+        unsafe extern "C" fn stub_counter(_addr: u64, _device: *mut u64) -> c_int {
+            0
+        }
+        unsafe extern "C" fn stub_ready() -> c_int {
+            0
+        }
+        unsafe extern "C" fn stub_most() -> u32 {
+            0
+        }
+        unsafe extern "C" fn stub_slot() -> u32 {
+            0
+        }
+        unsafe extern "C" fn stub_pred(
+            _cmd: *mut c_void,
+            _slot: u32,
+            _index: u32,
+            _flags: u32,
+            _a: u64,
+            _b: u64,
+            _ka: u64,
+            _kb: u64,
+            _word: *mut u32,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn stub_cond(_cmd: *mut c_void, _word: u32, _end: c_int) {}
+        unsafe extern "C" fn stub_settle(_cmd: *mut c_void) {}
+        unsafe extern "C" fn stub_key(_program: *const c_void) -> u64 {
+            0
+        }
+
+        let host = PnVkbConditionHost {
+            submission: stub_sub,
+            recording: stub_rec,
+            done: stub_done,
+            counter: stub_counter,
+            ready: stub_ready,
+            most: stub_most,
+            slot: stub_slot,
+            predicate: stub_pred,
+            conditional: stub_cond,
+            settle_dispatches: stub_settle,
+            key: stub_key,
+        };
+
+        // Two in-flight timestamp reports in the current submission:
+        // submission=1, recording=1, done=0.
+        SUB_CALLS.store(0, Relaxed);
+        REC_CALLS.store(0, Relaxed);
+        DONE_CALLS.store(0, Relaxed);
+        REC_VAL.store(true, Relaxed);
+        let ts = Some(PnVkbRcEntry {
+            sub: 77,
+            kind: PN_VKB_RC_TIMESTAMP,
+        });
+        let mut snap = host.snapshot();
+        let a = host.counter_with(&mut snap, false, false, 0x1000, ts, None);
+        let b = host.counter_with(&mut snap, false, false, 0x1010, ts, None);
+        assert_eq!((a, b), (Known(0), Known(0)));
+        assert_eq!(SUB_CALLS.load(Relaxed), 1);
+        assert_eq!(REC_CALLS.load(Relaxed), 1);
+        assert_eq!(DONE_CALLS.load(Relaxed), 0);
+
+        // Two reports from earlier submissions: submission=1, recording=1, done=1.
+        SUB_CALLS.store(0, Relaxed);
+        REC_CALLS.store(0, Relaxed);
+        DONE_CALLS.store(0, Relaxed);
+        REC_VAL.store(false, Relaxed);
+        let old = Some(PnVkbRcEntry {
+            sub: 12,
+            kind: PN_VKB_RC_TIMESTAMP,
+        });
+        let mut snap = host.snapshot();
+        let _ = host.counter_with(&mut snap, false, false, 0x1000, old, None);
+        let _ = host.counter_with(&mut snap, false, false, 0x1010, old, None);
+        assert_eq!(SUB_CALLS.load(Relaxed), 1);
+        assert_eq!(REC_CALLS.load(Relaxed), 1);
+        assert_eq!(DONE_CALLS.load(Relaxed), 1);
     }
 }

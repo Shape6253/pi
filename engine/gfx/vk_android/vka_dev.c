@@ -654,8 +654,7 @@ static int init_once(void) {
          p11.subgroupSupportedStages & VK_SHADER_STAGE_GEOMETRY_BIT ? "yes" : "NO", p11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT ? "yes" : "NO", p11.subgroupSupportedStages & VK_SHADER_STAGE_VERTEX_BIT ? "yes" : "NO",
          p11.subgroupSupportedOperations, p11.subgroupQuadOperationsInAllStages ? "yes" : "no", req_sg_stages);
     V.subgroup_stages = p11.subgroupSupportedStages;
-    V.subgroup_quad = !!(p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);   // PEANUTS: rt-pso module/chain.rs quad_shfl
-    V.subgroup_ballot = !!(p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);   // PEANUTS: rt-pso module/chain.rs half_bcasts
+    V.subgroup_ops = p11.subgroupSupportedOperations;   // PEANUTS: rt-pso module/chain.rs & shader_edits guard
     V.cache_ctl = dev_v13 ? f13.pipelineCreationCacheControl : (x_pcc && f_pcc.pipelineCreationCacheControl);
     V.subgroup_req_stages = (dev_v13 ? f13.subgroupSizeControl : (x_ssc && f_ssc.subgroupSizeControl)) ? req_sg_stages : 0;
     V.subgroup_size = p11.subgroupSize; V.subgroup_min = min_sg ? min_sg : p11.subgroupSize; V.subgroup_max = max_sg ? max_sg : p11.subgroupSize;
@@ -705,8 +704,9 @@ static int init_once(void) {
     V.guest_type = vka_mem_type(~0u, HV | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
     if (V.guest_type == UINT32_MAX) V.guest_type = vka_mem_type(~0u, HV | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
     if (V.guest_type == UINT32_MAX) V.guest_type = vka_mem_type(~0u, HV, 0);
-    // PEANUTS: Qualcomm Stock (Adreno 840) can retain internal maps across vkUnmapMemory on PlacedMap; prefer ExportedAlias when available.
+    // PEANUTS: Qualcomm Stock (Adreno 8xx / >= 512.800) can retain internal maps across vkUnmapMemory on PlacedMap; prefer ExportedAlias.
     if ((V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || (V.driver_id == 0 && V.props.vendorID == 0x5143u)) &&
+        (strstr(V.props.deviceName, "Adreno (TM) 8") || (V.props.driverVersion >> 22) > 512 || ((V.props.driverVersion >> 22) == 512 && ((V.props.driverVersion >> 12) & 0x3ff) >= 800)) &&
         x_fd && vka_fd_enabled()) {
         if (!V.fd_alias) {
             char why[160];
@@ -769,7 +769,8 @@ static int init_once(void) {
     };
     vka_hal_init_caps(&hal_caps);
     vka_shadow_init();
-    if (vka_hal_mem_strategy() != VKA_MEM_SHADOW && !V.placed && !V.fd_alias) VRED("no placed maps or exported guest memory alias: guest memory stays anonymous and the GPU sees no memory pool");
+    pn_vkb_gident_setup((PnVkbFn)vk.vkGetPhysicalDeviceProperties2, V.pd, &(PnVkbSegDevice){.device = V.dev, .addresses = V.bda});
+    if (vka_hal_mem_strategy() != VKA_MEM_SHADOW && !V.placed && !V.fd_alias && !pn_mem_gident_active()) VRED("no placed maps or exported guest memory alias: guest memory stays anonymous and the GPU sees no memory pool");
     if (!swap) VRED("no VK_KHR_swapchain: nothing is presented");
     vka_present_init();
     return 1;
@@ -2092,19 +2093,17 @@ void vka_gpu_floor(void) {
     int again = !V.perf_hint && (f >= sent_f + 30 || f < sent_f);
     if (again) sent_f = f;
     floor_set_(s, 0, again);
-    {
-        if (g_kg_host && !V.perf_hint) {
+    if (g_kg_host && !V.perf_hint) {
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
-            struct PnLiveControls *live = vka_rt_live();
-            int beat_raw = live ? atomic_load_explicit(&live->gpu_floor_beat, memory_order_acquire) : -1;
-            int beat_on = beat_raw >= 0 ? beat_raw : vka_rt_config_gpu_floor_beat_default();
-            uint32_t beat_ms = live ? atomic_load_explicit(&live->gpu_floor_beat_ms, memory_order_acquire) : 8;
+        struct PnLiveControls *live = vka_rt_live();
+        int beat_raw = live ? atomic_load_explicit(&live->gpu_floor_beat, memory_order_acquire) : -1;
+        int beat_on = beat_raw >= 0 ? beat_raw : vka_rt_config_gpu_floor_beat_default();
+        uint32_t beat_ms = live ? atomic_load_explicit(&live->gpu_floor_beat_ms, memory_order_acquire) : 8;
 #else
-            int beat_raw = -1;
-            int beat_on = vka_rt_config_gpu_floor_beat_default();
-            uint32_t beat_ms = 8;
+        int beat_raw = -1;
+        int beat_on = vka_rt_config_gpu_floor_beat_default();
+        uint32_t beat_ms = 8;
 #endif
-            if (beat_on) pn_sched_gpu_floor_beat(s, beat_ms, beat_raw > 0);   // PEANUTS: the floor reaches the clock on "highest only" kernels (rt-scheduler gpu_floor/beat.rs)
-        }
+        if (beat_on) pn_sched_gpu_floor_beat(s, beat_ms, beat_raw > 0);   // PEANUTS: the floor reaches the clock on "highest only" kernels (rt-scheduler gpu_floor/beat.rs)
     }
 }

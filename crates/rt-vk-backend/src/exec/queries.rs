@@ -23,7 +23,7 @@ use std::sync::atomic::{
 use std::sync::{Mutex, PoisonError};
 
 /// Queries in the ring, results read at a time, and the queries behind the ring that prove rule L6.
-const RING: u32 = 16384;
+pub(super) const RING: u32 = 16384;
 const BATCH: usize = 256;
 const PROOFS: u32 = 256;
 
@@ -100,6 +100,11 @@ pub(super) struct Counter {
     first: AtomicU64,
     /// Shared: queries below it are reset and may begin.
     ready: AtomicU64,
+    /// Direct OQ predicate buffer range (`lo..copied`) copied at submission flush.
+    oq_pred_lo: AtomicU64,
+    oq_pred_copied: AtomicU64,
+    /// `TU_OQ_WFI=2` active: batch contiguous 32-bit query copies in `vkCmdCopyQueryPoolResults`.
+    tu_oq_wfi2: AtomicBool,
     /// Shared: the count so far. Another thread may run a submission's effects (`vka_fence_cpu`).
     total: Mutex<u64>,
     /// Shared: L6 proof bindings piggybacked onto active `RING` occlusion queries (lock after `total`).
@@ -174,6 +179,9 @@ impl Counter {
             head: AtomicU64::new(0),
             first: AtomicU64::new(0),
             ready: AtomicU64::new(0),
+            oq_pred_lo: AtomicU64::new(0),
+            oq_pred_copied: AtomicU64::new(0),
+            tu_oq_wfi2: AtomicBool::new(false),
             total: Mutex::new(0),
             shared_proofs: Mutex::new(VecDeque::new()),
             proof_head: AtomicU64::new(0),
@@ -260,6 +268,12 @@ impl Counter {
                 "occlusion queries: DM_VK_OQ_SYSMEM={forced}: {effect}"
             ));
         }
+        let wfi2 = crate::custom_driver::query_wait_skip()
+            || rt_config::pn_rt_config_tu_oq_wfi2_env();
+        self.tu_oq_wfi2.store(wfi2, Relaxed);
+        if wfi2 {
+            h.log("occlusion queries: TU_OQ_WFI=2 active (batched contiguous 32-bit query copy)".into());
+        }
         true
     }
 
@@ -304,6 +318,7 @@ impl Counter {
             && self.counting.load(Relaxed)
             && !self.open.load(Relaxed)
             && !cmd.is_null()
+            && !super::conditions::rc_active()
             && self.head.load(Relaxed) < self.ready.load(Acquire)
     }
 
@@ -314,6 +329,9 @@ impl Counter {
         }
         if self.open.load(Relaxed) {
             self.fresh_oq.store(0, Relaxed);
+            return;
+        }
+        if super::conditions::rc_active() {
             return;
         }
         let (head, ready) = (self.head.load(Relaxed), self.ready.load(Acquire));
@@ -422,7 +440,12 @@ impl Counter {
             self.next_segment(true, 1);
         }
         self.close(d, cmd);
-        post(self.segment(kind, addr));
+        let seg = self.segment(kind, addr);
+        if addr != 0 && h.cfg().is_some_and(|c| c.dev.rc_gpu) {
+            let nq = (seg.q1 - seg.q0).min(u64::from(u32::MAX)) as u32;
+            crate::effects::stage_oq_report(addr, seg.q0, nq, seg.v, seg.mode != 0);
+        }
+        post(seg);
         self.next_segment(false, 0);
         true
     }
@@ -437,6 +460,28 @@ impl Counter {
         if queries || self.fresh.load(Relaxed) || self.lost.load(Relaxed) != 0 {
             post(self.segment(0, 0));
             self.next_segment(false, 0);
+        }
+        if super::host().is_some_and(|h| h.cfg().is_some_and(|c| c.dev.rc_gpu))
+            && self.counted()
+            && super::predicate::vka_rcg_ready() != 0
+            && super::predicate::oq_pred_ready(RING)
+        {
+            let head = self.head.load(Relaxed);
+            let prev_copied = self.oq_pred_copied.load(Relaxed);
+            let start = prev_copied.max(head.saturating_sub(u64::from(RING)));
+            if prev_copied == 0 && start > 0 {
+                self.oq_pred_lo.store(start, Relaxed);
+            }
+            if head > start
+                && super::predicate::copy_oq_queries(
+                    cmd,
+                    self.pool.load(Relaxed),
+                    runs(start, head, RING),
+                    self.tu_oq_wfi2.load(Relaxed),
+                )
+            {
+                self.oq_pred_copied.store(head, Relaxed);
+            }
         }
     }
 
@@ -796,6 +841,15 @@ pub extern "C" fn pn_vkb_oq_open() -> bool {
     EXEC.counter.open.load(Relaxed)
 }
 
+/// Whether query `q_seq` is copied into the direct OQ predicate buffer and not yet overwritten.
+pub(super) fn oq_slot_ready(q_seq: u64) -> bool {
+    let c = &EXEC.counter;
+    let lo = c.oq_pred_lo.load(Relaxed);
+    let copied = c.oq_pred_copied.load(Relaxed);
+    let head = c.head.load(Relaxed);
+    q_seq >= lo && q_seq < copied && head <= q_seq.saturating_add(u64::from(RING))
+}
+
 /// The submission recorded into `cmd` ends.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_oq_flush(cmd: *mut c_void) {
@@ -1105,5 +1159,28 @@ mod tests {
         );
         assert_eq!(c.proof_ready.load(Acquire), 1 + u64::from(PROOFS));
         assert_eq!(*EVENTS.lock().unwrap(), vec![(0, 7, 1280 * 720)]);
+    }
+
+    #[test]
+    fn skips_redundant_occlusion_query_inside_active_render_condition() {
+        let c = Counter::new(Proofs::RULE_L6);
+        c.state.store(1, Relaxed);
+        c.ready.store(RING.into(), Release);
+        c.counting.store(true, Relaxed);
+        let fake_cmd = std::ptr::dangling_mut::<c_void>();
+
+        super::super::conditions::set_rc_active_for_test(true);
+        assert!(!c.begins(fake_cmd));
+        c.draw(None, fake_cmd);
+        assert_eq!(c.head.load(Relaxed), 0);
+        assert_eq!(c.stats.queries.load(Relaxed), 0);
+        assert!(!c.open.load(Relaxed));
+
+        super::super::conditions::set_rc_active_for_test(false);
+        assert!(c.begins(fake_cmd));
+        c.draw(None, fake_cmd);
+        assert_eq!(c.head.load(Relaxed), 1);
+        assert_eq!(c.stats.queries.load(Relaxed), 1);
+        assert!(c.open.load(Relaxed));
     }
 }
