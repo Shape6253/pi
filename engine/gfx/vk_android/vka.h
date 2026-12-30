@@ -711,20 +711,17 @@ void vka_gbar_pass_end_imgs(VkCommandBuffer cb, uint32_t src, uint32_t src_acc, 
 void vka_gbar_clear_end(VkCommandBuffer cb, uint32_t src, uint32_t src_acc, uint32_t dst, uint32_t dst_acc, const vka_img *im);
 void vka_enc_start(VkCommandBuffer cb);     // after vkBeginCommandBuffer on the replay thread: its calls into cb are deferred (when DM_VK_ENC is on)
 void vka_enc_stop(void);                    // before vkEndCommandBuffer / a submit / a pool use: every deferred call made, none deferred from now on
-void vka_enc_sync(void);                    // every deferred call made (a direct call that must land in order follows)
+void vka_enc_sync(void);   // every deferred call made (a direct call that must land in order follows)
 int vka_enc_on(void);
 int vka_enc_call(void (*fn)(const void *), const void *arg, size_t n);   // fn on the encoder thread in order (1), or 0: encoder off
 void vka_enc_update_bind_set(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, VkDescriptorSet set, uint32_t n, const VkWriteDescriptorSet *w);
-// render conditions the GPU decides (DM_VK_RC_GPU, vka_exec.c): vka_rcg_begin just before a draw's or a dispatch's own vkCmd* (vka_draw.c), vka_rcg_close after it and before
-// a pass ends (the conditional rendering begun inside a pass ends inside it)
-void vka_rcg_begin(void);
-void vka_rcg_close(void);
+// render conditions the GPU decides (DM_VK_RC_GPU, rt-vk-backend exec/conditions.rs)
 enum { VKA_RCG_SLOTS = 8 };   // the predicate buffer's regions: vka_exec.c's command buffer slots (NSLOT)
 int vka_rcg_ready(void);   // vka_rcgpu.c: the predicate pass and buffer made (DM_VK_RC_GPU=1 on a device with conditional rendering and buffer device addresses)
 int vka_rcg_pred(VkCommandBuffer cb, unsigned slot, uint32_t idx, uint32_t flags, uint64_t a, uint64_t b, uint64_t ka, uint64_t kb, uint32_t *off);
 uint32_t vka_rcg_per(void);   // predicates a submission may have
 void vka_rcg_cmd(VkCommandBuffer cb, uint32_t off, int end);   // vkCmdBeginConditionalRenderingEXT on the predicate at off, or (end) vkCmdEndConditionalRenderingEXT
-void vka_enc_switch(VkCommandBuffer cb);    // recording goes on in cb (queued reset / begin)
+int vka_enc_part(VkCommandBuffer next, void (*submit)(const void *), const void *a, void (*begin)(const void *), const void *b, size_t n);   // submit(a), begin(b) in order, recording goes on in next (1), or 0: encoder off
 void vka_enc_stats(char *b, size_t n, double frames);   // the replay statistics' line (empty when unused)
 int vka_nan_split(vka_img *const *ims, int n);
 int vka_nan_probe(uint64_t fs);

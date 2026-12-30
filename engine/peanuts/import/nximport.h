@@ -29,7 +29,7 @@ typedef struct NxImportInfo {
     char publisher[256];
     unsigned long long size;     // the title's content as the .nup will hold it, about: its program and data NCAs' sizes (from the CNMT: the uncompressed size)
     unsigned long long unpack;   // of that, the bytes of solid NCZs (an .nsz's): unpacked into a temporary file of this size while it imports
-    unsigned long long check;    // and the bytes of block NCZs (an .xcz's mostly): read once more to check them, nothing written
+    unsigned long long check;    // always 0: a block NCZ (an .xcz's mostly) is checked as it is written, as a plain NCA is
     unsigned programs;           // a base's or an update's program indices, bit n for program n: 1 for a game, more for a multi-program application
 } NxImportInfo;
 
@@ -47,7 +47,7 @@ NXIMPORT_API int nximport_icon(const char *file, const char *title_id, const cha
 // progress(step, done, total): step is "probe", "base/exefs", "base/romfs", "update/<v>/exefs", "update/<v>/romfs", "addon/<tid>/romfs", "toc"; done/total are bytes of the
 // whole job (files are written in node-id order, so the steps of two packages interleave). A failed write removes the partial file.
 // Compressed inputs (.nsz, .xcz: their .ncz entries) come first: steps "unpack/<file name>" (a solid NCZ, decompressed into a temporary file) and
-// "check/<file name>" (a block NCZ, read once), done/total counting only those bytes; each rebuilt NCA's SHA-256 must match its name and its CNMT record.
+// "check/<file name>" (a block NCZ whose hash layers are not known; any other is checked as it is written, as a plain NCA is), done/total only those bytes.
 // The temporary files lie in NXIMPORT_TMPDIR when set, else in the hidden folder ".<out file name>.unpack" beside out_nup, and are gone when this returns.
 NXIMPORT_API int nximport_write_nup(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id,
                         void (*progress)(void *user, const char *step, long long done, long long total), void *user);
@@ -58,7 +58,7 @@ typedef struct NxTake { long long update; const char *const *without; int n_with
 NXIMPORT_API int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
                         void (*progress)(void *user, const char *step, long long done, long long total), void *user);
 // The writer's reader threads (decrypt + decompress run in parallel; the .nup is the same whatever the count): n <= 0 = automatic (the NXIMPORT_THREADS
-// environment variable if set, else the online CPUs capped at 6). Set before nximport_write_nup; about 256 MiB of buffers are in flight whatever n.
+// environment variable if set, else the online CPUs capped at 6). Set before nximport_write_nup; about 64 MiB of buffers are in flight whatever n.
 NXIMPORT_API void nximport_set_threads(int n);
 // the base package next to an update. An update's package holds a full RomFS (its BKTR patch applied), so once the newest update has its own
 // exefs/main, exefs/main.npdm and a non-empty RomFS the base package is never read to play it: by default it is left out of the .nup (the base dump is

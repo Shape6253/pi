@@ -43,6 +43,10 @@ pub struct GuardState {
     pub phases: [GuardPhase; PHASES],
     /// Pixel shaders a draw of which ran past the GPU watchdog, with the tiles their draws are cut into (`budget.rs`).
     pub hangs: Vec<(u64, u32)>,
+    /// The frame rate the game ran at longest under the frame rate "Auto" (`rt-scheduler` `rate_auto.rs`), 0 = none yet.
+    pub rate: u32,
+    /// The resolution scale "Auto" draws at (`scale.rs`), in quarters, 0 = none found yet.
+    pub scale: u32,
 }
 
 impl GuardState {
@@ -61,6 +65,15 @@ impl GuardState {
                     .next()
                     .and_then(|v| v.parse().ok())
                     .filter(|&p: &u32| (p as usize) < PHASES);
+                continue;
+            }
+            if head == "rate" {
+                let rate = it.next().and_then(|v| v.parse().ok());
+                s.rate = rate.filter(|r| (20..=240).contains(r)).unwrap_or(0);
+                continue;
+            }
+            if head == "scale" {
+                s.scale = u32::from(it.next() == Some("3")) * 3;
                 continue;
             }
             if head == "hang" {
@@ -112,6 +125,12 @@ impl GuardState {
         }
         for (k, n) in &self.hangs {
             t += &format!("hang {k:016x} tiles={n}\n");
+        }
+        if self.rate != 0 {
+            t += &format!("rate {}\n", self.rate);
+        }
+        if self.scale != 0 {
+            t += &format!("scale {}\n", self.scale);
         }
         t
     }
@@ -225,12 +244,13 @@ static HELD: AtomicBool = AtomicBool::new(false);
 /// The user stopped the game ([`pn_guard_stop`]): no mark is set again until the process ends.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn save(path: &Path, s: &GuardState) {
+pub(crate) fn save(path: &Path, s: &GuardState) -> bool {
     // A rename replaces the file whole: a death between the two calls leaves the old one.
     let tmp = path.with_extension("tmp");
     // (on stderr, as the replay's other early lines: the engine log has it)
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Err(e) = std::fs::write(&tmp, s.render()).and_then(|()| std::fs::rename(&tmp, path))
+    let written = std::fs::write(&tmp, s.render()).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = &written
         && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         // (writeln, not eprintln: a log that takes no line must not abort the process)
@@ -240,6 +260,7 @@ pub(crate) fn save(path: &Path, s: &GuardState) {
             path.display()
         );
     }
+    written.is_ok()
 }
 
 thread_local! {
@@ -276,20 +297,10 @@ pub unsafe extern "C" fn pn_guard_open(
     tag: *const c_char,
     on: bool,
 ) -> bool {
-    // SAFETY: NUL-terminated per contract.
-    let text = |p: *const c_char| {
-        (!p.is_null())
-            .then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-    };
-    let Some(dir) = text(temp).or_else(|| text(home)) else {
+    // SAFETY: the caller's contract.
+    let Some(path) = (unsafe { path_of(temp, home, vendor, device, driver, tag) }).filter(|_| on) else {
         return false;
     };
-    if !on {
-        return false;
-    }
-    let tag = text(tag);
-    let path = Path::new(&dir).join(file_name(vendor, device, driver, tag.as_deref()));
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -319,6 +330,87 @@ pub unsafe extern "C" fn pn_guard_open(
         held: None,
     });
     line.is_some_and(|l| set_line(&l))
+}
+
+/// The frame rate this game ran at longest on this GPU and driver build, 0 = not known or the guard is closed.
+pub fn learned_rate() -> u32 {
+    let g = GUARD.lock();
+    g.map_or(0, |g| g.as_ref().map_or(0, |l| l.state.rate))
+}
+
+/// Keeps [`learned_rate`] for the next start. Writes the file, so not on a thread that carries frames.
+pub fn learn_rate(rate: u32) {
+    let Ok(mut g) = GUARD.lock() else { return };
+    let Some(l) = g.as_mut().filter(|l| l.state.rate != rate) else {
+        return;
+    };
+    l.state.rate = rate;
+    save(&l.path, &l.state);
+}
+
+/// Keeps the resolution scale "Auto" for the next start, in quarters (4: the game's own size, kept as none). Writes the file; false:
+/// not kept.
+pub(crate) fn learn_scale(quarters: u32) -> bool {
+    let Ok(mut g) = GUARD.lock() else {
+        return false;
+    };
+    let Some(l) = g.as_mut() else { return false };
+    l.state.scale = if quarters == 4 { 0 } else { quarters };
+    save(&l.path, &l.state)
+}
+
+/// `asked` (`DM_RES_SCALE`), or for "auto" what an earlier run kept for this GPU and driver build ("1" without that, the game's
+/// own size). The images need it before the guard is open, so it reads the file itself. With "auto" the run finds out from
+/// here on what the next start should have. `on` as for [`pn_guard_open`]: off, "auto" is the game's own size.
+///
+/// # Safety
+/// As for [`pn_guard_open`]; `asked` as the other strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_guard_scale_auto(
+    asked: *const c_char,
+    temp: *const c_char,
+    home: *const c_char,
+    vendor: u32,
+    device: u32,
+    driver: u32,
+    tag: *const c_char,
+    on: bool,
+) -> *const c_char {
+    // SAFETY: null or NUL-terminated per contract.
+    if asked.is_null() || unsafe { CStr::from_ptr(asked) } != c"auto" {
+        return asked;
+    }
+    if !on {
+        return c"1".as_ptr();
+    }
+    // SAFETY: the caller's contract.
+    let path = unsafe { path_of(temp, home, vendor, device, driver, tag) };
+    let text = path.and_then(|p| std::fs::read_to_string(p).ok());
+    let less = text.is_some_and(|t| GuardState::parse(&t).scale == 3);
+    crate::scale::start(if less { 3 } else { 4 });
+    if less { c"0.75" } else { c"1" }.as_ptr()
+}
+
+/// The guard's file in `temp`, or `home` without one.
+///
+/// # Safety
+/// As for [`pn_guard_open`].
+unsafe fn path_of(
+    temp: *const c_char,
+    home: *const c_char,
+    vendor: u32,
+    device: u32,
+    driver: u32,
+    tag: *const c_char,
+) -> Option<PathBuf> {
+    // SAFETY: NUL-terminated per contract.
+    let text = |p: *const c_char| {
+        (!p.is_null())
+            .then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let dir = text(temp).or_else(|| text(home))?;
+    Some(Path::new(&dir).join(file_name(vendor, device, driver, text(tag).as_deref())))
 }
 
 fn step_of(phase: usize) -> u8 {

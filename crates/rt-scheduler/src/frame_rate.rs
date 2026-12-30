@@ -16,7 +16,8 @@ use crate::frame_step::{
     PN_FRAME_STEP_HOLD_MAX, PN_FRAME_STEP_KMINS, PN_FRAME_STEP_MAX, PnFrameProbe, PnFrameStep,
     PnFrameStepGpu,
 };
-use rt_config::env_store::game_clock;
+use crate::rate_auto::{self, PN_FPS_LIMIT_AUTO};
+use rt_config::env_store::{auto_rates, game_clock, thermal_cap_off};
 use rt_config::log::{Lines, log};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst,
@@ -30,6 +31,8 @@ const CALM: u64 = 30 * SECOND;
 const SERIOUS: i32 = 2;
 /// The changes of the hold, and of the game's own step, that are logged.
 const LOGGED: u32 = 40;
+/// A frame this far back has its GPU time in.
+const GPU_BEHIND: u64 = 8;
 /// How many presents apart game time is compared with real time.
 const TIME_LINE: u64 = 1800;
 
@@ -479,8 +482,25 @@ impl Rate {
         }
     }
 
-    fn present(&self, host: &PnRateHost, page: Option<&Page>, p: &PnRatePresent) {
-        let Some(page) = page else { return };
+    fn present(&self, host: &PnRateHost, page: Option<&Page>, p: &PnRatePresent) -> bool {
+        let gpu = || (host.gpu_ms)(p.frame.saturating_sub(GPU_BEHIND));
+        // Only a game the launcher names lower rates for, presented at every vsync, with the clock its profile names
+        let clocked = |p: &Page| p.elapsed.load(Relaxed) == 1;
+        let right = self.display.load(Relaxed)
+            && !auto_rates().is_empty()
+            && page.map_or(
+                !game_clock().named && (!game_clock().rows || rate_auto::clocked()),
+                clocked,
+            );
+        let held = || page.is_some_and(|p| p.fixed.load(Relaxed) != 0) || rate_auto::held();
+        let play = || (host.movie)() == 0 && !self.hot(host) && !held();
+        let hz = self.hz.load(Relaxed);
+        let changed = if right {
+            rate_auto::frame(|| (host.now)(), gpu, hz, play)
+        } else {
+            rate_auto::none()
+        };
+        let Some(page) = page else { return changed };
         page.movie.store((host.movie)() as u32, Relaxed);
         let cap = self.step_cap(host, Some(page));
         let mut steps = self.steps.lock().unwrap_or_else(PoisonError::into_inner);
@@ -499,6 +519,7 @@ impl Rate {
         if cap != 0 {
             self.hold.store(steps.next(host, page, cap, p), SeqCst);
         }
+        changed
     }
 }
 
@@ -518,10 +539,24 @@ fn held_limit(limit: i32, one_vsync: bool, clock_missing: bool) -> (i32, bool) {
 /// profile has no rows for or one prepared before it had them, a limit under 60 would slow the game down by as much, so 60
 /// stays. A game that shipped at 30 fps keeps its limit: there 30 is the right speed.
 ///
+/// With [`PN_FPS_LIMIT_AUTO`] it is the rate the device holds (`rate_auto`), 30 at the most while heat holds 30 (`hot`).
+/// `own`: the profile's limit (0 = none), where Auto begins in a game not played before.
+///
 /// `one_vsync`: the profile's `present_interval display`; the launcher says it too, as `DM_FPS_COUNTS_FRAMES`. `clocked`: the
 /// main has the state page of a frame step, or memory rows of FPSLocker's.
 #[unsafe(no_mangle)]
-pub extern "C" fn pn_sched_rate_limit(limit: i32, one_vsync: bool, clocked: bool) -> i32 {
+pub extern "C" fn pn_sched_rate_limit(
+    limit: i32,
+    own: i32,
+    hot: bool,
+    one_vsync: bool,
+    clocked: bool,
+) -> i32 {
+    rate_auto::limit(limit, own, clocked);
+    let limit = match pn_sched_rate_chosen(limit, own) {
+        rate if hot && limit == PN_FPS_LIMIT_AUTO => rate.min(30),
+        rate => rate,
+    };
     // the launcher's word, from the app's own profile: the pack's may be an older build kit's, which knows of no clock
     let game = game_clock();
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -545,9 +580,28 @@ unsafe fn page_at(page: *mut u8) -> Option<&'static Page> {
     unsafe { page.cast::<Page>().as_ref() }
 }
 
+/// The limit after the game's memory rows had their say, which hold some cutscenes at 30: such a stretch says nothing about
+/// what the device holds. Returns it.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_sched_rate_held(limit: i32) -> i32 {
+    rate_auto::hold(limit);
+    limit
+}
+
+/// The rate that `limit` stands for, whatever heat or a main allow: Auto's, or the limit itself.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_sched_rate_chosen(limit: i32, own: i32) -> i32 {
+    if limit == PN_FPS_LIMIT_AUTO {
+        rate_auto::rate(own)
+    } else {
+        limit
+    }
+}
+
 /// `DM_PRESENT_HZ` (0: presents are not paced) and `DM_PRESENT_INTERVAL` (`display`: one frame a vsync).
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_sched_rate_config(hz: i32, display: bool) {
+    rt_gpu_hal::heat::ignore(thermal_cap_off());
     RATE.hz.store(hz, Relaxed);
     RATE.display.store(display, Relaxed);
 }
@@ -616,7 +670,7 @@ pub unsafe extern "C" fn pn_sched_rate_deadline(
     unsafe { RATE.deadline(&*host, page_at(page), game, period) }
 }
 
-/// At each present, before its period is taken: the frame step.
+/// At each present, before its period is taken: the frame step, and the frame rate "Auto". true = Auto chose another rate.
 ///
 /// # Safety
 /// As for [`pn_sched_rate_fps`]; `present` must point to the present.
@@ -625,7 +679,7 @@ pub unsafe extern "C" fn pn_sched_rate_present(
     host: *const PnRateHost,
     page: *mut u8,
     present: *const PnRatePresent,
-) {
+) -> bool {
     // SAFETY: the caller's contract.
     unsafe { RATE.present(&*host, page_at(page), &*present) }
 }

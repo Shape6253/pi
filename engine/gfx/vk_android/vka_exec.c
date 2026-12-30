@@ -11,7 +11,6 @@
 #include "vka_qsched.h"
 #include "vka_cmdhandle.h"
 #include "vka_warmnote.h"   // PEANUTS
-#include "vka_rcgpu.h"   // PEANUTS: DM_VK_RC_GPU
 #include "vka_hal.h"
 #include "../../include/pn_texture.h"
 #include "../../include/pn_vk_backend.h"
@@ -47,13 +46,11 @@ static inline uint64_t exec_log_from(void) {
 #endif
     return 0;
 }
+#include "vka_rcgpu.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-// a render condition the GPU decides (DM_VK_RC_GPU, Render conditions below): flags (VKA_RCF_*), the memory sides' device addresses a / b, the known sides' values
-// ka / kb; its predicate word off, made in submission sub (0: not yet)
-typedef struct { int on; uint32_t flags, off; uint64_t a, b, ka, kb, sub; } rcg_q;
-typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has_sc; int64_t copy_stride, copy_img_stride; int rc_skip; rcg_q rcg; vka_dstate d; } qstate;   // what a queue keeps between submissions (d: the draw state, vka_draw.c)
+typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has_sc; int64_t copy_stride, copy_img_stride; PnVkbCondition rc; vka_dstate d; } qstate;   // what a queue keeps between submissions (d: the draw state, vka_draw.c)
 static qstate S;
 enum { NQS = 8 };
 static qstate g_qs[NQS]; static int g_nqs;
@@ -61,8 +58,10 @@ enum { NSLOT = 8 };
 enum { NCHUNK = 32 };
 static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
+static const VkCommandBufferBeginInfo g_once = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+void vka_enc_reset_ahead(VkCommandBuffer cb, const VkCommandBuffer *more, int n);   // vka_enc.c
 static int g_chunk_draws = -1, g_chunk_first, g_nx; static uint64_t g_chunk_d0;   // chunk(): draws a part, parts this submission, draws at its part's start
-static VkCommandPool g_pool;
+static VkCommandPool g_pool, g_pool2;   // g_pool2: every second part of a submission, which another encoder thread may record at the same time (vka_enc.c)
 static VkCommandBuffer g_cb;   // the submission being recorded (NULL without a device)
 VkCommandBuffer vka_rp_cb(void) { return g_cb; }
 typedef PnVkbEffect pop;   // kind 1 event, 2 counter report, 3 frame span, 4 report marker (DM_VK_RC_LOG), 5 counted samples-passed report, 6 occlusion queries given back unread (q0..q1: their sequence numbers)
@@ -71,14 +70,8 @@ static int g_origin_ll = 1, g_queue_origin_ll = 1, g_depth_zero;
 _Atomic int vka_synclog_n;   // DM_VK_SYNCLOG: lines left (gpb_wait)
 #define g_synclog vka_synclog_n
 static double ms_now(void) { return (now_ns() % 1000000000000ull) / 1e6; }
-// CPU render conditions use the latest report per address until the completion thread writes it.
-// In flight, timestamps read zero and counted samples are unknown. Unknown conditions keep drawing.
-// See peanuts-docs/reference/rendering.md, Conditional rendering and queries.
-enum { RCK_TS = 1, RCK_CONST = 2, RCK_OQ = 3 };   // a timestamp report; a counter written as a constant; a counted samples-passed report
 static uint64_t g_n_sub;   // (the submission count, below)
 static int g_rc_rec;       // a submission (number g_n_sub) is being recorded: gpb_sub_begin to its commit
-static int rc_sub_done(uint64_t s) { return !(g_rc_rec && s == g_n_sub) && pn_vkb_rc_done(s, vka_done()); }   // submission s has completed (its reports are in memory)
-static uint32_t g_rcg_n; static int g_rcg_open; static int64_t g_rcg_cur = -1;   // DM_VK_RC_GPU: predicates made this submission; a conditional rendering begun; the predicate the game draw being recorded is under (-1: none)
 static int g_rcl = -1;   // DM_VK_RC_LOG lines left (rcl_op)
 
 int vka_origin_ll(void) { return __atomic_load_n(&g_origin_ll, __ATOMIC_RELAXED); }
@@ -178,6 +171,7 @@ void vka_rp_queue_activate(uint64_t serial) {
 void vka_rp_queue_forget(uint64_t serial) {
     for (int i = 0; i < g_nqs; i++) if (g_qs[i].serial == serial) { g_qs[i] = g_qs[--g_nqs]; vka_dstate_moved(&g_qs[i].d, &g_qs[g_nqs].d); break; }
     if (S.serial == serial) memset(&S, 0, sizeof S);
+    pn_vkb_targets_forget(serial);
 }
 // A finalized program leaves the bindings of every queue (upstream nxnative 1440a736, there for Metal): NVN reads a program only when it is bound, so a game may finalize one that a
 // queue still has bound and reuse its memory. Fire Emblem Fortune's Weave does this when its title screen hands over to the opening demo; a binding left in place made the next draw
@@ -228,6 +222,8 @@ static VkResult exec_pipelines(VkDevice d, VkPipelineCache c, uint32_t n, const 
 static const PnVkbCopyHost copy_host;   // (Copies)
 static const PnVkbSampledHost sampled_host;
 static const PnVkbUpscaleHost upscale_host;
+static const PnVkbConditionHost condition_host;
+static const PnVkbMeshHost mesh_host;
 static void exec_setup(void) {   // the callbacks, and the device once there is one
     static int host, dev;
     if (!host) {
@@ -240,6 +236,8 @@ static void exec_setup(void) {   // the callbacks, and the device once there is 
         pn_vkb_copy_host(&copy_host);
         pn_vkb_sampled_host(&sampled_host);
         pn_vkb_upscale_host(&upscale_host);
+        pn_vkb_condition_host(&condition_host);
+        pn_vkb_mesh_host(&mesh_host);
         host = 1;
     }
     if (dev || !vka_ok()) return;
@@ -343,12 +341,12 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     vka_gpu_floor();
     if (vka_hung()) { VRED_ONCE("GPU hang: submissions from now on run their effects without the GPU"); return; }   // no command buffer: gpb_sub_commit takes the CPU path
     { uint64_t tj0 = now_ns(); vka_mem_join_due(); g_t_join += now_ns() - tj0; }   // parts of a pool placed by parts that a range given to the GPU lies across, joined into one (vka_mem.c "Joining parts"): before anything is recorded
-    g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1; g_rcg_n = 0;
+    g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1;
     if (!g_pool) {
         VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
         VkCommandBuffer cbs[NSLOT];
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = NSLOT};
-        if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pool) || ((ai.commandPool = g_pool), vk.vkAllocateCommandBuffers(V.dev, &ai, cbs))) { VRED("submission command buffers not made"); g_pool = VK_NULL_HANDLE; return; }
+        if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pool2) || vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_pool) || ((ai.commandPool = g_pool), vk.vkAllocateCommandBuffers(V.dev, &ai, cbs))) { VRED("submission command buffers not made"); g_pool = VK_NULL_HANDLE; return; }
         for (int i = 0; i < NSLOT; i++) g_slot[i].cb = cbs[i];
     }
     unsigned k = g_slot_i++ % NSLOT;
@@ -366,9 +364,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     for (unsigned i = 0; i < NSLOT; i++) if (g_slot[i].fence <= done) pn_vkb_times_done(i);
     aux_sub_reset(k);
     g_cb = g_slot[k].cb;
-    vk.vkResetCommandBuffer(g_cb, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk.vkBeginCommandBuffer(g_cb, &bi);
+    vka_enc_sync();   // the pools: the reset of this slot's command buffers (vka_enc_reset_ahead) is done; where there was none, the begin resets
+    vk.vkBeginCommandBuffer(g_cb, &g_once);
     vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
     // The frame the GPU time goes to (gpb_gpu_ms: the frame step's GPU cost, the [longframe] lines, the GPU clock floor, the ADPF reports) is the frame the game
     // submitted this in (g_job_frame), not the frame the game is at when the replay worker gets to it. The worker runs a frame behind, so two submissions recorded
@@ -411,10 +408,8 @@ static void part_submit(const void *a) {   // the part ends and goes to the queu
     if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("part of a submission: %d", r); vka_qtrace(QT_SUBMIT_ERR, 0, 0, 0, (uint32_t)r, 0, 0, 0, NULL); }
 }
 static void part_begin(const void *a) {
-    part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;
-    vk.vkResetCommandBuffer(cb, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk.vkBeginCommandBuffer(cb, &bi);
+    part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;   // (reset ahead, or by its begin)
+    vk.vkBeginCommandBuffer(cb, &g_once);
     pn_vkb_times_stamp(cb, pa.q, true);
 }
 static _Atomic uint64_t g_cur_fence;   // the fence of the submission being replayed, reserved before it (vka_worker.c); 0 = reserved at its commit
@@ -428,8 +423,8 @@ static void chunk(void) {
     pn_vkb_times_peek(k, EXEC_DBG(PN_DBG_PARTLOG) && EXEC_LIVE_BOOL(partlog, 0));
     if (g_nx >= NCHUNK) return;
     if (!g_slot[k].x[g_nx]) {
-        vka_enc_sync();   // the pool: not while the encoder thread records into one of its command buffers
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        vka_enc_sync();   // the pool: not while an encoder thread records into one of its command buffers
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_nx & 1 ? g_pool : g_pool2, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[k].x[g_nx])) { g_slot[k].x[g_nx] = VK_NULL_HANDLE; g_nx = NCHUNK; return; }
     }
     uint64_t t_work = pn_vkb_work_begins();
@@ -451,7 +446,7 @@ static void chunk(void) {
     if (g_cut_due) { host_barrier(g_cb); pe.cut = pn_vkb_tail_cut(g_cb, atomic_load_explicit(&g_cur_fence, memory_order_acquire)); g_cut_due = 0; }
     if (vka_gp_active) vka_gp_mark(g_cb, "part end", 0);   // (the last pass's time would count as the wait for the next part)
     // With the encoder the part's end, its submit and the next part's reset and begin are made on its thread, in order with the calls before: the replay thread goes on
-    if (vka_enc_call(part_submit, &pe, sizeof pe)) { vka_enc_call(part_begin, &pb, sizeof pb); vka_enc_switch(next); }
+    if (vka_enc_part(next, part_submit, &pe, part_begin, &pb, sizeof pe)) {}   // (handed over)
     else { part_submit(&pe); part_begin(&pb); }
     vka_qtrace(QT_PART, S.serial, atomic_load_explicit(&g_cur_fence, memory_order_acquire), 0, part, 0, 0, 0, NULL);
     g_cb = next; vka_gbar_cb(g_cb);
@@ -491,9 +486,7 @@ int vka_rp_flush_wait(void) {
         vka_draw_cb_switch(VK_NULL_HANDLE);
         return 0;
     }
-    vk.vkResetCommandBuffer(g_cb, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk.vkBeginCommandBuffer(g_cb, &bi);
+    vk.vkBeginCommandBuffer(g_cb, &g_once);
     vka_enc_start(g_cb);
     vka_gbar_cb(g_cb);
     vka_draw_cb_switch(g_cb);
@@ -561,11 +554,12 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
         if (!atomic_compare_exchange_strong(&tp, &was, me) && was != me) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("submission commit on another thread than the first (fence %llu, signal %llu)", (unsigned long long)fence, (unsigned long long)signal); atomic_store(&tp, me); }
     }
     if (!has_sig) signal = fence;
-    if (g_rc_rec) { pn_vkb_rc_fence(g_n_sub, fence); g_rc_rec = 0; }   // (rc_sub_done)
+    if (g_rc_rec) { pn_vkb_rc_fence(g_n_sub, fence); g_rc_rec = 0; }
     vka_draw_peek_commit(fence);   // DM_VK_SB_PEEK: this submission's storage buffers, read again once it has completed
     int tail = 0;   // counted for the tail floor (DM_VK_GPU_FLOOR_AUTO=2): given back by the span op when it completes
     if (g_cb && g_stat_draws > g_sub_draws0) { int vka_floor_tail_add(void); tail = vka_floor_tail_add(); post((pop){3, 0, (uint32_t)tail, 0, g_job_frame_set ? g_job_frame : g_frame}); }   // the frame's span at the end of this submission with draws (the completion thread)
     if (g_cb) { vka_rp_end_why(PN_RG_END_SUBMISSION); pn_vkb_oq_flush(g_cb); }   // the pass and the submission's last query segment end before its effects are taken
+    if (S.has_rt) pn_vkb_targets_keep(S.serial, &S.rt);   // the record's textures lie in the game's command memory
     bool carried;   // (commits without a signal, vka_qsched.h qs_commit: their effects wait for the first signal that covers their fence, so they land only after their GPU work)
     PnVkbEffects *fx = pn_vkb_effects_commit(fence, signal, &carried);
     if (!g_cb) { vka_shadow_discard(); effects_cpu(signal, fx); return fence; }
@@ -647,6 +641,8 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
         VLOG("sync sub: frame %llu fence %llu: %llu draws, %d parts, recorded %.2f-%.2f ms, queued", (unsigned long long)g_frame, (unsigned long long)fence,
              (unsigned long long)(g_stat_draws - g_sub_draws0), g_nx + 1, (g_sub_t0 % 1000000000000ull) / 1e6, ms_now());
     g_cb = VK_NULL_HANDLE;
+    unsigned kn = g_slot_i % NSLOT;   // the slot the next submission takes
+    if (!g_slot[kn].vf_on && g_slot[kn].fence <= vka_done()) vka_enc_reset_ahead(g_slot[kn].cb, g_slot[kn].x, NCHUNK);
     return fence;
 }
 uint64_t vka_rp_sub_commit(uint64_t reserved) { uint64_t t0 = now_ns(), f = sub_commit(reserved, 0, 0); g_t_commit += now_ns() - t0; return f; }
@@ -673,8 +669,11 @@ int gpb_wait(uint64_t fence, uint64_t timeout_ns) {
 int gpb_wait_acq(uint64_t fence, uint64_t timeout_ns) { return sync_wait(fence, timeout_ns, vka_wait_done); }
 void gpb_finish(void) { vka_wait_done(vka_fence_last(), UINT64_MAX); }
 void vka_pso_pause(int on);
-void gpb_drain(void) { vka_pso_pause(1); vka_pso_save(1); gpb_present_flush(); gpb_finish(); if (vka_ok()) vka_queue_idle(); }
-
+void gpb_drain(void) {
+    vka_pso_pause(1); vka_pso_save(1); gpb_present_flush(); gpb_finish();
+    vka_pso_pause(1);   // again: each submission the replay still had resumed the pipeline threads
+    if (vka_ok()) vka_queue_idle();
+}
 // ---------- Clears ----------
 uint32_t vka_fmt_chan_mask(VkFormat v) { return pn_tex_channel_mask(v); }
 // The clears are crates/rt-vk-backend/src/exec/clears.rs; this is what they need of the replay
@@ -721,7 +720,6 @@ static void cleared(uint32_t did) {   // what a clear or a copy did, counted
     if (did & PN_VKB_COPY_RESCALED) vka_rs_st.conv++;
 }
 void vka_clear_outside(const vka_pclear *c) { pn_vkb_clear_outside((const PnVkbClear *)c); }
-
 // ---------- Copies ----------
 _Atomic uint64_t vka_swbcn_n[VKA_SWBCN_N];
 void vka_swbcn_line(unsigned long long frame) {
@@ -760,7 +758,6 @@ static const PnVkbCopyHost copy_host = {
     .submit_and_wait = vka_rp_flush_wait, .decoded = vka_swbcn_n,
 };
 static void buf_tex(const void *c, bool into) { cleared(pn_vkb_buffer_texture(c, into, S.copy_stride, S.copy_img_stride)); }
-
 enum { AUX_MAXPOOLS = 10 };
 static VkDescriptorPool g_aux_pool[NSLOT][AUX_MAXPOOLS]; static int g_aux_npool[NSLOT], g_aux_cur_pool[NSLOT];
 static void aux_sub_reset(unsigned k) {
@@ -805,10 +802,10 @@ _Static_assert(sizeof(PnVkbDrawSource) == sizeof(vka_draw_source) && offsetof(Pn
 static uint64_t smp_source(int tid, int sid, void *cb, PnVkbDrawSource *out) { return (uint64_t)(uintptr_t)vka_tex_draw_source(tid, sid, cb, (vka_draw_source *)out); }
 static uint64_t smp_target(vka_img *im, int fmt, uint32_t lv, uint32_t layer) { return (uint64_t)(uintptr_t)vka_tex_draw_target(im, fmt, lv, layer); }
 static const PnVkbSampledHost sampled_host = {
-    .descriptor_set = (uint64_t (*)(uint64_t))vka_aux_desc_alloc, .source = smp_source, .target = smp_target, .written = vka_img_written_at, .condition_begin = vka_rcg_begin, .condition_end = vka_rcg_close,
+    .descriptor_set = (uint64_t (*)(uint64_t))vka_aux_desc_alloc, .source = smp_source, .target = smp_target, .written = vka_img_written_at, .condition_begin = pn_vkb_rc_begin, .condition_end = pn_vkb_rc_close,
 };
 static int draw_texture(const p_draw_tex *c) {
-    uint32_t did = pn_vkb_draw_texture(targets(), c, (const PnVkbState *)&S.d, g_rcg_cur >= 0);
+    uint32_t did = pn_vkb_draw_texture(targets(), c, (const PnVkbState *)&S.d, S.rc.gpu);
     cleared(did);
     return (did & PN_VKB_TEXTURE_DRAWN) != 0;
 }
@@ -828,223 +825,62 @@ static int ups_scale(void *cb, uint64_t v, uint32_t w, uint32_t h, vka_img *d, u
 }
 static const PnVkbUpscaleHost upscale_host = {.fsr3 = ups_fsr3, .run = ups_run, .scale = ups_scale};
 
-static int rc_known(uint64_t a, uint64_t *v) {   // a counter at a: 1 = known (*v), 0 = unknown (the condition draws; Render conditions, above)
-    PnVkbRcEntry ent;
-    const PnVkbRcEntry *e = pn_vkb_rc_find(a, &ent) ? &ent : NULL;
-    if (e && (e->kind == RCK_TS || !EXEC_LIVE_BOOL(rc_query_mem, 0))) {   // DM_VK_RC_QUERY_MEM=1: other counters' records read from memory, as before a9f7d1ac (A/B only)
-        if (e->kind == RCK_CONST) return 0;
-        if (!rc_sub_done(e->sub)) { if (e->kind != RCK_TS) return 0; *v = 0; return 1; }
-    }
-    if (!vka_addr(a, 8, NULL, NULL, NULL)) return 0;
-    memcpy(v, (const void *)(uintptr_t)a, 8); return 1;
-}
-// DM_VK_RC_GPU uses VK_EXT_conditional_rendering for memory operands that may still change on the GPU.
-// Settle the slot-local predicate before the first dependent work. Image clears and pass loads
-// still need the CPU answer. See rendering.md, Render conditions on counters GPU work writes.
+// Render conditions are crates/rt-vk-backend/src/exec/conditions.rs; the pass that has the GPU decide one is vka_rcgpu.c
 _Static_assert((int)NSLOT == (int)VKA_RCG_SLOTS, "the predicate buffer has one region per command buffer slot");
-static int rcg_on(void) { static int on = -1; if (on < 0) on = EXEC_CFG_BOOL(dev.rc_gpu, 0) && vka_rcg_ready(); return on; }
-static vka_rcs rc_side(uint64_t a, uint64_t *bda) {   // as rc_known; *bda: a memory side's device address (0: the GPU cannot read it)
-    vka_rcs r = {VKA_RCS_UNKNOWN, 0}; *bda = 0;
-    PnVkbRcEntry ent;
-    const PnVkbRcEntry *e = pn_vkb_rc_find(a, &ent) ? &ent : NULL; int tracked = e && (e->kind == RCK_TS || !EXEC_LIVE_BOOL(rc_query_mem, 0));
-    if (tracked) {
-        if (e->kind == RCK_CONST) return r;
-        if (!rc_sub_done(e->sub)) { if (e->kind != RCK_TS) return r; r.kind = VKA_RCS_KNOWN; return r; }
-    }
-    VkDeviceAddress d = 0;
-    if (!vka_addr(a, 8, NULL, NULL, &d)) return r;
-    memcpy(&r.v, (const void *)(uintptr_t)a, 8);
-    r.kind = e ? VKA_RCS_KNOWN : VKA_RCS_MEM; *bda = (d & 7) ? 0 : d;   // a report's record: as memory holds it now; a counter nothing the replay writes: the GPU reads it
-    return r;
-}
-static void rcg_cond(const p_render_cond *rc) {   // OP_RENDER_COND (mode 0 / 1) with DM_VK_RC_GPU: S.rc_skip, and S.rcg when the GPU decides
-    uint64_t da, db; vka_rcs x = rc_side(rc->addr, &da), y = rc_side(rc->addr + 16, &db);
-    int gpu = g_cb && !(x.kind == VKA_RCS_MEM && !da) && !(y.kind == VKA_RCS_MEM && !db);
-    uint32_t fl; int sk;
-    if (vka_rc_plan(rc->mode, x, y, gpu, &sk, &fl)) S.rcg = (rcg_q){1, fl, 0, da, db, x.v, y.v, 0};
-    S.rc_skip = sk;
-}
-static void rcg_settle(void) {   // the block's predicate made, if the GPU decides it and it is not made in this submission yet
-    if (!S.rcg.on || S.rcg.sub == g_n_sub) return;
-    uint32_t off = 0;
-    if (!g_cb || g_rcg_n >= vka_rcg_per()) { if (g_cb) VRED_ONCE("render conditions on the GPU: more than %u in one submission; the rest are decided at record time", vka_rcg_per()); S.rcg.on = 0; return; }
-    vka_rp_end_why(PN_RG_END_QUERY); if (!g_cb) return;   // (the GPU decides the predicate at run time, DM_VK_RC_GPU: a runtime end, as an occlusion query's)
-    if (g_diag & PN_VKB_DIAG_ACCESS) pn_vkb_overlap_mark(PN_VKB_BARRIER_GMEM);   // (it reads the two reports where the game has them)
-    vka_ub_flush(); vka_disp_settle(g_cb);
-    if (!vka_rcg_pred(g_cb, (g_slot_i - 1) % NSLOT, g_rcg_n, S.rcg.flags, S.rcg.a, S.rcg.b, S.rcg.ka, S.rcg.kb, &off)) { S.rcg.on = 0; return; }
-    g_rcg_n++; S.rcg.off = off; S.rcg.sub = g_n_sub;
-}
-static int draw_skip(void) { return S.rc_skip && !S.rcg.on; }   // a draw or dispatch is not recorded (the GPU decides it under S.rcg)
-static void rcg_draw_begin(void) { rcg_settle(); g_rcg_cur = S.rcg.on ? (int64_t)S.rcg.off : -1; }
-static void rcg_draw_end(void) { vka_rcg_close(); g_rcg_cur = -1; }
-void vka_rcg_begin(void) { if (g_rcg_cur >= 0 && !g_rcg_open && g_cb) { vka_rcg_cmd(g_cb, (uint32_t)g_rcg_cur, 0); g_rcg_open = 1; } }
-void vka_rcg_close(void) { if (g_rcg_open) { vka_rcg_cmd(g_cb, 0, 1); g_rcg_open = 0; } }
-// DM_VK_RC_LOG=<lines>: render-conditional diagnostics, `rc` lines from the replay thread: each counter reset and report (type, address, submission), each condition (mode, the
-// two counters as memory holds them at record time, the last report posted to each address, its submission and whether it is written yet: "pending" = the value read
-// is older than that report), and what the block it opened did (draws, clears and dispatches run or skipped, the first keys and clear targets)
-static struct { int on, skip; uint32_t nd, nc, nx; uint64_t k[3]; char clr[200]; size_t cl; } g_rcb;
-static void rcl_side(char *b, size_t n, uint64_t a) {
-    uint64_t v = 0; int mem = vka_addr(a, 8, NULL, NULL, NULL) != 0; if (mem) memcpy(&v, (const void *)(uintptr_t)a, 8);
-    PnVkbRcEntry ent; PnVkbRcReport last;
-    const PnVkbRcEntry *e = pn_vkb_rc_find(a, &ent) ? &ent : NULL;
-    bool seen = pn_vkb_rc_last(a, &last);
-    pn_rg_format_rcl_side(a, v, mem, seen, last.type, last.sub, g_n_sub, pn_vkb_reports_written(), e ? e->kind : 0, e && !rc_sub_done(e->sub), b, n);
-}
-static void rcl_key(const prog_t *pr, uint64_t *k) {
-    vka_progsh ps; if (!pr || !vka_prog_shaders(pr, &ps)) return;
+_Static_assert(PN_VKB_PREDICATE_NOT_EQUAL == VKA_RCF_NOT_EQUAL && PN_VKB_PREDICATE_READS_A == VKA_RCF_A_MEM && PN_VKB_PREDICATE_READS_B == VKA_RCF_B_MEM, "the flags exec/conditions.rs gives");
+static uint64_t cnd_sub(void) { return g_n_sub; }
+static int cnd_recording(void) { return g_rc_rec; }
+static int cnd_counter(uint64_t a, uint64_t *bda) { return vka_addr(a, 8, NULL, NULL, bda); }
+static uint32_t cnd_slot(void) { return (g_slot_i - 1) % NSLOT; }
+static uint64_t cnd_key(const void *pr) {
+    vka_progsh ps; if (!pr || !vka_prog_shaders(pr, &ps)) return 0;
     vka_shader *s = ps.sh[NVN_SHADER_STAGE_FRAGMENT] ? ps.sh[NVN_SHADER_STAGE_FRAGMENT] : ps.sh[NVN_SHADER_STAGE_COMPUTE] ? ps.sh[NVN_SHADER_STAGE_COMPUTE] : ps.sh[0] ? ps.sh[0] : ps.sh[7];
-    if (s) *k = s->key;
+    return s ? s->key : 0;
 }
-static void rcl_flush(void) {
-    if (!g_rcb.on) return;
-    char line[384];
-    pn_rg_format_rc_block(g_frame, g_rcb.skip != 0, g_rcb.nd, g_rcb.nc, g_rcb.nx, g_rcb.k[0], g_rcb.k[1], g_rcb.k[2], g_rcb.clr, line, sizeof line);
-    g_rcl--; VLOG("%s", line);
-    memset(&g_rcb, 0, sizeof g_rcb);
-}
-static void rcl_clear_note(const char *what, const tex_t *t) {
-    g_rcb.cl = pn_rg_append_rcl_clear_note(g_rcb.clr, sizeof g_rcb.clr, g_rcb.cl, what, t != NULL, t ? t->serial : 0, t ? t->d.width : 0, t ? t->d.height : 0, t ? t->d.depth : 0, t ? t->d.format : 0);
-}
-static void rcl_op(uint32_t op, const void *a) {   // after the op ran
+static int cnd_predicate(void *cb, uint32_t slot, uint32_t i, uint32_t fl, uint64_t a, uint64_t b, uint64_t ka, uint64_t kb, uint32_t *off) { return vka_rcg_pred(cb, slot, i, fl, a, b, ka, kb, off); }
+static void cnd_conditional(void *cb, uint32_t off, int end) { vka_rcg_cmd(cb, off, end); }
+static void cnd_settle(void *cb) { vka_disp_settle(cb); }
+static const PnVkbConditionHost condition_host = {
+    .submission = cnd_sub, .recording = cnd_recording, .done = vka_done, .counter = cnd_counter, .ready = vka_rcg_ready, .most = vka_rcg_per, .slot = cnd_slot, .predicate = cnd_predicate,
+    .conditional = cnd_conditional, .settle_dispatches = cnd_settle, .key = cnd_key,
+};
+static int draw_skip(void) { return S.rc.skip && !S.rc.gpu; }   // a draw or dispatch is not recorded (what the GPU decides is)
+static void rc_settle(void) { if (S.rc.gpu) pn_vkb_rc_settle(&S.rc); }
+static void rc_draw_begin(void) { if (S.rc.gpu) pn_vkb_rc_draw_begin(&S.rc); }
+static void rc_draw_end(void) { if (S.rc.gpu) pn_vkb_rc_draw_end(); }
+static void rcl_op(uint32_t op, const void *a) {   // DM_VK_RC_LOG, after the op ran
     static int init; if (!init) { init = 1; g_rcl = EXEC_CFG_I32(exec.rc_log_lines, 0); }
     if (g_rcl <= 0) { g_rcl = 0; return; }
-    if (g_frame < exec_log_from()) { if (op == OP_REPORT_COUNTER) { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); pn_vkb_rc_report(ad, g_n_sub, (uint32_t)t); post((pop){4, 0, 0, 0, g_n_sub}); } return; }
-    switch (op) {
-    case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); g_rcl--; VLOG("rc reset: frame %llu sub %llu type %llu", (unsigned long long)g_frame, (unsigned long long)g_n_sub, (unsigned long long)t); break; }
-    case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
-        pn_vkb_rc_report(ad, g_n_sub, (uint32_t)t);
-        post((pop){4, 0, 0, 0, g_n_sub});
-        if (t != NVN_COUNTER_TYPE_TIMESTAMP && t != NVN_COUNTER_TYPE_TIMESTAMP_TOP) { g_rcl--; VLOG("rc report: frame %llu sub %llu type %llu at %#llx (draw %llu of the submission)", (unsigned long long)g_frame,
-                                                                                                    (unsigned long long)g_n_sub, (unsigned long long)t, (unsigned long long)ad, (unsigned long long)(g_stat_draws - g_sub_draws0)); }
-        break; }
-    case OP_RENDER_COND: { const p_render_cond *rc = a; rcl_flush();
-        if (rc->mode >= 2) { g_rcl--; VLOG("rc enable: frame %llu %d", (unsigned long long)g_frame, rc->mode == 2); break; }
-        char x[200], y[200]; rcl_side(x, sizeof x, rc->addr); rcl_side(y, sizeof y, rc->addr + 16);
-        g_rcl--; VLOG("rc cond: frame %llu sub %llu %s: %s | %s -> %s", (unsigned long long)g_frame, (unsigned long long)g_n_sub, rc->mode ? "draw if not equal" : "draw if equal", x, y, S.rcg.on ? (S.rc_skip ? "GPU (record time: SKIP)" : "GPU (record time: draw)") : S.rc_skip ? "SKIP" : "draw");   // GPU: DM_VK_RC_GPU
-        g_rcb.on = 1; g_rcb.skip = S.rc_skip; break; }
-    case OP_DRAW: case OP_DRAW_IDX: if (g_rcb.on) { if (g_rcb.nd < 3) rcl_key(S.d.bst[NVN_SHADER_STAGE_FRAGMENT] ? S.d.bst[NVN_SHADER_STAGE_FRAGMENT] : S.d.bst[0] ? S.d.bst[0] : S.d.bst[7], &g_rcb.k[g_rcb.nd]); g_rcb.nd++; } break;
-    case OP_DISPATCH: if (g_rcb.on) { if (g_rcb.nd + g_rcb.nx < 3) rcl_key(S.d.cprog, &g_rcb.k[g_rcb.nd + g_rcb.nx]); g_rcb.nx++; } break;
-    case OP_CLEAR_COLOR: if (g_rcb.on) { const p_clear_color *c = a; g_rcb.nc++; rcl_clear_note("color", S.has_rt && c->index >= 0 && c->index < 8 && c->index < S.rt.n ? S.rt.color[c->index] : NULL); } break;
-    case OP_CLEAR_DS: if (g_rcb.on) { g_rcb.nc++; rcl_clear_note("depth", S.has_rt ? S.rt.depth : NULL); } break;
-    case OP_CLEAR_TEX: if (g_rcb.on) { const p_clear_tex *c = a; g_rcb.nc++; rcl_clear_note("tex", c->tex); } break;
-    default: break;
-    }
+    const PnVkbConditionLog l = {&g_rcl, g_frame, exec_log_from(), g_stat_draws - g_sub_draws0, S.has_rt ? &S.rt : NULL, &S.rc,
+                                 S.d.bst[NVN_SHADER_STAGE_FRAGMENT] ? S.d.bst[NVN_SHADER_STAGE_FRAGMENT] : S.d.bst[0] ? S.d.bst[0] : S.d.bst[7], S.d.cprog};
+    pn_vkb_rc_log(&l, op, a);
 }
-// Indirect mesh records are GPU-written NVN {count, first}. Convert to Vulkan {count, 1, 1}
-// in scratch before the pass, up to the next possible write. A missed record needs a pass break.
-// Nonzero first remains unsupported. See rendering.md, Indirect mesh draws drew nothing.
-enum { MDX_MAX = 1024 };
-static struct { uint64_t ind; VkBuffer buf; VkDeviceSize off; } g_mdx[MDX_MAX];
-static int g_mdx_n; static uint64_t g_mdx_ep = 1, g_mdx_scan_ep, g_mdx_sub = ~0ull, g_mdx_copies, g_mdx_splits, g_mdx_scans;
+
+// What mesh draws need before their pass opens is crates/rt-vk-backend/src/exec/meshes.rs, over the batch of vka_memu_draw.inc where they go through compute
 static const uint8_t *g_xret[17]; static int g_nxret;   // exec's return points (the records after each OP_CALL being run), for the look-ahead
-static void mdx_write(void) { if (g_mdx_n || g_mdx_scan_ep == g_mdx_ep) { g_mdx_ep++; g_mdx_n = 0; } }
-static void mdx_sub(void) { if (g_mdx_sub != g_n_sub) { g_mdx_sub = g_n_sub; g_mdx_ep++; g_mdx_n = 0; } }
-static int mdx_find(uint64_t ind) { for (int i = 0; i < g_mdx_n; i++) if (g_mdx[i].ind == ind) return i; return -1; }
-static int mdx_on(void) { return vka_mesh_on(); }
-static void mdx_copy(const uint64_t *inds, int n) {
-    vka_span s;
-    if (!n || g_mdx_n + n > MDX_MAX) { if (n) VRED_ONCE("indirect mesh draws: more than %d records between two writes: the rest drawn from their records", MDX_MAX); return; }
-    if (!vka_scratch(16 * (VkDeviceSize)n, 16, &s)) { VRED_ONCE("indirect mesh draws: no scratch memory for the {count, 1, 1} copies"); return; }
-    vka_barrier(g_cb);   // after what wrote the records
-    for (int k = 0; k < n; k++) {
-        VkBuffer b; VkDeviceSize o; VkDeviceSize d = s.off + 16 * (VkDeviceSize)k;
-        if (!vka_gpu_addr(inds[k], 8, &b, &o) || (o & 3)) continue;   // virtual pool indirect mesh
-        VkBufferCopy c = {o, d, 4}; vk.vkCmdCopyBuffer(g_cb, b, s.buf, 1, &c);
-        vk.vkCmdFillBuffer(g_cb, s.buf, d + 4, 8, 1);
-        g_mdx[g_mdx_n].ind = inds[k]; g_mdx[g_mdx_n].buf = s.buf; g_mdx[g_mdx_n++].off = d; g_mdx_copies++;
-        uint32_t w[2] = {0};
-        if (vka_cpu_read(inds[k], w, sizeof w) && w[1]) VRED_ONCE("indirect mesh draw record at %#llx has first workgroup %u (as the CPU sees it): not applied", (unsigned long long)inds[k], w[1]);
-    }
-    vka_barrier(g_cb);   // before the indirect reads
-    if (g_mdx_scans + g_mdx_splits == 1 || (g_mdx_scans + g_mdx_splits) % 20000 == 0)
-        VLOG("indirect mesh draws: {count, first} records copied as {count, 1, 1}: %llu copies, %llu look-aheads, %llu render passes split for one", (unsigned long long)g_mdx_copies,
-             (unsigned long long)g_mdx_scans, (unsigned long long)g_mdx_splits);
-}
-// The indirect mesh draws from record p on (this list, then the lists that called it) up to the next write that could change a record; the copies made
-static void mdx_scan(const uint8_t *p) {
-    enum { QMAX = 256 }; uint64_t q[QMAX]; int nq = 0;
-    const uint8_t *ret[17]; int nret = g_nxret; memcpy(ret, g_xret, sizeof(ret[0]) * (size_t)nret);
-    for (int guard = 0; guard < 200000 && nq < QMAX; guard++) {
-        op_hdr h; memcpy(&h, p, sizeof h); const void *a = p + 8;
-        if (h.op == OP_END) { if (!nret) break; p = ret[--nret]; continue; }
-        if (h.op == OP_JUMP) { memcpy(&p, a, 8); if (vka_cmd_bad(p)) break; continue; }   // a target that names no record: exec ends the list there (vka_cmdhandle.h)
-        if (h.op == OP_CALL) { if (nret == 17) break; ret[nret++] = p + h.size; memcpy(&p, a, 8); if (vka_cmd_bad(p)) break; continue; }
-        if (h.op == OP_DISPATCH || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B || h.op == OP_UPDATE_UB) break;
-        if (h.op == OP_DRAW) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t);
-            if (d->prim == NVN_PRIM_MESH && d->ind && mdx_find(d->ind) < 0) { int dup = 0; for (int k = 0; k < nq && !dup; k++) dup = q[k] == d->ind; if (!dup) q[nq++] = d->ind; } }
-        if (h.size < 8) break;
-        p += h.size;
-    }
-    g_mdx_scan_ep = g_mdx_ep;
-    if (nq) { g_mdx_scans++; mdx_copy(q, nq); }
-}
-// Before a draw record: the look-ahead when a pass is about to open, a pass split for an indirect mesh draw it did not cover
-static void mdx_before_draw(const uint8_t *p, const p_draw *d) {
-    if (!mdx_on()) return;
-    mdx_sub();
-    int ind_mesh = d && d->prim == NVN_PRIM_MESH && d->ind;
-    if (!vka_rp_is_open()) { if (g_mdx_scan_ep != g_mdx_ep || (ind_mesh && mdx_find(d->ind) < 0)) mdx_scan(p); return; }
-    if (ind_mesh && mdx_find(d->ind) < 0) { vka_rp_end_why(PN_RG_END_MESH); g_mdx_splits++; if (!g_cb) return; mdx_scan(p); }
-}
-int vka_mdx_args(uint64_t ind, VkBuffer *b, VkDeviceSize *o) {
-    if (!mdx_on()) return vka_gpu_addr(ind, 12, b, o) && !(*o & 3);   // virtual pool indirect mesh
-    int i = mdx_find(ind); if (i < 0) return 0;
-    *b = g_mdx[i].buf; *o = g_mdx[i].off; return 1;
-}
-// Batch mesh compute before opening a pass. Repeat the walk with the same draw state for each phase.
-// Only side-effect-free, texture-free work may cross a kept barrier. Dropping a barrier invalidates
-// later entries. See rendering.md, Mesh draws through compute.
-enum { MEMU_BEGIN, MEMU_ADD, MEMU_SETUP, MEMU_TASK, MEMU_DIST, MEMU_MESH, MEMU_END };
 int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8_t *p, int idx, int bars);
 int vka_memu_on(void); int vka_memu_has(const uint8_t *p); void vka_memu_cur(const uint8_t *p); void vka_memu_bar_met(int kept);
-static int g_memu_cover; static uint64_t g_memu_sub = ~0ull; static vka_dstate g_memu_st;
-enum { MEMU_STOP_LIMIT = 8, MEMU_STOP_HOIST };
-static int memu_cross(void) { return EXEC_LIVE_BOOL(mesh_emu_bar, 1) && EXEC_LIVE_BOOL(bar_keep, 1); }
-// One walk from record p; phase MEMU_ADD counts the mesh draws it hands over (the later walks meet the same ones in the same order, and pass over those MEMU_ADD did not
-// take); phase -1 only says whether there is one, without the state. Game barriers are crossed when memu_cross (counted: each draw's entry keeps how many it crossed)
-static int memu_walk(const uint8_t *p, int phase) {
-    const uint8_t *ret[17]; int nret = g_nxret, n = 0, bars = 0, cross = memu_cross(), stop = -1; memcpy(ret, g_xret, sizeof(ret[0]) * (size_t)nret);
-    if (phase >= 0) { memcpy(&g_memu_st, &S.d, sizeof g_memu_st); vka_dstate_moved(&g_memu_st, &S.d); }
-    for (int guard = 0; guard < 200000; guard++) {
-        op_hdr h; memcpy(&h, p, sizeof h); const void *a = p + 8;
-        if (h.op == OP_END) { if (!nret) break; p = ret[--nret]; continue; }
-        if (h.op == OP_JUMP) { memcpy(&p, a, 8); if (vka_cmd_bad(p)) break; continue; }   // a target that names no record: exec ends the list there (vka_cmdhandle.h)
-        if (h.op == OP_CALL) { if (nret == 17) break; ret[nret++] = p + h.size; memcpy(&p, a, 8); if (vka_cmd_bad(p)) break; continue; }
-        if (h.op == OP_BARRIER && cross && h.size >= 8) { bars++; p += h.size; continue; }
-        stop = pn_rg_mesh_stop(h.op);
-        if (stop >= 0) break;
-        if (h.size < 8) { stop = 7; break; }
-        if (h.op == OP_DRAW) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t);
-            if (d->prim == NVN_PRIM_MESH && !d->mdi_cnt) {
-                if (n == 128) { stop = MEMU_STOP_LIMIT; break; }
-                if (phase < 0) return 1;
-                if (!vka_memu_batch(phase, &g_memu_st, d, p, n, bars)) { stop = MEMU_STOP_HOIST; break; }
-                n++; } }
-        else if (h.op != OP_DRAW_IDX && phase >= 0) vka_state_op(&g_memu_st, h.op, a);
-        p += h.size;
-    }
-    if (phase == MEMU_ADD && n && stop >= 0) g_replay_stats.stops[stop]++;
-    return n;
-}
-static void memu_scan(const uint8_t *p) {
-    g_memu_cover = 1;
-    vka_memu_batch(MEMU_BEGIN, NULL, NULL, NULL, 0, 0);   // (also with no mesh draw ahead: an entry of the last batch the replay passed over is not taken later)
-    if (draw_skip() || !memu_walk(p, -1)) return;   // (most passes have no mesh draw: no state copied for them)
-    if (!memu_walk(p, MEMU_ADD)) return;
-    vka_memu_batch(MEMU_SETUP, NULL, NULL, NULL, 0, 0);
-    memu_walk(p, MEMU_TASK);
-    vka_memu_batch(MEMU_DIST, NULL, NULL, NULL, 0, 0);
-    memu_walk(p, MEMU_MESH);
-    vka_memu_batch(MEMU_END, NULL, NULL, NULL, 0, 0);
-}
 bool pn_nvn_rec_meshes(void);   // crates/rt-nvn/src/record/nvn2.rs
-static void memu_before_draw(const uint8_t *p, const p_draw *d) {
-    if (!pn_rg_mesh_look_ahead(vka_memu_on(), pn_nvn_rec_meshes(), EXEC_CFG_BOOL(exec.mesh_scan_always, 0))) return;   // rt-rendergraph
-    if (g_memu_sub != g_n_sub) { g_memu_sub = g_n_sub; g_memu_cover = 0; }
-    int mesh = d && d->prim == NVN_PRIM_MESH;
-    if (!vka_rp_is_open()) { if (!g_memu_cover || (mesh && !vka_memu_has(p))) memu_scan(p); }
-    else if (mesh && !vka_memu_has(p)) { vka_rp_end_why(PN_RG_END_MESH); vka_memu_n_splits++; memu_scan(p); }
-    vka_memu_cur(p);   // (after the look-ahead: the next entry of this record in the batch, which moves past it; a record met twice in one look-ahead has an entry per meeting)
+static bool g_memu_cover; static vka_dstate g_memu_st;
+_Static_assert(NVN_PRIM_MESH == PN_VKB_PRIM_MESH, "a mesh draw, as meshes.rs knows one");
+static int msh_no_record(const uint8_t *p) { return vka_cmd_bad(p); }
+static void msh_state(void) { memcpy(&g_memu_st, &S.d, sizeof g_memu_st); vka_dstate_moved(&g_memu_st, &S.d); }
+static void msh_take(uint32_t op, const void *a) { vka_state_op(&g_memu_st, op, a); }
+static int msh_batch(int phase, const void *dw, const uint8_t *p, int i, int bars) { return vka_memu_batch(phase, dw ? &g_memu_st : NULL, dw, p, i, bars); }
+static void msh_split(void) { vka_memu_n_splits++; }
+static const PnVkbMeshHost mesh_host = {
+    .no_record = msh_no_record, .read = vka_cpu_read, .state_begins = msh_state, .state_takes = msh_take, .batch = msh_batch, .has = vka_memu_has,
+    .reached = vka_memu_cur, .split = msh_split,
+};
+static void mesh_before_draw(const uint8_t *p, const p_draw *d) {
+    bool compute = vka_memu_on();
+    if (compute ? !pn_rg_mesh_look_ahead(1, pn_nvn_rec_meshes(), EXEC_CFG_BOOL(exec.mesh_scan_always, 0)) : !vka_mesh_on()) return;
+    const PnVkbMeshDraw m = {.record = p, .draw = d, .returns = g_xret, .depth = g_nxret, .submission = g_n_sub, .skip = draw_skip(), .compute = compute, .covered = &g_memu_cover, .stops = &g_replay_stats.stops};
+    pn_vkb_mesh_before_draw(&m);
+}
+int vka_mdx_args(uint64_t ind, VkBuffer *b, VkDeviceSize *o) {
+    if (!vka_mesh_on()) return vka_gpu_addr(ind, 12, b, o) && !(*o & 3);   // virtual pool indirect mesh
+    return pn_vkb_mesh_arguments(ind, (uint64_t *)b, o);
 }
 typedef struct { VkCommandBuffer cb; uint32_t q; bool top; } seg_arg;
 static void seg_write(const void *a) { seg_arg w; memcpy(&w, a, sizeof w); pn_vkb_times_report_stamp(w.cb, w.q, w.top); }
@@ -1092,9 +928,9 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX) && h.size >= 8 && mdi_rest(h.op, a, h.size)) { p += h.size; continue; }
         uint64_t t_work = h.op < 64 && PN_VKB_WORK_OPS >> h.op & 1 ? pn_vkb_work_begins() : 0;   // work is timed, state is not
         if (vka_tf_q.ended && !pn_rg_tf_keeps(&vka_tf_q, h.op, a, S.d.tf_on && S.d.rast_discard)) vka_rp_end_why(PN_RG_END_TF);   // DM_VK_TF_PASS: captures wait for the pass's end
-        if (g_memu_cover && pn_rg_mesh_stop(h.op) >= 0 && !(h.op == OP_BARRIER && memu_cross())) g_memu_cover = 0;   // (mesh draws through compute: the look-ahead stopped here)
+        if (g_memu_cover && pn_rg_mesh_stop(h.op) >= 0 && !(h.op == OP_BARRIER && pn_vkb_mesh_crosses())) g_memu_cover = 0;   // (mesh draws through compute: the look-ahead stopped here)
         int bar_kept = 0;   // a game barrier taken inside the open pass (vka_rp_game_barrier): no pass end, no full barrier
-        if (S.rcg.on && S.rcg.sub != g_n_sub && (h.op == OP_UPDATE_UB || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B || h.op == OP_TF_STATE)) rcg_settle();   // DM_VK_RC_GPU: the predicate reads memory before the block's own writes
+        if (S.rc.gpu && S.rc.sub != g_n_sub && (h.op == OP_UPDATE_UB || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B || h.op == OP_TF_STATE)) rc_settle();   // DM_VK_RC_GPU: the predicate reads memory before the block's own writes
         switch (h.op) {   // GPU work other than a dispatch: after the barrier the dispatches before it left pending (vka_draw.c "Dispatch order"), and before a part ends at a draw
         case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_TEX: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_CLEAR_BUF: case OP_COPY_B2B: case OP_COPY_B2T:
         case OP_COPY_T2B: case OP_COPY_T2T: case OP_REPORT_COUNTER: vka_disp_settle(g_cb); break;   // OP_UPDATE_UB settles only on fallback / flush
@@ -1103,7 +939,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         // flush outside-pass deferred inline uniform updates before the next GPU consumer.
         // OP_SIGNAL_EVENT / OP_FENCE_SYNC publish only on GPU completion (after sub_commit / submission end flush,
         // and any waiter goes through OP_WAIT_EVENT / OP_WAIT_SYNC); OP_REPORT_COUNTER only writes queries or posts
-        // completion records; OP_RENDER_COND evaluates rc_known() on the CPU from completed report records.
+        // completion records; OP_RENDER_COND is decided on the CPU from completed report records.
         if (h.op != OP_UPDATE_UB) {
             switch (h.op) {
             case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_TEX: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_CLEAR_BUF:
@@ -1161,46 +997,43 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
             }
             int counted = t == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_report(ad, (uint32_t)t);   // (Occlusion queries: its record is written after the fence)
             if (!counted) post((pop){2, 0, q, (uint32_t)t, ad, use});
-            if (DM_GAME_RENDER_COND && !pn_vkb_rc_note(ad, g_n_sub, t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? RCK_TS : counted ? RCK_OQ : RCK_CONST))
+            if (DM_GAME_RENDER_COND && !pn_vkb_rc_note(ad, g_n_sub, t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? PN_VKB_RC_TIMESTAMP : counted ? PN_VKB_RC_COUNTED : PN_VKB_RC_CONSTANT))
                 VRED_ONCE("render conditions: the report table is full: conditions on reports at new addresses read memory");
             if (atomic_load_explicit(&g_synclog, memory_order_relaxed) > 0) VLOG("sync report: frame %llu type %llu at draw %llu of the submission, part %d, recording at %.2f ms", (unsigned long long)g_frame,
                                                                            (unsigned long long)t, (unsigned long long)(g_stat_draws - g_sub_draws0), g_nx + 1, ms_now());
             break; }
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); pn_nvn_sync_submitted(s, vka_retire_fence()); break; }   // the fence this submission commits with
         case OP_RENDER_COND: { const p_render_cond *rc = a;
-            S.rcg.on = 0;   // DM_VK_RC_GPU: the block the GPU decided ends
-            if (rc->mode >= 2) S.rc_skip = rc->mode == 3;
-            else if (rcg_on()) rcg_cond(rc);   // DM_VK_RC_GPU
-            else { uint64_t x, y; int known = rc_known(rc->addr, &x) && rc_known(rc->addr + 16, &y); S.rc_skip = known && (rc->mode ? x == y : x != y); }
-            if (vka_rg_n && rc->mode < 2) vka_rg_cond((uint32_t)!draw_skip() | (uint32_t)!S.rc_skip << 1 | (uint32_t)S.rcg.on << 2); break; }   // PEANUTS: DM_VK_RG_SHADOW: how it was decided
+            pn_vkb_rc_decide(&S.rc, a);
+            if (vka_rg_n && rc->mode < 2) vka_rg_cond((uint32_t)!draw_skip() | (uint32_t)!S.rc.skip << 1 | (uint32_t)S.rc.gpu << 2); break; }   // PEANUTS: DM_VK_RG_SHADOW: how it was decided
         case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) pn_vkb_oq_reset(g_cb); break; }
-        case OP_CLEAR_BUF: mdx_write(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); pn_vkb_buffer_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
-        case OP_COPY_B2B: mdx_write(); if (g_cb) { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vka_rw_pre(g_cb); pn_vkb_buffer_copy(s_, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'c', 0, s_, d); } break;
-        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end_why(PN_RG_END_UB); if (!g_cb) break; vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); pn_vkb_buffer_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
+        case OP_CLEAR_BUF: pn_vkb_mesh_write(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); pn_vkb_buffer_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
+        case OP_COPY_B2B: pn_vkb_mesh_write(); if (g_cb) { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vka_rw_pre(g_cb); pn_vkb_buffer_copy(s_, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'c', 0, s_, d); } break;
+        case OP_UPDATE_UB: pn_vkb_mesh_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end_why(PN_RG_END_UB); if (!g_cb) break; vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); pn_vkb_buffer_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
         case OP_SET_RT: S.rt = *(const p_set_rt *)a; S.has_rt = 1; break;
         case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
-        case OP_CLEAR_COLOR: if (!S.rc_skip && g_cb) cleared(pn_vkb_clear_color(targets(), a)); break;
-        case OP_CLEAR_DS: if (!S.rc_skip && g_cb) cleared(pn_vkb_clear_depth(targets(), a)); break;
-        case OP_CLEAR_TEX: if (!S.rc_skip && g_cb) cleared(pn_vkb_clear_texture(targets(), a)); break;
+        case OP_CLEAR_COLOR: if (!S.rc.skip && g_cb) cleared(pn_vkb_clear_color(targets(), a)); break;
+        case OP_CLEAR_DS: if (!S.rc.skip && g_cb) cleared(pn_vkb_clear_depth(targets(), a)); break;
+        case OP_CLEAR_TEX: if (!S.rc.skip && g_cb) cleared(pn_vkb_clear_texture(targets(), a)); break;
         case OP_COPY_B2T: if (g_cb) buf_tex(a, true); break;
-        case OP_COPY_T2B: mdx_write(); if (g_cb) { vka_ub_trk_mark_all(); vka_rw_pre(g_cb); buf_tex(a, false); vka_rw_point(g_cb, 't', 0, 0, 0); } break;
+        case OP_COPY_T2B: pn_vkb_mesh_write(); if (g_cb) { vka_ub_trk_mark_all(); vka_rw_pre(g_cb); buf_tex(a, false); vka_rw_point(g_cb, 't', 0, 0, 0); } break;
         case OP_COPY_T2T: if (g_cb) cleared(pn_vkb_texture_copy(a, vka_rs_on() != 0, vka_rs_q)); break;
-        case OP_DLSS: if (!S.rc_skip && g_cb) cleared(pn_vkb_upscale(a, vka_rs_on() != 0)); break;
+        case OP_DLSS: if (!S.rc.skip && g_cb) cleared(pn_vkb_upscale(a, vka_rs_on() != 0)); break;
         case OP_BARRIER: if (g_cb && !bar_kept) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)
-        case OP_DRAW: rcg_settle(); if (draw_skip()) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");   // draw_skip, rcg_*: DM_VK_RC_GPU
-                      if (!draw_skip() && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = oq_skipped();
-                          rcg_draw_begin(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); rcg_draw_end(); oq_lost(sk); } else if (!draw_skip()) pn_vkb_oq_lost(1, false); break;
-        case OP_DRAW_IDX: rcg_settle(); if (draw_skip()) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                          if (!draw_skip() && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); uint64_t sk = oq_skipped();
-                          rcg_draw_begin(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); rcg_draw_end(); oq_lost(sk); } else if (!draw_skip()) pn_vkb_oq_lost(1, false); break;
-        case OP_DISPATCH: mdx_write(); rcg_settle(); if (!draw_skip() && g_cb) { rcg_draw_begin(); vka_dispatch(&S.d, a); rcg_draw_end(); } break;
+        case OP_DRAW: rc_settle(); if (draw_skip()) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");   // draw_skip, rc_*: DM_VK_RC_GPU
+                      if (!draw_skip() && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mesh_before_draw(p, d); uint64_t sk = oq_skipped();
+                          rc_draw_begin(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); rc_draw_end(); oq_lost(sk); } else if (!draw_skip()) pn_vkb_oq_lost(1, false); break;
+        case OP_DRAW_IDX: rc_settle(); if (draw_skip()) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
+                          if (!draw_skip() && g_cb) { p_draw_idx t; g_stat_draws++; mesh_before_draw(p, NULL); uint64_t sk = oq_skipped();
+                          rc_draw_begin(); vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); rc_draw_end(); oq_lost(sk); } else if (!draw_skip()) pn_vkb_oq_lost(1, false); break;
+        case OP_DISPATCH: pn_vkb_mesh_write(); rc_settle(); if (!draw_skip() && g_cb) { rc_draw_begin(); vka_dispatch(&S.d, a); rc_draw_end(); } break;
         case OP_TF_STATE: vka_tf_state(a, g_cb); break;   // transform feedback's byte counts, and what was captured copied out at End / Pause (vka_tf.c); the state itself: vka_state_op above
         case OP_DRAW_TEX:
-            rcg_settle();   // before draw_skip, as the other draws: without a predicate the record-time answer counts
+            rc_settle();   // before draw_skip, as the other draws: without a predicate the record-time answer counts
             if (!draw_skip()) {
                 int done = 0;
-                if (g_cb && vka_draw_texture_on()) { rcg_draw_begin(); done = draw_texture(a); rcg_draw_end(); }
+                if (g_cb && vka_draw_texture_on()) { rc_draw_begin(); done = draw_texture(a); rc_draw_end(); }
                 if (!done) {
                     g_stat_skipped++;
                     pn_vkb_oq_lost(1, true);

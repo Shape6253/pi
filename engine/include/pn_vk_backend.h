@@ -392,6 +392,15 @@ extern uint32_t g_diag;
 #define PN_VKB_DYN_DEPTH_LOOP 2147483648
 
 /**
+ * What a report writes: a timestamp, a counter as a constant, or the samples a query counted.
+ */
+#define PN_VKB_RC_TIMESTAMP 1
+
+#define PN_VKB_RC_CONSTANT 2
+
+#define PN_VKB_RC_COUNTED 3
+
+/**
  * A copy brought an image of another scale to the target's by converting it, for the statistics (`DM_RES_SCALE`).
  */
 #define PN_VKB_COPY_RESCALED 8
@@ -405,6 +414,15 @@ extern uint32_t g_diag;
 #define PN_VKB_CLEAR_UNSCALED 2
 
 #define PN_VKB_CLEAR_LOGGED 4
+
+/**
+ * For the predicate pass (`VKA_RCF_*`): drawn if the counters are not equal, and which of them it reads from memory.
+ */
+#define PN_VKB_PREDICATE_NOT_EQUAL 1
+
+#define PN_VKB_PREDICATE_READS_A 2
+
+#define PN_VKB_PREDICATE_READS_B 4
 
 /**
  * How a copy uses the image it asks for ([`PnVkbCopyHost::image`]).
@@ -431,6 +449,11 @@ extern uint32_t g_diag;
 #define PN_VKB_UNSCALE_KIND 3
 
 #define PN_VKB_UNSCALE_STANDIN 4
+
+/**
+ * `NVN_PRIM_MESH`.
+ */
+#define PN_VKB_PRIM_MESH 256
 
 /**
  * `DrawTexture` was recorded (or had nothing to draw).
@@ -1286,6 +1309,43 @@ typedef struct PnVkbDrawState {
 } PnVkbDrawState;
 
 /**
+ * One kind of call on one encoder thread, which alone writes it: how many, and the time of those that were timed.
+ */
+typedef struct PnVkbEncKind {
+    PN_ATOMIC(uint64_t) n;
+    PN_ATOMIC(uint64_t) ticks;
+    PN_ATOMIC(uint64_t) timed;
+} PnVkbEncKind;
+
+/**
+ * The encoder since the last line.
+ */
+typedef struct PnVkbEncStats {
+    /**
+     * Calls handed over, and those the replay thread made itself to keep the order.
+     */
+    uint64_t calls;
+    uint64_t direct;
+    /**
+     * The replay thread waited for an encoder thread.
+     */
+    uint64_t waits;
+    uint64_t wait_ns;
+    /**
+     * The encoder threads made calls, or waited as `turn_ns` says.
+     */
+    uint64_t busy_ns;
+    /**
+     * An encoder thread waited until the part before its own was submitted.
+     */
+    uint64_t turn_ns;
+    /**
+     * The parts take turns on two threads.
+     */
+    bool two;
+} PnVkbEncStats;
+
+/**
  * One scan to record: a level of a 3D texture, or one layer of a level.
  */
 typedef struct PnVkbNanScan {
@@ -2036,7 +2096,7 @@ typedef struct PnVkbDepthStats {
 } PnVkbDepthStats;
 
 /**
- * The last report recorded to an address: its submission by number, and what it writes (`RCK_*` in `vka_exec.c`).
+ * The last report recorded to an address: its submission by number, and what it writes (`PN_VKB_RC_*`).
  */
 typedef struct PnVkbRcEntry {
     uint64_t sub;
@@ -2314,6 +2374,115 @@ typedef struct PnVkbTargets {
 } PnVkbTargets;
 
 /**
+ * What a condition needs of the replay beside the clears' and the copies' callbacks.
+ */
+typedef struct PnVkbConditionHost {
+    /**
+     * The number of the submission recorded last, and whether it still is being recorded.
+     */
+    uint64_t (*submission)(void);
+    int (*recording)(void);
+    /**
+     * The last fence that has passed.
+     */
+    uint64_t (*done)(void);
+    /**
+     * Whether the 8 bytes at `addr` are placed, and their device address, 0 = none.
+     */
+    int (*counter)(uint64_t addr, uint64_t *device);
+    /**
+     * `vka_rcgpu.c`: whether the GPU can decide, and how many predicates a submission has at most.
+     */
+    int (*ready)(void);
+    uint32_t (*most)(void);
+    /**
+     * The command buffer's slot, which has predicates of its own.
+     */
+    uint32_t (*slot)(void);
+    /**
+     * Records the pass for predicate `index` of a slot and says where it is; 0 = it did not.
+     */
+    int (*predicate)(void *cmd,
+                     uint32_t slot,
+                     uint32_t index,
+                     uint32_t flags,
+                     uint64_t a,
+                     uint64_t b,
+                     uint64_t known_a,
+                     uint64_t known_b,
+                     uint32_t *word);
+    /**
+     * Begins conditional rendering by the predicate at `word`, or ends it.
+     */
+    void (*conditional)(void *cmd, uint32_t word, int end);
+    /**
+     * The barrier the dispatches before it left pending.
+     */
+    void (*settle_dispatches)(void *cmd);
+    /**
+     * The key of a program's pixel shader, or of the one it has; 0 = none (`DM_VK_RC_LOG`).
+     */
+    uint64_t (*key)(const void *program);
+} PnVkbConditionHost;
+
+/**
+ * A queue's render condition, zeros = there is none.
+ */
+typedef struct PnVkbCondition {
+    /**
+     * The block is not drawn, as the CPU sees it. What only the CPU can leave out goes by it also where the GPU decides.
+     */
+    bool skip;
+    /**
+     * The GPU decides.
+     */
+    bool gpu;
+    /**
+     * `PN_VKB_PREDICATE_*`.
+     */
+    uint32_t flags;
+    /**
+     * Where the predicate is in its buffer, made in submission `sub` (0 = not yet).
+     */
+    uint32_t word;
+    uint64_t sub;
+    /**
+     * The device addresses of the counters it reads, and the values of the others.
+     */
+    uint64_t memory[2];
+    uint64_t known[2];
+} PnVkbCondition;
+
+/**
+ * What a line of `DM_VK_RC_LOG` is written from.
+ */
+typedef struct PnVkbConditionLog {
+    /**
+     * Lines left, which the clears' take from, too.
+     */
+    int *lines;
+    uint64_t frame;
+    /**
+     * The first frame that is logged.
+     */
+    uint64_t from;
+    /**
+     * The draws of the submission so far.
+     */
+    uint64_t draws;
+    /**
+     * The queue's bound targets (`p_set_rt`), null = none, and its condition.
+     */
+    const void *targets;
+    const struct PnVkbCondition *condition;
+    /**
+     * The programs a draw and a dispatch run.
+     */
+    const void *draw;
+    const void *dispatch;
+} PnVkbConditionLog;
+
+/**
  * Bytes the CPU can write in a buffer, until the submission being recorded is done (`vka_span`).
  */
 typedef struct PnVkbScratch {
@@ -2432,6 +2601,72 @@ typedef struct PnVkbCopyHost {
      */
     const PN_ATOMIC(uint64_t) *decoded;
 } PnVkbCopyHost;
+
+/**
+ * What the look needs of the replay beside the clears' and the copies' callbacks.
+ */
+typedef struct PnVkbMeshHost {
+    /**
+     * Whether a jump's or a call's target cannot be a record (`vka_cmdhandle.h`).
+     */
+    int (*no_record)(const uint8_t *target);
+    /**
+     * Guest bytes as the CPU sees them; 0 = they cannot be read.
+     */
+    int (*read)(uint64_t addr, void *out, size_t bytes);
+    /**
+     * The batch's own draw state: made the queue's as it is now, and given a state record.
+     */
+    void (*state_begins)(void);
+    void (*state_takes)(uint32_t op, const void *record);
+    /**
+     * A phase of the batch, for draw `index` of the look (`p_draw` and its record) under that state, `barriers` behind its
+     * begin, or (null) for all. 0 = the draw is not taken.
+     */
+    int (*batch)(int phase, const void *draw, const uint8_t *record, int index, int barriers);
+    /**
+     * Whether the batch has the draw of a record, and that the replay has come to it.
+     */
+    int (*has)(const uint8_t *record);
+    void (*reached)(const uint8_t *record);
+    /**
+     * A pass was split for a draw the batch had not (for the statistics).
+     */
+    void (*split)(void);
+} PnVkbMeshHost;
+
+/**
+ * A draw the replay has come to.
+ */
+typedef struct PnVkbMeshDraw {
+    const uint8_t *record;
+    /**
+     * Its `p_draw`, null = an indexed draw.
+     */
+    const void *draw;
+    /**
+     * The records after the calls the replay is in.
+     */
+    const uint8_t *const *returns;
+    int depth;
+    uint64_t submission;
+    /**
+     * Draws are left out by a render condition.
+     */
+    bool skip;
+    /**
+     * Mesh draws go through compute.
+     */
+    bool compute;
+    /**
+     * The last look covers the records from here on (the replay's own flag, which it clears where a look would have ended).
+     */
+    bool *covered;
+    /**
+     * Looks that found a draw, by why they ended (`PnReplayStats::stops`).
+     */
+    uint64_t (*stops)[10];
+} PnVkbMeshDraw;
 
 /**
  * What DrawTexture samples: `vka_draw_source`.
@@ -3692,7 +3927,7 @@ typedef struct PnVkbUploadHost {
      */
     int (*nan_scan)(void);
     /**
-     * Whether the helper threads decode BCn on this device unless `DM_VK_UPLOAD_MT_BCN` says otherwise.
+     * Whether the helper threads decode BCn, or encode it as ASTC, on this device unless `DM_VK_UPLOAD_MT_BCN` says otherwise.
      */
     int (*decodes_threaded)(void);
     /**
@@ -4720,6 +4955,28 @@ void pn_vkb_diag_zlog_draw(const struct PnVkbDrawState *s,
                            bool flip);
 
 /**
+ * The time and number of each kind of call a frame, since the last reading, of both encoder threads together.
+ *
+ * # Safety
+ * `names`, `first` and `second` have `kinds` items, `names` strings; `to` has `size` bytes.
+ */
+void pn_vkb_enc_pace(const char *const *names,
+                     const struct PnVkbEncKind *first,
+                     const struct PnVkbEncKind *second,
+                     size_t kinds,
+                     double frames,
+                     char *to,
+                     size_t size);
+
+/**
+ * The encoder's line of the replay statistics, empty when it had nothing to do.
+ *
+ * # Safety
+ * `t` is valid, `to` has `size` bytes.
+ */
+void pn_vkb_enc_stats(const struct PnVkbEncStats *t, double frames, char *to, size_t size);
+
+/**
  * Reads the startup switches and returns `DM_VK_NANSCAN` as it is in effect: 0 = off, 1 = every pass is scanned, 2 = long
  * passes are split too. The caller keeps the answer.
  *
@@ -5341,6 +5598,67 @@ uint64_t pn_vkb_effects_release(const void *effects,
 uint64_t pn_vkb_reports_written(void);
 
 /**
+ * Hands over what a condition needs of the replay. The first call counts.
+ *
+ * # Safety
+ *
+ * `c` points to it; the callbacks stay callable from the replay thread.
+ */
+void pn_vkb_condition_host(const struct PnVkbConditionHost *c);
+
+/**
+ * Decides the condition of a record (`OP_RENDER_COND`), which ends the one before it.
+ *
+ * # Safety
+ *
+ * `c` is the queue's, `record` the record's payload; on the replay thread.
+ */
+void pn_vkb_rc_decide(struct PnVkbCondition *c, const void *record);
+
+/**
+ * Has the predicate of a condition the GPU decides made in this submission: before the first draw under it, and before a
+ * write that could change its counters.
+ *
+ * # Safety
+ *
+ * `c` is the queue's; on the replay thread.
+ */
+void pn_vkb_rc_settle(struct PnVkbCondition *c);
+
+/**
+ * A draw or a dispatch of the game's is about to be recorded, under the condition.
+ *
+ * # Safety
+ *
+ * `c` is the queue's; on the replay thread.
+ */
+void pn_vkb_rc_draw_begin(struct PnVkbCondition *c);
+
+/**
+ * It is recorded.
+ */
+void pn_vkb_rc_draw_end(void);
+
+/**
+ * Just before the Vulkan command of a draw or a dispatch: begins conditional rendering where the GPU decides.
+ */
+void pn_vkb_rc_begin(void);
+
+/**
+ * Ends conditional rendering, after the draw or with the pass it began in.
+ */
+void pn_vkb_rc_close(void);
+
+/**
+ * `DM_VK_RC_LOG`: a record has run.
+ *
+ * # Safety
+ *
+ * `l` is what its type says, `record` the payload of a record of kind `op`; on the replay thread.
+ */
+void pn_vkb_rc_log(const struct PnVkbConditionLog *l, uint32_t op, const void *record);
+
+/**
  * Hands over what a copy needs of the replay. The first call counts.
  *
  * # Safety
@@ -5391,6 +5709,58 @@ uint32_t pn_vkb_buffer_texture(const void *c,
 uint32_t pn_vkb_texture_copy(const void *c,
                              bool scaled,
                              uint32_t scale);
+
+/**
+ * Copies the textures `targets` name into the queue's own and has it name those. No pass over them is open.
+ *
+ * # Safety
+ *
+ * `targets` is a [`PSetRt`] with null pointers and textures that can be read, or what an earlier call for the same queue left there.
+ */
+void pn_vkb_targets_keep(uint64_t queue,
+                         void *targets);
+
+/**
+ * The queue is gone.
+ */
+void pn_vkb_targets_forget(uint64_t queue);
+
+/**
+ * Hands over what the look needs of the replay. The first call counts.
+ *
+ * # Safety
+ *
+ * `m` points to it; the callbacks stay callable from the replay thread.
+ */
+void pn_vkb_mesh_host(const struct PnVkbMeshHost *m);
+
+/**
+ * Game barriers are crossed (`DM_VK_MESH_EMU_BAR`, `DM_VK_BAR_KEEP`).
+ */
+bool pn_vkb_mesh_crosses(void);
+
+/**
+ * Before a draw: looks ahead where a pass is about to open, and ends one for a mesh draw that no look has covered.
+ *
+ * # Safety
+ *
+ * `d` is what its type says; on the replay thread, with a command buffer.
+ */
+void pn_vkb_mesh_before_draw(const struct PnVkbMeshDraw *d);
+
+/**
+ * Something is written that could be an indirect mesh draw's record.
+ */
+void pn_vkb_mesh_write(void);
+
+/**
+ * Where an indirect mesh draw's {count, 1, 1} is; false: it was not copied.
+ *
+ * # Safety
+ *
+ * `buffer` and `offset` are valid.
+ */
+bool pn_vkb_mesh_arguments(uint64_t record, uint64_t *buffer, uint64_t *offset);
 
 /**
  * Whether samples are counted on the GPU (1), or every report is the constant 1 (0). Decided at the first call.
@@ -5500,6 +5870,24 @@ uint32_t pn_vkb_draw_texture(const struct PnVkbTargets *t,
                              const void *c,
                              const struct PnVkbState *state,
                              bool conditional);
+
+/**
+ * Leaves each view of the `n` colour slots in one of them, and the others empty (view and format 0): the shader's outputs
+ * keep their places. The queued clears of an emptied slot go to the one that keeps the view, in their order. `writes`: the
+ * slots the draw that opens the pass writes. Returns the emptied slots; a draw that writes one needs a new pass.
+ *
+ * # Safety
+ *
+ * `views` points to the first of `n` image views, at most 8, which lie `stride` bytes apart; `formats` has `n` formats and
+ * `clears` has `waiting` clears.
+ */
+uint8_t pn_vkb_targets_once(uint64_t *views,
+                            size_t stride,
+                            uint32_t *formats,
+                            uint32_t n,
+                            uint8_t writes,
+                            struct PnVkbClear *clears,
+                            uint32_t waiting);
 
 /**
  * The replay begins to record a submission of `frame`: its first one counts.
@@ -5613,6 +6001,23 @@ void pn_vkb_upscale_host(const struct PnVkbUpscaleHost *u);
 uint32_t pn_vkb_upscale(const void *c, bool scaled);
 
 /**
+ * The bytes a copy of `n` writes takes, with their arrays. `SIZE_MAX`: one has a `pNext` chain or no array, and is not copied.
+ *
+ * # Safety
+ * `n` `VkWriteDescriptorSet` at `w`.
+ */
+size_t pn_vkb_writes_size(const void *w,
+                          uint32_t n);
+
+/**
+ * Copies `n` writes and their arrays to `to`; the copies name the copied arrays.
+ *
+ * # Safety
+ * `n` `VkWriteDescriptorSet` at `w`, and [`pn_vkb_writes_size`] bytes at `to`, aligned to 8.
+ */
+void pn_vkb_writes_copy(void *to, const void *w, uint32_t n);
+
+/**
  * Hands over the device and the path of the DLL before one of the LSFGs is loaded. Both are copied.
  *
  * # Safety
@@ -5704,21 +6109,26 @@ bool pn_vkb_fill_split_install(PnVkbFn *fill_at,
                                bool default_);
 
 /**
- * Makes memory with a file; the `VkResult` when it cannot be, with nothing left behind.
+ * Makes memory with a file, or takes some that a segment of that size has left ([`pn_vkb_seg_spare`]), with the bytes it had; the
+ * `VkResult` when it cannot be, with nothing left behind.
  *
  * # Safety
  * `dev` is a device as its type says, and `out` writable.
  */
-int32_t pn_vkb_alias_new(const struct PnVkbSegDevice *dev, uint64_t len, struct PnVkbAlias *out);
+int32_t pn_vkb_alias_new(const struct PnVkbSegDevice *dev,
+                         uint64_t len,
+                         struct PnVkbAlias *out);
 
 /**
  * The file is mapped over the guest's pages, and the bytes that were there are copied: the file and the host's own map go, the
- * buffer, the memory and the driver's map stay.
+ * buffer, the memory and the driver's map stay. `keep` (its bytes, 0 = not): the file stays open for a later segment, until
+ * [`pn_vkb_seg_spare`], where the memory is large enough.
  *
  * # Safety
  * `alias` is one of [`pn_vkb_alias_new`]'s.
  */
-void pn_vkb_alias_placed(struct PnVkbAlias *alias);
+void pn_vkb_alias_placed(struct PnVkbAlias *alias,
+                         uint64_t keep);
 
 /**
  * Takes all of it away.
@@ -5762,6 +6172,39 @@ enum PnVkbSegMade pn_vkb_seg_new(const struct PnVkbSegDevice *dev,
                                  uint64_t len,
                                  bool fits,
                                  struct PnVkbSeg *out);
+
+/**
+ * As [`pn_vkb_seg_new`] for a placed segment, where one of the same size may be left ([`pn_vkb_seg_spare`]). Its memory still
+ * holds the bytes it had.
+ *
+ * # Safety
+ * As [`pn_vkb_seg_new`].
+ */
+enum PnVkbSegMade pn_vkb_seg_again(const struct PnVkbSegDevice *dev,
+                                   uint64_t len,
+                                   struct PnVkbSeg *out);
+
+/**
+ * As [`pn_vkb_seg_free`], but the segment, of `len` bytes, is kept for the next of that size, as long as all that is kept has at
+ * most `most` bytes. Memory with a file is only kept with it ([`super::alias::pn_vkb_alias_placed`]).
+ *
+ * # Safety
+ * As [`pn_vkb_seg_free`]; the memory is not mapped.
+ */
+void pn_vkb_seg_spare(const struct PnVkbSegDevice *dev,
+                      uint64_t buffer,
+                      uint64_t memory,
+                      uint64_t len,
+                      bool alias,
+                      uint64_t most);
+
+/**
+ * Frees what [`pn_vkb_seg_spare`] kept and nobody took since the last call but one, or all of it.
+ *
+ * # Safety
+ * As [`pn_vkb_seg_new`].
+ */
+void pn_vkb_seg_spares_age(const struct PnVkbSegDevice *dev, bool all);
 
 /**
  * Destroys a segment's buffer and frees its memory; 0 = there is none.
@@ -6812,12 +7255,13 @@ void pn_vkb_tex_alias_copy(void *cmd,
                            const char *site);
 
 /**
- * Whether BCn textures can be encoded on the GPU: makes the pipeline this device uses if none is made yet. Any thread.
+ * Whether BCn textures can be encoded: the CPU always can, for the GPU this makes the pipeline this device uses if none is
+ * made yet. Any thread.
  */
 bool pn_vkb_astc_ready(void);
 
 /**
- * Makes that pipeline on a thread of its own, once.
+ * Makes that pipeline on a thread of its own, once, unless the CPU encodes.
  */
 void pn_vkb_astc_prewarm(void);
 
@@ -7738,7 +8182,14 @@ bool pn_vkb_tex_upload_elements(const vka_img *im,
                                 uint64_t *bytes);
 
 /**
- * The bands of the texture `t` (`pn_tex_takes_bands`) the CPU wrote after `stamp`, all of them among bytes `[lo, hi)` of
+ * Whether an image whose storage the CPU wrote in part takes the written bands alone: as `pn_tex_takes_bands` has it, or one
+ * of ASTC blocks that the CPU encodes. The GPU encodes a texture whole.
+ */
+bool pn_vkb_tex_takes_bands(const vka_img *im,
+                            const PnNvnTexDesc *d);
+
+/**
+ * The bands of the texture `t` (`pn_vkb_tex_takes_bands`) the CPU wrote after `stamp`, all of them among bytes `[lo, hi)` of
  * its storage, into its image. false: it was cut short; `bytes`: those copied.
  *
  * # Safety
