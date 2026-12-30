@@ -298,6 +298,7 @@ fn battle1_key_coverage_is_complete_and_unique() {
         "DM_VK_TU_FLUSHALL",
         "DM_VK_GPL",
         "DM_VK_MESH_EMU",
+        "DM_VK_MESH_PAYLOAD_DIRECT",
         "DM_VK_TL_HOST",
         "DM_VK_GATE_EVENT",
         "DM_VK_EVENT_WAIT",
@@ -467,6 +468,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert_eq!(cfg.dev.fill_split, -1);
     assert_eq!(cfg.dev.mesh, -1);
     assert_eq!(cfg.dev.mesh_emu, -1);
+    assert!(!cfg.dev.mesh_payload_direct);
     assert_eq!(cfg.dev.vin_dyn, -1);
     assert_eq!(cfg.dev.vin_scaled_cvt, -1);
     assert_eq!(cfg.dev.tl_host, -1);
@@ -645,6 +647,10 @@ fn fs_nan_zero_and_tex_mip_writeback_parse() {
 
     assert!(!parse("DM_VK_TEX_MIP_WRITEBACK", "0").tex.tex_mip_writeback);
     assert!(parse("DM_VK_TEX_MIP_WRITEBACK", "1").tex.tex_mip_writeback);
+    assert!(!parse("DM_VK_MESH_PAYLOAD_DIRECT", "0").dev.mesh_payload_direct);
+    assert!(parse("DM_VK_MESH_PAYLOAD_DIRECT", "1").dev.mesh_payload_direct);
+    assert!(parse("DM_VK_MESH_PAYLOAD_DIRECT", "true").dev.mesh_payload_direct);
+    assert!(!parse("DM_VK_MESH_PAYLOAD_DIRECT", "false").dev.mesh_payload_direct);
 
     let off = parse("DM_VK_FS_NAN_ZERO", "0");
     assert_eq!(off.shader.fs_nan_zero_mode, 0);
@@ -1492,6 +1498,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_DEPTH_OFF_OP", "0"),
         ("DM_VK_DEPTH_EQ_RELAX", "1"),
         ("DM_VK_BIND_REUSE", "0"),
+        ("DM_VK_INSTANCE", "1"),
     ];
 
     assert_eq!(overrides.len(), ALL_LIVE_KEYS.len());
@@ -1535,6 +1542,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.nanscan_dump_w.load(Ordering::Acquire), 1024);
     assert!(live.nanscan_dump_active.load(Ordering::Acquire));
 
+    assert!(live.instance_coalesce.load(Ordering::Acquire));
     assert_eq!(live.xp_ts_mask.load(Ordering::Acquire), 3);
 
     // Every live debug flag should now be set in debug_flags
@@ -1992,6 +2000,10 @@ fn pre_init_non_latching_env_helpers_work() {
     // the same unset environment they give what it gives, so frame generation keeps its flow (auto, 0)
     let live = PnLiveControls::from_env_with(|_| None);
     assert!(live.apply_kv("DM_VK_CRT", Some("1")));
+    for (val, want) in [(None, 0), (Some("auto"), 0), (Some("kgsl"), 1), (Some("adpf"), 2), (Some("off"), 3)] {
+        assert!(live.apply_kv("DM_VK_GPU_FLOOR_VIA", val));
+        assert_eq!(live.gpu_floor_via.load(Ordering::Acquire), want, "DM_VK_GPU_FLOOR_VIA={val:?}");
+    }
     assert_eq!(live.lsfg_enabled.load(Ordering::Acquire), on);
     assert_eq!(live.lsfg_mult.load(Ordering::Acquire) as i32, mult);
     assert_eq!(live.lsfg_target.load(Ordering::Acquire) as i32, target);

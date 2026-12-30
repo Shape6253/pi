@@ -483,6 +483,7 @@ DM_VK_IMG_RESERVE_MB	developer	Memory			text			both
 DM_VK_IMG_RETYPE	developer	Memory			text			both						
 DM_VK_IMG_UPGRADE	developer	Memory			text			both						
 DM_VK_INPUT_PREDICT	advanced	Performance	Input prediction	controls feel late in a game that runs at full speed (it reads input later in the frame)	toggle	Off=0;On=1	Off	both	Not measured on every game: it can cause late frames. Restart the game after a change.				input lag;latency	
+DM_VK_INSTANCE	developer	Graphics			text			both						
 DM_VK_IR3_NOPREAMBLE	developer	Graphics			text			both						
 DM_VK_LATENCY	developer	Diagnostics			text			both						
 DM_VK_LC_GLOBAL	developer	Graphics			text			both						
@@ -504,6 +505,7 @@ DM_VK_MESH_EMU	developer	Graphics			text			both
 DM_VK_MESH_EMU_BAR	developer	Graphics			text			both						
 DM_VK_MESH_EMU_MB	developer	Graphics			text			both						
 DM_VK_MESH_LOG	developer	Diagnostics			text			both						
+DM_VK_MESH_PAYLOAD_DIRECT	developer	Graphics			text		Off	both						
 DM_VK_MESH_PREPASS_DEPTH	developer	Graphics			text			both						
 DM_VK_MESH_PREPASS_SIDE	developer	Graphics			text			both						
 DM_VK_MESH_PREPASS_SKIP	friendly	Graphics	Mesh prepass workaround	the picture shows spikes or flicker on models (it is a workaround for Qualcomm's driver)	toggle	Off=0;On=1	On with Qualcomm's driver when its mesh shaders are on, else off	both						
@@ -700,6 +702,7 @@ DM_VK_UB_PEEK	developer	Diagnostics			text			both
 DM_VK_UB_PREBAR_ELIDE	developer	Performance			text			both						
 DM_VK_UB_ROUND	developer	Graphics			text			both						Opt-in until Vulkan device validation
 DM_VK_UB_STATS	developer	Diagnostics			text			both						
+DM_VK_UNPLACE_ASYNC	developer	Graphics			text			both						
 DM_VK_UNPLACE_REMAP	developer	Diagnostics			text			both						
 DM_VK_UPGRADE_INPUTS	developer	Diagnostics			text			both						
 DM_VK_UPGRADE_VALIDATE	developer	Graphics			text			both						

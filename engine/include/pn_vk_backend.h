@@ -169,6 +169,11 @@ extern int g_vattr_clear;
 #define PN_VKB_DIAG_DRAWS (PN_VKB_DIAG_BISECT | PN_VKB_DIAG_SHADER_STATS)
 
 /**
+ * Diagnostics that never inspect, record, or alter `stage_writes` or descriptors; fail-closed for all other and future bits.
+ */
+#define PN_VKB_DIAG_BIND_REUSE_OK (((PN_VKB_DIAG_BISECT | PN_VKB_DIAG_SKIP_FS) | PN_VKB_DIAG_SHADER_STATS) | PN_VKB_DIAG_DISP_OBJ)
+
+/**
  * [`PnVkbRes::what`]: a buffer in guest memory.
  */
 #define PN_VKB_RES_BUF 1
@@ -541,6 +546,56 @@ extern int g_vattr_clear;
 #define PN_VKB_UNSCALE_KIND 3
 
 #define PN_VKB_UNSCALE_STANDIN 4
+
+/**
+ * Maximum number of consecutive draw records merged into a single instanced draw.
+ */
+#define PN_VKB_INSTANCE_MAX_BATCH 256
+
+/**
+ * `DM_VK_INSTANCE` is enabled.
+ */
+#define PN_VKB_INST_ENABLED (1 << 0)
+
+/**
+ * Caller verified bound shaders and state (fail closed when unset).
+ */
+#define PN_VKB_INST_STATE_KNOWN (1 << 1)
+
+/**
+ * Bound shader writes storage buffer, storage image, atomic, or global write log.
+ */
+#define PN_VKB_INST_SHADER_RW (1 << 2)
+
+/**
+ * Bound shader reads `gl_DrawID` / `DrawIndex`.
+ */
+#define PN_VKB_INST_DRAW_ID (1 << 3)
+
+/**
+ * Bound shader reads `c0 + DMSH_C0_BASE_INSTANCE` (`gl_BaseInstance` / zero-based `gl_InstanceID`).
+ */
+#define PN_VKB_INST_BASE_INSTANCE (1 << 4)
+
+/**
+ * Transform feedback is active.
+ */
+#define PN_VKB_INST_TF_ON (1 << 5)
+
+/**
+ * Mesh draw or mesh stage bound.
+ */
+#define PN_VKB_INST_MESH (1 << 6)
+
+/**
+ * At least one active vertex stream uses `divisor > 1`.
+ */
+#define PN_VKB_INST_DIVISOR_GT1 (1 << 7)
+
+/**
+ * GPU conditional rendering is active.
+ */
+#define PN_VKB_INST_COND_ACTIVE (1 << 8)
 
 /**
  * `NVN_PRIM_MESH`.
@@ -3096,6 +3151,14 @@ typedef struct PnVkbCopyHost {
 } PnVkbCopyHost;
 
 /**
+ * Snapshot of cumulative coalescer counters.
+ */
+typedef struct PnVkbInstStats {
+    uint64_t batches;
+    uint64_t draws;
+} PnVkbInstStats;
+
+/**
  * What the look needs of the replay beside the clears' and the copies' callbacks.
  */
 typedef struct PnVkbMeshHost {
@@ -4363,6 +4426,11 @@ typedef struct PnVkbPresentHost {
      */
     bool swap_rb;
     /**
+     * `DM_VK_PRESENT_SCALE=device`: size the swapchain to the active game output clamped to surface
+     * capabilities when no GPU screen-scaling pass overrides it.
+     */
+    bool scale_device;
+    /**
      * The size of an `ANativeWindow`.
      */
     void (*window_size)(void *window, int32_t *width, int32_t *height);
@@ -4488,6 +4556,33 @@ typedef struct PnVkbSwapchain {
      * A new one is made at the next present.
      */
     bool renew;
+    /**
+     * Active game output dimensions for `DM_VK_PRESENT_SCALE=device` (0 = unset, use panel extent).
+     */
+    uint32_t scale_w;
+    uint32_t scale_h;
+    /**
+     * Game output dimensions used when this swapchain was created (for renewal detection).
+     */
+    uint32_t scaled_w;
+    uint32_t scaled_h;
+    /**
+     * Oriented panel extent and surface extent limits when this swapchain was created.
+     */
+    uint32_t panel_w;
+    uint32_t panel_h;
+    uint32_t cap_min_w;
+    uint32_t cap_min_h;
+    uint32_t cap_max_w;
+    uint32_t cap_max_h;
+    /**
+     * Whether `DM_VK_PRESENT_SCALE=device` was active (not overridden) when this swapchain was created.
+     */
+    bool scaled_device;
+    /**
+     * Whether this swapchain extent was reduced below the panel extent by device scaling.
+     */
+    bool scaled_reduced;
     PnWindowRate rate;
 } PnVkbSwapchain;
 
@@ -5501,7 +5596,17 @@ void pn_vkb_bind_reuse_reset(void);
 void pn_vkb_bind_reuse_invalidate_push(int32_t which);
 
 /**
- * Records one cache bypass (diagnostics, `DM_VK_BIND_REUSE=0`, deferred UB, compute, etc.).
+ * Invalidates live stage cache entries whose UBO or read-only SSBO range overlaps
+ * `[dst, dst + size)`, and clears graphics fast-push state if an active stage slot was
+ * invalidated.
+ *
+ * # Safety
+ * Called on the recording thread only.
+ */
+void pn_vkb_bind_reuse_invalidate_ub(uint64_t dst, uint64_t size, uint64_t ub_range);
+
+/**
+ * Records one cache bypass (diagnostics, `DM_VK_BIND_REUSE=0`, compute, etc.).
  *
  * # Safety
  * Called on the recording thread only.
@@ -6872,6 +6977,69 @@ uint32_t pn_vkb_buffer_texture(const void *c,
 uint32_t pn_vkb_texture_copy(const void *c,
                              bool scaled,
                              uint32_t scale);
+
+/**
+ * Checks whether two `p_draw` records can be merged into one instanced draw (C ABI).
+ *
+ * # Safety
+ * `cur` and `next` must point to readable `p_draw` structs when non-null.
+ */
+bool pn_vkb_instance_can_merge_draw(const void *cur, const void *next, uint32_t flags);
+
+/**
+ * Checks whether two `p_draw_idx` records can be merged into one instanced draw (C ABI).
+ *
+ * # Safety
+ * `cur` and `next` must point to readable `p_draw_idx` structs when non-null.
+ */
+bool pn_vkb_instance_can_merge_draw_idx(const void *cur, const void *next, uint32_t flags);
+
+/**
+ * Returns cumulative coalescer counters.
+ */
+struct PnVkbInstStats pn_vkb_instance_stats_get(void);
+
+/**
+ * Formats delta coalescer stats since the last call into `out`; empty string when zero batches.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes (or null / `cap == 0`).
+ */
+void pn_vkb_instance_stats(char *out, size_t cap, double frames);
+
+/**
+ * Walks consecutive identical direct `OP_DRAW` / `OP_DRAW_IDX` records starting at `record`.
+ *
+ * Returns the number of merged draw records (`1` when disabled, unsafe, or non-mergeable).
+ * When the return value is `> 1`:
+ * - Writes the merged `PDraw` or `PDrawIdx` to `out_draw`.
+ * - Writes the extra byte offset to skip (sum of sizes of records `1..merged`) to `out_advance`.
+ *
+ * # Safety
+ * - `record` points to a valid command record followed by valid command records through `OP_END`.
+ * - `out_draw` points to writable `PDraw` (for `OP_DRAW`) or `PDrawIdx` (for `OP_DRAW_IDX`).
+ * - `out_advance` is writable (may be null).
+ */
+uint32_t pn_vkb_instance_coalesce_step(const uint8_t *record,
+                                       uint32_t flags,
+                                       uint32_t max_batch,
+                                       void *out_draw,
+                                       size_t *out_advance);
+
+/**
+ * Convenience entry point for `vka_exec.c`: derives conservative shader/state flags from
+ * `state` and `prog_serials` (`vs, fs, gs, tcs, tes`), then calls [`pn_vkb_instance_coalesce_step`].
+ *
+ * # Safety
+ * Same requirements as [`pn_vkb_instance_coalesce_step`], plus `state` and `prog_serials` (5 u64s)
+ * must be readable when non-null.
+ */
+uint32_t pn_vkb_instance_coalesce(const uint8_t *record,
+                                  const struct PnVkbState *state,
+                                  const uint64_t *prog_serials,
+                                  uint32_t extra_flags,
+                                  void *out_draw,
+                                  size_t *out_advance);
 
 /**
  * Copies the textures `targets` name into the queue's own and has it name those. No pass over them is open.
@@ -8613,6 +8781,21 @@ bool pn_vkb_swapchain_make(struct PnVkbPresent *present,
 void pn_vkb_swapchain_destroy(struct PnVkbPresent *present,
                               struct PnVkbSwapchain *swapchain,
                               bool surface_too);
+
+/**
+ * Records the active game output dimensions for `DM_VK_PRESENT_SCALE=device` and flags
+ * `swapchain->renew` when the game resolution or GPU-scaler override state changes.
+ *
+ * # Safety
+ *
+ * As [`pn_vkb_swapchain_surface`].
+ */
+bool pn_vkb_swapchain_note_source(struct PnVkbPresent *present,
+                                  struct PnVkbSwapchain *swapchain,
+                                  uint32_t src_w,
+                                  uint32_t src_h,
+                                  bool fsr,
+                                  bool framegen);
 
 /**
  * `VK_SUBOPTIMAL_KHR`: a new swapchain when the window has a new size, or the surface a new turn that the pre-rotation can

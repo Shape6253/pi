@@ -1685,6 +1685,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) bind_reuse;
     /**
+     * `DM_VK_INSTANCE`: merge consecutive identical direct draws with contiguous `firstInstance` (default `false`).
+     */
+    PN_ATOMIC(bool) instance_coalesce;
+    /**
      * `DM_VK_TBUF_GW`: track storage texel buffer writes across reads (default `true`).
      */
     PN_ATOMIC(bool) tbuf_gw;
@@ -2279,6 +2283,10 @@ typedef struct PnVulkanDevConfig {
      * `DM_COMPAT`: the fix table of the signed kits applies (default `true`; `0` = no row applies).
      */
     bool compat;
+    /**
+     * `DM_VK_MESH_PAYLOAD_DIRECT`: read mesh task payloads directly from the arena instead of copying via workgroup memory (default `false`).
+     */
+    bool mesh_payload_direct;
 } PnVulkanDevConfig;
 
 /**
