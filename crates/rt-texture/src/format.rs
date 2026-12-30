@@ -133,6 +133,55 @@ pub struct PnFormatPlan {
     pub bw: u8,
     pub bh: u8,
     pub decode: PnTexDecode,
+    /// Image holds the NVN format's bits in a Vulkan format with red and blue exchanged (`A1B5G5R5` -> `A1R5G5B5`).
+    pub rb: u8,
+}
+
+/// `VkComponentSwizzle` values for the red/blue exchange helpers.
+const SWIZZLE_IDENTITY: u8 = 0;
+const SWIZZLE_R: u8 = 3;
+const SWIZZLE_B: u8 = 5;
+
+/// True when `A1B5G5R5` has no usable format feature (`have`) and core `A1R5G5B5` does (`alt`).
+pub const fn rbswap_fallback(have: bool, alt: bool) -> bool {
+    !have && alt
+}
+
+/// Component a view of the red/blue-exchanged image takes at position `pos` (0..=3 = r g b a)
+/// for the texture's own swizzle component `c`.
+pub const fn rbswap_comp(c: u8, pos: u8) -> u8 {
+    let c = if c == SWIZZLE_IDENTITY {
+        SWIZZLE_R + pos
+    } else {
+        c
+    };
+    if c == SWIZZLE_R {
+        SWIZZLE_B
+    } else if c == SWIZZLE_B {
+        SWIZZLE_R
+    } else {
+        c
+    }
+}
+
+/// Exchanges red and blue in a 4-component `VkComponentSwizzle` mapping.
+pub const fn rbswap_swizzle(swz: [u8; 4]) -> [u8; 4] {
+    [
+        rbswap_comp(swz[0], 0),
+        rbswap_comp(swz[1], 1),
+        rbswap_comp(swz[2], 2),
+        rbswap_comp(swz[3], 3),
+    ]
+}
+
+/// Exchanges red (bit 0) and blue (bit 2) in a channel write mask.
+pub const fn rbswap_mask(m: u32) -> u32 {
+    (m & !5u32) | ((m & 1u32) << 2) | ((m >> 2) & 1u32)
+}
+
+/// Exchanges red (index 0) and blue (index 2) in a packed 4-channel clear color.
+pub const fn rbswap_color(v: [u32; 4]) -> [u32; 4] {
+    [v[2], v[1], v[0], v[3]]
 }
 
 /// An NVN format's Vulkan format, kind and sRGB flag (`vk::UNDEFINED` when it has none).
@@ -438,8 +487,20 @@ pub fn plan(
     use vk::*;
     let (mut v, kind, srgb) = nvn_vk(f);
     let (bpb, bw, bh) = nvn_block(f);
-    v = depth_twin(v, &mut feats);
+    let mut rb = 0;
     let use_ = FEAT_TRANSFER_DST | FEAT_SAMPLED_IMAGE;
+    // A1B5G5R5 came with VK_KHR_maintenance5: without it (Qualcomm 512.676) an RGB5A1 texture had no image and read as
+    // unbound. A1R5G5B5 is core, holding the game's bits with red and blue exchanged.
+    if v == A1B5G5R5_UNORM_PACK16
+        && rbswap_fallback(
+            feats(v) & use_ != 0,
+            feats(A1R5G5B5_UNORM_PACK16) & use_ != 0,
+        )
+    {
+        v = A1R5G5B5_UNORM_PACK16;
+        rb = 1;
+    }
+    v = depth_twin(v, &mut feats);
     if let Some((img, view, s, b)) = bcn_decoded(f)
         && (bcn_fallback || v == UNDEFINED || feats(v) & use_ != use_)
         && feats(img) & use_ != 0
@@ -453,6 +514,7 @@ pub fn plan(
             bw: 1,
             bh: 1,
             decode: PnTexDecode::CpuBcn,
+            rb: 0,
         });
     }
     if v == UNDEFINED || bpb == 0 || feats(v) & use_ == 0 {
@@ -468,6 +530,7 @@ pub fn plan(
         bw,
         bh,
         decode: PnTexDecode::Native,
+        rb,
     })
 }
 

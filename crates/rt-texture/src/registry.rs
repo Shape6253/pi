@@ -91,7 +91,7 @@ impl PnTexReg {
             return None;
         }
         let f = plan(self.format())?;
-        if (f.bw, f.bh) != (1, 1) || f.kind >= 3 || f.bpb == 0 {
+        if (f.bw, f.bh) != (1, 1) || f.kind >= 3 || f.bpb == 0 || f.rb != 0 {
             return None;
         }
         let format = if want == i32::from(f.kind) {

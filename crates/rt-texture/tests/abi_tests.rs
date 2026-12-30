@@ -13,6 +13,7 @@ fn the_plan_has_the_c_layout() {
     assert_eq!(core::mem::size_of::<PnFormatPlan>(), 16);
     assert_eq!(core::mem::offset_of!(PnFormatPlan, kind), 8);
     assert_eq!(core::mem::offset_of!(PnFormatPlan, decode), 13);
+    assert_eq!(core::mem::offset_of!(PnFormatPlan, rb), 14);
 }
 
 fn find_cbindgen() -> Option<PathBuf> {

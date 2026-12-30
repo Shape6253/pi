@@ -774,6 +774,13 @@ impl Copying<'_> {
         did: &mut u32,
     ) -> Option<()> {
         let sides = self.sides(c, textures)?;
+        if sides.0.f.rb != sides.1.f.rb {
+            refuse!(
+                self,
+                "texture copy {}: a blit cannot exchange red and blue: not done",
+                names(&sides)
+            );
+        }
         let place = |words, has| {
             let v = record_view(words, has);
             let set = |bit| v.as_ref().filter(|v| v.set & bit != 0);
