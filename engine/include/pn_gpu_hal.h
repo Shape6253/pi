@@ -172,6 +172,11 @@
 #define PN_QUIRK_NO_OCCLUSION_PRECISE (1 << 14)
 
 /**
+ * Proprietary ARM Mali driver wraps `R32ui`/`R32i` storage texel buffer atomic coordinates at 16 bits.
+ */
+#define PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP (1 << 15)
+
+/**
  * Quirk bits with no reader yet, so `evaluate_hal` never sets them (a bit is set only where
  * code acts on it). Each gets its reader with its phase: `SLOW_DYNAMIC_PIPELINE` with the
  * pipeline strategy (`rt-pso`; intended for Qualcomm and Mali stock, PowerVR, generic),
@@ -756,6 +761,12 @@ typedef struct PnMemorySample {
     double full;
 } PnMemorySample;
 
+typedef struct PnAdpfPlan {
+    int32_t span_pct;
+    int64_t target_ns;
+    bool suppress_report;
+} PnAdpfPlan;
+
 /**
  * Decision returned by [`prep_budget_step`] and [`pn_prep_budget_step`].
  */
@@ -1207,6 +1218,17 @@ uint32_t pn_hal_live_staging_burst_pct(void);
  * the last tick's thermal advice (Warm 75, Hot 40, Critical 0; 100 before the first tick).
  */
 int32_t pn_hal_floor_top(int32_t floor);
+
+/**
+ * Computes the live ADPF span percentage, target duration (ns), and report suppression flag
+ * using the latest adaptive controller thermal cap (`FLOOR_CAP`).
+ */
+struct PnAdpfPlan pn_hal_adpf_plan(int64_t shortest_period_ns,
+                                   int64_t present_period_ns,
+                                   int32_t adpf_floor_pct,
+                                   bool adpf_transport,
+                                   int32_t explicit_span_pct,
+                                   bool has_gpu_report);
 
 /**
  * Opens the guard beside the parts cache `base` (`on` = `DM_VK_PSO_PREP_GUARD`): reads the programs left out, adds those

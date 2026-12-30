@@ -193,6 +193,7 @@ fn hal_evaluate_quirks_and_lsfg_defaults_per_backend() {
     assert_eq!(qcom.mem_strategy, PnMemStrategy::ExportedAlias);
     assert_eq!(qcom.lsfg_defaults.recommended_flow_pct, 65);
     assert_ne!(qcom.quirks & PN_QUIRK_SCALED_VERTEX_CVT, 0);
+    assert_ne!(qcom.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
 
     // Forced overrides + FFI entrypoint.
     let forced_in = PnHalProbeInput {
@@ -514,7 +515,7 @@ fn powervr_and_malistock_image_aliasing_quirks() {
     });
     assert_eq!(adreno840.backend, PnGpuBackend::QualcommStock);
     assert_eq!(adreno840.mem_strategy, PnMemStrategy::ExportedAlias);
-    assert_eq!(adreno840.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
+    assert_ne!(adreno840.quirks & PN_QUIRK_NO_MIDPASS_SPLIT, 0);
 
     // Without fd_alias, QualcommStock still uses PlacedMap; Turnip keeps PlacedMap when both exist.
     let qcom_placed_only = evaluate_hal(&PnHalProbeInput {
@@ -1149,4 +1150,35 @@ fn bcn_astc_transcode_follows_bcn_fallback_and_astc_probe() {
     });
     assert!(!turnip_astc.bcn_fallback);
     assert!(!turnip_astc.bcn_astc_transcode);
+}
+
+#[test]
+fn mali_texel_atomic_wrap_quirk_only_on_mali_stock() {
+    use rt_gpu_hal::hal::PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP;
+    use rt_gpu_hal::PN_QUIRK_RESERVED_MASK;
+
+    assert_eq!(PN_QUIRK_RESERVED_MASK & PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP, 0);
+
+    let cases = [
+        (VK_DRIVER_ID_ARM_PROPRIETARY, VK_VENDOR_ARM, PnGpuBackend::MaliStock, true),
+        (VK_DRIVER_ID_MESA_TURNIP, VK_VENDOR_QUALCOMM, PnGpuBackend::TurnipAdreno, false),
+        (VK_DRIVER_ID_QUALCOMM_PROPRIETARY, VK_VENDOR_QUALCOMM, PnGpuBackend::QualcommStock, false),
+        (VK_DRIVER_ID_MESA_PANVK, VK_VENDOR_ARM, PnGpuBackend::MaliPanVk, false),
+        (VK_DRIVER_ID_SAMSUNG_PROPRIETARY, VK_VENDOR_SAMSUNG, PnGpuBackend::XclipseRadv, false),
+        (VK_DRIVER_ID_IMAGINATION_PROPRIETARY, VK_VENDOR_IMG, PnGpuBackend::PowerVr, false),
+        (0, 0x9999, PnGpuBackend::GenericFallback, false),
+    ];
+    for (driver_id, vendor_id, expected_backend, expected_set) in cases {
+        let profile = evaluate_hal(&PnHalProbeInput {
+            driver_id,
+            vendor_id,
+            ..Default::default()
+        });
+        assert_eq!(profile.backend, expected_backend);
+        assert_eq!(
+            profile.quirks & PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP != 0,
+            expected_set,
+            "unexpected PN_QUIRK_MALI_TEXEL_ATOMIC_WRAP state for {expected_backend:?}"
+        );
+    }
 }
