@@ -10,7 +10,7 @@ use rt_gpu_hal::{
     VK_DRIVER_ID_QUALCOMM_PROPRIETARY, VK_DRIVER_ID_SAMSUNG_PROPRIETARY, VK_VENDOR_AMD,
     VK_VENDOR_ARM, VK_VENDOR_IMG, VK_VENDOR_QUALCOMM, VK_VENDOR_SAMSUNG, backend_defaults,
     backend_from_u8, classify_backend, driver_profile, pn_hal_backend_defaults,
-    pn_hal_driver_profile, pn_hal_driver_profile_note, qcom_driver_before_512_800,
+    pn_hal_depth_eq, pn_hal_driver_profile, pn_hal_driver_profile_note, qcom_driver_before_512_800,
 };
 
 const QCOM_512_676: u32 = 0x802a_4000; // AYN Thor, Adreno 740
@@ -42,7 +42,7 @@ fn today(driver_id: i32, driver_version: u32, _adreno_740: bool) -> PnBackendDef
         pso_single_slot: t || m,                  // vka_pso.c gate_cap (Turnip + MaliStock)
         cs_warm: t,                               // vka_pso.c cw_start
         terrain_normal_centroid: t, // vka_pso.c (PR #164)
-        dyn_filter: !old,                         // vka_draw.c
+        dyn_filter: !old && !m,                   // vka_draw.c (off on MaliStock)
         push_delta: t || q,                       // vka_draw.c push_same
         mesh_prepass_skip: q,                     // vka_draw.c mesh_cut (with !memu)
         d16_depth_split: t,                       // vka_draw.c
@@ -65,6 +65,7 @@ fn today(driver_id: i32, driver_version: u32, _adreno_740: bool) -> PnBackendDef
             && (((driver_version >> 22) & 0x3ff) < 26
                 || (((driver_version >> 22) & 0x3ff) == 26
                     && ((driver_version >> 12) & 0x3ff) < 99)),
+        depth_eq_relax: false,
     }
 }
 
@@ -249,6 +250,7 @@ fn layout_is_stable() {
         core::mem::offset_of!(PnBackendDefaults, push_desc_force_off),
         50
     );
+    assert_eq!(core::mem::offset_of!(PnBackendDefaults, depth_eq_relax), 51);
     assert_eq!(
         core::mem::offset_of!(PnBackendDefaultsInput, adreno_740),
         12
@@ -358,6 +360,20 @@ fn mali_r49_and_newer_caps_prewarm_threads_to_one() {
 }
 
 #[test]
+fn mali_stock_disables_dyn_filter_by_default() {
+    assert!(!hal(VK_DRIVER_ID_ARM_PROPRIETARY, VK_VENDOR_ARM, 0x0a00_0000, false).dyn_filter);
+    assert!(!hal(VK_DRIVER_ID_ARM_PROPRIETARY, VK_VENDOR_ARM, 49 << 22, false).dyn_filter);
+    assert!(hal(VK_DRIVER_ID_MESA_TURNIP, VK_VENDOR_QUALCOMM, 0x0680_2063, false).dyn_filter);
+    assert!(hal(VK_DRIVER_ID_MESA_PANVK, VK_VENDOR_ARM, 0x0686_3063, false).dyn_filter);
+    assert!(
+        !hal(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, VK_VENDOR_QUALCOMM, QCOM_512_676, false).dyn_filter
+    );
+    assert!(
+        hal(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, VK_VENDOR_QUALCOMM, QCOM_512_800, false).dyn_filter
+    );
+}
+
+#[test]
 fn panvk_push_desc_force_off_by_driver_version() {
     let panvk = VK_DRIVER_ID_MESA_PANVK;
     assert!(hal(panvk, VK_VENDOR_ARM, 0x0680_2063, false).push_desc_force_off); // Mesa 26.3.0-devel (26.2.99)
@@ -377,4 +393,31 @@ fn panvk_push_desc_force_off_by_driver_version() {
     assert!(
         !hal(VK_DRIVER_ID_ARM_PROPRIETARY, VK_VENDOR_ARM, 0x0680_2063, false).push_desc_force_off
     );
+}
+
+#[test]
+fn depth_eq_relax_defaults_false_and_resolves_overrides() {
+    let mut d = hal(VK_DRIVER_ID_ARM_PROPRIETARY, VK_VENDOR_ARM, 0, false);
+    assert!(!d.depth_eq_relax);
+    assert!(!hal(VK_DRIVER_ID_MESA_TURNIP, VK_VENDOR_QUALCOMM, 0, false).depth_eq_relax);
+    assert!(!hal(VK_DRIVER_ID_MESA_PANVK, VK_VENDOR_ARM, 0, false).depth_eq_relax);
+
+    // SAFETY: local valid pointers and explicit null test.
+    unsafe {
+        // Mesh cut (eq_relax != 0) always relaxes even when dw != 0 or live_val == 0.
+        assert_eq!(pn_hal_depth_eq(1, 1, 0, &d), 4);
+        // Depth-writing draws never relax from depth_eq_relax.
+        assert_eq!(pn_hal_depth_eq(1, 0, 1, &d), 3);
+        // Non-depth-writing draw follows tri-state live_val (-1 = HAL default, 0 = off, 1 = on).
+        assert_eq!(pn_hal_depth_eq(0, 0, -1, &d), 3);
+        assert_eq!(pn_hal_depth_eq(0, 0, 0, &d), 3);
+        assert_eq!(pn_hal_depth_eq(0, 0, 1, &d), 4);
+        assert_eq!(pn_hal_depth_eq(0, 0, -1, core::ptr::null()), 3);
+
+        d.depth_eq_relax = true;
+        assert_eq!(pn_hal_depth_eq(0, 0, -1, &d), 4);
+        assert_eq!(pn_hal_depth_eq(0, 0, 0, &d), 3);
+        assert_eq!(pn_hal_depth_eq(0, 0, 1, &d), 4);
+        assert_eq!(pn_hal_depth_eq(1, 0, -1, &d), 3);
+    }
 }

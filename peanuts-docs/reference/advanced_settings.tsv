@@ -95,6 +95,7 @@ DM_DRS_FLOOR_ROWS	developer	Graphics			text			both
 DM_DYNAMIC_RESOLUTION	developer	Game			text			both						
 DM_EOS_STANDIN	developer	Game			text			both						
 DM_FASTBOOT	developer	Game			text			both						
+DM_FB_SET	developer	Game			text			both						
 DM_FD_LOG	developer	Diagnostics			text			both						
 DM_FG_BACKEND	developer	Performance			text			both						
 DM_FIXED_TIME	developer	Game			text			both						
@@ -425,6 +426,7 @@ DM_VK_GPU_FLOOR_LO	developer	Graphics			text			both
 DM_VK_GPU_FLOOR_LOG	developer	Diagnostics			text			both						
 DM_VK_GPU_FLOOR_OVER	developer	Graphics			text			both						
 DM_VK_GPU_FLOOR_PERIOD	developer	Graphics			text			both						
+DM_VK_GPU_FLOOR_SMOOTH	developer	Graphics			bool			both						
 DM_VK_GPU_FLOOR_VIA	developer	Graphics			text			both						
 DM_VK_GPU_TIME_JOB	developer	Graphics			text			both						
 DM_VK_GSR2_CLARITY	developer	Graphics			text			both						
@@ -557,6 +559,7 @@ DM_VK_PSO_SLOTS	developer	Performance			text		1 with Turnip, 4 with other driver
 DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip and Qualcomm, 0 on other drivers	both						
 DM_VK_PUSH_DESC	developer	Diagnostics			text		Per profile: 0 (off) with Qualcomm's driver before 512.800 when the game profile asks for it, 1 (on) otherwise	both						
 DM_VK_QS_TRACE	developer	Diagnostics			text			both						
+DM_VK_QUAD_DERIV	developer	Graphics			text		1	both						
 DM_VK_QUAD_SHFL	developer	Graphics			text		1 with Turnip, 0 with other drivers	both						
 DM_VK_RANGE_WATCH	developer	Diagnostics			text			both						
 DM_VK_RANGE_WATCH_FRAMES	developer	Diagnostics			text			both						
@@ -615,6 +618,7 @@ DM_VK_TABLE_PREMAKE	developer	Graphics			text			both
 DM_VK_TBUF	developer	Graphics			text			both						
 DM_VK_TBUF_COPY	developer	Graphics			text		Per profile: 0 (off) when the game profile sets tbuf_copy off, 1 (on) otherwise	both						
 DM_VK_TBUF_GW	developer	Graphics			text			both						
+DM_VK_TBUF_HOT	developer	Graphics			text		0 (off), 1 (8 MiB cap)	both						
 DM_VK_TBUF_LOG	developer	Diagnostics			text			both						
 DM_VK_TBUF_STATIC	developer	Graphics			text		1: on for every game; 0 copies every submission	both						
 DM_VK_TEST_HANG	developer	Diagnostics			text			both						

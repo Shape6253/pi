@@ -90,6 +90,15 @@
  */
 #define PN_PSO_INIT_DEMOTE_KILL 16
 
+typedef enum PnStampDecision {
+    VKA_PCK_SAME,
+    VKA_PCK_CARRIED,
+    VKA_PCK_UNVERIFIED,
+    VKA_PCK_NO_STAMP,
+    VKA_PCK_STALE,
+    VKA_PCK_OFF,
+} PnStampDecision;
+
 typedef struct PnAddr64 {
     size_t nwords;
     int32_t lowered;
@@ -133,6 +142,16 @@ typedef struct PnPsoFsFacts {
 typedef int32_t (*PnPsoCsmFn)(void*, const void*, const void*, void*);
 
 /**
+ * Each worker range starts with the pipelines used in previous runs.
+ */
+typedef struct PnPrewarmOrder {
+    uint32_t count;
+    uint32_t mesh;
+    uint32_t hot_mesh;
+    uint32_t hot_other;
+} PnPrewarmOrder;
+
+/**
  * Makes a shader module of `nw` words into `*out`; 0 when made (the replay's vkCreateShaderModule below its hooks).
  */
 typedef int32_t (*PnPsoMakeModuleFn)(const uint32_t *w, size_t nw, uint64_t *out);
@@ -171,6 +190,19 @@ typedef struct PnTfLayout {
     uint8_t comp[4][32];
 } PnTfLayout;
 
+typedef struct PnStampEntry {
+    uint64_t key;
+    uint64_t hash;
+} PnStampEntry;
+
+typedef struct PnCacheStamp {
+    uint64_t lib;
+    int32_t table;
+    uint64_t dead;
+    struct PnStampEntry *ent;
+    size_t n;
+} PnCacheStamp;
+
 /**
  * Descriptor mapping for one handle-table sampled-image array.
  */
@@ -196,6 +228,38 @@ int32_t pn_pso_addr64_wanted(int32_t sw,
  * lo is writable and spv holds nspv words. Free the returned module with free.
  */
 uint32_t *pn_pso_lower_addr64(struct PnAddr64 *lo, const uint32_t *spv, size_t nspv);
+
+/**
+ * # Safety
+ * For a file larger than 32 bytes, header and uuid must point to at least
+ * 32 and 16 readable bytes respectively. Discovery only reads the prefix.
+ */
+bool pn_pso_cache_matches(const uint8_t *header,
+                          size_t size,
+                          uint32_t vendor,
+                          uint32_t device,
+                          const uint8_t *uuid);
+
+/**
+ * Accept exactly the writer's .s%04u.bin suffix. Noncanonical aliases must
+ * neither occupy a second slot nor change the order returned by discovery.
+ * # Safety
+ * suffix is a NUL-terminated byte string.
+ */
+int32_t pn_pso_shard_index(const char *suffix, uint32_t limit);
+
+/**
+ * Copy the newest usable records in original order. A zero keep means unlimited.
+ * # Safety
+ * input and out are disjoint buffers of len bytes (input may be null for
+ * zero length). written and count point to separate writable outputs.
+ */
+bool pn_pso_prewarm_save(const uint8_t *input,
+                         size_t len,
+                         uint32_t keep,
+                         uint8_t *out,
+                         size_t *written,
+                         uint32_t *count);
 
 /**
  * C ABI of [`clip_dist_scan`]: 0 when unused or invalid.
@@ -640,6 +704,35 @@ int32_t pn_pso_prewarm_prefetch_mode_for_ram(int32_t configured,
 bool pn_pso_prewarm_should_stop(uint64_t avail_mb, uint64_t total_ram_mb, uint64_t min_avail_mb);
 
 /**
+ * Order offsets within the mesh and non-mesh ranges, preserving first use
+ * within each group. Only the capped prefix is read by prewarm workers.
+ * # Safety
+ * For nonzero n, offsets and hot are disjoint arrays of n initialized
+ * elements. offsets is writable. A null hot means no history is available.
+ */
+struct PnPrewarmOrder pn_pso_prewarm_order(size_t *offsets,
+                                           const uint8_t *hot,
+                                           uint32_t n,
+                                           uint32_t mesh,
+                                           uint32_t limit,
+                                           bool only);
+
+/**
+ * C ABI of [`one_lane()`]. Returns a `malloc`'d module (release with `free`), or null when nothing changed. `err` says
+ * why a rewrite was refused and may be filled with a module returned: the other rewrite's.
+ *
+ * # Safety
+ * `w` must be null or point to `nw` readable words. Non-null outputs must be writable for their stated sizes.
+ */
+uint32_t *pn_pso_one_lane_alloc(const uint32_t *w,
+                                size_t nw,
+                                bool quad,
+                                size_t *out_nw,
+                                int *sites,
+                                char *err,
+                                size_t errn);
+
+/**
  * C ABI of [`quad_shfl`]. Returns a `malloc`'d module (release with `free`), or null.
  *
  * # Safety
@@ -837,6 +930,40 @@ uint32_t *pn_pso_xfb_alloc(const uint32_t *w,
                            size_t errn);
 
 /**
+ * # Safety
+ * base covers size bytes. A non-null error buffer covers cap writable bytes.
+ */
+bool pn_shlib_check(const uint8_t *base, size_t size, char *err, size_t cap);
+
+/**
+ * # Safety
+ * md points to eight digest bytes.
+ */
+uint64_t pn_shlib_key(const uint8_t *md);
+
+/**
+ * # Safety
+ * p points to n contiguous 64-byte entries sorted by key.
+ */
+const uint8_t *pn_shlib_find(const uint8_t *p, uint32_t n, uint64_t key);
+
+/**
+ * # Safety
+ * p points to n contiguous 16-byte module records.
+ */
+const uint8_t *pn_shlib_module(const uint8_t *p, uint8_t n, int32_t variant);
+
+/**
+ * # Safety
+ * e is a validated 64-byte entry. binds, modules and blob point to the
+ * starts of its library's validated tables and payload.
+ */
+uint64_t pn_shlib_hash(const uint8_t *e,
+                       const uint8_t *binds,
+                       const uint8_t *modules,
+                       const uint8_t *blob);
+
+/**
  * C ABI of [`spec_freeze`]. Writes the rewritten module into `out` (room for `out_cap` words; the result is never
  * longer than the input, so `nw` words are always enough) and its length into `*out_nw`.
  * Returns 1 when rewritten, 0 when there is nothing to do, -1 on a null pointer, too little room or a panic.
@@ -851,6 +978,54 @@ int32_t pn_pso_spec_freeze(const uint32_t *w,
                            uint32_t *out,
                            size_t out_cap,
                            size_t *out_nw);
+
+bool pn_pck_reads(enum PnStampDecision decision);
+
+/**
+ * # Safety
+ * s must own a stamp returned by this module, with no outstanding borrows.
+ */
+void pn_pck_free(struct PnCacheStamp *s);
+
+/**
+ * # Safety
+ * text must cover len bytes. Release the resulting stamp with pn_pck_free.
+ */
+void pn_pck_parse(const char *text, size_t len, struct PnCacheStamp *out);
+
+/**
+ * # Safety
+ * path is a terminated native path. Release the returned stamp with pn_pck_free.
+ */
+struct PnCacheStamp pn_pck_load(const char *path);
+
+/**
+ * # Safety
+ * old owns n readable entries. hash_of must accept ctx for the duration of this call.
+ * All outputs are writable and disjoint. Release out with pn_pck_free.
+ */
+enum PnStampDecision pn_pck_decide(const struct PnCacheStamp *old,
+                                   uint64_t cur,
+                                   int32_t pct,
+                                   uint64_t (*hash_of)(void*, uint64_t),
+                                   void *ctx,
+                                   struct PnCacheStamp *out,
+                                   size_t *live,
+                                   size_t *changed,
+                                   uint64_t *dead);
+
+/**
+ * # Safety
+ * keep and run cover nk and nr entries respectively, or may be null for zero.
+ * len is writable. The caller frees the returned text with free.
+ */
+char *pn_pck_format(uint64_t lib,
+                    uint64_t dead,
+                    const struct PnStampEntry *keep,
+                    size_t nk,
+                    const struct PnStampEntry *run,
+                    size_t nr,
+                    size_t *len);
 
 /**
  * C ABI of [`subgroup_rows`]: 1 or 0 (also for a null `w` or a panic).

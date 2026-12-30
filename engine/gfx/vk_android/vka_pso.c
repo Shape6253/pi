@@ -224,7 +224,7 @@ static int layout_slow(vka_shader *const sh[VKA_NSTAGE], int compute, vka_layout
 // ---------- The pipeline cache ----------
 // DM_VK_PCACHE (restart): unset = $DM_TEMP/vk_pipelines[-<driver>]-fp0.bin (VKA_PCACHE_GEN); path = that file; 0 = cold run (nothing read/saved). DM_VK_GUEST_FPCR=1 keeps no file.
 // Earlier-generation files (vk_pipelines[-<driver>].bin, pre-2026-11-08 FPCR) and their stamps are removed on open. Before 2026-11-03 "0" opened a file named "0" in cwd.
-// The file is kept for one shader library at a time: its stamp <file>.lib (vka_pckeep.h; written with each save) names the library it was saved with (vka_shader_lib_id) and
+// The file is kept for one shader library at a time: its stamp <file>.lib (rt-pso/src/stamp.rs; written with each save) names the library it was saved with (vka_shader_lib_id) and
 // lists the shaders whose pipelines it holds with their entry hashes. A file of another library is read when its shaders are mostly byte for byte the same in this one
 // (a restamped library, a delta update): the stale shaders it holds (changed or dropped since) may be at most DM_VK_PCACHE_KEEP percent (restart; default 50; 0 = a file of
 // another library is never read) of the live ones, counted over every update the file was carried across; otherwise, or with no stamp, the run starts empty and its first
@@ -235,7 +235,7 @@ static int layout_slow(vka_shader *const sh[VKA_NSTAGE], int compute, vka_layout
 // library update started empty, and the first start after one waited minutes for its pipelines (peanuts-docs/reference/memory.md "A shader library update that threw the
 // pipeline cache away")
 static uint64_t g_pc_lib;   // the library this run's cache file is stamped with (0: none known; no stamp written)
-static vka_pck_stamp g_pck;   // the shaders the file was read with that this library has the same, and the stale estimate (the stamp's; written again with this run's)
+static PnCacheStamp g_pck;   // the shaders the file was read with that this library has the same, and the stale estimate (the stamp's; written again with this run's)
 static uint64_t pck_hash_of(void *ctx, uint64_t key) { (void)ctx; return vka_shader_content(key); }
 static VkPipelineCache g_pc; static char g_pc_path[1024], g_pw_path[1100]; static uint64_t g_made, g_saved_at, g_save_ns; static double g_create_ms;
 static size_t g_pc_bytes;   // the pipeline cache file's size at its last read or save (vka_pso_save)
@@ -280,6 +280,9 @@ static void pw_path(char *out, size_t n) {
 static void *saver_main(void *a);
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;   // one save at a time (the saver thread, a forced save)
 static pthread_mutex_t g_sv_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sv_cv = PTHREAD_COND_INITIALIZER; static int g_sv_want, g_sv_up;
+static int cache_matches(const void *header, size_t bytes) {
+    return pn_pso_cache_matches(header, bytes, V.props.vendorID, V.props.deviceID, V.props.pipelineCacheUUID);
+}
 static void pc_open_once(void) {
     const char *e = pso_str(PSO_STR_PCACHE), *t = pso_str(PSO_STR_TEMP), *home = pso_str(PSO_STR_HOME);
     int pc_off = PSO_CFG_GET(pcache_disabled, false) || (e && !strcmp(e, "0"));
@@ -304,19 +307,18 @@ static void pc_open_once(void) {
         if (sz > 32 && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz) n = (size_t)sz;
         fclose(f);
         // The header names the device: a cache of another driver is dropped here (the driver would ignore it too)
-        uint32_t hl, ver, vendor, devid; uint8_t uuid[VK_UUID_SIZE];
-        if (n) { memcpy(&hl, data, 4); memcpy(&ver, (uint8_t *)data + 4, 4); memcpy(&vendor, (uint8_t *)data + 8, 4); memcpy(&devid, (uint8_t *)data + 12, 4); memcpy(uuid, (uint8_t *)data + 16, VK_UUID_SIZE);
-                 if (hl < 32 || ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vendor != V.props.vendorID || devid != V.props.deviceID || memcmp(uuid, V.props.pipelineCacheUUID, VK_UUID_SIZE)) { VLOG("pipeline cache %s is another driver's: started empty", g_pc_path); n = 0; } }
+        if (n && !cache_matches(data, n)) {
+            VLOG("pipeline cache %s is another driver's or invalid: started empty", g_pc_path);
+            n = 0;
+        }
     }
     g_pc_lib = g_pc_path[0] ? vka_shader_lib_id() : 0;
     memset(&g_pck, 0, sizeof g_pck);
     if (n && g_pc_lib) {   // the stamp: the library the file was saved with and the shaders it holds
         char sp[1100]; snprintf(sp, sizeof sp, "%s.lib", g_pc_path);
-        char *sb = NULL; long sl = 0; FILE *sf = fopen(sp, "rb");
-        if (sf) { fseek(sf, 0, SEEK_END); sl = ftell(sf); fseek(sf, 0, SEEK_SET); if (sl > 0 && sl < (64l << 20) && (sb = malloc((size_t)sl)) && fread(sb, 1, (size_t)sl, sf) != (size_t)sl) sl = 0; fclose(sf); }
-        vka_pck_stamp old; vka_pck_parse(sb ? sb : "", sb ? (size_t)sl : 0, &old); free(sb);
+        PnCacheStamp old = pn_pck_load(sp);
         int keep = PSO_CFG_GET(pcache_keep_pct, 50); size_t live, changed; uint64_t dead; uint64_t t0 = now_ns();
-        int d = vka_pck_decide(&old, g_pc_lib, keep, pck_hash_of, NULL, &g_pck, &live, &changed, &dead);
+        PnStampDecision d = pn_pck_decide(&old, g_pc_lib, keep, pck_hash_of, NULL, &g_pck, &live, &changed, &dead);
         double ms = (now_ns() - t0) / 1e6;
         switch (d) {
         case VKA_PCK_CARRIED:
@@ -329,7 +331,7 @@ static void pc_open_once(void) {
         case VKA_PCK_STALE:
             VLOG("pipeline cache %s (%zu bytes) is of another shader library: started empty, %zu of the %zu shaders it lists are the same in this one, %llu stale (changed or "
                  "dropped by this and earlier updates), over DM_VK_PCACHE_KEEP=%d%% of them; the next save replaces it (%.0f ms)", g_pc_path, n, live, old.n,
-                 (unsigned long long)(old.dead + changed), keep, ms); n = 0; break;
+                 (unsigned long long)(changed > UINT64_MAX - old.dead ? UINT64_MAX : old.dead + changed), keep, ms); n = 0; break;
         case VKA_PCK_OFF:
             VLOG("pipeline cache %s (%zu bytes) is of another shader library: started empty (DM_VK_PCACHE_KEEP=0; the next save replaces it)", g_pc_path, n); n = 0; break;
         case VKA_PCK_NO_STAMP:
@@ -337,12 +339,12 @@ static void pc_open_once(void) {
                  "save replaces it)", g_pc_path, n); n = 0; break;
         default: break;
         }
-        if (!vka_pck_reads(d)) vka_pck_free(&g_pck);
-        vka_pck_free(&old);
+        if (!pn_pck_reads(d)) pn_pck_free(&g_pck);
+        pn_pck_free(&old);
     }
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = n ? data : NULL};
     VkResult r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &g_pc);
-    if (r && n) { ci.initialDataSize = 0; ci.pInitialData = NULL; r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &g_pc); vka_pck_free(&g_pck); n = 0; }   // (started empty after all)
+    if (r && n) { ci.initialDataSize = 0; ci.pInitialData = NULL; r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &g_pc); pn_pck_free(&g_pck); n = 0; }   // (started empty after all)
     if (!r) __atomic_store_n(&g_pc_bytes, n, __ATOMIC_RELAXED);   // g_pc_bytes
     if (r) { g_pc = VK_NULL_HANDLE; VRED("vkCreatePipelineCache %d: pipelines are built without a cache", r); }
     else VLOG("pipeline cache %s: %zu bytes read (its stamp lists %zu shaders, %llu stale)", g_pc_path[0] ? g_pc_path : pc_off ? "(none: DM_VK_PCACHE=0)" : vka_fp_guest() ? "(none: DM_VK_GUEST_FPCR=1)" : "(not kept: no DM_TEMP or HOME)", n,
@@ -402,8 +404,8 @@ static void save_now(void) {
                 // Its stamp after it: the shaders it was read with that this library keeps, and those this run made. Written whole or not at all (a stamp that
                 // cannot be written is removed, and the next run starts empty)
                 char sp[1100], st[1200]; snprintf(sp, sizeof sp, "%s.lib", g_pc_path); snprintf(st, sizeof st, "%s.lib.tmp", g_pc_path);
-                size_t nr = 0, tl = 0; vka_pck_ent *run = g_pc_lib ? vka_shader_made(&nr) : NULL;
-                char *txt = g_pc_lib ? vka_pck_format(g_pc_lib, g_pck.dead, g_pck.ent, g_pck.n, run, nr, &tl) : NULL; free(run);
+                size_t nr = 0, tl = 0; PnStampEntry *run = g_pc_lib ? vka_shader_made(&nr) : NULL;
+                char *txt = g_pc_lib ? pn_pck_format(g_pc_lib, g_pck.dead, g_pck.ent, g_pck.n, run, nr, &tl) : NULL; free(run);
                 if (!pc_write_atomic(sp, st, txt, tl)) unlink(sp);   // a failed stamp invalidates the newly replaced cache
                 free(txt);
             }
@@ -867,7 +869,6 @@ static VkPipelineCache g_pcl_dt; static _Atomic int g_pcl_ig;
 enum { PP_MAX_SHARDS = 256, PP_SHARD_LRU_LOW = 2, PP_SHARD_LRU_HIGH = 4 };
 typedef struct {
     char path[1200];
-    uint32_t idx;
     size_t bytes;
     _Atomic uint64_t last_used;
     uint8_t merged;
@@ -889,18 +890,7 @@ static int shard_open_file(const char *path, size_t *out_bytes, VkPipelineCache 
     size_t n = 0;
     void *d = pl_slurp(path, &n, PL_MAX_BYTES);
     if (!d || n <= 32) { free(d); return 0; }
-    uint32_t hl, ver, vendor, devid;
-    uint8_t uuid[VK_UUID_SIZE];
-    memcpy(&hl, d, 4);
-    memcpy(&ver, (uint8_t *)d + 4, 4);
-    memcpy(&vendor, (uint8_t *)d + 8, 4);
-    memcpy(&devid, (uint8_t *)d + 12, 4);
-    memcpy(uuid, (uint8_t *)d + 16, VK_UUID_SIZE);
-    if (hl < 32 || ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vendor != V.props.vendorID ||
-        devid != V.props.deviceID || memcmp(uuid, V.props.pipelineCacheUUID, VK_UUID_SIZE)) {
-        free(d);
-        return 0;
-    }
+    if (!cache_matches(d, n)) { free(d); return 0; }
     VkPipelineCache c = VK_NULL_HANDLE;
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = d};
     VkResult r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &c);
@@ -1423,15 +1413,7 @@ static size_t *g_pw_offsets; static uint32_t g_pw_limit, g_pw_mesh_count;   // o
 static _Atomic uint32_t g_pw_next, g_pw_next_mesh, g_pw_tix, g_pw_done, g_pw_made, g_pw_had, g_pw_bad; static uint64_t g_pw_t0; static uint32_t g_pw_seed_n;
 static size_t pw_size(const pwrec *r) { return vka_pw_size(r); }
 static int pw_set_add(uint64_t h) {   // 1 = new
-    if (!h) h = 1;
-    if (2 * (g_pw_setn + 1) > g_pw_setcap) {
-        size_t nc = g_pw_setcap ? 2 * g_pw_setcap : 1024; uint64_t *n = calloc(nc, sizeof *n); if (!n) return 0;
-        for (size_t i = 0; i < g_pw_setcap; i++) if (g_pw_set[i]) { size_t j = g_pw_set[i] & (nc - 1); while (n[j]) j = (j + 1) & (nc - 1); n[j] = g_pw_set[i]; }
-        free(g_pw_set); g_pw_set = n; g_pw_setcap = nc;
-    }
-    size_t j = h & (g_pw_setcap - 1);
-    for (; g_pw_set[j]; j = (j + 1) & (g_pw_setcap - 1)) if (g_pw_set[j] == h) return 0;
-    g_pw_set[j] = h; g_pw_setn++; return 1;
+    return pn_pw_set_insert(&g_pw_set, &g_pw_setcap, &g_pw_setn, h);
 }
 // Every record is kept in memory for the run (the loaded ones first, then the new ones); DM_VK_PREWARM_KEEP applies when the list is written (pw_save keeps the newest).
 // The cap was checked here against the count including the loaded records, so a list that had reached it took no new key ever again: it froze
@@ -1509,10 +1491,12 @@ static int pw_save(void) {   // the saver thread or a forced save: the list when
     size_t len = 0; uint32_t n = 0; uint8_t *out = malloc(sizeof(pwhdr2) + g_pw_len);
     if (!out) { pthread_mutex_unlock(&g_pw_mu); return -1; }
     // At most DM_VK_PREWARM_KEEP records, the newest: the oldest loaded ones go first (a key no run has needed for a while)
-    uint32_t good = 0; for (size_t o = 0; o < g_pw_len;) { pwrec r; memcpy(&r, g_pw_buf + o, sizeof r); if (!r.bad) good++; o += pw_size(&r); }
-    uint32_t keep = PSO_LIVE_GET(prewarm_keep, 16384u); uint32_t drop = keep > 0 && good > keep ? good - keep : 0;
-    for (size_t o = 0; o < g_pw_len;) { pwrec r; memcpy(&r, g_pw_buf + o, sizeof r); size_t sz = pw_size(&r);
-        if (!r.bad) { if (drop) drop--; else { memcpy(out + sizeof(pwhdr2) + len, g_pw_buf + o, sz); len += sz; n++; } } o += sz; }
+    _Static_assert(sizeof(pwrec) == 48 && offsetof(pwrec, bad) == 1 && offsetof(pwrec, klen) == 4, "rt-pso prewarm record");
+    if (!pn_pso_prewarm_save(g_pw_buf, g_pw_len, PSO_LIVE_GET(prewarm_keep, 16384u), out + sizeof(pwhdr2), &len, &n)) {
+        free(out);
+        pthread_mutex_unlock(&g_pw_mu);
+        return -1;
+    }
     g_pw_dirty = 0;
     pthread_mutex_unlock(&g_pw_mu);
     pwhdr2 h; memset(&h, 0, sizeof h); memcpy(h.magic, VKA_PW_MAGIC2, 8); h.gkey_size = sizeof(vka_gkey); h.n = n; h.layout = vka_pw_layout(); memcpy(out, &h, sizeof h);
@@ -1543,7 +1527,7 @@ static pn_sw_ent *g_sw_old; static size_t g_sw_oldn;   // the file as read: the 
 static uint64_t *g_sw_run; static size_t g_sw_runcap, g_sw_runn;   // this run's records used (under g_sw_mu)
 static _Atomic uint32_t g_sw_learned;   // of them, made while the game ran (not ahead)
 static uint32_t g_sw_next;   // the entries the last save wrote, or the file's: what the next start makes first (under g_sw_mu)
-static uint8_t *g_sw_mark;   // pw_start's order: 1 where it holds a record the runs before used (sw_step)
+static PnPrewarmOrder g_sw_order;   // immutable while prewarm workers run
 // The transform feedback capture pipelines (engine/peanuts/peanuts_swtf.h, <list>.<driver>.tf): the list never takes them (a capture variant's modules carry the layout
 // the game's program notes while it runs, vka_tf.c), so each is kept with its layout, and the next start makes its variant (vka_tf_learned) and pipeline first, before
 // the game starts; a draw's first use checks that this run's program notes the same layout. Each has an entry in the .hot file too and ages out with it
@@ -1661,31 +1645,27 @@ void vka_pso_watch_learn(int on) {
     }
     pthread_mutex_unlock(&g_pw_mu);
 }
-// pw_start: the loaded records the runs before used go first in their kind's part, in the list's order (pn_sw_order); with only (a driver that does not prewarm),
-// none of the others. *n and *nm follow. Returns their count; 0 and the order upstream's when not learning
-static uint32_t sw_order(size_t *offs, uint32_t *n, uint32_t *nm, int only) {
-    if (!sw_on() || !*n) return 0;
+// Each worker range starts with the records used on earlier runs. Limit the list after ordering.
+static PnPrewarmOrder sw_order(size_t *offs, uint32_t n, uint32_t nm, uint32_t max, int only) {
+    if (!sw_on() || !n) return pn_pso_prewarm_order(offs, NULL, n, nm, max, only);
     pthread_mutex_lock(&g_sw_mu);
     uint64_t *set = NULL; size_t cap = 0, cnt = 0;
     for (size_t i = 0; i < g_sw_oldn; i++) pn_sw_set_add(&set, &cap, &cnt, g_sw_old[i].h);
     pthread_mutex_unlock(&g_sw_mu);
-    uint8_t *hot = cnt ? calloc(*n, 1) : NULL, *mark = hot ? calloc(*n, 1) : NULL; uint32_t *order = mark ? malloc(*n * sizeof *order) : NULL;
-    size_t *was = order ? malloc(*n * sizeof *was) : NULL;
-    uint32_t hn = 0;
-    if (was) {
-        for (uint32_t i = 0; i < *n; i++) { pwrec r; memcpy(&r, g_pw_load + offs[i], sizeof r); hot[i] = (uint8_t)pn_sw_set_has(set, cap, vka_pw_hash(&r, g_pw_load + offs[i] + sizeof r)); }
-        memcpy(was, offs, *n * sizeof *was);
-        uint32_t m = pn_sw_order(hot, *n, nm, only, order, mark, &hn);
-        for (uint32_t i = 0; i < m; i++) offs[i] = was[order[i]];
-        *n = m;
-        free(g_sw_mark); g_sw_mark = mark; mark = NULL;
+    uint8_t *hot = cnt ? malloc(n) : NULL;
+    if (hot) for (uint32_t i = 0; i < n; i++) {
+        pwrec r; memcpy(&r, g_pw_load + offs[i], sizeof r);
+        hot[i] = (uint8_t)pn_sw_set_has(set, cap, vka_pw_hash(&r, g_pw_load + offs[i] + sizeof r));
     }
-    free(hot); free(mark); free(order); free(was); free(set);
-    return hn;
+    free(set);
+    PnPrewarmOrder order = pn_pso_prewarm_order(offs, hot, n, nm, max, only);
+    free(hot);
+    return order;
 }
 static void sw_step(uint32_t *cur) {   // pw_main, after each record: the start's count while it waits for the threads, and one of those done
     if (atomic_load(&g_pw_counting)) atomic_fetch_add(&g_pw_processed, 1);
-    if (*cur != UINT32_MAX && g_sw_mark && *cur < g_pw_limit && g_sw_mark[*cur]) atomic_fetch_add(&g_sw_hot_done, 1);
+    if (*cur < g_sw_order.hot_mesh || (*cur >= g_sw_order.mesh && *cur - g_sw_order.mesh < g_sw_order.hot_other))
+        atomic_fetch_add(&g_sw_hot_done, 1);
     *cur = UINT32_MAX;
 }
 // vka_pso_prepare_launch: the start waits for those records only; the threads go on with the rest of the list in the background (where the driver prewarms it)
@@ -1946,7 +1926,6 @@ static void *pw_main(void *a) {
     }
     if (atomic_fetch_add(&g_pw_done, 1) + 1 == (uint32_t)g_pw_threads) {
         free(g_pw_offsets);   // PEANUTS: the last worker releases the shared list
-        free(g_sw_mark); g_sw_mark = NULL;   // PEANUTS: and Smoother next start's marks
         if (pn_guard_leave(PN_GUARD_PREWARM)) VLOG("%s", pn_guard_line());
         VLOG("prewarm: %u of %u pipeline keys in %.1f s on %d threads: %u made, %u already there, %u dropped (shaders no longer in the library, another device's keys); the frame path waited %.0f ms for them; "
              "threads waited %.1f s for memory (DM_VK_PREWARM_MEM_MB), %.1f s for a long compile (VKPG_HEAVY_MS)",
@@ -1973,7 +1952,7 @@ static void pw_start(int wait) {
     max = pn_pso_prewarm_cap_for_ram(max, pn_env_get("DM_VK_PREWARM_MAX") != NULL, total_ram_mb());
     if (nt <= 0 || !g_pw_load_n || !max) { if (g_pw_load_n) VLOG("prewarm: off (%s): %u keys not made ahead", prewarm_set ? "DM_VK_PREWARM=0" : "the HAL's default (Qualcomm's driver before 512.800) or the guard (DM_VK_ADAPT); DM_VK_PREWARM=4 on", g_pw_load_n); return; }
     g_pw_limit = max < g_pw_load_n ? max : g_pw_load_n;
-    if (sw_on()) g_pw_limit = g_pw_load_n;   // Smoother next start: every record ordered, the cap after sw_order (the runs before's records are never the ones it cuts)
+    if (sw_on()) g_pw_limit = g_pw_load_n;   // Smoother next start: every record ordered, sw_order caps each startup list after prioritizing earlier runs
     g_pw_offsets = malloc(g_pw_limit * sizeof *g_pw_offsets);
     if (!g_pw_offsets) return;
     // Mesh first (compiled by one worker), then compute, then graphics. Within each kind keep the first-use order.
@@ -1991,9 +1970,10 @@ static void pw_start(int wait) {
     g_pw_limit = iout;
     // Smoother next start (learning on): the records the runs before used first, and the start waits for them alone (sw_wait_hot), with a cold
     // pipeline cache too; on a driver that does not prewarm, only those are made
-    g_sw_hot_n = sw_order(g_pw_offsets, &g_pw_limit, &g_pw_mesh_count, sw_only);
-    if (g_pw_limit > max) { g_pw_limit = max; if (g_pw_mesh_count > max) g_pw_mesh_count = max; }
-    if (g_sw_mark) { uint32_t c = 0; for (uint32_t i = 0; i < g_pw_limit; i++) c += g_sw_mark[i]; g_sw_hot_n = c; }
+    g_sw_order = sw_order(g_pw_offsets, g_pw_limit, g_pw_mesh_count, max, sw_only);
+    g_pw_limit = g_sw_order.count;
+    g_pw_mesh_count = g_sw_order.mesh;
+    g_sw_hot_n = g_sw_order.hot_mesh + g_sw_order.hot_other;
     g_sw_hot_n += g_sw_tf_n;   // (the capture pipelines are the runs before's too: made first, waited for)
     g_sw_only = sw_only; g_sw_wait = g_pw_startup && g_sw_hot_n > 0;
     if (g_sw_wait) wait = 0;   // (a cold cache too: the start waits for those, the rest is made in the background)
@@ -2361,13 +2341,7 @@ static int shard_header_ok(const char *path, size_t *out_bytes) {
     if (!fseek(f, 0, SEEK_END)) {
         long sz = ftell(f);
         if (sz > 32 && (size_t)sz < PL_MAX_BYTES && !fseek(f, 0, SEEK_SET) && fread(hdr, 1, sizeof hdr, f) == sizeof hdr) {
-            uint32_t hl, ver, vendor, devid;
-            memcpy(&hl, hdr, 4);
-            memcpy(&ver, hdr + 4, 4);
-            memcpy(&vendor, hdr + 8, 4);
-            memcpy(&devid, hdr + 12, 4);
-            if (hl >= 32 && ver == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && vendor == V.props.vendorID &&
-                devid == V.props.deviceID && !memcmp(hdr + 16, V.props.pipelineCacheUUID, VK_UUID_SIZE)) {
+            if (cache_matches(hdr, (size_t)sz)) {
                 if (out_bytes) *out_bytes = (size_t)sz;
                 ok = 1;
             }
@@ -2375,11 +2349,6 @@ static int shard_header_ok(const char *path, size_t *out_bytes) {
     }
     fclose(f);
     return ok;
-}
-static int shard_cmp(const void *a, const void *b) {
-    uint32_t x = ((const pp_shard_ent *)a)->idx;
-    uint32_t y = ((const pp_shard_ent *)b)->idx;
-    return x < y ? -1 : x > y ? 1 : 0;
 }
 static void shard_discover(size_t *out_total_bytes) {
     *out_total_bytes = 0;
@@ -2400,30 +2369,29 @@ static void shard_discover(size_t *out_total_bytes) {
     size_t blen = strlen(base);
     DIR *d = opendir(dir);
     if (!d) return;
+    // The writer emits one canonical name per index. Walk occupied slots in
+    // order without sorting large entries containing atomic fields.
+    uint8_t present[PP_MAX_SHARDS] = {0};
     struct dirent *de;
     while ((de = readdir(d))) {
-        const char *nm = de->d_name;
-        if (strncmp(nm, base, blen) || nm[blen] != '.' || nm[blen + 1] != 's') continue;
-        const char *p = nm + blen + 2;
-        if (*p < '0' || *p > '9') continue;
-        char *end = NULL;
-        unsigned long idx = strtoul(p, &end, 10);
-        if (!end || strcmp(end, ".bin") || idx >= PP_MAX_SHARDS) continue;
-        if (g_nshards >= PP_MAX_SHARDS) break;
+        if (strncmp(de->d_name, base, blen)) continue;
+        int idx = pn_pso_shard_index(de->d_name + blen, PP_MAX_SHARDS);
+        if (idx >= 0) present[idx] = 1;
+    }
+    closedir(d);
+    for (unsigned idx = 0; idx < PP_MAX_SHARDS; idx++) {
+        if (!present[idx]) continue;
         char full[1200];
-        if (snprintf(full, sizeof full, "%s/%s", dir, nm) >= (int)sizeof full) continue;
-        size_t sz = 0;
+        snprintf(full, sizeof full, "%s.s%04u.bin", g_pcl_path, idx);
+        size_t sz;
         if (!shard_header_ok(full, &sz)) continue;
         pp_shard_ent *e = &g_shards[g_nshards++];
         memset(e, 0, sizeof *e);
         snprintf(e->path, sizeof e->path, "%s", full);
-        e->idx = (uint32_t)idx;
         e->bytes = sz;
         *out_total_bytes += sz;
+        g_pcl_shard_next = idx + 1;
     }
-    closedir(d);
-    if (g_nshards > 1) qsort(g_shards, (size_t)g_nshards, sizeof g_shards[0], shard_cmp);
-    if (g_nshards > 0) g_pcl_shard_next = g_shards[g_nshards - 1].idx + 1;
 }
 // the pixel-input cover pairs (vka_ppcover.h) are prepared by default: their vertex shaders' parts are reused by the real programs' background builds. Hyrule
 // Warriors: Age of Calamity unseeded on the AYN Thor (2026-12-06): with them 22 misses, 681 draws skipped, longest wait 91 ms, ~7 ms a background build; without
@@ -2586,10 +2554,8 @@ static void pcl_open(void) {
     if (g_pcl_path[0]) snprintf(g_pcd_path, sizeof g_pcd_path, "%s.delta", g_pcl_path);
     size_t dn = 0; void *dd = g_pcl ? pl_slurp(g_pcd_path, &dn, PL_MAX_BYTES) : NULL; int dok = 0;
     if (dd && dn > 32 && vk.vkMergePipelineCaches && vk.vkDestroyPipelineCache) {
-        uint32_t hl, ver, vendor, devid; uint8_t uuid[VK_UUID_SIZE];
-        memcpy(&hl, dd, 4); memcpy(&ver, (uint8_t *)dd + 4, 4); memcpy(&vendor, (uint8_t *)dd + 8, 4); memcpy(&devid, (uint8_t *)dd + 12, 4); memcpy(uuid, (uint8_t *)dd + 16, VK_UUID_SIZE);
         VkPipelineCache tmp = VK_NULL_HANDLE; VkPipelineCacheCreateInfo di = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = dn, .pInitialData = dd};
-        if (hl >= 32 && ver == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && vendor == V.props.vendorID && devid == V.props.deviceID && !memcmp(uuid, V.props.pipelineCacheUUID, VK_UUID_SIZE)
+        if (cache_matches(dd, dn)
             && !vk.vkCreatePipelineCache(V.dev, &di, NULL, &tmp)) {
             dok = !vk.vkMergePipelineCaches(V.dev, g_pcl, 1, &tmp);
             vk.vkDestroyPipelineCache(V.dev, tmp, NULL);
@@ -3022,7 +2988,6 @@ static int pp_shard_flush(int up, int create_next, int mark_stamp, uint32_t fall
                                 pp_shard_ent *e = &g_shards[g_nshards++];
                                 memset(e, 0, sizeof *e);
                                 snprintf(e->path, sizeof e->path, "%s", spath);
-                                e->idx = idx;
                                 e->bytes = n;
                             }
                             pthread_rwlock_unlock(&g_pcl_rw);

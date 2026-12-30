@@ -257,6 +257,11 @@ enum PnEpochGateId
      * Epoch 3 (Vulkan): build uniform shadows from the previous clean shadow in the pass (`DM_VK_UB_INC`).
      */
     PnEpochGateId_VkUbInc = 15,
+    /**
+     * Epoch 4 (Vulkan): a pixel shader's quad shuffles through fine derivatives where the fragment stage has no
+     * subgroup operations (`DM_VK_QUAD_DERIV`).
+     */
+    PnEpochGateId_VkQuadDeriv = 16,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -1058,6 +1063,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) tbuf_copy;
     /**
+     * `DM_VK_TBUF_HOT`: IEEE-754 f32 bits for adaptive hot texel buffer bypass (`0` = off default, `1` = 8 MiB cap, `N` = N KiB up to 64 MiB).
+     */
+    PN_ATOMIC(uint32_t) tbuf_hot_kb_bits;
+    /**
      * `DM_VK_TBUF_LOG`: max texel buffer diagnostic log lines (default `0`).
      */
     PN_ATOMIC(int32_t) tbuf_log_lines;
@@ -1533,6 +1542,10 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(bool) gpu_floor_adpf;
     /**
+     * `DM_VK_GPU_FLOOR_SMOOTH`: smooth 60 Hz host-DCVS hysteresis (default `false`).
+     */
+    PN_ATOMIC(bool) gpu_floor_smooth;
+    /**
      * `DM_VK_GPL_PROBE`: probe refused pre-rasterization GPLs (default `false`).
      */
     PN_ATOMIC(bool) gpl_probe;
@@ -1868,6 +1881,10 @@ typedef struct PnLiveControls {
      * `DM_VK_DEPTH_OFF_OP`: the depth compare op a draw with depth testing off gets: `-1` the default (`ALWAYS`), `0` the game's own op (as before 0.1.5), `1` `ALWAYS`.
      */
     PN_ATOMIC(int32_t) depth_off_op;
+    /**
+     * `DM_VK_DEPTH_EQ_RELAX`: relax `NVN_DEPTH_FUNC_EQUAL` to `NVN_DEPTH_FUNC_LEQUAL` for non-depth-writing draws: `-1` = HAL default (`depth_eq_relax`), `0` = off, `1` = on.
+     */
+    PN_ATOMIC(int32_t) depth_eq_relax;
     /**
      * `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, B1, the inline update copy's barrier taken by the pass end's, B2, inline updates deferred past a pass end a draw causes, and B3, a pass end's barrier left pending for the command after it): `-1` = the default, B1, B2 and B3 on every GPU (`pn_rg_rules`), `0` = none.
      */
@@ -2638,6 +2655,12 @@ typedef struct PnShaderConfig {
      * `DM_VK_QUAD_SHFL`: `-1` = auto (`driver == Turnip`), `0` = off, `1` = on.
      */
     int32_t quad_shfl;
+    /**
+     * `DM_VK_QUAD_DERIV`: `-1` = epoch gate `VkQuadDeriv` (resolved here by `apply_epoch_gates`), `0` = off, `1` = on:
+     * where the fragment stage has no subgroup operations, a pixel shader's quad shuffles and lane reads go through
+     * fine derivatives.
+     */
+    bool quad_deriv;
     /**
      * `DM_VK_IMG_DECL`: `-1` = auto (`driver != QCOM`), `0` = off, `1` = on.
      */

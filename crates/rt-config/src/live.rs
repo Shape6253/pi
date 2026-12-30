@@ -156,6 +156,8 @@ pub struct PnLiveControls {
     pub tbuf_mode: AtomicI32,
     /// `DM_VK_TBUF_COPY`: `-1` = profile `!DM_GAME_TBUF_COPY_OFF`, `0` = in-place, `1` = copy.
     pub tbuf_copy: AtomicI32,
+    /// `DM_VK_TBUF_HOT`: IEEE-754 f32 bits for adaptive hot texel buffer bypass (`0` = off default, `1` = 8 MiB cap, `N` = N KiB up to 64 MiB).
+    pub tbuf_hot_kb_bits: AtomicU32,
     /// `DM_VK_TBUF_LOG`: max texel buffer diagnostic log lines (default `0`).
     pub tbuf_log_lines: AtomicI32,
     /// `DM_VK_PUSH_DELTA`: `-1` = auto (`Turnip || Qcom`), `0` = full push, `1` = delta.
@@ -400,6 +402,8 @@ pub struct PnLiveControls {
     pub done_last: AtomicBool,
     /// `DM_VK_GPU_FLOOR_ADPF`: allow ADPF GPU clock floor fallback (default `true`).
     pub gpu_floor_adpf: AtomicBool,
+    /// `DM_VK_GPU_FLOOR_SMOOTH`: smooth 60 Hz host-DCVS hysteresis (default `false`).
+    pub gpu_floor_smooth: AtomicBool,
     /// `DM_VK_GPL_PROBE`: probe refused pre-rasterization GPLs (default `false`).
     pub gpl_probe: AtomicBool,
     /// `DM_VK_GPL_OPT`: build optimized pipelines in background for linked GPLs (default `true`).
@@ -568,6 +572,8 @@ pub struct PnLiveControls {
     pub mem_lifetime: AtomicI32,
     /// `DM_VK_DEPTH_OFF_OP`: the depth compare op a draw with depth testing off gets: `-1` the default (`ALWAYS`), `0` the game's own op (as before 0.1.5), `1` `ALWAYS`.
     pub depth_off_op: AtomicI32,
+    /// `DM_VK_DEPTH_EQ_RELAX`: relax `NVN_DEPTH_FUNC_EQUAL` to `NVN_DEPTH_FUNC_LEQUAL` for non-depth-writing draws: `-1` = HAL default (`depth_eq_relax`), `0` = off, `1` = on.
+    pub depth_eq_relax: AtomicI32,
     /// `DM_VK_RG_RULES`: the render graph's rules the replay applies (`PN_RG_RULE_*` bits of `pn_rendergraph.h`; applied today: L2, queued clears folded into the load op, B1, the inline update copy's barrier taken by the pass end's, B2, inline updates deferred past a pass end a draw causes, and B3, a pass end's barrier left pending for the command after it): `-1` = the default, B1, B2 and B3 on every GPU (`pn_rg_rules`), `0` = none.
     pub rg_rules: AtomicI32,
     /// `DM_VK_UPLOAD_MT_BCN`: the upload helper threads (`DM_VK_UPLOAD_MT`) also take big BCn textures that the GPU cannot sample, each deswizzling and decoding its rows on the CPU: `-1` = HAL default (`upload_mt_bcn`), `0` = off (the replay thread decodes them alone), `1` = on.
@@ -665,6 +671,7 @@ impl PnLiveControls {
             lrz_touch: AtomicU32::new(0),
             tbuf_mode: AtomicI32::new(1),
             tbuf_copy: AtomicI32::new(-1),
+            tbuf_hot_kb_bits: AtomicU32::new(0.0f32.to_bits()),
             tbuf_log_lines: AtomicI32::new(0),
             push_delta: AtomicI32::new(-1),
             mesh_prepass_skip: AtomicI32::new(-1),
@@ -768,6 +775,7 @@ impl PnLiveControls {
             tl_poll: AtomicBool::new(false),
             done_last: AtomicBool::new(false),
             gpu_floor_adpf: AtomicBool::new(true),
+            gpu_floor_smooth: AtomicBool::new(false),
             gpl_probe: AtomicBool::new(false),
             gpl_opt: AtomicBool::new(true),
             pso_prefetch: AtomicBool::new(true),
@@ -850,6 +858,7 @@ impl PnLiveControls {
             vmirror: AtomicI32::new(-1),
             mem_lifetime: AtomicI32::new(-1),
             depth_off_op: AtomicI32::new(-1),
+            depth_eq_relax: AtomicI32::new(-1),
             rg_rules: AtomicI32::new(-1),
             upload_mt_bcn: AtomicI32::new(-1),
         }
@@ -1164,6 +1173,9 @@ impl PnLiveControls {
                 let ms = v.and_then(parse_c_f32).unwrap_or(0.5);
                 self.gpu_floor_over_ms_bits.store(ms.to_bits(), Ordering::Release);
             }
+            "DM_VK_GPU_FLOOR_SMOOTH" => {
+                self.gpu_floor_smooth.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
+            }
             "DM_VK_GPU_FLOOR_LOG" => {
                 let lv = v.and_then(parse_c_u32).unwrap_or(0);
                 self.gpu_floor_log.store(lv, Ordering::Release);
@@ -1295,6 +1307,10 @@ impl PnLiveControls {
             }
             "DM_VK_TBUF_COPY" => {
                 self.tbuf_copy.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
+            "DM_VK_TBUF_HOT" => {
+                let kb = v.and_then(parse_c_f32).unwrap_or(1.0);
+                self.tbuf_hot_kb_bits.store(kb.to_bits(), Ordering::Release);
             }
             "DM_VK_TBUF_LOG" => {
                 let n = v.and_then(parse_c_i32).unwrap_or(0);
@@ -1525,6 +1541,9 @@ impl PnLiveControls {
             }
             "DM_VK_DEPTH_OFF_OP" => {
                 self.depth_off_op.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
+            "DM_VK_DEPTH_EQ_RELAX" => {
+                self.depth_eq_relax.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
             "DM_VK_RG_SHADOW" => {
                 self.rg_shadow.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
@@ -1944,6 +1963,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_GPU_FLOOR_HI",
     "DM_VK_GPU_FLOOR_LO",
     "DM_VK_GPU_FLOOR_OVER",
+    "DM_VK_GPU_FLOOR_SMOOTH",
     "DM_VK_GPU_FLOOR_LOG",
     "PN_GPU_FLOOR_BEAT",
     "PN_GPU_FLOOR_BEAT_MS",
@@ -1984,6 +2004,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_TBUF",
     "DM_VK_TBUF_GW",
     "DM_VK_TBUF_COPY",
+    "DM_VK_TBUF_HOT",
     "DM_VK_TBUF_LOG",
     "DM_VK_SB_GW",
     "DM_VK_TEXU_ELEM",
@@ -2114,6 +2135,7 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_RG_RULES",
     "DM_VK_READBACK_LOG",
     "DM_VK_DEPTH_OFF_OP",
+    "DM_VK_DEPTH_EQ_RELAX",
 ];
 
 /// Initializes `out` in-place with safe cool default `PnLiveControls` (no-op if `out` is null).

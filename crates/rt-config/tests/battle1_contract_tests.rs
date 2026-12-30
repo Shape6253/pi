@@ -78,6 +78,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_GPU_FLOOR_HI",
     "DM_VK_GPU_FLOOR_LO",
     "DM_VK_GPU_FLOOR_OVER",
+    "DM_VK_GPU_FLOOR_SMOOTH",
     "DM_VK_FSR3_WAVE",
     "DM_VK_GS_FILL",
     "DM_VK_IMG_DECL",
@@ -201,6 +202,7 @@ const ALL_BATTLE1_ENV_KEYS: &[&str] = &[
     "DM_VK_TBUF",
     "DM_VK_TBUF_LOG",
     "DM_VK_TBUF_COPY",
+    "DM_VK_TBUF_HOT",
     "DM_VK_SB_GW",
     "DM_VK_TEXU_ELEM",
     "DM_VK_CS_IMG_ALIAS",
@@ -583,6 +585,7 @@ fn startup_config_defaults_match_c_fallbacks_and_sentinels() {
     assert_eq!(cfg.shader.one_lane_nkeys, 0);
     assert_eq!(cfg.shader.gs_fill, -1);
     assert_eq!(cfg.shader.quad_shfl, -1);
+    assert!(cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, -1);
     assert!(cfg.shader.one_lane_base);
     assert!(!cfg.shader.shlib_check);
@@ -741,6 +744,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     env.insert("DM_VK_ADAPT".into(), "-3".into());
     env.insert("DM_VK_GS_FILL".into(), "1".into());
     env.insert("DM_VK_QUAD_SHFL".into(), "0".into());
+    env.insert("DM_VK_QUAD_DERIV".into(), "0".into());
     env.insert("DM_VK_IMG_DECL".into(), "1".into());
 
     let mut cfg = PnEngineConfig::cool_baseline();
@@ -940,6 +944,7 @@ fn startup_env_parses_all_subsystem_overrides_and_sentinels() {
     assert_eq!(cfg.pso.adapt, 0, "clamped to 0..=1: off");
     assert_eq!(cfg.shader.gs_fill, 1);
     assert_eq!(cfg.shader.quad_shfl, 0);
+    assert!(!cfg.shader.quad_deriv);
     assert_eq!(cfg.shader.img_decl, 1);
     assert_ne!(cfg.debug.flags & PN_DBG_SHLIB_CHECK, 0);
 }
@@ -1165,6 +1170,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_GPU_FLOOR_HI", "1.5"),
         ("DM_VK_GPU_FLOOR_LO", "4.0"),
         ("DM_VK_GPU_FLOOR_OVER", "1.25"),
+        ("DM_VK_GPU_FLOOR_SMOOTH", "1"),
         ("DM_VK_GPU_FLOOR_LOG", "2"),
         ("PN_GPU_FLOOR_BEAT", "0"),
         ("PN_GPU_FLOOR_BEAT_MS", "4"),
@@ -1204,6 +1210,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_TBUF", "2"),
         ("DM_VK_TBUF_GW", "0"),
         ("DM_VK_TBUF_COPY", "0"),
+        ("DM_VK_TBUF_HOT", "512.0"),
         ("DM_VK_TBUF_LOG", "50"),
         ("DM_VK_SB_GW", "0"),
         ("DM_VK_TEXU_ELEM", "0"),
@@ -1335,6 +1342,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         ("DM_VK_RG_RULES", "2"),
         ("DM_VK_READBACK_LOG", "1"),
         ("DM_VK_DEPTH_OFF_OP", "0"),
+        ("DM_VK_DEPTH_EQ_RELAX", "1"),
     ];
 
     assert_eq!(overrides.len(), ALL_LIVE_KEYS.len());
@@ -1483,6 +1491,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), 1);
     assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), 1);
     assert_eq!(live.depth_off_op.load(Ordering::Acquire), 0);
+    assert_eq!(live.depth_eq_relax.load(Ordering::Acquire), 1);
     assert_eq!(live.rg_rules.load(Ordering::Acquire), 2);
     assert_eq!(live.readback_log.load(Ordering::Acquire), 1);
 
@@ -1527,6 +1536,7 @@ fn live_controls_full_matrix_round_trip_and_clear() {
     assert_eq!(live.mem_lifetime.load(Ordering::Acquire), -1);
     assert_eq!(live.upload_mt_bcn.load(Ordering::Acquire), -1);
     assert_eq!(live.depth_off_op.load(Ordering::Acquire), -1);
+    assert_eq!(live.depth_eq_relax.load(Ordering::Acquire), -1);
     assert_eq!(live.rg_rules.load(Ordering::Acquire), -1);
     assert_eq!(live.readback_log.load(Ordering::Acquire), 0);
 
@@ -1550,6 +1560,24 @@ fn live_controls_full_matrix_round_trip_and_clear() {
         pn_live_controls_apply_kv(&raw mut ffi_live, k_unknown.as_ptr(), v_on.as_ptr())
     });
     assert_eq!(unsafe { pn_live_controls_generation(&raw const ffi_live) }, 2);
+
+    // Verify DM_VK_DEPTH_EQ_RELAX tri-state round-trip (-1 / 0 / 1)
+    let k_deq = CString::new("DM_VK_DEPTH_EQ_RELAX").unwrap();
+    let v_off = CString::new("0").unwrap();
+    let v_def = CString::new("-1").unwrap();
+    assert_eq!(ffi_live.depth_eq_relax.load(Ordering::Acquire), -1);
+    assert!(unsafe { pn_live_controls_apply_kv(&raw mut ffi_live, k_deq.as_ptr(), v_on.as_ptr()) });
+    assert_eq!(ffi_live.depth_eq_relax.load(Ordering::Acquire), 1);
+    assert!(unsafe { pn_live_controls_apply_kv(&raw mut ffi_live, k_deq.as_ptr(), v_off.as_ptr()) });
+    assert_eq!(ffi_live.depth_eq_relax.load(Ordering::Acquire), 0);
+    assert!(unsafe { pn_live_controls_apply_kv(&raw mut ffi_live, k_deq.as_ptr(), v_def.as_ptr()) });
+    assert_eq!(ffi_live.depth_eq_relax.load(Ordering::Acquire), -1);
+    assert!(unsafe { pn_live_controls_apply_kv(&raw mut ffi_live, k_deq.as_ptr(), v_on.as_ptr()) });
+    assert_eq!(ffi_live.depth_eq_relax.load(Ordering::Acquire), 1);
+    assert!(unsafe {
+        pn_live_controls_apply_kv(&raw mut ffi_live, k_deq.as_ptr(), std::ptr::null())
+    });
+    assert_eq!(ffi_live.depth_eq_relax.load(Ordering::Acquire), -1);
 }
 
 #[test]

@@ -391,9 +391,9 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<AtomicBool>(), size_of::<bool>());
         assert_eq!(align_of::<AtomicBool>(), align_of::<bool>());
 
-        // 22 * 8 (176) + 149 * 4 (596) + 106 * 1 (106) = 878 bytes of fields; the i32s after the last bool aligned to 4 and the whole to 8: 880.
+        // 22 * 8 (176) + 151 * 4 (604) + 106 * 1 (106) = 886 bytes of fields; fits in 888 with 8-byte alignment.
         assert_eq!(align_of::<PnLiveControls>(), 8);
-        assert_eq!(size_of::<PnLiveControls>(), 880);
+        assert_eq!(size_of::<PnLiveControls>(), 888);
 
         assert_eq!(size_of::<PnEpochGateId>(), size_of::<u32>());
         assert_eq!(size_of::<PnEpochSubsystem>(), size_of::<u8>());
@@ -567,6 +567,17 @@ thermal_cap_30fps = true
         assert!(!old.gpu.reup_same && !old.gpu.ub_inc);
         let cur = pn_engine_config_for_baseline(3, 0);
         assert!(cur.gpu.reup_same && cur.gpu.ub_inc);
+
+        // DM_VK_QUAD_DERIV: the gate's default below and at epoch 4, held, and the switch over both.
+        let quad = |baseline, holds, v: &str| {
+            let mut c = pn_engine_config_for_baseline(baseline, holds);
+            c.apply_env_with(|k| (k == "DM_VK_QUAD_DERIV").then(|| v.to_owned()));
+            c.shader.quad_deriv
+        };
+        assert!(!quad(3, 0, "") && quad(4, 0, ""));
+        assert!(!quad(4, pn_epoch_hold_bit(PnEpochGateId::VkQuadDeriv as u32), ""));
+        assert!(quad(3, 0, "1") && !quad(4, 0, "0"));
+        assert!(!quad(3, 0, "-1") && quad(4, 0, "-1"));
 
         let mut env = HashMap::new();
         env.insert("DM_VK_IR3_NOPREAMBLE", "");
