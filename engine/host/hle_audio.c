@@ -1,5 +1,4 @@
-// nn::audio AudioOut: the game (FMOD nx output layer) appends PCM buffers block by block; once played the system puts them back on the "released" queue and signals the event. Host: real audio output = CoreAudio AudioUnit (Mac DefaultOutput / iOS RemoteIO); silent sink = consumes buffers in real time (no sound, pacing matches the real device).
-//       iOS defaults to real audio output (the product must have sound), tests that want silence set DM_AUDIO=0 explicitly; Mac defaults to the silent sink (replay / gate checks are silent), DM_AUDIO=1 for real audio output.
+// nn::audio AudioOut: the game (FMOD nx output layer) appends PCM buffers block by block; once played the system puts them back on the "released" queue and signals the event. Host: AAudio, or with DM_AUDIO=0 a silent sink that consumes them in real time.
 // The contents of AudioOut / AudioOutBuffer / AudioOutParameter are read and written only through the interfaces below; the host defines its own internal layout and only writes the front part of the structs (AudioOut: the SDK's own fields, au_info).
 #include "hle.h"
 #include "../include/pn_rt_env.h"
@@ -12,7 +11,6 @@ typedef struct aa_out *au_t; typedef int32_t au_status_t;   // an AAudio stream 
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <unistd.h>
-
 enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000, AO_MAXCH = 8 };   // AO_MAXCH: the most channels an AudioOut takes (the silent sink's scratch holds that many)
 enum { BK_NONE, BK_AU, BK_NULL };   // what is consuming an output's queue right now (aout.backend)
 typedef struct { void *ptr; uint64_t cap, size; } gbuf;     // The first 24 bytes written into the guest AudioOutBuffer
@@ -74,7 +72,7 @@ static void notify_release(aout *a) {
 }
 void dm_host_helper_qos(plat_qos_t q);   // hle_thread.c: under DM_QOS_MAP a helper thread sets its own class instead of inheriting its creator's
 // Android's audio priority (THREAD_PRIORITY_AUDIO), as the renderer's thread has (hle_audren.c render_main): at the game threads' own, which every thread inherits, a deadline of a few ms was missed when they kept all cores busy
-static void au_raise(void) { setpriority(PRIO_PROCESS, (id_t)gettid(), -16); }
+static void au_raise(void) { setpriority(PRIO_PROCESS, 0, -16); }
 static void *event_notify(void *p) {
     aout *a = p; dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
     au_raise();
@@ -159,10 +157,8 @@ static uint64_t pull_device_x(aout *a, uint8_t *dst, uint64_t bytes, int pad) { 
 static void pull_device(aout *a, uint8_t *dst, uint64_t bytes) { pull_device_x(a, dst, bytes, 1); }
 static _Atomic uint64_t g_render_calls;   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
 uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_calls, memory_order_relaxed); }
-// AAudio: one low-latency stream per output, PCM16 at 48 kHz with the output's device channels (a six-channel output is downmixed by pull_device, as on Apple), whose data callback
-// pulls exactly the frames it is asked for, as au_render does. The buffer is two bursts, at least 5 ms (the Mac's request; DM_DBG_AU_FRAMES=N asks N frames). A device that will
-// not open at 48 kHz gets a stream at its own rate and the linear resampler of av_android.h. A stream that is disconnected (headphones out, a Bluetooth route change) stops calling
-// back: the watchdog's silent sink takes over, and the next start opens a new stream on the current route; nxhost_audio_route_changed (dm_audio_reset) does it at once
+// AAudio: one low-latency stream per output, PCM16 at 48 kHz with the output's device channels (six are downmixed by pull_device). A device that will not open at 48 kHz gets a stream at its
+// own rate and the linear resampler of av_android.h. One that is disconnected (headphones out, Bluetooth) stops calling back: the watchdog or dm_audio_reset opens a new one on the current route
 // a stream that is not low latency calls back for a whole burst at once (960 frames, 20 ms on the Thor), and a game that keeps about three small blocks queued (Octopath Traveler 0's
 // six-channel output: 2.9 blocks of 5 ms) has less than that queued at the callback: 2,500 underruns per 2,000 callbacks at a steady 60 fps, 11 % of the stream zero-padded, while the game's
 // other, two-channel output (blocks of 21 ms) had none. A feeder thread takes the game's blocks at the pace the sound card plays them, 1.5 ms looks, into a ring of downmixed frames holding
@@ -257,7 +253,7 @@ static aaudio_result_t aa_try(struct aa_out *o, int rate) {
     AAudioStreamBuilder *b = NULL; aaudio_result_t r = AAudio_createStreamBuilder(&b);
     if (r != AAUDIO_OK) return r;
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setPerformanceMode(b, o->a ? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY : AAUDIO_PERFORMANCE_MODE_NONE);   // (aa_device_now: a low latency one may join the stream that plays and name its device)
     AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);   // several outputs at once (a game's middleware and the audio renderer)
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, o->ch);
@@ -265,11 +261,18 @@ static aaudio_result_t aa_try(struct aa_out *o, int rate) {
     AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MUSIC);
     AAudioStreamBuilder_setDataCallback(b, aa_render, o);
-    AAudioStreamBuilder_setErrorCallback(b, aa_error, o);
+    if (o->a)   // (the probe is gone before Android might call)
+        AAudioStreamBuilder_setErrorCallback(b, aa_error, o);
     r = AAudioStreamBuilder_openStream(b, &o->s);
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) o->s = NULL;
     return r;
+}
+static int32_t aa_device_now(void) {   // the device a stream opened now plays on: one is opened for the question and never started. 0: Android does not say (AAUDIO_UNSPECIFIED)
+    struct aa_out o = {.ch = 2};
+    int32_t id = aa_try(&o, RATE) == AAUDIO_OK ? AAudioStream_getDeviceId(o.s) : 0;
+    if (o.s) AAudioStream_close(o.s);
+    return id;
 }
 static aaudio_result_t aa_open(struct aa_out *o) {
     aa_close(o); atomic_store(&o->lost, 0);
@@ -323,8 +326,7 @@ static void au_stop(au_t o) {
     aa_feed_stop(o);   // after the last callback
 }
 static void au_dispose(au_t o) { if (o) { aa_close(o); free(o); } }
-// OpenAudioOut runs on the game's thread, and creating the AudioUnit takes about 24 KB of stack (measured on the Mac: component lookup, instance, Initialize), more than some game threads have
-// left (Super Mario 3D World's save thread has 8 KB in all; Pokémon: Let's Go overflowed here at startup, PR #36). So it runs on a host thread, once per AudioOut (it predates the big-stack entry, which Start / Stop / Close use)
+// Opening a stream takes more stack than some game threads have (Super Mario 3D World's save thread: 8 KB in all; Pokémon: Let's Go overflowed here, PR #36), so OpenAudioOut does it on a host thread
 static void *au_create_th(void *a) { return (void *)(intptr_t)au_create(a); }
 static void au_open(aout *a) {
     pthread_t t; void *r = NULL;
@@ -359,18 +361,16 @@ static int real_audio(void) { const char *e = pn_env_get("DM_AUDIO"); return e ?
 static void au_go(aout *a, uint64_t now) {
     au_status_t st = a->au ? au_start(a->au) : -1;
     a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_relaxed); a->wd_t = now;
-    a->started = now;
+    a->started = now_ns();   // opening it can take a second itself
     if (!st) { a->backend = BK_AU; a->stalled = 0; return; }
     null_start(a);
     if (!a->stalled) { a->stalled = 1; a->retry_ms = 1000; LOG("[RED] audio #%d: the AudioUnit did not start (status %d): the silent sink stands in, retrying", a->id, (int)st); }
     else if (a->retry_ms < 8000) a->retry_ms *= 2;
     a->retry_at = now + (uint64_t)a->retry_ms * 1000000;
 }
-// Watchdog (real output only): an AudioUnit that is started while the app is in focus must keep calling back. iOS stops calling back without telling the AudioUnit when another audio session takes over
-// (Siri, an alarm, a call) or the media services reset; the output's buffers were then never released, and a game whose audio thread waits for them (Wwise's poll-only output, FMOD) stayed silent for good.
-// After DM_AUDIO_STALL_MS (default 3000) without a callback the silent sink takes over (the game's audio keeps its real-time pace) and the AudioUnit is retried after 1, 2, 4, 8 s. A late wake-up of the watchdog itself (the whole process was stopped) only restarts the count.
-// The time is read under g_aos_lock: au_go stamps wd_t under it too, and a watchdog time read before the lock was older than the stamp of an AudioUnit the return from the background had just
-// started (DRAGON QUEST VII Reimagined on an iPhone: "has not called back for 18446744073662 ms", a restart of a running AudioUnit)
+// Watchdog (real output only): a stream that is started while the app is in focus must keep calling back; without it the output's buffers were never released, and a game whose audio thread
+// waits for them (Wwise's poll-only output, FMOD) stayed silent for good. After DM_AUDIO_STALL_MS (default 3000) without a callback the silent sink takes over (the game's audio keeps its
+// real-time pace) and the stream is retried after 1, 2, 4, 8 s. The time is read under g_aos_lock, as au_go stamps wd_t: read before it, it was older than the stamp of a stream just started
 enum { WD_TICK_MS = 50 };
 static uint64_t wd_stall_ns(void) {
     static uint64_t ns;
@@ -422,8 +422,8 @@ static void *au_watchdog(void *p) {
                     a->id, (t - a->wd_t) / 1e6, lost ? " (stream lost/error)" : "");
                 au_stop(a->au); a->backend = BK_NONE; null_start(a);
                 a->stalled = 1;
-                // The first loss is a new route (headphones out, a Bluetooth headset on): the retry below opens a stream on it at once. It used to wait a second in silence
-                if (lost && !a->retry_ms) a->retry_ms = 500, a->retry_at = t;
+                // A stream lost after more than a second is a new route (headphones out, a Bluetooth headset on): the retry below opens a stream on it at once. It used to wait a second in silence
+                if (lost && t - a->started > 1000000000) a->retry_ms = 500, a->retry_at = t;
                 else a->retry_ms = a->retry_ms ? (a->retry_ms < 8000 ? a->retry_ms * 2 : 8000) : 1000, a->retry_at = t + (uint64_t)a->retry_ms * 1000000;
             } else if (n != a->wd_n) {
                 a->retry_ms = 0;
@@ -502,10 +502,7 @@ static Result au_start_at(void *g, void *lr) {
     pthread_mutex_unlock(&g_aos_lock);
     return RES_OK;
 }
-// Start, Stop and Close run on the game's thread and call into Core Audio, which needs far more stack than a game thread may have left; they run on the big host stack (hle_bigstack.c).
-// The first AudioOutputUnitStart of the process sets up the Core Audio session (HALC_ProxyIOContext::StartIOProc -> +[AVAudioSession sharedInstance], which connects to the session service over XPC).
-// On the guest stack that ran off the stack's bottom with SIGBUS, sp in the guest stack block, in a frame that varies between runs (CFString formatting under NSXPCInterface, the Swift runtime's type
-// demangler under CAReporter); Arcade Archives RAINBOW ISLANDS 1.0.2, SDK 19.3.11, M1, macOS 27.2, PR #721. Stop (AudioOutputUnitStop) and Close (disposing the AudioUnit) talk to the same service.
+// Start, Stop and Close run on the game's thread and call into the system's audio, which needs more stack than a game thread may have left; they run on the big host stack (hle_bigstack.c)
 // dm_bigstack_caller gives the game's call site back for the log line
 HLE_FORCE_BIG("_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE", "start playback", Result, h_au_Start, void *g) { return au_start_at(g, dm_bigstack_caller(__builtin_return_address(0))); }
 // After the backend stops, return even its partly played buffer. FMOD can wait for these releases before joining its output thread (Pokemon Brilliant Diamond 1.0.0, PR #190).
@@ -817,21 +814,24 @@ void dm_audio_suspend(int on) {
     }
     pthread_mutex_unlock(&g_aos_lock);
 }
-// The media services were reset (iOS): every AudioUnit is invalid. Create each output's unit again and restart the ones that were playing; the front end has set the audio session up again first
+// An output device came or went (nxhost_audio_route_changed): the outputs whose sound belongs elsewhere now are opened again there
 void dm_audio_reset(void) {
+    int32_t device = aa_device_now(), again = 0;
     pthread_mutex_lock(&g_aos_lock);
     for (int i = 0; i < AOMAX; i++) {
         aout *a = g_aos[i]; if (!a || !a->au) continue;
         int playing = a->backend == BK_AU;
-        // The watchdog, or a device event just before this one, has put it on the new route already: opened once more it would only drop out again
-        if (playing && now_ns() - a->started < 1500000000 && !atomic_load(&((struct aa_out *)a->au)->lost)) continue;
+        // It plays where a new one would: opened once more it would only drop out. In players' logs that were 61 of 72 (some device came or went, not this one; or the watchdog was first)
+        struct aa_out *o = (struct aa_out *)a->au;
+        if (playing && device > 0 && !atomic_load(&o->lost) && AAudioStream_getDeviceId(o->s) == device) continue;
         playing |= a->backend == BK_NULL && a->stalled;   // the silent sink stands in for a stream that was lost: it plays on the new route too
         if (playing) backend_stop(a);
+        again++;
         au_dispose(a->au);
         au_status_t st = au_create(a);
         if (st) LOG("[RED] audio #%d: no stream after a change of the output device (status %d): this output stays silent", a->id, (int)st);
         if (playing) { if (a->au && !g_suspended) { a->stalled = 0; au_go(a, now_ns()); } else null_start(a); }
     }
-    LOG("audio outputs set up again after a change of the output device");
+    LOG("audio: an output device came or went, sound goes to device %d: %d outputs opened again", device, again);
     pthread_mutex_unlock(&g_aos_lock);
 }

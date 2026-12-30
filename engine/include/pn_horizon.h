@@ -895,6 +895,16 @@ extern "C" {
 #endif // __cplusplus
 
 /**
+ * The error number and texts of the ApplicationErrorArg at `arg` as one line in `out`, cut to `n` bytes with its 0.
+ *
+ * # Safety
+ * `arg` has 0x1014 readable bytes, `out` `n` writable ones.
+ */
+void pn_hz_app_error_line(const uint8_t *arg,
+                          char *out,
+                          size_t n);
+
+/**
  * Horizon's renderer service budget for a work buffer, through renderer revision 15; 0 for a revision it does not know, which
  * keeps the SDK's requirement. The service's command and state representation is independent of the application's SDK: an
  * older client still uses the service's compact commands. The SDK's local server instead sizes its own CPU command
@@ -1336,8 +1346,9 @@ void pn_hz_mii_shape_file(uint8_t *out);
 struct PnPad pn_hz_pad_on(struct PnPads pads, uint32_t id);
 
 /**
- * Whether player 1 is on the Handheld npad: in handheld mode, unless the game supports No1 and not Handheld (Orbitals: No1
- * and No2). It never looks at Handheld then, and player 1 had no controller while player 2's worked.
+ * Whether player 1 is on the Handheld npad, not on No1: in handheld mode, unless the game supports No1 and not Handheld (Orbitals: No1
+ * and No2). It never looks at Handheld then, and player 1 had no controller while player 2's worked. The C side reports player 1 on
+ * Handheld as well then: other games that name only No1 read it all the same.
  */
 bool pn_hz_pad_handheld(bool handheld,
                         uint32_t ids);
@@ -1350,6 +1361,14 @@ bool pn_hz_pad_handheld(bool handheld,
 uint64_t pn_hz_pad_presses(uint64_t kept,
                            uint64_t last,
                            uint64_t now);
+
+/**
+ * Whether a controller is in use with this state: a button came or went, or a stick is off its middle. A stick at rest that
+ * reports a little noise is not.
+ */
+bool pn_hz_pad_in_use(uint64_t was,
+                      uint64_t buttons,
+                      uint64_t axes);
 
 /**
  * Whose motion a player's reads get: a controller's player, `PN_PAD_DEVICE` for the device's own sensor, -1 for none.
