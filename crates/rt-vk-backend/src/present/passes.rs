@@ -388,6 +388,8 @@ pub(super) struct Turned {
     state: State,
     pub kit: Kit,
     pipeline: u64,
+    // A failed wait leaves at most one reusable pipeline per inactive surface format.
+    pending: Vec<(i32, u64)>,
 }
 
 /// The constants of `rot.vert`: texture coordinates from the viewport's own 0 to 1.
@@ -409,7 +411,105 @@ unsafe fn turn_code(host: &PnVkbPresentHost) -> [&'static [u32]; 2] {
     ]
 }
 
+// Keep the old format and handle together until earlier presents finish.
+pub(super) fn retire_pipeline(
+    pipeline: &mut u64,
+    idle: impl FnOnce() -> bool,
+    destroy: impl FnOnce(u64),
+) -> bool {
+    if *pipeline != 0 {
+        if !idle() {
+            return false;
+        }
+        destroy(std::mem::take(pipeline));
+    }
+    true
+}
+
+#[test]
+fn format_change_retries_after_a_failed_wait() {
+    let mut pipeline = 42;
+    let mut dropped = Vec::new();
+    for idle in [false, true, true] {
+        assert_eq!(
+            retire_pipeline(&mut pipeline, || idle, |p| dropped.push(p)),
+            idle
+        );
+        assert_eq!(pipeline, if idle { 0 } else { 42 });
+        assert_eq!(dropped.len(), usize::from(idle));
+    }
+    assert_eq!(dropped, [42]);
+}
+
+#[test]
+fn rotation_keeps_in_flight_formats_until_a_successful_wait() {
+    let mut turned = Turned {
+        pipeline: 10,
+        ..Default::default()
+    };
+    let mut dropped = Vec::new();
+    assert_eq!(turned.change_format(1, 2, false, |p| dropped.push(p)), None);
+    turned.pipeline = 20;
+    for _ in 0..4 {
+        turned.pipeline = turned
+            .change_format(2, 1, false, |p| dropped.push(p))
+            .unwrap();
+        assert_eq!(turned.pipeline, 10);
+        turned.pipeline = turned
+            .change_format(1, 2, false, |p| dropped.push(p))
+            .unwrap();
+        assert_eq!(turned.pipeline, 20);
+        assert_eq!(turned.pending.len(), 1);
+    }
+    assert!(dropped.is_empty());
+    assert_eq!(turned.change_format(2, 3, true, |p| dropped.push(p)), None);
+    assert_eq!(dropped, [20, 10]);
+    assert!(turned.pending.is_empty());
+}
+
+#[test]
+fn rotation_reuses_the_requested_format_when_the_queue_recovers() {
+    let mut turned = Turned {
+        pipeline: 30,
+        pending: vec![(1, 10), (2, 20)],
+        ..Default::default()
+    };
+    let mut dropped = Vec::new();
+    let reuse = turned.change_format(3, 1, true, |p| dropped.push(p));
+    assert_eq!(reuse, Some(10));
+    assert_eq!(dropped, [30, 20]);
+    assert!(turned.pending.is_empty());
+}
+
 impl Turned {
+    // Swapchain creation uses readiness to choose the surface transform. A failed wait
+    // prevents destruction, but it must not change rotation or the swapchain extent.
+    fn change_format(
+        &mut self,
+        old: i32,
+        new: i32,
+        idle: bool,
+        mut destroy: impl FnMut(u64),
+    ) -> Option<u64> {
+        let pipeline = std::mem::take(&mut self.pipeline);
+        // A completed wait also makes the inactive handles safe to destroy.
+        // Take the one we need first so recovery never recompiles it.
+        let reuse = self
+            .pending
+            .iter()
+            .position(|&(f, _)| f == new)
+            .map(|i| self.pending.swap_remove(i).1);
+        if idle {
+            destroy(pipeline);
+            for (_, handle) in self.pending.drain(..) {
+                destroy(handle);
+            }
+        } else {
+            self.pending.push((old, pipeline));
+        }
+        reuse
+    }
+
     pub fn failed(&self) -> bool {
         self.state == State::Failed
     }
@@ -431,11 +531,15 @@ impl Turned {
                     }
                 }
             }
-            State::Ready(_) => {}
-        }
-        if self.pipeline != 0 {
-            gpu.queue_idle(); // a new swapchain format: no copy in flight
-            gpu.destroy_pipeline(std::mem::take(&mut self.pipeline));
+            State::Ready(old) => {
+                if let Some(handle) =
+                    self.change_format(old, format, gpu.queue_idle(), |p| gpu.destroy_pipeline(p))
+                {
+                    self.pipeline = handle;
+                    self.state = State::Ready(format);
+                    return true;
+                }
+            }
         }
         match self.pipeline(gpu, host, format, false) {
             Ok(made) => {
@@ -581,9 +685,12 @@ impl<K: OnePass> Scaler<K> {
             }
             State::Ready(_) => {}
         }
-        if self.pipeline != 0 {
-            gpu.queue_idle(); // a new swapchain format: no pass in flight
-            gpu.destroy_pipeline(std::mem::take(&mut self.pipeline));
+        if !retire_pipeline(
+            &mut self.pipeline,
+            || gpu.queue_idle(),
+            |p| gpu.destroy_pipeline(p),
+        ) {
+            return false;
         }
         let Some(made) = gpu.scaler_pipeline(K::NAME, K::CODE, format, self.kit.layout) else {
             self.state = State::Failed;
@@ -798,9 +905,12 @@ impl Fsr {
             }
             State::Ready(_) => {}
         }
-        if self.rcas != 0 {
-            gpu.queue_idle(); // a new swapchain format: no pass in flight
-            gpu.destroy_pipeline(std::mem::take(&mut self.rcas));
+        if !retire_pipeline(
+            &mut self.rcas,
+            || gpu.queue_idle(),
+            |p| gpu.destroy_pipeline(p),
+        ) {
+            return false;
         }
         if self.easu_only != 0 {
             gpu.destroy_pipeline(std::mem::take(&mut self.easu_only));

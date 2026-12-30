@@ -56,7 +56,7 @@ final class RustendoAccount {
 
     static final long RECHECK_MS = 60_000L;
     static final long ELSEWHERE_MS = 5 * 60_000L;
-    static final long RENEW_IN_RUN_MS = 3 * 3600_000L;
+    static final long RENEW_IN_RUN_MS = 30 * 60_000L;
     static final long RETRY_MS = 10 * 60_000L;
     static final long ID_RENEW_IN_RUN_MS = 30 * 60_000L;
 
@@ -493,13 +493,19 @@ final class RustendoAccount {
         long started = gen(uid);
         NextendoAccount.Answer a = authed(uid, "GET", NEX_TOKEN_PATH, null, null);
         if (!a.ok() && a.code() == 405) a = authed(uid, "POST", NEX_TOKEN_PATH, null, "{}");
-        if (!a.ok() || a.reply.json == null) return a;
+        if (!a.ok() || a.reply.json == null) {
+            api.log.line(true, "rustendo nex-token failed: " + a.outcome + " (HTTP " + a.code() + ")");
+            return a;
+        }
         Map<String, Object> j = a.reply.json;
         String tok = NextendoJson.str(j, "nex_token", 2048);
         if (tok == null) tok = NextendoJson.str(j, "token", 2048);
         long pid = NextendoJson.num(j, "pid", 0);
         if (pid <= 0) pid = NextendoJson.num(read(uid), PID, 0);
-        if (!validNexToken(tok) || pid <= 0) return new NextendoAccount.Answer(NextendoAccount.Outcome.REFUSED, a.reply, null);
+        if (!validNexToken(tok) || pid <= 0) {
+            api.log.line(true, "rustendo nex-token invalid payload (has_tok=" + validNexToken(tok) + " has_pid=" + (pid > 0) + ")");
+            return new NextendoAccount.Answer(NextendoAccount.Outcome.REFUSED, a.reply, null);
+        }
         long ttl = Math.max(60, Math.min(86400, NextendoJson.num(j, "expires_in", 86400)));
         String name = NextendoJson.str(j, "username", 32);
         String fc = NextendoJson.str(j, "friend_code", 32);
@@ -521,7 +527,6 @@ final class RustendoAccount {
                 });
             }
         } catch (IOException e) { return of(NextendoAccount.Outcome.REFUSED); }
-        checkOnline(uid);
         return a;
     }
 
@@ -546,13 +551,11 @@ final class RustendoAccount {
     }
 
     NextendoAccount.Answer checkOnline(String uid) {
-        Map<String, Object> g = game(read(uid));
-        String tok = g == null ? null : NextendoJson.str(g, NEX_TOKEN, 2048);
-        NextendoAccount.Answer a = tok != null
-                ? once("GET", ONLINE_STATUS_PATH, tok, null, null)
-                : authed(uid, "GET", ONLINE_STATUS_PATH, null, null);
-        if (a.code() == 401 && tok != null) {
-            dropGame(uid);
+        String idTok = idToken(read(uid), api.now());
+        if (idTok == null) return of(NextendoAccount.Outcome.UNAVAILABLE);
+        NextendoAccount.Answer a = once("GET", ONLINE_STATUS_PATH, idTok, null, null);
+        if (a.code() == 401) {
+            dropIdToken(uid);
             return a;
         }
         if (!a.ok() || a.reply.json == null) return a;
@@ -570,6 +573,15 @@ final class RustendoAccount {
 
     void dropGame(String uid) {
         try { update(uid, false, rec -> rec.remove(GAME)); } catch (IOException e) { /* ignore */ }
+    }
+
+    void dropIdToken(String uid) {
+        try {
+            update(uid, false, rec -> {
+                rec.remove(ID_TOKEN);
+                rec.remove(ID_UNTIL);
+            });
+        } catch (IOException e) { /* ignore */ }
     }
 
     // ---- Country & presence ----
@@ -673,6 +685,11 @@ final class RustendoAccount {
         NextendoAccount.Answer a = (uid != null && !uid.isEmpty())
                 ? authed(uid, "GET", path, null, null)
                 : once("GET", path, null, null, null);
+        if (slug != null && a.code() == 404) {
+            a = (uid != null && !uid.isEmpty())
+                    ? authed(uid, "GET", NET_CONFIG_PATH, null, null)
+                    : once("GET", NET_CONFIG_PATH, null, null, null);
+        }
         if (!a.ok() || a.reply.json == null) return null;
         return parseNetConfig(a.reply.json);
     }

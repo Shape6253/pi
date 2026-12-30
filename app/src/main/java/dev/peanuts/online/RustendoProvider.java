@@ -42,7 +42,8 @@ public final class RustendoProvider implements OnlineProvider {
     private static final String CA_FILE = "ca.pem";
     private static final String PINS_FILE = "tls-pins.txt";
     private static final long NET_CFG_TTL_MS = 6 * 3600_000L;
-    private static final long RENEW_BELOW_MS = 12 * 3600_000L;
+    static final long MIN_TOKEN_MS = 15 * 60_000L;
+    private static final long RENEW_BELOW_MS = 60 * 60_000L;
     private static final long ID_RENEW_BELOW_MS = 30 * 60_000L;
     private static final int BROWSER_MS = 5 * 60_000;
     private static final long FRONT_MS = 60_000L;
@@ -144,7 +145,7 @@ public final class RustendoProvider implements OnlineProvider {
     }
 
     @Override public boolean tested(String titleId) {
-        return OnlinePlayRow.parse(Nextendo.onlinePlay(titleId)).tested;
+        return OnlinePlayRow.parse(Nextendo.onlinePlay(titleId)).testedFor(ID);
     }
 
     @Override public boolean signedIn(Context c, String uid) {
@@ -245,7 +246,7 @@ public final class RustendoProvider implements OnlineProvider {
         long left = g == null ? 0 : Math.max(0, NextendoJson.num(g, RustendoAccount.UNTIL, 0) - now);
         return OnlineStatus.decideForProvider(ID, configured(c), RustendoAccount.refreshToken(r) != null,
                 Nextendo.onlinePlay(titleId), false, false, null,
-                OnlineStore.installed(c, titleId), left, RustendoAccount.refusal(r, now));
+                OnlineStore.installed(c, titleId), left, MIN_TOKEN_MS, RustendoAccount.refusal(r, now), Nextendo.latestVersion(titleId));
     }
 
     @Override public void prepare(Context c, String uid, String titleId, Consumer<OnlineStatus> done) {
@@ -269,8 +270,8 @@ public final class RustendoProvider implements OnlineProvider {
             try {
                 if (netDue) refreshNetConfig(app, a, uid, titleId);
                 if (tokenDue) a.gameToken(uid);
-                else if (recheck) a.checkOnline(uid);
                 if (idDue) a.fetchIdToken(uid);
+                if (tokenDue || idDue || recheck) a.checkOnline(uid);
             } catch (RuntimeException e) {
                 Log.w(TAG, "rustendo renew: " + e.getClass().getSimpleName());
             } finally {
@@ -439,6 +440,7 @@ public final class RustendoProvider implements OnlineProvider {
         acct.fetchProfile(uid);
         NextendoAccount.Answer g = acct.gameToken(uid);
         acct.fetchIdToken(uid);
+        acct.checkOnline(uid);
         refreshNetConfig(app, acct, uid, null);
         OnlineStatus.Reason r = refused(app, uid);
         if (r != null) return Nextendo.NO_GAME_TOKEN + ":" + r.name();

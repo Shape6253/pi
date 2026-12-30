@@ -1222,7 +1222,9 @@ public final class PnkStore {
         applyScreenMode(row, rows);
         if (anyCol1Equals(rows, "needs_firmware_fonts", "1")) row[53] = "1";
         String onlinePlay = joinTailSpace(rows.get("online_play"));
-        if (onlinePlay != null) row[56] = onlinePlay;
+        if (onlinePlay != null && !(isLegacyNextendoOnly(onlinePlay) && hasNonLegacyOnlinePlay(row[56]))) {
+            row[56] = onlinePlay;
+        }
 
         String presets = formatPresets(rows);
         if (presets != null) row[22] = presets;
@@ -1324,6 +1326,28 @@ public final class PnkStore {
             if (!s.isEmpty()) parts.add(s);
         }
         return parts.isEmpty() ? null : String.join(" ", parts);
+    }
+
+    private static boolean isLegacyNextendoOnly(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "0".equals(trimmed)) return false;
+        for (String part : trimmed.split("\\s+")) {
+            String tok = part.trim().toLowerCase(Locale.ROOT);
+            if (tok.isEmpty() || "tested".equals(tok) || "untested".equals(tok) || "offered".equals(tok) || "maybe".equals(tok)) continue;
+            int at = tok.indexOf('@');
+            String head = at < 0 ? tok : tok.substring(0, at);
+            int colon = head.indexOf(':');
+            String id = colon < 0 ? head : head.substring(0, colon);
+            if (!"nextendo".equals(id)) return false;
+        }
+        return true;
+    }
+
+    private static boolean hasNonLegacyOnlinePlay(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        return !trimmed.isEmpty() && !"0".equals(trimmed) && !isLegacyNextendoOnly(trimmed);
     }
 
     private static void applyScreenMode(String[] row, Map<String, List<String[]>> rows) {
@@ -1841,6 +1865,27 @@ public final class PnkStore {
 
     public static File stagingDir(Context c) {
         return new File(c.getCacheDir(), "pnk-stage");
+    }
+
+    /** The shaders of an installed kit's largest shader set (the rows of its shader_map.tsv), 0 when it has none or cannot be read */
+    static int shaderCount(File pnkRoot, String titleId) {
+        int most = 0;
+        try {
+            File[] sets = new File(kitDir(pnkRoot, titleId), "shaders").listFiles(File::isDirectory);
+            if (sets == null) return 0;
+            for (File set : sets) {
+                File map = new File(set, "shader_map.tsv");
+                if (!map.isFile()) continue;
+                int n = 0;
+                try (java.io.BufferedReader r = Files.newBufferedReader(map.toPath(), StandardCharsets.UTF_8)) {
+                    for (String l; (l = r.readLine()) != null; ) if (!l.startsWith("#") && l.indexOf(".bin\t") > 0) n++;
+                }
+                most = Math.max(most, n);
+            }
+        } catch (IOException | RuntimeException e) {
+            return most;   // only the bar's plan: the build itself says what is wrong with the kit
+        }
+        return most;
     }
 
     public static File kitDir(Context c, String titleId) {

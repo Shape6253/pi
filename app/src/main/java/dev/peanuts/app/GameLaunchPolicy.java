@@ -21,6 +21,20 @@ import java.util.Set;
  * <p>Has zero Android framework dependencies so it compiles and can be tested directly on JDK 17.
  */
 final class GameLaunchPolicy {
+    static void startHost(java.util.function.IntSupplier start, Runnable running) throws IOException {
+        int r = start.getAsInt();
+        if (r != 0) throw new IOException("the host did not start (" + r + (r == -1 ? ": a start was already tried in this process" : "") + ")");
+        running.run();
+    }
+
+    static void optional(String step, Runnable setup, java.util.function.Consumer<String> log) {
+        try {
+            setup.run();
+        } catch (RuntimeException e) {
+            log.accept("[RED] launch: " + step + " failed: " + e);
+        }
+    }
+
     private static final int TAIL_DISPLAY_BYTES = 2048;
     private static final int TAIL_MARKER_LOOKBACK_BYTES = 1 << 18;
     private static final int TAIL_MAX_LINES = 8;

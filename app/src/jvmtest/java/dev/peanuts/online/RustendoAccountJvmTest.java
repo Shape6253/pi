@@ -130,6 +130,18 @@ public final class RustendoAccountJvmTest {
         check(opAltVer.available() && opAltVer.offered, "openpak accepts 2.0.6");
         OnlineStatus normVer = OnlineStatus.decideForProvider("openpak", true, true, "openpak@1.1.3.0", false, false, null, "1.1.3", 10 * h, null);
         check(normVer.available(), "trailing .0 normalized");
+        // Rustendo 3h game token TTL must pass with 15m minimum and fail below it
+        OnlineStatus r3h = OnlineStatus.decideForProvider("rustendo", true, true, "rustendo:mk8dx@4.0.1", false, false, null, "4.0.1", 3 * h, 15 * 60_000L, null, null);
+        check(r3h.available(), "rustendo 3h token available with 15m min");
+        OnlineStatus rLow = OnlineStatus.decideForProvider("rustendo", true, true, "rustendo:mk8dx@4.0.1", false, false, null, "4.0.1", 10 * 60_000L, 15 * 60_000L, null, null);
+        check(rLow.reason == OnlineStatus.Reason.NO_GAME_TOKEN, "rustendo 10m token refused with 15m min");
+        OnlinePlayRow oneTested = OnlinePlayRow.parse("rustendo:mk8dx@4.0.1/tested openpak@latest");
+        check(oneTested.testedFor("rustendo") && !oneTested.testedFor("openpak"), "per-provider /tested");
+        check("mk8dx".equals(oneTested.slugFor("rustendo")) && oneTested.versionsFor("rustendo").equals(Collections.singletonList("4.0.1")), "slug & ver kept with /tested");
+        OnlinePlayRow bothTested = OnlinePlayRow.parse("rustendo:mk8dx@4.0.1/tested openpak@latest/tested");
+        check(bothTested.testedFor("rustendo") && bothTested.testedFor("openpak"), "both providers /tested");
+        OnlinePlayRow globalTested = OnlinePlayRow.parse("tested rustendo openpak");
+        check(globalTested.testedFor("rustendo") && globalTested.testedFor("openpak"), "global tested applies to all");
     }
 
     private static void testOnlineTextRules() throws Exception {
@@ -244,12 +256,17 @@ public final class RustendoAccountJvmTest {
                 check(body.contains("\"DE\""), "country payload");
                 send(ex, 200, "{\"ok\":true}");
             } else if ("/api/nex-token".equals(path)) {
-                send(ex, 200, "{\"nex_token\":\"rst_tok_999\",\"pid\":42001,\"expires_in\":86400,\"username\":\"david_r\",\"friend_code\":\"SW-1111-2222-3333\"}");
+                send(ex, 200, "{\"nex_token\":\"rst_tok_999\",\"pid\":42001,\"expires_in\":10800,\"username\":\"david_r\",\"friend_code\":\"SW-1111-2222-3333\"}");
             } else if ("/api/game/id-token".equals(path)) {
                 send(ex, 200, "{\"id_token\":\"" + FAKE_JWT + "\",\"expires_in\":10800}");
             } else if ("/api/online-status".equals(path)) {
-                if (allowOnline.get() == 1) send(ex, 200, "{\"allow\":true}");
-                else send(ex, 200, "{\"allow\":false,\"reason\":\"suspended\"}");
+                if (!("Bearer " + FAKE_JWT).equals(auth)) {
+                    send(ex, 401, "{\"error\":\"invalid_token\"}");
+                } else if (allowOnline.get() == 1) {
+                    send(ex, 200, "{\"allow\":true}");
+                } else {
+                    send(ex, 200, "{\"allow\":false,\"reason\":\"suspended\"}");
+                }
             } else if ("/api/presence".equals(path)) {
                 Map<String, Object> j = NextendoJson.object(body);
                 presenceStatus.set((int) NextendoJson.num(j, "status", -1));
@@ -276,9 +293,12 @@ public final class RustendoAccountJvmTest {
                 send(ex, 200, "{\"ok\":true}");
             } else if ("/api/developers/network-config".equals(path)) {
                 check(auth != null && auth.startsWith("Bearer at"), "network-config requires bearer");
-                check("game=mk8dx".equals(query), "network-config game slug: " + query);
-                String pemEsc = FAKE_PEM.replace("\n", "\\n");
-                send(ex, 200, "{\"server_host\":\"198.51.100.10\",\"nat_host\":\"198.51.100.11\",\"ca_pem\":\"" + pemEsc + "\"}");
+                if (query != null && !"game=mk8dx".equals(query)) {
+                    send(ex, 404, "{\"error\":\"unknown game\"}");
+                } else {
+                    String pemEsc = FAKE_PEM.replace("\n", "\\n");
+                    send(ex, 200, "{\"server_host\":\"198.51.100.10\",\"nat_host\":\"198.51.100.11\",\"ca_pem\":\"" + pemEsc + "\"}");
+                }
             } else if ("/api/tls-pins".equals(path)) {
                 send(ex, 200, "{\"pins\":[{\"host\":\"mk8dx.rustendo.network\",\"spki_sha256\":\"" + B64_PIN + "\"}]}");
             } else if ("/api/saves".equals(path)) {
@@ -362,6 +382,10 @@ public final class RustendoAccountJvmTest {
             check("david_r".equals(NextendoJson.str(acct.read(uid), RustendoAccount.NAME, 32)), "username saved");
             check("DE".equals(NextendoJson.str(acct.read(uid), RustendoAccount.COUNTRY, 2)), "country normalized");
             check(acct.gameToken(uid).ok(), "game token");
+            // Calling checkOnline before fetchIdToken must not drop the game token or rotate refresh tokens
+            check(acct.checkOnline(uid).outcome == NextendoAccount.Outcome.UNAVAILABLE, "online-status skipped without id_token");
+            check(RustendoAccount.game(acct.read(uid)) != null, "game token kept without id_token");
+            check(refreshCount.get() == 0, "no refresh rotation without id_token");
             check(acct.fetchIdToken(uid).ok(), "id token");
             check(FAKE_JWT.equals(RustendoAccount.idToken(acct.read(uid), clock.get())), "id token stored");
 
@@ -437,9 +461,11 @@ public final class RustendoAccountJvmTest {
             check(acct.deleteSave(uid, saveId) == NextendoAccount.Outcome.OK, "delete save");
             check(RustendoAccount.parseSavesList(acct.listSaves(uid).reply.json).isEmpty(), "save deleted from list");
 
-            // Network config & TLS pins
+            // Network config & TLS pins (including 404 fallback for unknown game slug)
             RustendoAccount.NetConfig nc = acct.fetchNetConfig(uid, "mk8dx");
             check(nc != null && "198.51.100.10".equals(nc.serverHost) && "198.51.100.11".equals(nc.natHost) && nc.caPem != null, "net config parsed");
+            RustendoAccount.NetConfig ncFallback = acct.fetchNetConfig(uid, "acnh");
+            check(ncFallback != null && "198.51.100.10".equals(ncFallback.serverHost) && "198.51.100.11".equals(ncFallback.natHost), "net config 404 fallback");
             String pins = acct.fetchTlsPins();
             check(("mk8dx.rustendo.network=" + HEX_PIN).equals(pins), "tls pins parsed: " + pins);
 

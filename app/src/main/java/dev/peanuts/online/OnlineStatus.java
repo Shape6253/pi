@@ -95,15 +95,35 @@ public final class OnlineStatus {
 
     /**
      * Provider-aware decision supporting per-provider version pins declared in {@code online_play}
-     * (for example {@code online_play rustendo:acnh@3.0.3 openpak@2.0.6,3.0.3}).
+     * (for example {@code online_play rustendo:acnh@3.0.3 openpak@latest}).
      * A live catalog entry ({@code catalogGame}) overrides the pinned list when present.
      */
     public static OnlineStatus decideForProvider(String providerId, boolean app, boolean signedIn, String onlinePlay,
             boolean requiresCatalog, boolean catalogRead, Game catalogGame, String installed, long tokenMsLeft, Reason refused) {
+        return decideForProvider(providerId, app, signedIn, onlinePlay, requiresCatalog, catalogRead, catalogGame, installed, tokenMsLeft, refused, null);
+    }
+
+    /**
+     * Provider-aware decision resolving {@code @latest} pins against {@code latestProfileVersion} (the highest display
+     * version declared in the game's profile builds).
+     */
+    public static OnlineStatus decideForProvider(String providerId, boolean app, boolean signedIn, String onlinePlay,
+            boolean requiresCatalog, boolean catalogRead, Game catalogGame, String installed, long tokenMsLeft, Reason refused,
+            String latestProfileVersion) {
+        return decideForProvider(providerId, app, signedIn, onlinePlay, requiresCatalog, catalogRead, catalogGame, installed,
+                tokenMsLeft, MIN_TOKEN_MS, refused, latestProfileVersion);
+    }
+
+    /**
+     * Provider-aware decision with an explicit minimum remaining game-token lifetime ({@code minTokenMs}).
+     */
+    public static OnlineStatus decideForProvider(String providerId, boolean app, boolean signedIn, String onlinePlay,
+            boolean requiresCatalog, boolean catalogRead, Game catalogGame, String installed, long tokenMsLeft,
+            long minTokenMs, Reason refused, String latestProfileVersion) {
         OnlinePlayRow row = OnlinePlayRow.parse(onlinePlay);
         boolean offered = row.supports(providerId);
-        boolean tested = offered && row.tested;
-        Game effectiveGame = catalogGame != null ? catalogGame : row.pinnedGame(providerId);
+        boolean tested = offered && row.testedFor(providerId);
+        Game effectiveGame = catalogGame != null ? catalogGame : row.pinnedGame(providerId, latestProfileVersion);
         String version = effectiveGame == null ? null : effectiveGame.recommended != null && !effectiveGame.recommended.isEmpty()
                 ? effectiveGame.recommended : effectiveGame.accepted.isEmpty() ? null : effectiveGame.accepted.get(0);
         Reason r;
@@ -115,7 +135,7 @@ public final class OnlineStatus {
         else if (installed == null || installed.trim().isEmpty()) r = Reason.BUILD_UNKNOWN;
         else if (effectiveGame != null && !accepts(effectiveGame, installed)) r = Reason.NEEDS_UPDATE;
         else if (refused != null && refused.refusal()) r = refused;
-        else if (tokenMsLeft < MIN_TOKEN_MS) r = Reason.NO_GAME_TOKEN;
+        else if (tokenMsLeft < minTokenMs) r = Reason.NO_GAME_TOKEN;
         else r = Reason.AVAILABLE;
         return new OnlineStatus(r, offered, tested, version);
     }
