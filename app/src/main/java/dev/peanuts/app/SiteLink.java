@@ -39,7 +39,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
- * The peanuts-native.dev device link (BuildConfig.NX_SITE_LINK, off by default): one link a Peanuts user on this phone, one site account may link many.
+ * The peanuts-native.dev device link (BuildConfig.NX_SITE_LINK, on in a release only): one link a Peanuts user on this phone, one site account may link many.
  * Link asks the site for a code, makes an EC P-256 key in the Android Keystore (TEE) whose attestation carries the site's nonce, sends that certificate chain
  * once, shows the code to approve at peanuts-native.dev/link, and polls for the token. The token lives in an AES-GCM record (files/site/&lt;uid&gt;.acct,
  * under a Keystore key; data_extraction_rules.xml does not name it, so no backup has it); the signing key never leaves the Keystore. Every call with the token is signed
@@ -55,7 +55,7 @@ final class SiteLink {
     private static final Handler UI = new Handler(Looper.getMainLooper());
     private static final SiteRules.Attempts ATTEMPTS = new SiteRules.Attempts();
 
-    /** The build has the site link (-PnxSiteLink=true) */
+    /** The build has the site link: a release, or -PnxSiteLink=true */
     static boolean on() { return BuildConfig.NX_SITE_LINK; }
 
     static boolean user(String uid) { return uid != null && uid.matches("[0-9a-f]{32}"); }
@@ -140,7 +140,7 @@ final class SiteLink {
             return false;   // not known: the link stays for the next look
         }
         forget(c, uid);
-        SiteUpload.tell(c, "Link again to send reports", "This phone lost the key of its peanuts-native.dev link. Link again in Settings, App, Account.");
+        SiteUpload.tell(c, "Link again to send reports", "This phone lost the key of its peanuts-native.dev link. Link again in Settings, Help, Account.");
         return false;
     }
 
@@ -233,7 +233,7 @@ final class SiteLink {
         catch (Exception e) { Log.w(TAG, "cannot remove a site key: " + e.getClass().getSimpleName()); }
     }
 
-    // ---- Settings › App › Account ----
+    // ---- Settings › Help › Account ----
 
     /** The row's value line for the user */
     static String rowText(Context c, String uid) {
