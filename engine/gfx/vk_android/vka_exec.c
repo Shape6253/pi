@@ -5,6 +5,7 @@
 // until the shader side lands. Every transfer op is followed by a full memory barrier: correct, not fast
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "../../include/pn_rendergraph.h"   // PN_RG_END_*: the cause each pass end names (vka_rp_end_why)
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_progsnap.h"   // BindProgram records' program copies
 #include "../nvn/nvn_timestamp.h"
@@ -20,6 +21,7 @@
 #include "vka_warmnote.h"   // PEANUTS
 #include "vka_rcgpu.h"   // PEANUTS: DM_VK_RC_GPU
 #include "vka_hal.h"
+#include "../../include/pn_rendergraph.h"   // PEANUTS: PnRgShadowSwitches (vka_rg_switches)
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
 #include "../../include/pn_engine_config.h"
 #define EXEC_DBG(mask) (__builtin_expect((vka_rt_debug_flags() & (uint64_t)(mask)) != 0, 0))
@@ -287,7 +289,7 @@ static int oq_on(void) {
     VLOG("occlusion queries: counted on the GPU (%s; a ring of %d; DM_VK_OCCLUSION=0: the constant 1)", OQ.precise ? "precise counts" : "not precise: a nonzero count for any sample", OQ_N);
     { int m = (int)EXEC_LIVE_U32(oq_sysmem, 0);   // PEANUTS: (vka_oqsys.h)
       if (m) VLOG("occlusion queries: DM_VK_OQ_SYSMEM=%d: %s", m, !V.fb_loop ? "no effect (no attachment feedback loop dynamic state on this device)"
-                  : (m == 2 || V.driver_id == VK_DRIVER_ID_MESA_TURNIP) ? "a pass where a query begins is announced as a feedback loop (a tiler renders it in system memory, Turnip without its autotuner)"
+                  : (m == 2 || vka_hal_defaults()->oq_sysmem) ? "a pass where a query begins is announced as a feedback loop (a tiler renders it in system memory, Turnip without its autotuner)"
                   : "no effect (the driver is not Turnip; 2: any driver)"); }
     return g_oq = 1;
 }
@@ -332,7 +334,7 @@ static int oq_report(uint64_t ad, uint32_t t) {   // OP_REPORT_COUNTER(SAMPLES_P
     oq_close(); vka_draw_run_break();   // (draws after it begin a new query; an instanced run is not extended across the report, even with no query open)
     post((pop){5, (uint32_t)g_oq_fresh, g_oq_lost, t, ad, g_oq_seg0, g_oq_head});
     g_oq_seg0 = g_oq_head; g_oq_fresh = 0; g_oq_lost = 0;
-    if (split) vka_rp_end();
+    if (split) vka_rp_end_why(PN_RG_END_QUERY);
     return 1;
 }
 static void oq_lost(uint64_t skipped0) {   // after a draw while counting: one the replay skipped counts 1
@@ -818,6 +820,13 @@ int vka_rp_flush_wait(void) {
 // PEANUTS: DM_VK_CHUNK_PASS's default, on its own line to change after a wider comparison: 150 since 2026-11-21 (was 600), measured only on Breath of the Wild with
 // Turnip (see DM_VK_CHUNK above). Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler, in every game
 #define VKA_CHUNK_PASS_DEFAULT 150   // PEANUTS: DM_VK_CHUNK_PASS default
+static int chunk_pass_eff(int set) { return set >= 0 ? set : vka_hal_no_midpass_split() ? 0 : VKA_CHUNK_PASS_DEFAULT; }   // PEANUTS: DM_VK_CHUNK_PASS as set (-1: the HAL decides, 0 on TBDR Mali/PowerVR)
+// PEANUTS: DM_VK_RG_SHADOW: the part and pass switches this submission is replayed with, for the render graph to plan with (vka_rg_facts.c)
+int vka_rg_switches(struct PnRgShadowSwitches *s) {
+    *s = (struct PnRgShadowSwitches){.chunk_draws = g_chunk_draws > 0 ? (uint32_t)g_chunk_draws : 0, .chunk_pass_draws = (uint32_t)chunk_pass_eff(EXEC_LIVE_I32(chunk_pass_draws, -1)), .max_parts = NCHUNK,
+                                     .pass_keep = vka_pass_keep(), .bar_keep = EXEC_LIVE_BOOL(bar_keep, 1), .pass_clears = EXEC_LIVE_BOOL(pass_clears, 1)};
+    return g_cb != VK_NULL_HANDLE;
+}
 // DM_VK_CHUNK_PASS=n (live; default VKA_CHUNK_PASS_DEFAULT, 0 = off): a pass that has had n draws in the part in progress is also ended there and the part submitted; the next draw opens it again over the
 // same targets (loadOp LOAD, after the pass end's barrier), so its contents and the draws' order are kept. A pass of 1,700 draws whose GPU work (14-18 ms) only began after
 // all of it was recorded then starts on the GPU while the rest is recorded. Donkey Kong Bananza's level (Adreno 840, DM_VK_GPUPROF): the extra splits cost no measurable GPU
@@ -828,19 +837,23 @@ static inline void chunk_check(void) {
         static uint64_t rp; static uint32_t nd; static int ob;
         if (vka_rp_open_for(&S.rt, S.has_rt)) {
             if (vka_n_rp != rp) { rp = vka_n_rp; nd = (uint32_t)ob; }   // a pass a draw opened holds that draw; one a clear opened holds none yet
-            if (nd >= (uint32_t)gs) { vka_rp_end(); ob = 1; } else { nd++; ob = 0; }
+            if (nd >= (uint32_t)gs) { vka_rp_end_why(PN_RG_END_GPU_PROFILE); ob = 1; } else { nd++; ob = 0; }
         } else ob = 1;
     }
     if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
     uint64_t in = g_stat_draws - g_chunk_d0;
-    if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
-    int cp = EXEC_LIVE_I32(chunk_pass_draws, -1);   // PEANUTS: -1 delegates to HAL (0 on TBDR Mali/PowerVR)
-    if (cp < 0) cp = vka_hal_no_midpass_split() ? 0 : VKA_CHUNK_PASS_DEFAULT;
+    if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end_why(PN_RG_END_SPLIT_BETWEEN); chunk(); return; }
+    int cp_set = EXEC_LIVE_I32(chunk_pass_draws, -1), cp = chunk_pass_eff(cp_set);   // PEANUTS: -1 delegates to HAL (0 on TBDR Mali/PowerVR)
+    static int cp_logged = -2, cp_set_logged = -2;   // the value in effect, once and at each change: rt-config's "chunk=a/b" shows the config value, while this reads the live control (-1: the GPU decides)
+    if (cp != cp_logged || (cp_set < 0) != (cp_set_logged < 0)) {
+        cp_logged = cp; cp_set_logged = cp_set;
+        VLOG("chunk pass in effect: %d draws (%s)", cp, cp_set < 0 ? (cp ? "the engine default" : "off: no split inside a pass on this GPU") : (cp ? "set" : "off: set"));
+    }
     if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) {
         uint32_t w = 0, h = 0; int dep = vka_rp_depth(&w, &h);
         if ((uint64_t)w * h >= (16ull << 20)) return;   // a 6400x6400 ink map costs ~400 MB to store and load on a tiler: never split it mid-pass for chunking
         if (EXEC_DBG(PN_DBG_PARTLOG) && EXEC_LIVE_BOOL(partlog, 0)) VLOG("part split inside a pass of %ux%u%s", w, h, dep ? " with depth" : "");
-        vka_rp_end(); chunk();
+        vka_rp_end_why(PN_RG_END_SPLIT_IN_PASS); chunk();
     }
 }
 static uint64_t g_cur_fence;   // the fence of the submission being replayed, reserved before it (vka_worker.c); 0 = reserved at its commit
@@ -885,7 +898,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     vka_draw_peek_commit(fence);   // DM_VK_SB_PEEK: this submission's storage buffers, read again once it has completed
     int tail = 0;   // counted for the tail floor (DM_VK_GPU_FLOOR_AUTO=2): given back by the span op when it completes
     if (g_cb && g_stat_draws > g_sub_draws0) { int vka_floor_tail_add(void); tail = vka_floor_tail_add(); post((pop){3, 0, (uint32_t)tail, 0, g_job_frame_set ? g_job_frame : g_frame}); }   // the frame's span at the end of this submission with draws (post_run)
-    if (g_cb) { vka_rp_end(); oq_flush(); }   // close pass and post submission-end query flush before snapshotting g_post
+    if (g_cb) { vka_rp_end_why(PN_RG_END_SUBMISSION); oq_flush(); }   // close pass and post submission-end query flush before snapshotting g_post
     pop *ops = g_npost ? malloc((size_t)g_npost * sizeof *ops) : NULL; if (ops) memcpy(ops, g_post, (size_t)g_npost * sizeof *ops);
     int n = g_npost; g_npost = 0;
     ops = carry_take(fence, signal, ops, &n);
@@ -1008,7 +1021,7 @@ static void buf_update(const void *data, uint64_t dst, uint64_t n) {   // inline
 // ---------- Clears ----------
 static float srgb_enc(float c) { c = c < 0 ? 0 : c > 1 ? 1 : c; return c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1 / 2.4f) - 0.055f; }
 // PEANUTS begin: the channels a colour format has as a clear mask so a mask that covers them all is a whole clear
-static uint32_t fmt_chan_mask(VkFormat v) {
+uint32_t vka_fmt_chan_mask(VkFormat v) {
     switch (v) {
     case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_SRGB:
     case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT:
@@ -1071,7 +1084,7 @@ static int scissored(const vka_img *im, uint32_t lv, VkRect2D *rc) {   // 1 = th
 static int clear_in_pass(const vka_pclear *c) {
     int on = EXEC_LIVE_BOOL(pass_clears, 1);
     if (on && vka_rp_clear(&S.rt, S.has_rt, &S.d, c)) { g_n_pclear++; return 1; }
-    vka_rp_end();
+    vka_rp_end_why(PN_RG_END_CLEAR);
     return 0;
 }
 void vka_clear_outside(const vka_pclear *c) {
@@ -1134,8 +1147,8 @@ static void clear_color(const p_clear_color *c) {
     if (atomic_load_explicit(&vka_rb_track, memory_order_relaxed) && !im->is_video) vka_rb_color = (uint8_t)(1 + (f.srgb != 0));   // PEANUTS: texture readback: a colour clear counts as a use as a colour target, as a pass does (noted with the write on the next line: vka_readback.inc)
     vka_img_written(im); g_stat_ops++;
     // PEANUTS: a channel-masked clear is drawn outside the pass (color_masked)
-    uint32_t has = fmt_chan_mask(f.view);   // PEANUTS: a mask that covers every channel of the format is a whole clear
-    if ((c->mask & has) != has) { vka_rp_end(); if (!g_cb) return; color_masked(im, f.vk, f.kind, lv, l0, nl, rc, c->mask, &pc.out.color); vka_barrier(g_cb); return; }
+    uint32_t has = vka_fmt_chan_mask(f.view);   // PEANUTS: a mask that covers every channel of the format is a whole clear
+    if ((c->mask & has) != has) { vka_rp_end_why(PN_RG_END_CLEAR); if (!g_cb) return; color_masked(im, f.vk, f.kind, lv, l0, nl, rc, c->mask, &pc.out.color); vka_barrier(g_cb); return; }
     int inpass = clear_in_pass(&pc);
     if (!g_cb) return;
     if (!inpass) vka_clear_outside(&pc);
@@ -1284,7 +1297,7 @@ static void clear_ds(const p_clear_ds *c) {
     VkClearValue val = {.depthStencil = {c->depth, (uint32_t)c->stencil & 0xff}};
     vka_pclear pc = {-1, im, im->f.vk, asp, lv, l0, nl, rc, !part, val, val};
     if (!masked && asp && clear_in_pass(&pc)) { vka_img_written(im); g_stat_ops++; return; }
-    vka_rp_end();
+    vka_rp_end_why(PN_RG_END_CLEAR);
     if (!g_cb) return;
     if (masked) { stencil_masked(im, lv, l0, nl, rc, sm, (uint32_t)c->stencil & 0xff); vka_img_written(im); g_stat_ops++; vka_barrier(g_cb); if (!asp) return; }
     vka_clear_outside(&pc);
@@ -1307,10 +1320,10 @@ static void clear_tex(const p_clear_tex *c) {
     VkClearValue val;
     if (c->is_uint) for (int i = 0; i < 4; i++) val.color.uint32[i] = c->c.u[i]; else val.color = color_value(&f, c->c.f);
     // PEANUTS begin: channel-masked ClearTexture
-    uint32_t has = fmt_chan_mask(f.view);   // PEANUTS: a mask that covers every channel of the format is a whole clear
+    uint32_t has = vka_fmt_chan_mask(f.view);   // PEANUTS: a mask that covers every channel of the format is a whole clear
     if ((c->mask & has) != has) {
         if (is3d) { VRED_ONCE("ClearTexture with channel mask %#x of a 3D texture is not on Vulkan yet: skipped", c->mask); return; }
-        vka_rp_end();
+        vka_rp_end_why(PN_RG_END_CLEAR);
         if (!g_cb) return;
         int32_t x0 = c->r.xoffset > 0 ? c->r.xoffset : 0, y0 = c->r.yoffset > 0 ? c->r.yoffset : 0;
         int64_t x1 = (int64_t)c->r.xoffset + c->r.width, y1 = (int64_t)c->r.yoffset + c->r.height; if (x1 > w) x1 = w; if (y1 > h) y1 = h;
@@ -1407,7 +1420,7 @@ static void copy_bt_swbcn(const p_copy_b2t *c, int to_tex, vka_img *im, VkImageA
         }
         // vka_rp_flush_wait submits the command buffer as it stands: no pass open, no clear or uniform update pending (the replay loop's order before a copy; kept if it changes)
         if (vka_rp_is_open()) VRED_ONCE("buffer → texture copy into software-decoded BCn: a render pass was still open before the wait for its source: ended here");
-        vka_rp_end(); vka_ub_flush();   // (no-ops when nothing is open or pending)
+        vka_rp_end_why(PN_RG_END_WORK); vka_ub_flush();   // (no-ops when nothing is open or pending)
         vka_barrier(g_cb);
         VkBufferCopy bc = {o, rb.off, span};
         vk.vkCmdCopyBuffer(g_cb, b, rb.buf, 1, &bc);
@@ -2041,7 +2054,7 @@ static void rcg_settle(void) {   // the block's predicate made, if the GPU decid
     if (!S.rcg.on || S.rcg.sub == g_n_sub) return;
     uint32_t off = 0;
     if (!g_cb || g_rcg_n >= vka_rcg_per()) { if (g_cb) VRED_ONCE("render conditions on the GPU: more than %u in one submission; the rest are decided at record time", vka_rcg_per()); S.rcg.on = 0; return; }
-    vka_rp_end(); if (!g_cb) return;
+    vka_rp_end_why(PN_RG_END_QUERY); if (!g_cb) return;   // (the GPU decides the predicate at run time, DM_VK_RC_GPU: a runtime end, as an occlusion query's)
     vka_ub_flush(); vka_disp_settle(g_cb);
     if (!vka_rcg_pred(g_cb, (g_slot_i - 1) % NSLOT, g_rcg_n, S.rcg.flags, S.rcg.a, S.rcg.b, S.rcg.ka, S.rcg.kb, &off)) { S.rcg.on = 0; return; }
     g_rcg_n++; S.rcg.off = off; S.rcg.sub = g_n_sub;
@@ -2168,7 +2181,7 @@ static void mdx_before_draw(const uint8_t *p, const p_draw *d) {
     mdx_sub();
     int ind_mesh = d && d->prim == NVN_PRIM_MESH && d->ind;
     if (!vka_rp_on()) { if (g_mdx_scan_ep != g_mdx_ep || (ind_mesh && mdx_find(d->ind) < 0)) mdx_scan(p); return; }
-    if (ind_mesh && mdx_find(d->ind) < 0) { vka_rp_end(); g_mdx_splits++; if (!g_cb) return; mdx_scan(p); }
+    if (ind_mesh && mdx_find(d->ind) < 0) { vka_rp_end_why(PN_RG_END_MESH); g_mdx_splits++; if (!g_cb) return; mdx_scan(p); }
 }
 int vka_mdx_args(uint64_t ind, VkBuffer *b, VkDeviceSize *o) {
     if (!mdx_on()) return vka_gpu_addr(ind, 12, b, o) && !(*o & 3);   // PEANUTS: virtual pool indirect mesh
@@ -2268,7 +2281,7 @@ static void memu_before_draw(const uint8_t *p, const p_draw *d) {
     if (g_memu_sub != g_n_sub) { g_memu_sub = g_n_sub; g_memu_cover = 0; }
     int mesh = d && d->prim == NVN_PRIM_MESH;
     if (!vka_rp_on()) { if (!g_memu_cover || (mesh && !vka_memu_has(p))) memu_scan(p); }
-    else if (mesh && !vka_memu_has(p)) { vka_rp_end(); vka_memu_n_splits++; memu_scan(p); }
+    else if (mesh && !vka_memu_has(p)) { vka_rp_end_why(PN_RG_END_MESH); vka_memu_n_splits++; memu_scan(p); }
     vka_memu_cur(p);   // (after the look-ahead: the next entry of this record in the batch, which moves past it; a record met twice in one look-ahead has an entry per meeting)
 }
 
@@ -2311,6 +2324,7 @@ static void hint_stats(char *b, size_t n, double frames) {
 static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk holds where it goes on)
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
+        vka_rg_rec(h.op);   // PEANUTS: DM_VK_RG_SHADOW: the record's index in its submission (vka_rg_facts.c)
         const void *a = p + 8;
         if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX) && h.size >= 8 && mdi_rest(h.op, a, h.size)) { p += h.size; continue; }
         if (g_memu_cover && !memu_allowed(h.op) && !(h.op == OP_BARRIER && memu_cross())) g_memu_cover = 0;   // (mesh draws through compute: the look-ahead stopped here)
@@ -2340,13 +2354,13 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         switch (h.op) {   // a render pass a draw opened stays open across draws and state; anything else closes it first
         case OP_END: case OP_BEGIN: case OP_JUMP: case OP_CALL: case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_RENDER_COND: case OP_RESET_COUNTER: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
         case OP_SCISSOR: case OP_COPY_STRIDE: case OP_UPDATE_UB: case OP_DRAW: case OP_DRAW_IDX: break;
-        case OP_SET_RT: if (g_cb && !vka_pass_keep()) vka_rp_end(); else if (g_cb) vka_rp_set_rt((const p_set_rt *)a); break;
-        case OP_BARRIER: if (g_cb) { int32_t bits; memcpy(&bits, a, 4); bar_kept = vka_rp_game_barrier((uint32_t)bits); if (!bar_kept) vka_rp_end(); }
+        case OP_SET_RT: if (g_cb && !vka_pass_keep()) vka_rp_end_why(PN_RG_END_TARGETS); else if (g_cb) vka_rp_set_rt((const p_set_rt *)a); break;
+        case OP_BARRIER: if (g_cb) { int32_t bits; memcpy(&bits, a, 4); bar_kept = vka_rp_game_barrier((uint32_t)bits); if (!bar_kept) vka_rp_end_why(PN_RG_END_BARRIER); }
                          if (vka_memu_on()) { vka_memu_bar_met(bar_kept); if (!bar_kept) g_memu_cover = 0; }   // (the batch's entries past a barrier not taken in the pass go: vka_memu_draw.inc)
                          break;
         case OP_CLEAR_COLOR: case OP_CLEAR_DS: break;   // the pass is ended by the next draw over other targets, or the clear (vka_rp_clear)
         case OP_DISCARD: case OP_TILED_CACHE: hint_count(h.op, a); break;   // counted only: the pass and the targets' contents stay as they are
-        default: if (g_cb && !vka_state_op(&S.d, h.op, a)) vka_rp_end(); else if (!g_cb) vka_state_op(&S.d, h.op, a); break;
+        default: if (g_cb && !vka_state_op(&S.d, h.op, a)) vka_rp_end_why(PN_RG_END_WORK); else if (!g_cb) vka_state_op(&S.d, h.op, a); break;
         }
         switch (h.op) {
         case OP_END: return 0;
@@ -2390,7 +2404,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) oq_reset(); break; }
         case OP_CLEAR_BUF: mdx_write(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); buf_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
         case OP_COPY_B2B: mdx_write(); if (g_cb) { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vka_rw_pre(g_cb); buf_copy(s_, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'c', 0, s_, d); } break;
-        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end(); if (!g_cb) break; vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
+        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end_why(PN_RG_END_UB); if (!g_cb) break; vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
         case OP_SET_RT: S.rt = *(const p_set_rt *)a; S.has_rt = 1; break;
         case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
@@ -2428,10 +2442,10 @@ static void gate_ev_wait(const void *a) {   // (on the encoder thread when it is
     vk.vkCmdWaitEvents(ga.cb, 1, &ga.ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 1, &mb, 0, NULL, 0, NULL);
 }
 void vka_rp_gate(uint64_t g, VkEvent ev) {
-    if (g_cb && g_nx < NCHUNK && g_stat_ops > g_sub_ops0) { vka_disp_settle(g_cb); vka_rp_end(); chunk(); }
+    if (g_cb && g_nx < NCHUNK && g_stat_ops > g_sub_ops0) { vka_disp_settle(g_cb); vka_rp_end_why(PN_RG_END_GATE); chunk(); }
     if (g > g_gate_next) g_gate_next = g;   // (two gates before a submission: the later one, as gates open in order)
     if (g_cb && ev) {   // (outside a pass: a wait with the host stage may not be in one)
-        vka_rp_end();
+        vka_rp_end_why(PN_RG_END_GATE);
         if (!g_cb) return;
         gate_ev_arg ga = {g_cb, ev};
         if (!vka_enc_call(gate_ev_wait, &ga, sizeof ga)) gate_ev_wait(&ga);

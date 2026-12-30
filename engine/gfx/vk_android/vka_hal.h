@@ -103,6 +103,7 @@ typedef struct {
     int shadow_cached;
     int dirty_chunk;
     int gw_rows;
+    int ahb_alias;
 } vka_hal_info_t;
 
 typedef struct {
@@ -123,6 +124,7 @@ typedef struct {
     uint32_t max_push_constants_size;
     uint32_t subgroup_size;
     uint32_t ram_total_mb;
+    int has_occlusion_precise;   // occlusionQueryPrecise (PN_QUIRK_NO_OCCLUSION_PRECISE when 0)
 } vka_hal_caps_in_t;
 
 typedef struct {
@@ -182,6 +184,8 @@ int vka_hal_shadow_cached(void);
 int vka_hal_dirty_chunk(void);
 // The HAL's default for DM_VK_GW_ROWS: a done GPU write re-uploads only a buffer texture's rows it covers.
 int vka_hal_gw_rows(void);
+// The HAL's default for DM_VK_AHB_ALIAS on this driver, before the HAL is set up (device creation decides it, then probes)
+int vka_hal_default_ahb_alias(int driver_id, uint32_t vendor_id);
 void vka_hal_adapt_init(vka_adapt_state_t *state, uint32_t base_flow_pct);
 int vka_hal_adapt_step(vka_adapt_state_t *state, const vka_adapt_sample_t *sample, vka_adapt_advice_t *out);
 void vka_hal_live_adapt_tick(int android_thermal_status, uint32_t frame_ms_tenths, uint32_t target_frame_ms_tenths);
@@ -190,10 +194,16 @@ int vka_hal_live_lsfg_paused(void);
 uint8_t vka_hal_live_thermal(void);
 uint32_t vka_hal_mem_avail_mb(void);
 const char *vka_hal_backend_name(void);
+const char *vka_hal_backend_name_of(int driver_id, uint32_t vendor_id);   // without a device (readiness)
+const char *vka_hal_mem_strategy_name_of(int driver_id, uint32_t vendor_id, uint32_t api_version, int placed, int fd_alias);   // without a device (readiness)
+const char *vka_hal_vulkan_impl(int driver_id);                         // "mesa:turnip", "mesa:panvk", "mesa:radv" or "native"
 // Typed per-backend defaults of the driver-dependent switches (rt-gpu-hal PnBackendDefaults). Code outside the HAL reads these instead of the driver ID;
 // a switch that is set still wins at its call site. vka_hal_defaults_init: once, in device setup, when the driver's properties are known
 void vka_hal_defaults_init(int driver_id, uint32_t vendor_id, uint32_t driver_version, int adreno_740);
 const PnBackendDefaults *vka_hal_defaults(void);
+// The driver build by name (rt-gpu-hal PnDriverProfile; 0 none): from driverInfo, once in device setup (vka_dev.c)
+uint8_t vka_hal_driver_profile_init(int driver_id, const char *driver_info);
+uint8_t vka_hal_driver_profile(void);
 const char *vka_hal_mem_name(void);
 
 // BC1-BC7 software fallback (vka_bcn_fallback.c)

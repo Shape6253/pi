@@ -350,6 +350,30 @@ class Device:
     def game_alive(self):
         return bool(self.sh(f'pidof {self.pkg}:game'))
 
+    def game_gone(self, checks=3, gap=1.0):
+        """The game really ended: no process in `checks` looks `gap` s apart, and the app no longer says it runs. One empty pidof is not enough
+        (an adb hiccup returns nothing too; a run that kept going was once judged dead at frame 270 and the next start refused as game_running)"""
+        for i in range(checks):
+            if self.game_alive(): return False
+            if i + 1 < checks: time.sleep(gap)
+        st = self.status() or {}
+        try: fresh = abs(int(self.sh('date +%s')) * 1000 - int(st.get('written') or 0)) <= 10000   # the app's main process writes it; a dead one leaves running: true behind
+        except ValueError: fresh = False
+        return not (fresh and (st.get('game') or {}).get('running'))
+
+    def stop_game(self):
+        """No game of the app left running: Stop as the game's panel does, then force-stop the app if it is still there. True when none runs after"""
+        if not self.game_alive():
+            time.sleep(1)
+            if not self.game_alive(): return True   # two looks: one empty pidof can be adb's
+        try: self.ctl('game', wait=30, do='stop', confirm='true')
+        except Stop: pass
+        for _ in range(20):
+            if not self.game_alive(): return True
+            time.sleep(1)
+        self.sh(f'am force-stop {self.pkg}'); time.sleep(2)
+        return not self.game_alive()
+
     def battery_c(self):
         m = re.search(r'temperature: (\d+)', self.sh('dumpsys battery'))
         return int(m.group(1)) / 10 if m else None
@@ -612,7 +636,7 @@ def one_run(dev, gid, route, rd, keep_minutes):
                 dev.ctl('game', do='stop', confirm='true')
                 return dict(run, error='the app did not take the save copy from env-<id>.txt (a Play build?): stopped before the game started', exit='stopped')
             if any('DM_CTL: reading' in l for l in lines): t0, n0 = time.time(), len(lines); break
-        if log and not dev.game_alive(): return dict(run, error='the game ended before its host started', exit='died')
+        if log and dev.game_gone(): return dict(run, error='the game ended before its host started', exit='died')
         time.sleep(1)
     if t0 is None: return dict(run, error=f'no game start in {keep_minutes} min', exit='nostart')
     run['log'] = log.split('/')[-1]
@@ -624,7 +648,8 @@ def one_run(dev, gid, route, rd, keep_minutes):
     try:
         for t in sorted(x for x in at if x <= route['secs']):
             time.sleep(max(0.0, t0 + t - time.time()))
-            if not dev.game_alive(): run['exit'] = 'died'; run['died_at_s'] = round(time.time() - t0, 1); break
+            seen = round(time.time() - t0, 1)
+            if dev.game_gone(): run['exit'] = 'died'; run['died_at_s'] = seen; break
             if dev.gpuctr and route['window'] and t == route['window'][0]:   # the counters over the route's window, one line a second (one fewer: it starts late, and must end before Stop)
                 sampler_out = open(rd / 'gpuctr.txt', 'wb')   # a file, not a pipe: nobody reads it before the end, and a soak writes for 30 minutes
                 sampler = subprocess.Popen(['adb'] + (['-s', dev.serial] if dev.serial else []) + ['shell', f'{GPUCTR} 1000 {max(1, int(route["window"][1]) - 1)}'],
@@ -642,15 +667,7 @@ def one_run(dev, gid, route, rd, keep_minutes):
             run['ticks'].append(tick)
         else:
             time.sleep(max(0.0, t0 + route['secs'] - time.time()))
-            if dev.game_alive():
-                dev.ctl('game', do='stop', confirm='true')
-                for _ in range(20):
-                    if not dev.game_alive() and not ((dev.status() or {}).get('game') or {}).get('running'): break
-                    time.sleep(1)
-                if dev.game_alive():
-                    dev.sh(f'am force-stop {dev.pkg}')
-                    time.sleep(2)
-                run['exit'] = 'stopped'
+            if not dev.game_gone(): dev.stop_game(); run['exit'] = 'stopped'
             else: run['exit'], run['died_at_s'] = 'died', route['secs']
     finally:   # a Stop inside the route (adb) leaves no sampler running
         if sampler and sampler.poll() is None and run.get('exit') is None: sampler.kill(); sampler.wait(); sampler_out.close()
@@ -723,7 +740,11 @@ def _parse_vka_perf(text):
         if m: last = int(m.group(1)); continue
         m = re.search(r'shadow pool \([\d.]+ s\):.*; a frame: copied ([\d.]+) MB, sync ([\d.]+) ms', ln)
         if m and last is not None: shadow.append((last, float(m.group(1)), float(m.group(2))))
-    return pace_perf, pace_cost, replay_stats, shadow
+    ends = []   # (frame, frames in the window, {cause: count}): "pass ends up to frame F (N frames, E ends): targets 12, barrier 3; flags area_crop 1" (vka_perf.c)
+    for m in re.finditer(r'pass ends up to frame (\d+) \((\d+) frames, \d+ ends\): ([^\n]*)', text):
+        causes = dict((k, int(v)) for k, v in re.findall(r'(\w+) (\d+)', m.group(3).replace('; flags', ',')))
+        ends.append((int(m.group(1)), int(m.group(2)), causes))
+    return pace_perf, pace_cost, replay_stats, shadow, ends
 
 
 def png_thumb(data, w, h):
@@ -828,7 +849,7 @@ def read_log(text):
         driver = 'system' if last_drv == 'system' else last_drv.rstrip('/').rsplit('/', 1)[-1]
     else:
         driver = 'system' if m else None
-    pace_perf, pace_cost, replay_stats, shadow = _parse_vka_perf(text)
+    pace_perf, pace_cost, replay_stats, shadow, pass_ends = _parse_vka_perf(text)
     return {
         'build': (first(r'\[nxlaunch\] build (\S+)') or [None, None])[1],
         'commit': (first(r'env DM_BUILD_COMMIT=(\w+)') or [None, None])[1],
@@ -846,6 +867,7 @@ def read_log(text):
         'pace_cost': pace_cost,
         'replay_stats': replay_stats,
         'shadow': shadow,
+        'pass_ends': pass_ends,
     }
 
 
@@ -861,6 +883,7 @@ def judge_run(run, route):
         'throttled_ticks': None, 'throttled_at_s': None,
         'submits_per_frame': None, 'passes_per_frame': None, 'barriers_per_frame': None,
         'replay_ms': None, 'gpu_busy_p50_ms': None, 'shadow_mb_per_frame': None, 'shadow_cpu_ms': None,
+        'pass_ends_per_frame': None, 'pass_end_causes': None, 'pass_ends_unknown': None,
         **{k: None for k, _ in GPUCTR_KEYS.values()},
     }
     if route['reach']:
@@ -899,6 +922,14 @@ def judge_run(run, route):
             if bar_l: out['barriers_per_frame'] = round(statistics.median(bar_l), 1)
             if recs: out['replay_ms'] = round(statistics.median(recs), 2)
             if gpus: out['gpu_busy_p50_ms'] = round(statistics.median(gpus), 2)
+            pe = [r for r in run.get('pass_ends') or [] if ta['frame'] < r[0] <= tb['frame']]   # the window's own lines only: their sums are counts
+            nfr = sum(r[1] for r in pe)
+            if nfr:
+                tot = Counter()
+                for r in pe: tot.update(r[2])
+                out['pass_end_causes'] = {k: round(v / nfr, 3) for k, v in sorted(tot.items())}   # per frame
+                out['pass_ends_per_frame'] = round(sum(v for k, v in tot.items() if k not in ('classic_miss', 'area_crop')) / nfr, 2)
+                out['pass_ends_unknown'] = tot.get('unknown', 0)   # ends no caller named (vka_rp_end): should be 0
             sh = _win(run.get('shadow') or [])
             if sh: out['shadow_mb_per_frame'], out['shadow_cpu_ms'] = round(statistics.median(r[1] for r in sh), 3), round(statistics.median(r[2] for r in sh), 3)
             g = run.get('gpuctr')
@@ -992,6 +1023,7 @@ def judge(base, cand, route, drivers_compared=False):
         'barriers_per_frame': compare('barriers_per_frame', True, 15.0, 6.0, gate=False, changed_pct=15.0),
         'replay_ms': compare('replay_ms', True, 15.0, 0.4, gate=False, changed_pct=15.0),
         'gpu_busy_p50_ms': compare('gpu_busy_p50_ms', True, 15.0, 1.0, gate=False, changed_pct=15.0),
+        'pass_ends_per_frame': compare('pass_ends_per_frame', True, 15.0, 2.0, gate=False, changed_pct=10.0),
         'shadow_mb_per_frame': compare('shadow_mb_per_frame', True, 15.0, 0.2, gate=False, changed_pct=10.0),   # ShadowBufferPool copies (Mali stock)
         'shadow_cpu_ms': compare('shadow_cpu_ms', True, 15.0, 0.1, gate=False, changed_pct=10.0),
         'ext_rd_mb_per_frame': compare('ext_rd_mb_per_frame', True, 10.0, 0.5, changed_pct=3.0),   # external memory traffic: what a tile-based GPU pays for attachment loads and stores
@@ -1104,6 +1136,9 @@ def write_report(rep, out):
             if r.get('barriers_per_frame') is not None: tel.append(f'barriers {r["barriers_per_frame"]}')
             if r.get('replay_ms') is not None: tel.append(f'replay {r["replay_ms"]} ms')
             if r.get('gpu_busy_p50_ms') is not None: tel.append(f'GPU p50 {r["gpu_busy_p50_ms"]} ms')
+            if r.get('pass_end_causes'):
+                top = sorted(r['pass_end_causes'].items(), key=lambda kv: -kv[1])[:6]
+                tel.append(f'pass ends {r["pass_ends_per_frame"]} a frame (' + ', '.join(f'{k} {v:g}' for k, v in top) + ')' + (f', {r["pass_ends_unknown"]} unnamed' if r.get('pass_ends_unknown') else ''))
             if r.get('shadow_mb_per_frame') is not None: tel.append(f'shadow copies {r["shadow_mb_per_frame"]} MB / {r.get("shadow_cpu_ms")} ms a frame')
             if r.get('ext_rd_mb_per_frame') is not None:
                 tel.append(f'memory read/written {r["ext_rd_mb_per_frame"]}/{r.get("ext_wr_mb_per_frame")} MB a frame, '
@@ -1116,6 +1151,13 @@ def write_report(rep, out):
 
 
 # ---------------------------------------------------------------- run
+
+def after_run(dev):
+    """The game stopped after a run; a failure here is printed, never raised over the run's own result or error"""
+    try: ok = dev.stop_game()
+    except Stop as e: ok = False; print(f'  warning: stopping the game failed: {e}', flush=True)
+    if not ok: print('  warning: the game would not stop', flush=True)
+
 
 def run_game(dev, kept, gid, route, a, apks, out, rep):
     g = rep['games'][gid] = {'name': gid, 'route': route, 'runs': [], 'status': 'ERROR'}
@@ -1152,7 +1194,8 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
         if a.run_fan_mode is not None:
             dev.put_setting('fan_mode', a.run_fan_mode)
             time.sleep(2)
-        r = one_run(dev, gid, route, rd, a.start_minutes)
+        try: r = one_run(dev, gid, route, rd, a.start_minutes)
+        finally: after_run(dev)   # whatever the verdict, no game is left for the next run (or the next job) to be refused by
         if (r.get('error') or '').startswith('play refused') and 'repare' in r['error'] and prepared is None:   # Play asks for Prepare (the pack is another build's): once more after it
             try: prepared = prepare(dev, gid, a.prepare_minutes, a.min_free_gb, a.build_dir, fan_mode=a.prepare_fan_mode)
             finally:
@@ -1161,14 +1204,15 @@ def run_game(dev, kept, gid, route, a, apks, out, rep):
             if a.run_fan_mode is not None:
                 dev.put_setting('fan_mode', a.run_fan_mode)
                 time.sleep(2)
-            r = one_run(dev, gid, route, rd, a.start_minutes)
+            try: r = one_run(dev, gid, route, rd, a.start_minutes)
+            finally: after_run(dev)
         saved_list = dev.sh(f'cd {copy} && find . -type f 2>/dev/null') or dev.app(f'cd {copy} && find . -type f 2>/dev/null')
         for f in saved_list.splitlines():   # the save as the run left it, beside its log (a later route's save can start from it)
             b = dev.read_ext(f'{copy}/{f[2:]}')
             if b is not None and f.startswith('./'): (rd / 'save' / f[2:]).parent.mkdir(parents=True, exist_ok=True); (rd / 'save' / f[2:]).write_bytes(b)
         r.update(n=n, side=side, prepared_s=prepared, save_files=nfiles, battery_start_c=start_battery_c, battery_c=dev.battery_c())
         r.pop('timing', None); r.pop('interval', None); r.pop('pace', None)
-        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None)
+        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None); r.pop('pass_ends', None)
         g['runs'].append(r)
         tel_msg = []
         if r.get('power_w') is not None: tel_msg.append(f'{r["power_w"]} W ({r.get("mw_per_frame")} mW/f)')
@@ -1262,7 +1306,7 @@ def cmd_rejudge(a):
             shots = {f.stem[5:]: h for f in sorted(log.parent.glob('shot-*.png')) for h in [shot_hashes(f.read_bytes())] if h}
             if shots: r['shots'] = shots
             r.pop('timing', None); r.pop('interval', None); r.pop('pace', None)
-        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None)
+        r.pop('pace_perf', None); r.pop('pace_cost', None); r.pop('replay_stats', None); r.pop('shadow', None); r.pop('pass_ends', None)
         base = [r for r in g.get('runs', []) if r['side'] == 'baseline']; cand = [r for r in g.get('runs', []) if r['side'] == 'candidate']
         if base and cand: g['status'], g['reasons'], g['known'], g['diff'] = judge(base, cand, route, drivers_on_purpose(rep))
     write_report(rep, out)

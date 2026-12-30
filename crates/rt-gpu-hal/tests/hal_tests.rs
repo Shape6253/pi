@@ -222,6 +222,7 @@ fn hal_evaluate_quirks_and_lsfg_defaults_per_backend() {
         shadow_cached: true,
         dirty_chunk: true,
         gw_rows: true,
+        ahb_alias: true,
     };
     assert!(unsafe { pn_hal_evaluate(&forced_in, &mut ffi_out) });
     assert!(!unsafe { pn_hal_evaluate(core::ptr::null(), &mut ffi_out) });
@@ -820,6 +821,43 @@ fn bcn_decode_surface_honours_row_padding_and_cuts_edge_blocks() {
 }
 
 #[test]
+fn bcn_rejects_short_rows_before_writing() {
+    // Five BC1 pixels need two compressed blocks and 20 decoded bytes per row.
+    // Spare buffer capacity must not make overlapping rows valid.
+    let src = [0; 32];
+    let mut dst = [0xAA; 100];
+    for (src_pitch, dst_pitch) in [(15, 20), (16, 19)] {
+        assert!(!decode_surface(
+            0x42, 5, 5, 1, &src, src_pitch, &mut dst, dst_pitch
+        ));
+        assert_eq!(dst, [0xAA; 100]);
+    }
+}
+
+#[test]
+fn bcn_decodes_partial_blocks_with_tight_and_padded_rows() {
+    // Two 5x5 BC4 slices. Each block selects its first endpoint for every pixel.
+    for (src_pitch, dst_pitch, src_step, dst_step) in [(0, 0, 16, 5), (24, 8, 24, 8)] {
+        let mut src = vec![0; 4 * src_step];
+        for (i, row) in src.chunks_exact_mut(src_step).enumerate() {
+            row[0] = 1 + 2 * i as u8;
+            row[8] = row[0] + 1;
+        }
+        let mut dst = vec![0xAA; 10 * dst_step];
+        assert!(decode_surface(
+            0x49, 5, 5, 2, &src, src_pitch, &mut dst, dst_pitch
+        ));
+        for (row, v) in dst
+            .chunks_exact(dst_step)
+            .zip([1, 1, 1, 1, 3, 5, 5, 5, 5, 7])
+        {
+            assert_eq!(&row[..5], &[v, v, v, v, v + 1]);
+            assert!(row[5..].iter().all(|&b| b == 0xAA));
+        }
+    }
+}
+
+#[test]
 fn checked_in_header_matches_cbindgen() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = crate_dir
@@ -933,6 +971,20 @@ fn early_memory_switches_are_off_on_every_backend_by_default() {
             assert!(!p.shadow_cached, "{:?} force_shadow={force_shadow}", p.backend);
             assert!(!p.dirty_chunk, "{:?} force_shadow={force_shadow}", p.backend);
             assert!(!p.gw_rows, "{:?} force_shadow={force_shadow}", p.backend);
+            assert!(!p.ahb_alias, "{:?} force_shadow={force_shadow}", p.backend);
         }
     }
+}
+
+#[test]
+fn occlusion_precise_is_a_reported_fact() {
+    use rt_gpu_hal::{PN_QUIRK_FACT_MASK, PN_QUIRK_NO_OCCLUSION_PRECISE};
+    assert_ne!(PN_QUIRK_FACT_MASK & PN_QUIRK_NO_OCCLUSION_PRECISE, 0);
+    let with = evaluate_hal(&PnHalProbeInput::default());
+    assert_eq!(with.quirks & PN_QUIRK_NO_OCCLUSION_PRECISE, 0);
+    let without = evaluate_hal(&PnHalProbeInput {
+        has_occlusion_query_precise: false,
+        ..Default::default()
+    });
+    assert_ne!(without.quirks & PN_QUIRK_NO_OCCLUSION_PRECISE, 0);
 }

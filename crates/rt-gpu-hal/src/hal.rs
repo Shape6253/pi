@@ -53,6 +53,8 @@ pub const PN_QUIRK_NO_IMAGE_ALIASING: u32 = 1 << 11;
 pub const PN_QUIRK_NO_SAMPLER_MINMAX: u32 = 1 << 12;
 /// Tile-based GPU where mid-pass render-pass splits with LOAD_OP_LOAD cause costly tile store+reload; default DM_VK_CHUNK_PASS=0 when unset.
 pub const PN_QUIRK_NO_MIDPASS_SPLIT: u32 = 1 << 13;
+/// Driver lacks `occlusionQueryPrecise`: occlusion queries give only zero / nonzero.
+pub const PN_QUIRK_NO_OCCLUSION_PRECISE: u32 = 1 << 14;
 
 /// Quirk bits with no reader yet, so `evaluate_hal` never sets them (a bit is set only where
 /// code acts on it). Each gets its reader with its phase: `SLOW_DYNAMIC_PIPELINE` with the
@@ -70,7 +72,8 @@ pub const PN_QUIRK_FACT_MASK: u32 = PN_QUIRK_NO_D24_S8
     | PN_QUIRK_SMALL_PUSH_CONSTANTS
     | PN_QUIRK_NO_SPARSE_BINDING
     | PN_QUIRK_NO_SAMPLER_MINMAX
-    | PN_QUIRK_SCALED_VERTEX_CVT;
+    | PN_QUIRK_SCALED_VERTEX_CVT
+    | PN_QUIRK_NO_OCCLUSION_PRECISE;
 
 /// Bitmask covering all 7 BCn format families (bits 0..6 = BC1..BC7).
 pub const PN_BCN_MASK_ALL: u8 = 0x7F;
@@ -130,6 +133,7 @@ pub struct PnHalProbeInput {
     pub subgroup_size: u32,
     pub ram_total_mb: u32,
     pub ram_available_mb: u32,
+    pub has_occlusion_query_precise: bool,
 }
 
 impl Default for PnHalProbeInput {
@@ -157,6 +161,7 @@ impl Default for PnHalProbeInput {
             subgroup_size: 64,
             ram_total_mb: 8192,
             ram_available_mb: 0,
+            has_occlusion_query_precise: true,
         }
     }
 }
@@ -199,6 +204,10 @@ pub struct PnHalProfile {
     /// pending writes cover. Off on every backend until a device A/B turns it on;
     /// `DM_VK_GW_ROWS` overrides it at run time.
     pub gw_rows: bool,
+    /// Guest memory pools as AHardwareBuffers imported as buffer memory and mapped over the guest
+    /// range, on a driver without placed maps or an exportable fd, when the startup probe passes. Off
+    /// on every backend until a device A/B turns it on; `DM_VK_AHB_ALIAS` overrides it.
+    pub ahb_alias: bool,
 }
 
 pub fn classify_backend(driver_id: i32, vendor_id: u32, _api_version: u32) -> PnGpuBackend {
@@ -359,6 +368,9 @@ pub fn evaluate_hal(input: &PnHalProbeInput) -> PnHalProfile {
     if !input.has_sampler_minmax {
         quirks |= PN_QUIRK_NO_SAMPLER_MINMAX;
     }
+    if !input.has_occlusion_query_precise {
+        quirks |= PN_QUIRK_NO_OCCLUSION_PRECISE;
+    }
 
     match backend {
         PnGpuBackend::TurnipAdreno => {
@@ -449,6 +461,7 @@ pub fn evaluate_hal(input: &PnHalProbeInput) -> PnHalProfile {
         shadow_cached: false,
         dirty_chunk: false,
         gw_rows: false,
+        ahb_alias: false,
     }
 }
 

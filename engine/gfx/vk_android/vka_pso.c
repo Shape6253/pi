@@ -600,7 +600,7 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
     for (int i = 0; i < k->ncolor; i++)
         P->cb[i] = (VkPipelineColorBlendAttachmentState){k->att[i].en, (VkBlendFactor)k->att[i].src, (VkBlendFactor)k->att[i].dst, (VkBlendOp)k->att[i].op,
                                                           (VkBlendFactor)k->att[i].srca, (VkBlendFactor)k->att[i].dsta, (VkBlendOp)k->att[i].opa, k->att[i].mask};
-    // PEANUTS: DM_VK_DEPTH_ONLY_BLEND (vka_zonly.h): on Qualcomm's own driver before 512.800 (V.qcom_old) a draw that writes no colour channel gets wrong pixel shader
+    // PEANUTS: DM_VK_DEPTH_ONLY_BLEND (vka_zonly.h): on Qualcomm's own driver before 512.800 (the HAL's qcom_old) a draw that writes no colour channel gets wrong pixel shader
     // inputs, so its fixed-point targets the pixel shader writes are written through blend ZERO, ONE (unchanged; not with a logic op, which would replace them). Read at
     // pipeline creation: restart. The edited P->cb is what gpl_link keys the fragment output library on (fokey), so pipelines that differ only in it do not share one
     int dob_cfg = PSO_CFG_GET(depth_only_blend, -1);
@@ -1323,7 +1323,7 @@ static void pw_mark_bad(size_t off) {   // the record at off of the loaded list:
 }
 // PEANUTS begin: Smoother next start, learning on (the quick menu's Peanuts tab, a switch per game: PN_SHADERWATCH=1 from dev.peanuts.shaders.HostWatch at the start,
 // Bridge.shaderWatchLearn while the game runs; engine/peanuts/peanuts_shaderwatch.c). The prewarm list above holds every pipeline any run made, and the next start makes all
-// of it ahead, except where that is off: on Qualcomm's driver before 512.800 (V.qcom_old) a pipeline holds about 6 MB outside the process, so the whole list made ahead ran
+// of it ahead, except where that is off: on Qualcomm's driver before 512.800 (the HAL's qcom_old) a pipeline holds about 6 MB outside the process, so the whole list made ahead ran
 // games out of memory, and every start there made its pipelines again while it played, its draws skipped until each was there (the AYN Thor's own driver, 512.676:
 // 2,300-2,700 draws skipped in each of eight runs of one game with the pipeline cache warm, where those 226 pipelines took 59 ms to make; Pokemon Legends: Z-A 11,253 in
 // 70 s; peanuts-docs/reference/rendering.md "Pipelines made again while playing at every start (Android)"). With learning on, each run also keeps the pipelines it used: those it made
@@ -1711,7 +1711,7 @@ static void *pw_main(void *a) {
 // DM_VK_PREWARM threads (default 4, at most 4; 2 before 2026-11-08). With the pipeline cache warm a key costs a few milliseconds (297 in 0.1 s on 2 threads); with it
 // cold each is a compile of 60-100 ms, some vertex and mesh ones 2-9 s on Qualcomm's compiler, and Ocarina of Time's title scene alone needs about 130, so the list is
 // done before the game's first 3D frame only on more threads. They run at nice 10, under the game's threads, during logos and menus that leave most cores idle.
-// Default off on Qualcomm's driver before 512.800 (V.qcom_old): 512.676 appears to keep about 6 MB of memory outside the process per pipeline (MemAvailable against the pipeline count), and the list's ~650 pipelines
+// Default off on Qualcomm's driver before 512.800 (the HAL's qcom_old): 512.676 appears to keep about 6 MB of memory outside the process per pipeline (MemAvailable against the pipeline count), and the list's ~650 pipelines
 // took MemAvailable from 3.3 GB to 1.1-1.6 GB in Fire Emblem Fortune's Weave's opening (321 made without it); the low-memory killer then ended the game in the class showcase. DM_VK_PREWARM=<n> wins
 // PEANUTS: prepare one ordered list, then either detach or join its workers.
 static void pw_start(int wait) {
@@ -1804,7 +1804,7 @@ int vka_pso_waiting(void) { int d = atomic_load_explicit(&g_as_depth, memory_ord
 // The queue's order (vka_psogate.h vkpg_take_oldest): the job of least predicted cost first, the oldest in its turn; after VKPG_FAIR_MS the oldest job takes turns with the cheapest. Under g_as_mu: g_as_credit (ns)
 // PEANUTS: the draws not skipped (vka_gfx_pipeline_now): their pipelines by reason (vka_psosync.h: a small target, memory written), the frame time they took, and
 // of them those the pipeline cache held after all and those a background thread was already making (waited for)
-static _Atomic uint64_t g_sp_n[2], g_sp_ns, g_sp_cached, g_sp_waited;
+static _Atomic uint64_t g_sp_n[3], g_sp_ns, g_sp_cached, g_sp_waited;   // g_sp_n by reason: small target, writes memory, within the frame's budget
 static int64_t g_as_credit; static uint64_t g_as_cheap_n, g_as_old_n, g_as_lat_cheap_ns, g_as_lat_old_ns;
 // A job's predicted cost: the SPIR-V bytes of its stages (a library part's compile on Turnip grew with them: ~25-170 ms under 70 KB, 1.6-3.8 s for the market's
 // shaders of 88-130 KB), a shader in the .heavy list (it took VKPG_HEAVY_MS or more before) counted as 64 MiB more, so after every unknown one
@@ -1945,12 +1945,12 @@ void vka_pso_async_line(char *out, size_t n) {
     pthread_mutex_unlock(&g_as_mu);
     // PEANUTS: "not skipped ..." (the pipelines of the draws that are not skipped: made on the frame path), after the skipped count so a cut line still has it
     snprintf(out, n, "asynchronous: %llu queued, %llu made (%llu of them linked from parts without the gate; %.0f ms in all, longest wait from the miss %.0f ms), deepest queue %d, draws skipped waiting %llu, "
-             "not skipped %llu pipelines of small targets + %llu writing memory (%.0f ms of frame time, %llu were in the cache, %llu waited for a background thread); "   // PEANUTS
+             "not skipped %llu pipelines of small targets + %llu writing memory + %llu within the frame's budget (%.0f ms of frame time, %llu were in the cache, %llu waited for a background thread); "   // PEANUTS
              "background compiles %d at once (%s), their gate held the frame's %.0f ms and the speculative ones %.0f ms; "
              "taken least cost first, the oldest in turn: %llu cheapest (mean wait %.0f ms), %llu oldest (mean wait %.0f ms)",
              (unsigned long long)atomic_load(&g_as_queued), (unsigned long long)atomic_load(&g_as_made), (unsigned long long)atomic_load(&g_as_fetched), atomic_load(&g_as_ns) / 1e6, atomic_load(&g_as_lat_max_ns) / 1e6,   // PEANUTS: g_as_fetched
              atomic_load(&g_as_depth_max), (unsigned long long)atomic_load(&g_as_skips),
-             (unsigned long long)atomic_load(&g_sp_n[0]), (unsigned long long)atomic_load(&g_sp_n[1]), atomic_load(&g_sp_ns) / 1e6,   // PEANUTS
+             (unsigned long long)atomic_load(&g_sp_n[0]), (unsigned long long)atomic_load(&g_sp_n[1]), (unsigned long long)atomic_load(&g_sp_n[2]), atomic_load(&g_sp_ns) / 1e6,   // PEANUTS
              (unsigned long long)atomic_load(&g_sp_cached), (unsigned long long)atomic_load(&g_sp_waited), atomic_load(&g_gate_slots), "by memory, DM_VK_PSO_SLOTS",
              atomic_load(&g_gate_frame_wait_ns) / 1e6, atomic_load(&g_gate_spec_wait_ns) / 1e6,
              (unsigned long long)cn, cl, (unsigned long long)on, ol);
@@ -2791,7 +2791,11 @@ VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *
 VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long long count, uint32_t w, uint32_t h) {
     gval *g = last_g;
     if (!g) return VK_NULL_HANDLE;
-    if (!__atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) return __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);   // made since, or the driver refused it
+    if (!__atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) {   // made since, or the driver refused it
+        VkPipeline p = __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);
+        if (!p) g_last_pending = 0;   // refused: a device skip, not a pending one
+        return p;
+    }
     atomic_fetch_sub_explicit(&g_as_skips, 1, memory_order_relaxed);   // (gval_use counted this draw as skipped)
     pthread_mutex_lock(&g_mu); uint64_t hit0 = g_probe_hit; pthread_mutex_unlock(&g_mu);
     uint64_t t0 = now_ns(); int waited = 0;
@@ -2801,7 +2805,10 @@ VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long 
     if (j) { *pp = j->next; if (g_as_tail == &j->next) g_as_tail = pp; }
     pthread_mutex_unlock(&g_as_mu);
     if (j) { atomic_fetch_sub(&g_as_depth, 1); gfx_build(g, j->len, j->sh, &j->lay, &j->k, 0, 0, j->t0); free(j); }
-    else {
+    else if (why == VKPS_BUDGET) {   // a thread is making it already: the frame's budget does not wait for that build, the draw stays skipped (still pending)
+        atomic_fetch_add_explicit(&g_as_skips, 1, memory_order_relaxed);
+        return VK_NULL_HANDLE;
+    } else {
         pthread_mutex_lock(&g_mu);
         if (g->busy) {
             waited = 1;
@@ -2812,11 +2819,12 @@ VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long 
     }
     uint64_t dns = now_ns() - t0;
     pthread_mutex_lock(&g_mu); int cached = g_probe_hit != hit0; pthread_mutex_unlock(&g_mu);
-    int ri = why == VKPS_SMALL ? 0 : 1;
+    int ri = why == VKPS_SMALL ? 0 : why == VKPS_BUDGET ? 2 : 1;
     uint64_t nth = atomic_fetch_add(&g_sp_n[ri], 1); atomic_fetch_add(&g_sp_ns, dns);
     if (cached) atomic_fetch_add(&g_sp_cached, 1);
     if (waited) atomic_fetch_add(&g_sp_waited, 1);
     VkPipeline p = __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);
+    g_last_pending = 0;   // made now (or refused): no longer a background thread's
     if (!nth) VLOG("asynchronous pipelines: a draw not skipped, its pipeline made on the frame path (%s; first of this kind): vertex %016llx pixel %016llx "
                    "geometry %016llx, %lld vertices or indices, target %ux%u, %.1f ms%s%s%s", vkps_name(why), (unsigned long long)(sh[0] ? sh[0]->key : 0),
                    (unsigned long long)(sh[1] ? sh[1]->key : 0), (unsigned long long)(sh[2] ? sh[2]->key : 0), count, w, h, dns / 1e6, cached ? ", from the pipeline cache" : "",

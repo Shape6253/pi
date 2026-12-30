@@ -1340,6 +1340,12 @@ typedef struct PnLiveControls {
      */
     PN_ATOMIC(int32_t) gw_rows;
     /**
+     * `DM_VK_AHB_ALIAS`: on a driver without placed maps or an exportable fd, guest memory pools are
+     * AHardwareBuffers imported as buffer memory and mapped over the guest range, when the startup probe
+     * passes (restart): `-1` = HAL default, `0` = off, `1` = on.
+     */
+    PN_ATOMIC(int32_t) ahb_alias;
+    /**
      * `DM_VK_GSR2_OVR` `vrej=` IEEE-754 f32 bits (`NaN` = unchanged).
      */
     PN_ATOMIC(uint32_t) gsr2_ovr_vrej_bits;
@@ -1399,6 +1405,11 @@ typedef struct PnLiveControls {
      * `DM_VK_REUP_LOG`: texture re-upload log interval in ms (`<= 0` = off, default `0`).
      */
     PN_ATOMIC(int32_t) reup_log_ms;
+    /**
+     * `DM_VK_PSO_MISS_BUDGET_MS`: frame time in ms a frame may spend making pipelines that background threads
+     * were to make, instead of skipping their draws (unset or negative = the HAL's per-backend default, `0` = off).
+     */
+    PN_ATOMIC(int32_t) pso_miss_budget_ms;
     /**
      * `DM_FPS_HOLD`: allow late frames to raise hold above vsync target.
      */
@@ -1815,6 +1826,10 @@ typedef struct PnLiveControls {
      * `DM_VK_WATCHDOG`: IEEE-754 f32 bits for the stall watchdog's threshold in seconds; `0` = off (default `0.0`).
      */
     PN_ATOMIC(uint32_t) watchdog_s_bits;
+    /**
+     * `DM_VK_RG_SHADOW`: plan each submission's passes in the render graph next to the replay and count where the two end passes differently (default `false`).
+     */
+    PN_ATOMIC(bool) rg_shadow;
 } PnLiveControls;
 
 /**
@@ -1969,7 +1984,7 @@ typedef struct PnDebugConfig {
  */
 typedef struct PnVulkanDevConfig {
     /**
-     * `DM_VK_DESC_LOCK`: `-1` = auto (`V.qcom_old`), `0` = off, `1` = on.
+     * `DM_VK_DESC_LOCK`: `-1` = auto (the HAL's `desc_lock`), `0` = off, `1` = on.
      */
     int32_t desc_lock;
     /**
@@ -1981,7 +1996,7 @@ typedef struct PnVulkanDevConfig {
      */
     int32_t mesh_emu;
     /**
-     * `DM_VK_VIN_DYN`: `-1` = auto (`!V.qcom_old`), `0` = off, `1` = on.
+     * `DM_VK_VIN_DYN`: `-1` = auto (off where the HAL's `vin_dyn_off`), `0` = off, `1` = on.
      */
     int32_t vin_dyn;
     /**
@@ -2104,6 +2119,11 @@ typedef struct PnVulkanDevConfig {
      * `DM_VK_WORKER`: enable async command replay worker thread (default `true`).
      */
     bool worker_enabled;
+    /**
+     * `DM_VK_ROBUST_BUFFER`: `-1` = the HAL's per-backend default (`robust_buffer_access`), `0` = off,
+     * `1` = `robustBufferAccess` on where the device has it (a read past a buffer returns zero).
+     */
+    int32_t robust_buffer;
 } PnVulkanDevConfig;
 
 /**
@@ -2145,7 +2165,7 @@ typedef struct PnPsoConfig {
      */
     int32_t pcache_keep_pct;
     /**
-     * `DM_VK_PREWARM`: `-1` = auto (`V.qcom_old ? 0 : 4`), `0` = off, `1..=4` threads.
+     * `DM_VK_PREWARM`: `-1` = auto (the HAL's `prewarm_threads`: 0 or 4), `0` = off, `1..=4` threads.
      */
     int32_t prewarm;
     /**
@@ -2161,7 +2181,7 @@ typedef struct PnPsoConfig {
      */
     int32_t prewarm_why;
     /**
-     * `DM_VK_DEPTH_ONLY_BLEND`: `-1` = auto (`V.qcom_old`), `0` = off, `1` = on.
+     * `DM_VK_DEPTH_ONLY_BLEND`: `-1` = auto (the HAL's `depth_only_blend`), `0` = off, `1` = on.
      */
     int32_t depth_only_blend;
     /**

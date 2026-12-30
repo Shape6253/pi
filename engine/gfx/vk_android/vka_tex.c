@@ -796,7 +796,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
         if (!atomic_exchange(&n_na, 1)) VLOG("image memory aliasing (zero-shared/family) disabled by HAL quirk");
     }
     int zs = !no_alias && g_zwant && TEX_LIVE_BOOL(zshare, 1) && vkz_candidate(t->L.size, (uint64_t)(4.0 * 1048576.0),
-                                                                    vkz_max(f->kind >= 3, V.driver_id == VK_DRIVER_ID_MESA_TURNIP, (int64_t)TEX_LIVE_F32(zshare_max_mb_bits, -1.0f)), res, im->samples, is3d, compressed(f),
+                                                                    vkz_max(f->kind >= 3, vka_hal_defaults()->zshare_big_color, (int64_t)TEX_LIVE_F32(zshare_max_mb_bits, -1.0f)), res, im->samples, is3d, compressed(f),
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
     if (g_rswant) { im->w = vkrs_dim(im->w, vka_rs_q); im->h = vkrs_dim(im->h, vka_rs_q); im->rsc = 1; zs = 0; fl &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_ALIAS_BIT; }   // PEANUTS: a scaled render target (vka_resscale.inc): its format list above is the texture's own size's, so it shares as before
@@ -2900,6 +2900,26 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (throttle) vka_up_throttle();
     return im;
 }
+// PEANUTS begin: a render target's level extent and layers as the pass lays out a target it attaches directly (vka_img_rt_range), without making, using or touching
+// the image (the render graph's comparison reads a submission's targets before the replay draws them). Not as the pass: a block-compressed target drawn through
+// its shadow (block counts, bcrt_attach), targets the pass leaves out (usage, depth kind, sample count, view format), and what changes by the time the pass begins
+// (resolution scaling, a sparse base level moved). Takes g_tmu alone, holds it only for the read and calls nothing that locks or logs while holding it.
+// 1: from the image (nl 0: the view names a level the image leaves out, or a first layer past its layers); 0: the texture has no image yet; -1: it has none (its
+// format was refused, or making it failed)
+int vka_tex_rt_extent(const tex_t *t, const view_t *v, int has_v, uint32_t *w, uint32_t *h, uint32_t *nl) {
+    *w = *h = *nl = 0;
+    if (!t || !t->serial) return 0;
+    pthread_mutex_lock(&g_tmu);
+    smap_ent *e = map_get(t->serial);
+    const vka_img *im = e ? e->im : NULL;
+    int r = !e ? 0 : !im ? -1 : 1;
+    uint32_t lv, l0;
+    if (im) vka_img_rt_range(im, v, has_v, &lv, &l0, nl);
+    if (im && lv < im->levels) { *w = im->w >> lv ? im->w >> lv : 1; *h = im->h >> lv ? im->h >> lv : 1; }
+    pthread_mutex_unlock(&g_tmu);
+    return r;
+}
+// PEANUTS end
 vka_img *vka_tex_acquire(uint64_t serial) {
     pthread_mutex_lock(&g_tmu); smap_ent *e = map_get(serial); vka_img *im = e ? e->im : NULL; if (im) { im->refs++; im->holds++; im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); } pthread_mutex_unlock(&g_tmu); return im;
 }

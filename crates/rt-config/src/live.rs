@@ -46,7 +46,7 @@ pub struct PnLiveControls {
     /// `DM_VK_TEX_STATS`: up to 8 fragment shader keys to inspect sampled textures.
     pub tex_stats_keys: [AtomicU64; 8],
 
-    // ---- 32-bit atomic controls (136 fields: generation + 24 quick-menu + 111 Vulkan live controls) ----
+    // ---- 32-bit atomic controls (142 fields: generation + 24 quick-menu + 117 Vulkan live controls) ----
     /// Monotonic generation bumped when any control updates, replacing `vka_env_gen`.
     pub generation: AtomicU32,
 
@@ -300,6 +300,10 @@ pub struct PnLiveControls {
     /// `DM_VK_GW_ROWS`: a done GPU write into a buffer texture's storage re-uploads only the
     /// rows it and the pending writes cover: `-1` = HAL default, `0` = whole texture, `1` = rows.
     pub gw_rows: AtomicI32,
+    /// `DM_VK_AHB_ALIAS`: on a driver without placed maps or an exportable fd, guest memory pools are
+    /// AHardwareBuffers imported as buffer memory and mapped over the guest range, when the startup probe
+    /// passes (restart): `-1` = HAL default, `0` = off, `1` = on.
+    pub ahb_alias: AtomicI32,
     /// `DM_VK_GSR2_OVR` `vrej=` IEEE-754 f32 bits (`NaN` = unchanged).
     pub gsr2_ovr_vrej_bits: AtomicU32,
     /// `DM_VK_GSR2_OVR` `vlo=` IEEE-754 f32 bits (`NaN` = unchanged).
@@ -330,6 +334,9 @@ pub struct PnLiveControls {
     pub reup_same: AtomicI32,
     /// `DM_VK_REUP_LOG`: texture re-upload log interval in ms (`<= 0` = off, default `0`).
     pub reup_log_ms: AtomicI32,
+    /// `DM_VK_PSO_MISS_BUDGET_MS`: frame time in ms a frame may spend making pipelines that background threads
+    /// were to make, instead of skipping their draws (unset or negative = the HAL's per-backend default, `0` = off).
+    pub pso_miss_budget_ms: AtomicI32,
 
     // ---- Boolean atomic controls (103 fields: 17 quick-menu + 86 Vulkan live controls) ----
     /// `DM_FPS_HOLD`: allow late frames to raise hold above vsync target.
@@ -541,6 +548,8 @@ pub struct PnLiveControls {
     pub gar_memo: AtomicBool,
     /// `DM_VK_WATCHDOG`: IEEE-754 f32 bits for the stall watchdog's threshold in seconds; `0` = off (default `0.0`).
     pub watchdog_s_bits: AtomicU32,
+    /// `DM_VK_RG_SHADOW`: plan each submission's passes in the render graph next to the replay and count where the two end passes differently (default `false`).
+    pub rg_shadow: AtomicBool,
 }
 
 impl PnLiveControls {
@@ -705,6 +714,7 @@ impl PnLiveControls {
             shadow_cached: AtomicI32::new(-1),
             dirty_chunk: AtomicI32::new(-1),
             gw_rows: AtomicI32::new(-1),
+            ahb_alias: AtomicI32::new(-1),
             gsr2_ovr_vrej_bits: AtomicU32::new(f32::NAN.to_bits()),
             gsr2_ovr_vlo_bits: AtomicU32::new(f32::NAN.to_bits()),
             gsr2_ovr_vk_bits: AtomicU32::new(f32::NAN.to_bits()),
@@ -720,6 +730,7 @@ impl PnLiveControls {
             ub_inc: AtomicI32::new(-1),
             reup_same: AtomicI32::new(-1),
             reup_log_ms: AtomicI32::new(0),
+            pso_miss_budget_ms: AtomicI32::new(-1),
 
             lsfg_gen_prewait: AtomicBool::new(true),
             present_frame_rate: AtomicBool::new(true),
@@ -808,6 +819,7 @@ impl PnLiveControls {
             ubm_hash: AtomicBool::new(true),
             gar_memo: AtomicBool::new(true),
             watchdog_s_bits: AtomicU32::new(0.0f32.to_bits()),
+            rg_shadow: AtomicBool::new(false),
         }
     }
 
@@ -1469,8 +1481,15 @@ impl PnLiveControls {
             "DM_VK_REUP_LOG" => {
                 self.reup_log_ms.store(v.and_then(parse_c_i32).unwrap_or(0), Ordering::Release);
             }
+            "DM_VK_PSO_MISS_BUDGET_MS" => {
+                self.pso_miss_budget_ms
+                    .store(v.and_then(parse_c_i32).map_or(-1, |x| x.max(-1)), Ordering::Release);
+            }
             "DM_VK_GAR_MEMO" => {
                 self.gar_memo.store(v.and_then(parse_c_bool).unwrap_or(true), Ordering::Release);
+            }
+            "DM_VK_RG_SHADOW" => {
+                self.rg_shadow.store(v.and_then(parse_c_bool).unwrap_or(false), Ordering::Release);
             }
             "DM_VK_MEMLOG" => {
                 let secs = v.and_then(|s| parse_opt_f32(s, "img")).unwrap_or(0.0);
@@ -1747,6 +1766,9 @@ impl PnLiveControls {
             "DM_VK_GW_ROWS" => {
                 self.gw_rows.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
             }
+            "DM_VK_AHB_ALIAS" => {
+                self.ahb_alias.store(v.and_then(parse_c_i32).unwrap_or(-1), Ordering::Release);
+            }
             "DM_VK_GSR2_OVR" => {
                 let opt_bits = |opt, def: f32| {
                     v.and_then(|s| parse_opt_f32(s, opt)).unwrap_or(def).to_bits()
@@ -2010,13 +2032,16 @@ pub const ALL_LIVE_KEYS: &[&str] = &[
     "DM_VK_SHADOW_CACHED",
     "DM_DIRTY_CHUNK",
     "DM_VK_GW_ROWS",
+    "DM_VK_AHB_ALIAS",
     "DM_VK_GSR2_OVR",
     "DM_VK_UB_STATS",
     "DM_VK_UBM_HASH",
     "DM_VK_UB_INC",
     "DM_VK_REUP_SAME",
     "DM_VK_REUP_LOG",
+    "DM_VK_PSO_MISS_BUDGET_MS",
     "DM_VK_GAR_MEMO",
+    "DM_VK_RG_SHADOW",
 ];
 
 /// Initializes `out` in-place with safe cool default `PnLiveControls` (no-op if `out` is null).

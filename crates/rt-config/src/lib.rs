@@ -390,9 +390,9 @@ thermal_cap_30fps = true
         assert_eq!(size_of::<AtomicBool>(), size_of::<bool>());
         assert_eq!(align_of::<AtomicBool>(), align_of::<bool>());
 
-        // 22 * 8 (176) + 140 * 4 (560) + 103 * 1 (103) = 839 -> 840 bytes aligned to 8.
+        // 22 * 8 (176) + 142 * 4 (568) + 104 * 1 (104) = 848 bytes, aligned to 8.
         assert_eq!(align_of::<PnLiveControls>(), 8);
-        assert_eq!(size_of::<PnLiveControls>(), 840);
+        assert_eq!(size_of::<PnLiveControls>(), 848);
 
         assert_eq!(size_of::<PnEpochGateId>(), size_of::<u32>());
         assert_eq!(size_of::<PnEpochSubsystem>(), size_of::<u8>());
@@ -534,6 +534,7 @@ thermal_cap_30fps = true
         assert_eq!(ctl.reup_same.load(Ordering::Relaxed), -1);
         assert!(ctl.ubm_hash.load(Ordering::Relaxed));
         assert!(ctl.gar_memo.load(Ordering::Relaxed));
+        assert!(!ctl.rg_shadow.load(Ordering::Relaxed));
 
         assert!(ctl.apply_kv("DM_VK_PSO_PREFETCH", Some("2")));
         assert_eq!(ctl.pso_prefetch_mode.load(Ordering::Relaxed), 2);
@@ -551,6 +552,10 @@ thermal_cap_30fps = true
         assert_eq!(ctl.ub_stats_ms.load(Ordering::Relaxed), 2000);
         ctl.apply_kv("DM_VK_GAR_MEMO", Some("0"));
         assert!(!ctl.gar_memo.load(Ordering::Relaxed));
+        ctl.apply_kv("DM_VK_RG_SHADOW", Some("1"));
+        assert!(ctl.rg_shadow.load(Ordering::Relaxed));
+        ctl.apply_kv("DM_VK_RG_SHADOW", None);
+        assert!(!ctl.rg_shadow.load(Ordering::Relaxed));
 
         for gate in [PnEpochGateId::VkReupSame, PnEpochGateId::VkUbInc] {
             assert!(!pn_epoch_active(2, gate as u32, 0));
@@ -570,6 +575,10 @@ thermal_cap_30fps = true
         cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_owned()));
         assert!(cfg.dev.ir3_nopreamble);
         assert!(!cfg.shader.gmem_bypass);
+        assert_eq!(cfg.dev.robust_buffer, -1);
+        env.insert("DM_VK_ROBUST_BUFFER", "1");
+        cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_owned()));
+        assert_eq!(cfg.dev.robust_buffer, 1);
         assert_eq!(PnConfigStrId::Ir3ShaderDebug.env_key(), "IR3_SHADER_DEBUG");
     }
 }

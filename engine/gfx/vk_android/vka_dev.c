@@ -182,7 +182,7 @@ static void fp_wrap_compiles(void) {
 // leave one thread writing descriptors. The games that drew wrong with push descriptors on those drivers (flicker, whiteout, lighting) did so in the same state.
 // So on those drivers every vkUpdateDescriptorSets and vkCmdPushDescriptorSetKHR of the vk table takes one mutex: the driver never writes descriptors on two
 // threads at once, and push descriptors stay (descriptor sets cost Breath of the Wild about 45 % more replay CPU on 512.676). Unset: on with Qualcomm's own driver
-// before 512.800 (V.qcom_old, vka_auto.h), off elsewhere; DM_VK_DESC_LOCK=0 / 1 (restart) turns it off or on with any driver
+// before 512.800 (the HAL's qcom_old: vka_hal_defaults), off elsewhere; DM_VK_DESC_LOCK=0 / 1 (restart) turns it off or on with any driver
 static pthread_mutex_t g_desc_mu = PTHREAD_MUTEX_INITIALIZER;
 static PFN_vkUpdateDescriptorSets g_desc_upd; static PFN_vkCmdPushDescriptorSetKHR g_desc_push;
 _Atomic uint64_t vka_desc_lock_calls, vka_desc_lock_waits;   // calls through the lock, and those that found it held (vka_draw.c's descriptors line)
@@ -215,7 +215,7 @@ static void desc_lock_install(const char *driver_name) {
     if (vka_hal_defaults()->desc_lock || set)
         VLOG("descriptor writes: %s (%s; driver %s, driver ID %d, version %s%s)", vka_desc_lock_on ? "one thread at a time" : "not serialized",
              set ? (vka_desc_lock_on ? "DM_VK_DESC_LOCK=1" : "DM_VK_DESC_LOCK=0") : "Qualcomm's driver before 512.800", driver_name && *driver_name ? driver_name : "?", V.driver_id,
-             V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ? ver : "n/a", V.qcom_old ? ", before 512.800" : "");
+             V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ? ver : "n/a", vka_hal_defaults()->qcom_old ? ", before 512.800" : "");
 }
 // PEANUTS end
 static int init_once(void) {
@@ -291,7 +291,20 @@ static int init_once(void) {
     if (V.display_timing) dext[ndext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
     // PEANUTS: a game that imports EGL may share GL textures with NVN (hle_nvn.c GL interop, vka_gl.c): their AHardwareBuffers are imported as images. Other games leave it off
     V.gl_ahb = dm_game_imports("eglGetDisplay") && has_ext(de, nde, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) && has_ext(de, nde, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
-    if (V.gl_ahb) { dext[ndext++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME; dext[ndext++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME; }
+    // DM_VK_AHB_ALIAS (vka_fd_alias.h vka_ahb_create): guest memory pools over AHardwareBuffers on a driver without placed maps or an exportable fd; the same two
+    // extensions, then a probe once the device is made (below). -1: the HAL's default for this driver
+    int want_ahb = 0;
+    {   VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 dp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp};
+        vk.vkGetPhysicalDeviceProperties2(V.pd, &dp2);
+        int sw = -1;
+#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
+        dev_rt_cfg_ensure(); struct PnLiveControls *l = vka_rt_live(); if (l) sw = (int)atomic_load_explicit(&l->ahb_alias, memory_order_relaxed);
+#endif
+        want_ahb = (sw >= 0 ? sw != 0 : vka_hal_default_ahb_alias((int)dp.driverID, V.props.vendorID)) &&
+                   has_ext(de, nde, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) && has_ext(de, nde, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    }
+    if (V.gl_ahb || want_ahb) { dext[ndext++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME; dext[ndext++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME; }
     if (dm_game_imports("eglGetDisplay")) VLOG("the game imports EGL: GL textures shared with NVN through AHardwareBuffers %s", V.gl_ahb ? "on" : "off (the driver lacks VK_ANDROID_external_memory_android_hardware_buffer or VK_EXT_queue_family_foreign)");
     // The draw path (vka_draw.c): each one optional, with a fallback when absent
     int x_push = has_ext(de, nde, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME), x_vin = has_ext(de, nde, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
@@ -424,7 +437,16 @@ static int init_once(void) {
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11};
     vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
-    f2.features.robustBufferAccess = VK_FALSE;
+    {   // robustBufferAccess (a read past a buffer returns zero): DM_VK_ROBUST_BUFFER, unset the HAL's per-backend default (off everywhere until measured)
+#if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
+        int rb = cfg ? cfg->dev.robust_buffer : -1;
+#else
+        int rb = -1;
+#endif
+        int want = rb >= 0 ? rb != 0 : vka_hal_defaults()->robust_buffer_access, has = f2.features.robustBufferAccess != 0;
+        f2.features.robustBufferAccess = want && has ? VK_TRUE : VK_FALSE;
+        if (want) VLOG("robustBufferAccess: %s (%s)", want && has ? "on" : "off: the device lacks it", rb >= 0 ? "DM_VK_ROBUST_BUFFER=1" : "the backend's default");
+    }
     if (dev_v13) f13.robustImageAccess = VK_FALSE;
     f12.bufferDeviceAddressCaptureReplay = VK_FALSE; f12.bufferDeviceAddressMultiDevice = VK_FALSE;
     frob.robustBufferAccess2 = VK_FALSE; frob.robustImageAccess2 = VK_FALSE;   // only nullDescriptor: unbound slots read a null descriptor
@@ -512,10 +534,18 @@ static int init_once(void) {
     // extension (whole allocations only, no unmap-reserve).
     if (!V.placed && vk.vkMapMemory2KHR && vk.vkUnmapMemory2KHR) V.placed = vka_placed_probe();
     if (!V.placed && x_fd && vka_fd_enabled()) {
-        char why[160]; V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, why, sizeof why);
+        char why[160]; V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, 0, why, sizeof why);
         VLOG("exported guest memory alias: %s (%s; DM_VK_FD_ALIAS=0: off)", V.fd_alias ? "on" : "unavailable", why);
     }
+    if (!V.placed && !V.fd_alias && want_ahb) {   // the exported alias over AHardwareBuffers: the same fixed map, mprotect and both ways' bytes, through the buffer's dmabuf
+        char why[160]; V.fd_alias = V.fd_ahb = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, 1, why, sizeof why);
+        VLOG("AHardwareBuffer guest memory alias: %s (%s; DM_VK_AHB_ALIAS=0: off)", V.fd_ahb ? "on" : "unavailable", why);
+    }
     vk.vkGetDeviceQueue(V.dev, V.qf, 0, &V.q);
+    if (V.fd_ahb) {   // its memory type is not marked coherent: the GPU must see the CPU's bytes through the alias and the CPU the GPU's, else the shadow buffers stay
+        int vka_fd_alias_gpu_ok(void); int g = vka_fd_alias_gpu_ok();
+        if (g != 1) { V.fd_alias = V.fd_ahb = 0; VLOG("AHardwareBuffer guest memory alias: off again (the GPU probe %s)", g ? "could not run" : "found it not coherent"); }
+    }
     if (x_ph && fph.queuePerfHint) V.perf_hint = (void *)vk.vkGetDeviceProcAddr(V.dev, "vkQueueSetPerfHintQCOM");
     VLOG("GPU clock floor (VK_QCOM_queue_perf_hint): %s", V.perf_hint ? "available (DM_VK_GPU_FLOOR)" : x_ph ? "extension without the feature" : "not on this device");
     vka_kgsl_after(V.perf_hint != NULL);
@@ -537,6 +567,11 @@ static int init_once(void) {
     vk.vkGetPhysicalDeviceProperties2(V.pd, &p2);
     VLOG("driver: %s (%s), driver ID %d, conformance %u.%u.%u.%u, driver version %#x; %s", pdr.driverName, pdr.driverInfo, pdr.driverID, pdr.conformanceVersion.major,
          pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch, V.props.driverVersion, vka_driver_tag() ? "custom (DM_VK_DRIVER)" : "the system's");
+    switch (vka_hal_driver_profile_init((int)pdr.driverID, pdr.driverInfo)) {   // a driver build the HAL knows by name (rt-gpu-hal PnDriverProfile)
+    case 1: VRED("driver profile MaliSX2 (a repackaged Arm driver, custom): reports of games on it say little about the stock driver"); break;
+    case 2: VRED("driver profile PanVK Mesa 27.0.0-devel: one build of it crashed in libvulkan_panfrost.so on a Mali-G57 where Mesa 26.3 and the stock driver ran"); break;
+    default: break;
+    }
     V.driver_id = (int)pdr.driverID;
     // PEANUTS: DM_VK_TU_FLUSHALL=1 (a game option) has the launcher put TU_DEBUG=flushall in the environment (GameActivity.settingsEnv): say what Turnip got
 #if defined(PN_HAS_RT_CONFIG) && PN_HAS_RT_CONFIG
@@ -602,7 +637,6 @@ static int init_once(void) {
     if (!vk.vkCmdPushDescriptorSetKHR) vk.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vk.vkGetDeviceProcAddr(V.dev, "vkCmdPushDescriptorSet");   // core in 1.4
     if (!vk.vkCmdPushDescriptorSetKHR) V.push_desc = 0, V.max_push = 0;
     if (!vk.vkCmdSetVertexInputEXT) V.vin_dyn = 0;
-    V.qcom_old = vka_hal_defaults()->qcom_old;   // PEANUTS: rt-gpu-hal qcom_driver_before_512_800 (tested there), for the log lines
     // VK_EXT_vertex_input_dynamic_state on Qualcomm's own driver before 512.800: the Adreno 740's 512.676.53 (AYN Thor) draws Fire Emblem Fortune's Weave's skinned
     // characters as long spikes with the vertex input set per draw (vkCmdSetVertexInputEXT); 512.800 (Adreno 830), 512.863 and Turnip draw them correctly, and so
     // does 512.676 with the vertex input in the pipeline (the path of a device without the extension), which it gets here. DM_VK_VIN_DYN (restart only): 0 off, 1 on
@@ -652,7 +686,7 @@ static int init_once(void) {
         x_fd && vka_fd_enabled()) {
         if (!V.fd_alias) {
             char why[160];
-            V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, why, sizeof why);
+            V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, 0, why, sizeof why);
             VLOG("exported guest memory alias: %s (%s; DM_VK_FD_ALIAS=0: off)", V.fd_alias ? "on" : "unavailable", why);
         }
         if (V.fd_alias && V.placed) {
@@ -666,7 +700,7 @@ static int init_once(void) {
         VLOG("guest placed memory: %s", why);
         if (!V.placed) {
             V.placed_range = V.unmap_reserve = 0;
-            if (x_fd && vka_fd_enabled()) { V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, why, sizeof why); VLOG("exported guest memory alias: %s (%s)", V.fd_alias ? "on" : "unavailable", why); }
+            if (x_fd && vka_fd_enabled()) { V.fd_alias = vka_fd_probe(&vk, V.pd, V.dev, &V.memp, V.bda, 0, why, sizeof why); V.fd_ahb = 0; VLOG("exported guest memory alias: %s (%s)", V.fd_alias ? "on" : "unavailable", why); }
         }
     }
     // PEANUTS end
@@ -706,6 +740,7 @@ static int init_once(void) {
         .max_push_constants_size = V.props.limits.maxPushConstantsSize,
         .subgroup_size = V.subgroup_size,
         .ram_total_mb = read_ram_total_mb(),
+        .has_occlusion_precise = (int)f2.features.occlusionQueryPrecise,
     };
     vka_hal_init_caps(&hal_caps);
     vka_shadow_init();

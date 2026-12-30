@@ -53,6 +53,7 @@ static atomic_uint g_hal_flow_pct = 50u;
 static atomic_uint g_hal_bcn_mask = VKA_BCN_MASK_ALL;
 static atomic_uint g_hal_device_tier = VKA_TIER_MID_RANGE;
 static vka_hal_caps_in_t g_init_caps = {
+    .has_occlusion_precise = 1,
     .bcn_native = 1,
     .bcn_native_mask = VKA_BCN_MASK_ALL,
     .has_d24_s8 = 1,
@@ -175,6 +176,7 @@ static uint32_t compute_quirks(vka_backend_class_t backend, const vka_hal_caps_i
     }
     if (!caps->has_sparse_binding) q |= PN_QUIRK_NO_SPARSE_BINDING;
     if (!caps->has_sampler_minmax) q |= PN_QUIRK_NO_SAMPLER_MINMAX;
+    if (!caps->has_occlusion_precise) q |= PN_QUIRK_NO_OCCLUSION_PRECISE;
     switch (backend) {
     case VKA_BACKEND_TURNIP:
         q |= PN_QUIRK_HOST_SIGNALED_TIMELINE | PN_QUIRK_PREFER_AFBC_READONLY;
@@ -279,6 +281,7 @@ static void evaluate_and_store(const vka_hal_caps_in_t *caps, int force_shadow, 
         .subgroup_size = caps->subgroup_size,
         .ram_total_mb = caps->ram_total_mb,
         .ram_available_mb = g_init_ram_avail_mb,
+        .has_occlusion_query_precise = caps->has_occlusion_precise != 0,
     };
     struct PnHalProfile prof = {0};
     if (!pn_hal_evaluate(&in, &prof)) {
@@ -324,6 +327,7 @@ static void evaluate_and_store(const vka_hal_caps_in_t *caps, int force_shadow, 
         .shadow_cached = prof.shadow_cached ? 1 : 0,
         .dirty_chunk = prof.dirty_chunk ? 1 : 0,
         .gw_rows = prof.gw_rows ? 1 : 0,
+        .ahb_alias = prof.ahb_alias ? 1 : 0,
     };
 #else
     vka_backend_class_t backend = classify_backend(caps->driver_id, caps->vendor_id, caps->api_version);
@@ -383,6 +387,7 @@ static void evaluate_and_store(const vka_hal_caps_in_t *caps, int force_shadow, 
         .shadow_cached = 0,
         .dirty_chunk = 0,
         .gw_rows = 0,
+        .ahb_alias = 0,
     };
 #endif
 
@@ -455,6 +460,7 @@ void vka_hal_init(int driver_id, uint32_t vendor_id, uint32_t api_version, int p
         .max_push_constants_size = 256u,
         .subgroup_size = 64u,
         .ram_total_mb = 8192u,
+        .has_occlusion_precise = 1,
     };
     vka_hal_init_caps(&caps);
 }
@@ -565,6 +571,17 @@ int vka_hal_dirty_chunk(void) {
 int vka_hal_gw_rows(void) {
     if (!atomic_load_explicit(&g_hal_inited, memory_order_acquire)) return 0;
     return g_hal_info.gw_rows;
+}
+
+int vka_hal_default_ahb_alias(int driver_id, uint32_t vendor_id) {
+#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
+    struct PnHalProbeInput in = {.driver_id = (int32_t)driver_id, .vendor_id = vendor_id};
+    struct PnHalProfile prof = {0};
+    return pn_hal_evaluate(&in, &prof) && prof.ahb_alias;
+#else
+    (void)driver_id; (void)vendor_id;
+    return 0;
+#endif
 }
 
 void vka_hal_adapt_init(vka_adapt_state_t *state, uint32_t base_flow_pct) {
@@ -792,6 +809,45 @@ const char *vka_hal_backend_name(void) {
 #endif
 }
 
+// The backend's name for a driver and vendor ID, without a device (vka_readiness.c probes before device setup)
+const char *vka_hal_backend_name_of(int driver_id, uint32_t vendor_id) {
+#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
+    return pn_hal_backend_name(pn_hal_classify_backend((int32_t)driver_id, vendor_id, 0u));
+#else
+    switch (classify_backend(driver_id, vendor_id, 0u)) {
+    case VKA_BACKEND_TURNIP: return "TurnipAdreno";
+    case VKA_BACKEND_QUALCOMM_STOCK: return "QualcommStock";
+    case VKA_BACKEND_MALI_STOCK: return "MaliStock";
+    case VKA_BACKEND_MALI_PANVK: return "MaliPanVk";
+    case VKA_BACKEND_XCLIPSE: return "XclipseRadv";
+    case VKA_BACKEND_POWERVR: return "PowerVr";
+    case VKA_BACKEND_GENERIC_FALLBACK: default: return "GenericFallback";
+    }
+#endif
+}
+
+// The memory strategy readiness reports, without a device: as evaluate_hal (hal.rs) decides it, the exported alias first on Qualcomm's own driver; a device below
+// Vulkan 1.3 is the generic backend there (hal_select_backend), so it gets no such preference
+const char *vka_hal_mem_strategy_name_of(int driver_id, uint32_t vendor_id, uint32_t api_version, int placed, int fd_alias) {
+#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
+    int qcom = pn_hal_classify_backend((int32_t)driver_id, vendor_id, 0u) == PnGpuBackend_QualcommStock;
+#else
+    int qcom = classify_backend(driver_id, vendor_id, 0u) == VKA_BACKEND_QUALCOMM_STOCK;
+#endif
+    if (api_version >= VK_API_VERSION_1_3 && qcom && fd_alias) return "ExportedAlias";
+    return placed ? "PlacedMap" : fd_alias ? "ExportedAlias" : "ShadowBufferPool";
+}
+
+// The Vulkan implementation a driver ID is, for the conformance report: a Mesa driver by name, else the vendor's own ("native")
+const char *vka_hal_vulkan_impl(int driver_id) {
+    switch (driver_id) {
+    case VK_DRIVER_ID_MESA_TURNIP: return "mesa:turnip";
+    case VK_DRIVER_ID_MESA_PANVK: return "mesa:panvk";
+    case VK_DRIVER_ID_MESA_RADV: return "mesa:radv";
+    default: return "native";
+    }
+}
+
 const char *vka_hal_mem_name(void) {
 #if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
     return pn_hal_mem_strategy_name((PnMemStrategy)vka_hal_mem_strategy());
@@ -808,7 +864,7 @@ const char *vka_hal_mem_name(void) {
 // vka_hal_defaults_init as soon as the driver's properties are known. Until then (or when device setup stops early) the generic driver's values
 static PnBackendDefaults g_hal_defaults = {.version = PN_BACKEND_DEFAULTS_VERSION, .subgroup_pin = true, .subgroup_gs = true, .img_decl = true, .prewarm_threads = 4u,
                                            .prewarm_startup = true, .dyn_filter = true};
-_Static_assert(sizeof(PnBackendDefaults) == 44 && offsetof(PnBackendDefaults, skip_timeline_probe) == 33 && offsetof(PnBackendDefaults, present_gate_wait_ms) == 36 &&
+_Static_assert(sizeof(PnBackendDefaults) == 52 && offsetof(PnBackendDefaults, pso_miss_frame_budget_ms) == 44 && offsetof(PnBackendDefaults, robust_buffer_access) == 49 && offsetof(PnBackendDefaults, skip_timeline_probe) == 33 && offsetof(PnBackendDefaults, present_gate_wait_ms) == 36 &&
                offsetof(PnBackendDefaults, fsr3_wave) == 41, "PnBackendDefaults layout (crates/rt-gpu-hal defaults_tests.rs layout_is_stable)");
 
 void vka_hal_defaults_init(int driver_id, uint32_t vendor_id, uint32_t driver_version, int adreno_740) {
@@ -844,4 +900,16 @@ void vka_hal_defaults_init(int driver_id, uint32_t vendor_id, uint32_t driver_ve
 const PnBackendDefaults *vka_hal_defaults(void) {
     return &g_hal_defaults;
 }
+
+// The driver build by name (crates/rt-gpu-hal PnDriverProfile): for the log; no behaviour depends on it yet
+static uint8_t g_hal_driver_profile;
+uint8_t vka_hal_driver_profile_init(int driver_id, const char *driver_info) {
+#if defined(PN_HAS_RT_GPU_HAL) && PN_HAS_RT_GPU_HAL
+    g_hal_driver_profile = pn_hal_driver_profile((int32_t)driver_id, driver_info);
+#else
+    (void)driver_id; (void)driver_info;   // builds without librt_gpu_hal.a: no profile until the Rust HAL is mandatory
+#endif
+    return g_hal_driver_profile;
+}
+uint8_t vka_hal_driver_profile(void) { return g_hal_driver_profile; }
 #endif
