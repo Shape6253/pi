@@ -86,6 +86,7 @@ pub mod cheat_file;
 pub mod cheat_vm;
 pub mod clock;
 pub mod console_six_axis;
+pub mod crash_report;
 #[cfg(unix)]
 pub mod decoder_run;
 pub mod decoder_search;

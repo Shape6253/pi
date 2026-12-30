@@ -32,7 +32,7 @@ final class LogDigest {
     static final String RULES_ASSET = "digest/log_rules.tsv", NOISE_ASSET = "digest/log_noise.tsv";
     /** A rule's doc (a repository path with its anchor) is read on the public repository's android branch */
     static final String DOCS_BASE = "https://github.com/igawa6/peanuts-native/blob/main/";
-    static final int CUT = 200, MAX_GROUPS = 15, TRACK_GROUPS = 4000;
+    static final int CUT = 200, MAX_GROUPS = 15, MAX_GAME_TEXT = 10, TRACK_GROUPS = 4000;
     private static final int FLAGS = "The Android Project".equals(System.getProperty("java.vendor")) ? 0 : Pattern.UNICODE_CHARACTER_CLASS;
 
     // ApplicationExitInfo.REASON_* (as ExitNotice; the tool's R_*)
@@ -162,6 +162,8 @@ final class LogDigest {
     static final String CRASH_THREAD = "[dm] crash thread: ";
     private static final Pattern GUEST_RX = Pattern.compile("^thread \\S+ '(.*)', last svc (\\S+) from (\\S+), last svcs", FLAGS);
     private static final Pattern GAME_MOD = Pattern.compile("^(main|sdk|subsdk\\d*|rtld)\\+0x[0-9a-f]+$", FLAGS);
+    /** The host's lines with the text a stopped game left in its memory (crash_report.rs) */
+    static final String CRASH_TEXT = "[dm] crash text: ";
     private static final Pattern JAVA_CRASH_RX = Pattern.compile("\\[RED\\] crash: uncaught exception on thread (.+?), the game process ends", FLAGS);
 
     // ---------------------------------------------------------------- the error catalogue's facts (Errors; the tool's crash_fact / end_fact, same words)
@@ -226,6 +228,7 @@ final class LogDigest {
     final Map<Integer, Hit> hits = new HashMap<>();
     Crash crash;
     Java java;
+    final List<String> gameText = new ArrayList<>();   // what the crashed game left as text, each with where it was
     /** The player's overrides: the run log's [adv] lines (GameActivity, AdvancedSettings.notes); advSeen without entries means "none" */
     final List<String> adv = new ArrayList<>();
     boolean advSeen;
@@ -244,6 +247,10 @@ final class LogDigest {
         String line = rstripNl(raw);
         if (keyLike(line)) { droppedKeys++; return; }
         if (crashWait > 0) crashMore(line);
+        if (line.startsWith(CRASH_TEXT)) {   // the game's words, not the host's: "FATAL" or "out of memory" in them is no line of this log's rules
+            if (gameText.size() < MAX_GAME_TEXT) gameText.add(redact(line.substring(CRASH_TEXT.length())));
+            return;
+        }
         advLine(line);
         for (int i = 0; i < STAGES.length; i++) if (!stage[i] && STAGES[i].matcher(line).lookingAt()) stage[i] = true;
         if (line.contains("graceful exit")) graceful++;
@@ -578,6 +585,7 @@ final class LogDigest {
                 for (String f : frames) if (f != null && !f.isEmpty() && GAME_MOD.matcher(f).matches()) { game = f; break; }
                 if (game != null) o.append("  first game frame: ").append(game).append('\n');
                 if (c.guest != null) o.append("  guest: ").append(redact(c.guest)).append('\n');
+                for (String t : gameText) o.append("  text: ").append(t).append('\n');
                 if (!c.bt.isEmpty()) o.append("  bt: ").append(String.join(" ", c.bt)).append('\n');
                 if (!c.stackScan.isEmpty()) o.append("  stack scan: ").append(String.join(" ", c.stackScan)).append('\n');
             }

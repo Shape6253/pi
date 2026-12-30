@@ -242,6 +242,19 @@ class LauncherDigest(unittest.TestCase):
         e = self.error(['[dm] CRASH sig=6 addr=0x1 pc=abort+0xa0 lr=0x7a2 (vulkan.adreno.so+0x1000) sp=0x1'])
         self.assertTrue(e[1].startswith('  crash-driver: '), e)
 
+    def test_the_games_own_words(self):
+        """the text a crashed game left (crash_report.rs): shown in the crash section, the same in Java, and never read as a line of the host's, whatever it says"""
+        said = ['x27+0x20: LowLevelFatalError [File:Object.cpp] [Line: 218] FATAL open : Ran out of memory', 'sp+0x230: GPU hang, VK_ERROR_DEVICE_LOST ' + 'and so on ' * 14 + '...']
+        crash = ['[dm] CRASH sig=11 addr=0x5000000000 pc=main+0x44 lr=main+0x10 sp=0x1']
+        plain, v = self.same(start() + frames(1) + crash + ['[dm] bt: main+0x10'], RUN + 'state=native\n', CRASH_NATIVE, 11)
+        self.assertFalse([x for x in plain['-- crash'] if x.startswith('  text: ')])   # a log from before these lines
+        py, w = self.same(start() + frames(1) + crash + ['[dm] crash text: ' + x for x in said] + ['[dm] bt: main+0x10'], RUN + 'state=native\n', CRASH_NATIVE, 11)
+        self.assertEqual([x for x in py['-- crash'] if x.startswith('  text: ')], ['  text: ' + x for x in said])
+        self.assertEqual((py['-- error'], py['-- verdict'], w), (plain['-- error'], plain['-- verdict'], v))
+        self.assertEqual(py.get('-- [RED] / error lines'), plain.get('-- [RED] / error lines'))
+        many, _ = self.same(start() + crash + [f'[dm] crash text: x{i}: a text of the game' for i in range(14)], RUN + 'state=native\n', CRASH_NATIVE, 11)
+        self.assertEqual(len([x for x in many['-- crash'] if x.startswith('  text: ')]), 10)
+
     def test_errors_facts_before_the_tail(self):
         # a mod's module line far before the launcher's tail (past its 64 KiB head): the launcher's digest still names the mod, as the tool's (whole log) does
         filler = [f'[dm] [vk] note {i:05d} ' + 'x' * 90 for i in range(800)]
