@@ -913,6 +913,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         const tex_t *t = rt->color[i]; if (!t) continue;
         vka_img *im = vka_tex_get(t, g_cb); vka_fmt f;
         if (!im || !vka_fmt_of(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : t->d.format, &f)) continue;
+        if (f.rb) { VRED_ONCE("colour target %d (format %#x): an attachment cannot exchange red and blue: not drawn into", i, t->d.format); continue; }
         if (im->f.kind >= 3 && f.kind < 3) {   // PEANUTS: a depth texture drawn through a colour view uses its colour shadow (zrt_attach)
             uint32_t zw, zh, znl; vka_img *zs = NULL; VkImageView zv = zrt_attach(rt, i, im, &f, &zw, &zh, &znl, &zs);
             if (zv) {

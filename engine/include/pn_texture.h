@@ -650,6 +650,10 @@ typedef struct PnFormatPlan {
     uint8_t bw;
     uint8_t bh;
     PnTexDecode decode;
+    /**
+     * Image holds the NVN format's bits in a Vulkan format with red and blue exchanged (`A1B5G5R5` -> `A1R5G5B5`).
+     */
+    uint8_t rb;
 } PnFormatPlan;
 
 /**
@@ -1852,6 +1856,28 @@ bool pn_tex_astc_swizzle(int32_t nvn_fmt, const uint8_t *guest_swz, uint8_t *out
  * Returns `true` when viewing an ASTC-transcoded BC4/BC5 image crosses UNORM/SNORM signedness.
  */
 bool pn_tex_astc_view_sign_mismatch(int32_t img_nvn_fmt, int32_t view_nvn_fmt);
+
+/**
+ * Exchanges red and blue in a 4-component `VkComponentSwizzle` mapping for an image stored with
+ * red and blue reversed (`PnFormatPlan::rb`).
+ *
+ * # Safety
+ * `guest_swz` and `out_swz` must be null or valid pointers to 4 `u8` entries.
+ */
+void pn_tex_rbswap_swizzle(const uint8_t *guest_swz, uint8_t *out_swz);
+
+/**
+ * Applies ASTC channel remapping and/or RGB5A1 red/blue exchange to a guest `VkComponentSwizzle`.
+ * Returns `true` when `out_swz` was written with a modified mapping.
+ *
+ * # Safety
+ * `guest_swz` and `out_swz` must be null or valid pointers to 4 `u8` entries.
+ */
+bool pn_tex_view_swizzle(bool astc,
+                         int32_t nvn_fmt,
+                         bool rb_swap,
+                         const uint8_t *guest_swz,
+                         uint8_t *out_swz);
 
 /**
  * Inserts `addr` into the fail-closed ASTC demotion blacklist (`ASTC_BL_CAP`).

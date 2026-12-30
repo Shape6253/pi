@@ -596,6 +596,7 @@ mod tests {
         bw: 4,
         bh: 4,
         decode: crate::format::PnTexDecode::Native,
+        rb: 0,
     };
     const TEXELS: PnFormatPlan = PnFormatPlan {
         vk: vk::R8G8B8A8_UNORM,

@@ -88,7 +88,8 @@ fn a_device_with_every_feature_takes_every_known_format_natively() {
                 bpb: r.v[4] as u8,
                 bw: r.v[5] as u8,
                 bh: r.v[6] as u8,
-                decode: PnTexDecode::Native
+                decode: PnTexDecode::Native,
+                rb: 0,
             },
             "{:#x}",
             r.nvn
@@ -111,6 +112,7 @@ fn bcn_is_decoded_when_the_profile_or_the_device_says_so() {
             bw: 1,
             bh: 1,
             decode: PnTexDecode::CpuBcn,
+            rb: 0,
         };
         assert_eq!(
             plan(r.nvn, true, |_| ALL),
@@ -961,5 +963,90 @@ fn packed_and_compressed_twins_round_trip_without_changing_the_layout() {
         assert_eq!(raw_unorm_twin(srgb), linear);
         assert_eq!(srgb_twin(srgb), srgb);
         assert_eq!(raw_unorm_twin(linear), linear);
+    }
+}
+
+#[test]
+fn rgb5a1_falls_back_to_a1r5g5b5_with_red_and_blue_exchanged() {
+    use rt_texture::{rbswap_color, rbswap_comp, rbswap_fallback, rbswap_mask, rbswap_swizzle};
+
+    assert!(!rbswap_fallback(true, true));
+    assert!(!rbswap_fallback(true, false));
+    assert!(rbswap_fallback(false, true));
+    assert!(!rbswap_fallback(false, false));
+
+    for nvn in [0x3A, 0x3B] {
+        // Device with A1B5G5R5 uses it natively without exchange.
+        let native = plan(nvn, false, |f| {
+            if f == vk::A1B5G5R5_UNORM_PACK16 {
+                ALL
+            } else {
+                0
+            }
+        })
+        .unwrap();
+        assert_eq!(native.vk, vk::A1B5G5R5_UNORM_PACK16);
+        assert_eq!(native.rb, 0);
+
+        // Device without A1B5G5R5 but with A1R5G5B5 falls back with rb=1.
+        let fallback = plan(nvn, false, |f| {
+            if f == vk::A1R5G5B5_UNORM_PACK16 {
+                ALL
+            } else {
+                0
+            }
+        })
+        .unwrap();
+        assert_eq!(fallback.vk, vk::A1R5G5B5_UNORM_PACK16);
+        assert_eq!(fallback.view, vk::A1R5G5B5_UNORM_PACK16);
+        assert_eq!(fallback.rb, 1);
+
+        // Device with neither reports A1B5G5R5 as missing.
+        assert_eq!(plan(nvn, false, |_| 0), Err(vk::A1B5G5R5_UNORM_PACK16));
+    }
+
+    // Every 16-bit texel through every swizzle gives the same result as native A1B5G5R5.
+    let a1b5g5r5 = |v: u16| [v & 31, (v >> 5) & 31, (v >> 10) & 31, (v >> 15) & 1];
+    let a1r5g5b5 = |v: u16| [(v >> 10) & 31, (v >> 5) & 31, v & 31, (v >> 15) & 1];
+    let put_a1r5g5b5 = |p: [u16; 4]| (p[0] << 10) | (p[1] << 5) | p[2] | (p[3] << 15);
+    let pick = |p: [u16; 4], c: u8, pos: u8| match c {
+        0 => p[pos as usize],
+        1 => 0,
+        2 => 99,
+        3..=6 => p[(c - 3) as usize],
+        _ => unreachable!(),
+    };
+    for v in 0..=u16::MAX {
+        let want = a1b5g5r5(v);
+        let got = a1r5g5b5(v);
+        for pos in 0u8..4 {
+            for c in 0u8..=6 {
+                assert_eq!(
+                    pick(got, rbswap_comp(c, pos), pos),
+                    pick(want, c, pos),
+                    "texel {v:#x} pos {pos} swz {c}"
+                );
+            }
+        }
+    }
+    assert_eq!(rbswap_swizzle([0, 0, 0, 0]), [5, 4, 3, 6]);
+    assert_eq!(rbswap_color([1, 2, 3, 4]), [3, 2, 1, 4]);
+
+    // Masked clears with red/blue swapped color and mask leave the exact same bits.
+    for m in 0u32..16 {
+        let col = [3u16, 9, 28, 1];
+        let sw = [28u16, 9, 3, 1];
+        let mut old = a1r5g5b5(0x1234);
+        let mut was = a1b5g5r5(0x1234);
+        for i in 0..4 {
+            if (rbswap_mask(m) >> i) & 1 != 0 {
+                old[i] = sw[i];
+            }
+            if (m >> i) & 1 != 0 {
+                was[i] = col[i];
+            }
+        }
+        assert_eq!(a1b5g5r5(put_a1r5g5b5(old)), was, "mask {m:#x}");
+        assert_eq!(rbswap_mask(rbswap_mask(m)), m, "mask involution {m:#x}");
     }
 }
