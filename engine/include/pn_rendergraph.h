@@ -36,6 +36,15 @@
 #define PN_RG_RULE_B1_UB_BARRIER (1 << 7)
 
 /**
+ * Inline updates deferred in a pass stay deferred past a pass end a draw causes (other targets,
+ * render area or colour stores). They are copied at any other pass end, before other GPU work
+ * outside a pass, before any draw while mesh shaders run (their look-ahead reads memory), before
+ * a draw whose vertex, index, indirect or storage ranges or raw global memory read them, and at
+ * a part's or the submission's end (`pn_rg_rule_on`).
+ */
+#define PN_RG_RULE_B2_UB_KEEP (1 << 8)
+
+/**
  * Flags for `PnRgConfig::flags`.
  */
 #define PN_RG_FLAG_POISON (1 << 0)
@@ -189,6 +198,40 @@
 #define PN_RG_LOAD_SLOTS 10
 
 #define PN_RG_NO_PLAN UINT32_MAX
+
+/**
+ * A command's kind for `pn_rg_gbar_cmd` (`Cmd`).
+ */
+#define PN_RG_GBAR_C_STATE 0
+
+#define PN_RG_GBAR_C_DISPATCH 1
+
+#define PN_RG_GBAR_C_DISPATCH_IND 2
+
+#define PN_RG_GBAR_C_WORK 3
+
+#define PN_RG_GBAR_C_FULL 4
+
+/**
+ * The barrier to record before it (`Barrier`): none, compute to compute (with indirect reads
+ * when `pn_rg_gbar_cmd` says so), compute to indirect reads, compute to every later command.
+ */
+#define PN_RG_GBAR_B_NONE 0
+
+#define PN_RG_GBAR_B_NARROW 1
+
+#define PN_RG_GBAR_B_INDIRECT 2
+
+#define PN_RG_GBAR_B_SETTLE 3
+
+/**
+ * A host barrier's kind (`HostBarrier`).
+ */
+#define PN_RG_GBAR_H_WORK 0
+
+#define PN_RG_GBAR_H_FULL 1
+
+#define PN_RG_GBAR_H_SINCE_NONE 2
 
 /**
  * Cause codes are below this (`PN_RG_END_*`); larger ones count as `other`.
@@ -566,6 +609,34 @@ typedef struct PnRgProgramFacts {
 } PnRgProgramFacts;
 
 /**
+ * `GameBarrierStats` as the replay keeps them.
+ */
+typedef struct PnRgGbarStats {
+    uint64_t full;
+    uint64_t narrow;
+    uint64_t merged;
+    uint64_t settled;
+    uint64_t owed;
+    uint64_t indirect;
+} PnRgGbarStats;
+
+/**
+ * `GameBarriers` as the replay keeps it (one, for the command buffer it records). All zero is
+ * a valid state (nothing recorded since a barrier); `pn_rg_gbar_reset` starts a command buffer.
+ */
+typedef struct PnRgGbar {
+    /**
+     * 0 nothing, 1 dispatches only, 2 other work or not known.
+     */
+    uint8_t since;
+    bool pending;
+    bool owed;
+    bool owed_indirect;
+    uint32_t bits;
+    struct PnRgGbarStats stats;
+} PnRgGbar;
+
+/**
  * One attachment as the replay resolves it (`present` false: no attachment in this slot).
  */
 typedef struct PnRgAttachment {
@@ -717,6 +788,47 @@ typedef struct PnRgShadowStats {
 } PnRgShadowStats;
 
 /**
+ * A range `lo..hi` of guest memory.
+ */
+typedef struct PnRgUbRange {
+    uint64_t lo;
+    uint64_t hi;
+} PnRgUbRange;
+
+/**
+ * The replay's tracker for the command buffer it records (zeroed is a tracker of mode 0 that
+ * tracks nothing; `pn_rg_ubtrk_set_mode` and `pn_rg_ubtrk_reset` start a submission).
+ */
+typedef struct PnRgUbTracker {
+    struct PnRgUbRange e[128];
+    int32_t n;
+    bool overflow;
+    /**
+     * `DM_VK_UB_PREBAR_ELIDE` (`pn_rg_ubtrk_set_mode`).
+     */
+    int32_t mode;
+    uint64_t lo;
+    uint64_t hi;
+    /**
+     * Copies that recorded no barrier before them.
+     */
+    uint64_t elided;
+    uint32_t win_flushes;
+    uint32_t win_elided;
+    uint32_t backoff;
+} PnRgUbTracker;
+
+/**
+ * One deferred update as the replay queues it (`vka_ub_ent` in vka_ub_defer.h).
+ */
+typedef struct PnRgUbEntry {
+    uint64_t dst;
+    uint64_t n;
+    uint64_t cap;
+    uint8_t *data;
+} PnRgUbEntry;
+
+/**
  * A barrier that orders everything before it against everything after it.
  */
 #define PN_RG_FULL_BARRIER (PnRgBarrier){ .src_stage = PN_RG_STAGE_ALL_COMMANDS, .src_access = PN_RG_ACC_MEM_WRITE, .dst_stage = PN_RG_STAGE_ALL_COMMANDS, .dst_access = (PN_RG_ACC_MEM_READ | PN_RG_ACC_MEM_WRITE), .emit = true }
@@ -853,6 +965,12 @@ int32_t pn_rg_plan_pass_info(struct PnRenderGraph *rg,
                              struct PnRgPlanPass *out);
 
 /**
+ * ABI 1.3: whether `DM_VK_RG_RULES` (`rules`; -1 the GPU profile's rules: none yet, 0 none)
+ * applies rule `bit`.
+ */
+bool pn_rg_rule_on(int32_t rules, uint32_t bit);
+
+/**
  * ABI 1.3: the barrier at a pass's end (the replay's `rp_end`), from the colour output always,
  * the depth/stencil tests when the pass has a depth or stencil attachment, and every graphics
  * stage's shader writes when a draw of it stored, to every later command. `copy_next`: the
@@ -920,6 +1038,50 @@ int32_t pn_rg_plan_pass_at(struct PnRenderGraph *rg,
  * `rg` from `pn_rg_create` or null.
  */
 bool pn_rg_plan_is_split(struct PnRenderGraph *rg, uint64_t sub, uint32_t op_seq);
+
+/**
+ * A new command buffer: what came before it is not known (the counters stay).
+ *
+ * # Safety
+ * `g` null or a valid `PnRgGbar` no other call uses meanwhile.
+ */
+void pn_rg_gbar_reset(struct PnRgGbar *g);
+
+/**
+ * A game barrier outside a draw pass (`GameBarriers::game`). true: taken; false: the caller
+ * records a full barrier now (also its answer when `narrow` is off, which counts it full).
+ *
+ * # Safety
+ * As `pn_rg_gbar_reset`.
+ */
+bool pn_rg_gbar_game(struct PnRgGbar *g, uint32_t bits, bool narrow);
+
+/**
+ * A command of kind `PN_RG_GBAR_C_*` about to be recorded: the `PN_RG_GBAR_B_*` barrier to
+ * record before it; `*indirect` (when not null): a narrow one also covers indirect reads.
+ *
+ * # Safety
+ * As `pn_rg_gbar_reset`; `indirect` null or writable.
+ */
+uint32_t pn_rg_gbar_cmd(struct PnRgGbar *g, uint32_t kind, bool *indirect);
+
+/**
+ * After a host barrier classified `PN_RG_GBAR_H_SINCE_NONE` was recorded.
+ *
+ * # Safety
+ * As `pn_rg_gbar_reset`.
+ */
+void pn_rg_gbar_since_nothing(struct PnRgGbar *g);
+
+/**
+ * A host pipeline barrier's kind (`HostBarrier::classify`): `PN_RG_GBAR_H_*`.
+ */
+uint32_t pn_rg_gbar_host(uint32_t src,
+                         uint32_t dst,
+                         uint32_t src_acc,
+                         uint32_t dst_acc,
+                         bool others,
+                         bool scoped);
 
 /**
  * Lowers and plans submission `sub` (a key unique while it is open, such as its fence) for `queue`
@@ -1010,6 +1172,68 @@ void pn_rg_shadow_stats(struct PnRenderGraph *rg, struct PnRgShadowStats *out);
  * `rg` from `pn_rg_create` or null; `buf` valid for `len` bytes when `len > 0`.
  */
 size_t pn_rg_shadow_summary(struct PnRenderGraph *rg, char *buf, size_t len);
+
+/**
+ * After a full barrier of the command buffer the tracker follows.
+ *
+ * # Safety
+ * `t` null or a valid `PnRgUbTracker` no other call uses meanwhile (also for the functions
+ * below).
+ */
+void pn_rg_ubtrk_reset(struct PnRgUbTracker *t);
+
+/**
+ * `DM_VK_UB_PREBAR_ELIDE` as a submission reads it (another mode than 1 drops the back-off).
+ *
+ * # Safety
+ * As `pn_rg_ubtrk_reset`.
+ */
+void pn_rg_ubtrk_set_mode(struct PnRgUbTracker *t, int32_t mode);
+
+/**
+ * GPU work of unknown extent (dispatches, indirect draws, raw global memory, copies to buffers).
+ *
+ * # Safety
+ * As `pn_rg_ubtrk_reset`.
+ */
+void pn_rg_ubtrk_mark_all(struct PnRgUbTracker *t);
+
+/**
+ * GPU work reads or writes `addr..addr + size` (size 0: unknown extent).
+ *
+ * # Safety
+ * As `pn_rg_ubtrk_reset`.
+ */
+void pn_rg_ubtrk_add(struct PnRgUbTracker *t, uint64_t addr, uint64_t size);
+
+/**
+ * Whether the copy of the queue `q` (`n` entries within `lo..hi`) would record its barrier only
+ * because tracked work touched its ranges: a full barrier before it (the pass end's, rule B1)
+ * and `pn_rg_ubtrk_reset` then let it skip the barrier. Changes nothing.
+ *
+ * # Safety
+ * As `pn_rg_ubtrk_reset`; `q` null or valid for `n` entries.
+ */
+bool pn_rg_ubtrk_reset_skips(const struct PnRgUbTracker *t,
+                             bool scoped,
+                             const struct PnRgUbEntry *q,
+                             uint32_t n,
+                             uint64_t lo,
+                             uint64_t hi);
+
+/**
+ * The copy of the queue `q` about to be recorded: bit 0, it records its barrier (also with no
+ * tracker); bit 1, the back-off started (skipping was rare in the window just ended).
+ *
+ * # Safety
+ * As `pn_rg_ubtrk_reset_skips`.
+ */
+uint32_t pn_rg_ubtrk_prebar(struct PnRgUbTracker *t,
+                            bool scoped,
+                            const struct PnRgUbEntry *q,
+                            uint32_t n,
+                            uint64_t lo,
+                            uint64_t hi);
 
 #ifdef __cplusplus
 }  // extern "C"

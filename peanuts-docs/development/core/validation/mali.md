@@ -94,3 +94,9 @@ Deep scanning of the six RG406V runtime logs exposed four Mali/HID issues resolv
 #### Track F #25-#27 RG406V verification (`6c1d71352`)
 
 After integrating PRs #25-#27 (`testlab.py coverage`, spread tolerance cap, `gfx.clear.readback` + `clear` scissor injection), RG406V passed **`10/10 PASS-FALLBACK`** and refreshed both 10-scenario baselines cleanly (`malistock` `41.06 FPS` `spread 1.02%`, `malistock-sim` `41.43 FPS` `spread 2.17%`). Injection checks confirmed `--inject clear` (`NEW-FAIL=1 gfx.clear.readback`, `full=ffffffff want ff0000ff diff=255`) and `--inject bcn` (`NEW-FAIL=1 tex.rgba_bcn`, `bc1_max_diff=7 > 2`), while `--inject slow` exposed a GPU-bound / DVFS edge case on `Mali-G57`: the `6 ms` busy-wait in `vka_exec.c` sits after `g_rec_ns` is stopped and kept `T820` CPU clocks boosted (`cpu_frame_ms` dropped `11.90 -> 5.614 ms`), leaving `fps_avg` unchanged at `41.37` behind the `24.174 ms` GPU frame time (the run exited `1` via transient `slope_rss_mb=7.57 > 2.0`, `NEW-FAIL=1`).
+
+### Runtime parts in Rust on the RG406V (2026-12-16 to 2026-12-17)
+
+The runs that checked each part of the runtime that moved to Rust on the RG406V (shader rewrites, BCn, render graph,
+scheduler, memory, the shader split and post-passes), the *Super Mario Odyssey* GPU hang on r40p0 and field reports from
+Mali-G925, G720, G710 and G77 phones are in [runtime-parts.md](runtime-parts.md).

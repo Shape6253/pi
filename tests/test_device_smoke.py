@@ -440,6 +440,54 @@ class Telemetry(unittest.TestCase):
         finally: ds.time.sleep = orig
         self.assertEqual(r['exit'], 'nostart'); self.assertFalse(r['error'].startswith('play refused'))
 
+    def test_route_behind_its_end(self):   # ticks that come late (slow adb) do not stretch a 110 s route to minutes
+        route = {'secs': 110}
+        self.assertIsNone(ds.behind(1000.0, route, 1000.0 + 110 + ds.LATE_S))
+        self.assertEqual(ds.behind(1000.0, route, 1000.0 + 110 + ds.LATE_S + 5), ds.LATE_S + 5)
+        stopped = []
+
+        class Slow(ds.Device):   # the game runs; every read of its log costs a minute of the fake clock
+            def __init__(self): super().__init__('x', 'pkg')
+            def ctl(self, cmd, wait=90, **args): return {'ok': True}
+            def status(self): return {'game': {'running': True, 'log': 'g.log'}}
+            def read_ext(self, path): clock[0] += 60; return b'[dm] DM_CTL: reading key presses\n'
+            def game_gone(self): return False
+            def stop_game(self): stopped.append(clock[0])
+            def sample_telemetry(self): return None
+            def sh(self, cmd, timeout=180): return ''
+            def read(self, path, app=False): return b''
+        clock = [0.0]
+        orig = ds.time.time, ds.time.sleep
+        ds.time.time = lambda: clock[0]; ds.time.sleep = lambda s: clock.__setitem__(0, clock[0] + max(0.0, s))
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as d:
+                r = ds.one_run(Slow(), '0100000000000001', ds.read_route(ROUTE), Path(d), 10)
+        finally: ds.time.time, ds.time.sleep = orig
+        self.assertTrue(r['error'].startswith(ds.LATE_ERROR), r.get('error'))
+        self.assertEqual((r['exit'], len(stopped)), ('stopped', 1))
+        late = dict(r, n=1)
+        self.assertEqual(ds.judge([dict(late)], [dict(late)], ds.read_route(ROUTE))[0], 'ERROR')   # no verdict from a slow PC
+
+    def test_play_past_the_driver_notice(self):   # a run with a DM_VK_DRIVER line asks Play to skip the driver notices, a run without one does not
+        asked = []
+
+        class Fake(ds.Device):
+            def __init__(self): super().__init__('x', 'pkg')
+            def ctl(self, cmd, wait=90, **args): asked.append(args); return {'ok': False, 'error': 'refused', 'message': 'no'}
+        ds.one_run(Fake(), '0100000000000001', ds.read_route(ROUTE), None, 0.0001)
+        ds.one_run(Fake(), '0100000000000001', ds.read_route(ROUTE), None, 0.0001, driver_notice=True)
+        self.assertEqual(asked, [{'title_id': '0100000000000001'}, {'title_id': '0100000000000001', 'driver_notice': 'accept'}])
+        src = Path(ds.__file__).read_text(encoding='utf-8')
+        self.assertEqual(src.count('driver_notice=picks_driver'), 2, 'both starts of a run (and its start after Prepare)')
+        msg = "Updating the game's shaders for this app version. Then the game starts."
+
+        class Later(ds.Device):
+            def __init__(self): super().__init__('x', 'pkg')
+            def ctl(self, cmd, wait=90, **args): return {'ok': False, 'error': 'refused', 'message': msg}
+        r = ds.one_run(Later(), '0100000000000001', ds.read_route(ROUTE), None, 0.0001, driver_notice=True)
+        self.assertIn('without DM_VK_DRIVER first', r['error'])
+
     def test_kept_on_disk(self):   # the backup a run takes is on disk as it is taken: a run stopped before its restore can be put back later
         import tempfile, types
         with tempfile.TemporaryDirectory() as d:
