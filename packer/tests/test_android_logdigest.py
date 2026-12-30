@@ -214,6 +214,8 @@ class LauncherDigest(unittest.TestCase):
             'crash-game-unmapped': ['[dm] CRASH sig=11 addr=0x4030001000 pc=main+0x40 lr=main+0x10 sp=0x1', segv.format('write')],
             'crash-stack': ['[dm] CRASH sig=11 addr=0x70ee37f7c0 pc=main+0x40 lr=main+0x10 sp=0x70ee3877c0'],
             'crash-cpu': ['[dm] CRASH sig=4 addr=main+0x44 pc=main+0x44 lr=main+0x10 sp=0x1'],
+            'crash-game-trap': ['[dm] CRASH sig=4 addr=main+0x4d26e0 pc=main+0x4d26e0 lr=main+0x19a84 sp=0x1', '[dm] crash instruction: 0xe7ffdefe (trap: the code stops itself here)'],
+            'crash-game-pointer': ['[dm] CRASH sig=11 addr=0x40abd6b3a8 pc=0x40abd6b3a8 lr=main+0xa1a740 sp=0x1', segv.format('read')],
             'crash-game': ['[dm] CRASH sig=11 addr=0x5000000000 pc=sdk+0x44 lr=main+0x10 sp=0x1'],
             'crash-system': ['[dm] CRASH sig=11 addr=0x5000000000 pc=memcpy+0x44 lr=0x77 (libfoo.so+0x10) sp=0x1'],
         }
@@ -225,6 +227,17 @@ class LauncherDigest(unittest.TestCase):
         e = self.error(CRASH)
         self.assertEqual(e[3], '  tech: crash-game-null: SIGSEGV, address 0x100, pc main+0x8109d8, lr main+0x8109d0')
         self.assertEqual(e[4], '  fact: crash sig=11 fault=- access=- pc=game:main lr=game:main addr=null ready=pass')
+        # the host's crash instruction line (crash_report.rs): the word a SIGILL or SIGTRAP stopped on, in the crash section, and what it says of it as the fact's fault
+        e = self.error(cases['crash-game-trap'])
+        self.assertEqual(e[3], '  tech: crash-game-trap: SIGILL, address main+0x4d26e0 (trap), pc main+0x4d26e0, lr main+0x19a84')
+        self.assertEqual(e[4], '  fact: crash sig=4 fault=trap access=- pc=game:main lr=game:main addr=code:main ready=pass')
+        for word, want, rule in (('0xe7ffdefe (trap: the code stops itself here)', 'crash-game-trap', 'crash-own-trap'),
+                                 ('0x00000000 (nocode: a zero or a data word, no instruction)', 'crash-game', 'crash-no-code'), ('0xb8210020', 'crash-cpu', 'crash-ill')):
+            with self.subTest(word=word):
+                py, v = self.same(start() + frames(1) + cases['crash-cpu'] + ['[dm] crash instruction: ' + word], RUN + 'state=native\n', CRASH_NATIVE, 4)
+                self.assertTrue(py['-- error'][1].startswith(f'  {want}: '), py['-- error'])
+                self.assertIn('  instruction: ' + word, py['-- crash'])
+                self.assertEqual(v[:2], ['crashed', rule])
         e = self.error(cases['crash-host-guest'])
         self.assertIn('read of 0x40f5710000 (accerr), pc libnxhost.so+0x394f7c, lr libnxhost.so+0x394e70', e[3])
         # the host's crash thread line (crash.c): the guest code that called the host last, in the technical line and the crash section, the same in Java

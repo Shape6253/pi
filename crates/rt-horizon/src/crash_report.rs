@@ -356,6 +356,18 @@ impl<'a> Out<'a> {
             self.push_byte(tmp[k]);
         }
     }
+    fn push_hex32_padded(&mut self, v: u32) {
+        self.push_str("0x");
+        let mut shift = 28;
+        loop {
+            let d = ((v >> shift) & 0xF) as u8;
+            self.push_byte(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+    }
     fn push_hex(&mut self, mut v: u64) {
         self.push_str("0x");
         let mut tmp = [0u8; 16];
@@ -691,6 +703,55 @@ pub unsafe extern "C" fn pn_hz_crash_text(
     )
 }
 
+/// Classifies the instruction word at `pc` on `SIGILL` or `SIGTRAP` (ported from upstream
+/// `crash_insn.h`). The first word before `:` is the `fault=` value used by `packer/errors.tsv`.
+pub fn crash_insn_says(w: u32, before: u32, back: bool) -> Option<&'static str> {
+    // 0xe7ffdefe is the compiler trap word (unallocated in A64); BRK #imm except the rewriter's
+    // own #0x18 (0xd4200300, site_br_tab in patch_nso.py) is also a compiler trap.
+    if w == 0xE7FF_DEFE || ((w & 0xFFE0_001F) == 0xD420_0000 && w != 0xD420_0300) {
+        return Some("trap: the code stops itself here");
+    }
+    if w > 0xFFFF {
+        return None;
+    }
+    // UDF #0..#0xffff right after a BL/BLR that returned marks unreachable code after a noreturn call.
+    let call = (before >> 26) == 0x25 || (before & 0xFFFF_FC1F) == 0xD63F_0000;
+    if back && call {
+        Some("trap: the code ends with the call before it, which should not have returned")
+    } else {
+        Some("nocode: a zero or a data word, no instruction")
+    }
+}
+
+/// Formats `[dm] crash instruction: 0x<word>` (with optional classification) into `out[..cap]`
+/// and returns the number of bytes written. Zero allocations and signal-handler safe.
+///
+/// # Safety
+/// `out` must be writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_hz_crash_insn(
+    w: u32,
+    before: u32,
+    back: c_int,
+    out: *mut c_char,
+    cap: usize,
+) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(out.cast::<u8>(), cap) };
+    let mut o = Out::new(slice);
+    o.push_str("[dm] crash instruction: ");
+    o.push_hex32_padded(w);
+    if let Some(says) = crash_insn_says(w, before, back != 0) {
+        o.push_str(" (");
+        o.push_str(says);
+        o.push_byte(b')');
+    }
+    o.push_byte(b'\n');
+    o.len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +1028,61 @@ mod tests {
             c.run(),
             vec!["stack+0xf0: game message right behind the call"]
         );
+    }
+
+    #[test]
+    fn classifies_crash_instruction_words() {
+        const BL: u32 = 0x9400_0400;
+        const BLR_X8: u32 = 0xD63F_0100;
+        const NOP: u32 = 0xD503_201F;
+        let brk = |imm: u32| 0xD420_0000u32 | (imm << 5);
+        let fmt = |w: u32, before: u32, back: bool| {
+            let mut buf = [0i8; 160];
+            let n = unsafe {
+                pn_hz_crash_insn(w, before, c_int::from(back), buf.as_mut_ptr(), buf.len())
+            };
+            let bytes: Vec<u8> = buf[..n].iter().map(|&b| b as u8).collect();
+            String::from_utf8(bytes).unwrap()
+        };
+        for (name, w, before, back, fault) in [
+            ("compiler trap word", 0xE7FF_DEFE, 0, false, Some("trap")),
+            (
+                "compiler trap after call",
+                0xE7FF_DEFE,
+                BL,
+                true,
+                Some("trap"),
+            ),
+            ("brk #0", brk(0), NOP, false, Some("trap")),
+            ("brk #1", brk(1), NOP, false, Some("trap")),
+            ("brk #1000", brk(1000), BL, true, Some("trap")),
+            ("brk #0xffff", brk(0xFFFF), NOP, false, Some("trap")),
+            ("udf after bl returned", 0, BL, true, Some("trap")),
+            ("udf after blr returned", 0, BLR_X8, true, Some("trap")),
+            ("udf after bl not returned", 0, BL, false, Some("nocode")),
+            ("udf returned without call", 0, 0, true, Some("nocode")),
+            ("zero word", 0, 0, false, Some("nocode")),
+            ("small data word", 0x1004, 3, false, Some("nocode")),
+            ("udf #0xffff", 0xFFFF, NOP, false, Some("nocode")),
+            ("first past udf", 0x10000, NOP, false, None),
+            ("rewriter brk #0x18", brk(0x18), NOP, false, None),
+            ("LSE ldadd", 0xB821_0020, NOP, false, None),
+            ("SVE ptrue", 0x2518_E3E0, NOP, false, None),
+            ("retab", 0xD65F_0FFF, NOP, false, None),
+            ("pacga", 0x9AC0_3000, NOP, false, None),
+            ("hlt #0", 0xD440_0000, NOP, false, None),
+            ("svc #0", 0xD400_0001, NOP, false, None),
+            ("ret", 0xD65F_03C0, BL, true, None),
+        ] {
+            let line = fmt(w, before, back);
+            let want_prefix = match fault {
+                Some(f) => format!("[dm] crash instruction: 0x{w:08x} ({f}: "),
+                None => format!("[dm] crash instruction: 0x{w:08x}\n"),
+            };
+            assert!(
+                line.starts_with(&want_prefix),
+                "{name}: got {line:?}, want prefix {want_prefix:?}"
+            );
+        }
     }
 }

@@ -3419,6 +3419,15 @@ size_t pn_hz_crash_text(int (*read)(uint64_t at, void *to, size_t n),
                         size_t cap);
 
 /**
+ * Formats `[dm] crash instruction: 0x<word>` (with optional classification) into `out[..cap]`
+ * and returns the number of bytes written. Zero allocations and signal-handler safe.
+ *
+ * # Safety
+ * `out` must be writable for `cap` bytes.
+ */
+size_t pn_hz_crash_insn(uint32_t w, uint32_t before, int back, char *out, size_t cap);
+
+/**
  * Runs the mode the environment asks for and ends the process; returns when it asks for none. Called on the guest main thread
  * twice: before the SDK starts, and `late`, after nninitStartup and the module constructors. The job runs at the second.
  *
