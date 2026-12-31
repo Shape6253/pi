@@ -2710,14 +2710,6 @@ typedef struct PnVkbExecHost {
 } PnVkbExecHost;
 
 /**
- * A shader's words.
- */
-typedef struct PnVkbSpirv {
-    const uint32_t *words;
-    size_t bytes;
-} PnVkbSpirv;
-
-/**
  * The Vulkan functions this part calls, from the replay's table once everything that wraps one for good is in it. What is
  * wrapped while a game runs (`DM_VK_WATCHDOG`) is a function that looks into the table.
  */
@@ -2779,15 +2771,6 @@ typedef struct PnVkbExecDevice {
      * Nanoseconds a timestamp tick; 0 = the queue has no timestamps.
      */
     double tick_ns;
-    /**
-     * Pixel shaders for float, unsigned and signed colour clears.
-     */
-    struct PnVkbSpirv fills[3];
-    /**
-     * Pixel shaders for sampled depth and sample zero.
-     */
-    struct PnVkbSpirv depth_copy;
-    struct PnVkbSpirv depth_resolve;
     /**
      * Descriptors are pushed; else the replay has sets.
      */
@@ -2921,6 +2904,11 @@ typedef struct PnVkbTargets {
     bool log;
     uint64_t frame;
 } PnVkbTargets;
+
+/**
+ * `dm_guest_unmapped`: how many pages of `[at, at + len)` the guest has not mapped. It never reads them.
+ */
+typedef uint64_t (*PnVkbUnmapped)(size_t at, size_t len);
 
 /**
  * What a condition needs of the replay beside the clears' and the copies' callbacks.
@@ -3210,7 +3198,7 @@ typedef struct PnVkbInstStats {
  */
 typedef struct PnVkbMeshHost {
     /**
-     * Whether a jump's or a call's target cannot be a record (`vka_cmdhandle.h`).
+     * Whether a jump's or a call's target cannot be a record (`pn_vkb_cmd_bad`).
      */
     int (*no_record)(const uint8_t *target);
     /**
@@ -3275,6 +3263,14 @@ typedef struct PnVkbMeshDraw {
      */
     uint64_t (*stops)[10];
 } PnVkbMeshDraw;
+
+/**
+ * A shader's words.
+ */
+typedef struct PnVkbSpirv {
+    const uint32_t *words;
+    size_t bytes;
+} PnVkbSpirv;
 
 /**
  * What the pass needs of the replay (`vka_rcgpu.h`). It is handed over as the library is loaded, so what the device decides
@@ -4566,6 +4562,12 @@ typedef struct PnVkbVkAppInfo {
     uint32_t engine_version;
     uint32_t api_version;
 } PnVkbVkAppInfo;
+
+typedef struct PnVkbGuestWindow {
+    uint64_t epoch;
+    uint32_t users;
+    bool available;
+} PnVkbGuestWindow;
 
 /**
  * Picture settings for the acquired image. The transform is the swapchain's actual turn,
@@ -6998,6 +7000,25 @@ uint32_t pn_vkb_clear_texture(const struct PnVkbTargets *t, const void *c);
 void pn_vkb_clear_outside(const struct PnVkbClear *c);
 
 /**
+ * Whether `handle` cannot be a record.
+ */
+int pn_vkb_cmd_bad(const void *handle, PnVkbUnmapped unmapped);
+
+/**
+ * Compact a submission in order and report the first rejection for the log.
+ *
+ * # Safety
+ * For a positive count, the array contains that many writable pointers. The
+ * three outputs are writable and distinct from the array and each other.
+ */
+int pn_vkb_cmd_keep(const uint8_t **handles,
+                    int count,
+                    PnVkbUnmapped unmapped,
+                    int *bad,
+                    int *first,
+                    const uint8_t **value);
+
+/**
  * Records an effect of the submission being recorded.
  *
  * # Safety
@@ -9059,6 +9080,16 @@ void pn_vkb_guest_extensions(struct PnVkbVkExtension *extensions, uint32_t count
 const struct PnVkbVkAppInfo *pn_vkb_guest_app_info(const struct PnVkbVkAppInfo *info,
                                                    uint32_t loader,
                                                    struct PnVkbVkAppInfo *raised);
+
+/**
+ * Reject new calls before waiting for the old window's users.
+ */
+void pn_vkb_guest_window_invalidate(struct PnVkbGuestWindow *window);
+
+/**
+ * A successful entry is paired with a leave under the same window mutex.
+ */
+bool pn_vkb_guest_window_enter(struct PnVkbGuestWindow *window, uint64_t epoch);
 
 /**
  * A change to this setting requires a new swapchain.
