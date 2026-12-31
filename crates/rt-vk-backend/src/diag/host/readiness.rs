@@ -42,7 +42,7 @@ const VULKAN_1_2: u32 = 1 << 22 | 2 << 12;
 const VULKAN_1_3: u32 = 1 << 22 | 3 << 12;
 
 unsafe extern "C" {
-    // vka_driver.c: the custom driver when DM_VK_DRIVER names one (opened once per process: the replay gets the same library)
+    // custom_driver/loader.rs: the custom driver when DM_VK_DRIVER names one (opened once per process: the replay gets the same library)
     safe fn vka_driver_open() -> *mut c_void;
 }
 
@@ -679,10 +679,11 @@ unsafe extern "C" fn nxhost_vk_readiness(to: *mut c_char, n: c_int) -> c_int {
         return -1;
     }
     let mut o = String::new();
-    // SAFETY: the custom driver's name or null.
-    let own = one_line(unsafe { text(vka_driver_tag()) });
     let mut failed = false;
-    match Phone::open(c"nxnative readiness") {
+    let phone = Phone::open(c"nxnative readiness");
+    // SAFETY: the custom driver's name or null. After the instance, which is what loads the driver.
+    let own = one_line(unsafe { text(vka_driver_tag()) });
+    match phone {
         Err(No::Library) => {
             failed = true;
             fact!(o, "error=no Vulkan library (libvulkan.so)");
