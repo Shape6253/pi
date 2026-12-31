@@ -7,6 +7,7 @@ use super::readiness::answers::{Answer, FEATURES, PROPERTIES};
 use super::red;
 use super::replay::{vka_hung, vka_replay_device, vka_rt_cfg};
 use super::vk::*;
+use crate::diag::sparse_binds::{self, Bind};
 use crate::memory::vk::SubmitInfo;
 use rt_memory::sparse_tiles::{
     PN_MEM_TILE as TILE, PN_MEM_TILE_BLOCK_TILES, PnTileLevels, TileBlocks,
@@ -37,15 +38,6 @@ pub(super) struct Requirements {
     size: u64,
     offset: u64,
     stride: u64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Bind {
-    offset: u64,
-    size: u64,
-    memory: u64,
-    at: u64,
-    flags: u32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -420,15 +412,7 @@ pub(crate) fn forget_buffer(buffer: u64) {
 
 /// Memory about to be freed: a refused batch may still hold binds to it for a retry. Their ranges are unbound instead.
 pub(crate) fn forget_memory(memory: u64) {
-    let mut s = state();
-    for (_, _, b) in s
-        .pending
-        .buffers
-        .iter_mut()
-        .filter(|x| x.2.memory == memory)
-    {
-        (b.memory, b.at) = (0, 0);
-    }
+    sparse_binds::forget_memory(&mut state().pending.buffers, memory);
 }
 
 impl Residency {
