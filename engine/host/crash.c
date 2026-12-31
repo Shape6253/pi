@@ -179,7 +179,7 @@ static void crash_fault_where(int sig, const siginfo_t *si, int is_write) {
 #endif
     for (int i = 0; i < g_nfault_explain; i++) g_fault_explain[i](si->si_addr);
 }
-// #976, the default when hle_sdk16.c is not linked (host tests); hle_sdk16.c's definition prints the game log's pending repeat count
+// #976, the default when host_os/game_log.rs is not linked (host tests); host_os/game_log.rs's definition prints the game log's pending repeat count
 __attribute__((weak)) void diag_flush_repeats(int try_only) { (void)try_only; }
 __attribute__((weak)) int dm_guest_as_contains(uintptr_t a);
 __attribute__((weak)) size_t pn_hz_crash_insn(uint32_t w, uint32_t before, int back, char *out, size_t cap);
