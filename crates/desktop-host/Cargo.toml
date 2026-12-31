@@ -31,7 +31,7 @@ default = []
 # replay and needs no desktop replay Linux/Vulkan headers. No other crate turns
 # it on, and rust_core_gate.py builds the workspace without --all-features, so
 # the gate's workspace run stays free of C.
-native-replay = ["dep:cc", "dep:rt-config", "dep:rt-gpu-hal", "dep:rt-memory", "dep:rt-rendergraph", "dep:rt-scheduler", "dep:rt-pso", "dep:rt-texture", "dep:rt-vk-backend", "dep:rt-nvn", "dep:rt-horizon", "dep:rt-framegen", "dep:rt-companion"]
+native-replay = ["dep:cc", "dep:rt-config", "dep:rt-gpu-hal", "dep:rt-memory", "dep:rt-rendergraph", "dep:rt-scheduler", "dep:rt-pso", "dep:rt-texture", "dep:rt-vk-backend", "rt-vk-backend?/c-shadow", "dep:rt-nvn", "dep:rt-horizon", "dep:rt-framegen", "dep:rt-companion"]
 
 [target.'cfg(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 miniz_oxide.workspace = true
