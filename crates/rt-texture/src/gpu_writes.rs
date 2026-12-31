@@ -127,7 +127,7 @@ impl GwFilt {
         }
     }
 
-    fn add(&self, lo: u64, hi: u64) {
+    fn add(&self, refs: &mut [u32], lo: u64, hi: u64) {
         if hi <= lo {
             return;
         }
@@ -136,6 +136,10 @@ impl GwFilt {
             let c1 = (hi - 1) >> 16;
             for c in c0..=c1 {
                 let b = (c as usize) & (GW_BM_BITS - 1);
+                refs[b] += 1;
+                if refs[b] != 1 {
+                    continue;
+                }
                 let word = &self.bm[b >> 6];
                 let old = word.load(Ordering::Relaxed);
                 word.store(old | (1u64 << (b & 63)), Ordering::Release);
@@ -155,6 +159,33 @@ impl GwFilt {
                 self.nwide.store((nw + 1) as i32, Ordering::Release);
             } else {
                 self.ovf.store(1, Ordering::Release);
+            }
+        }
+    }
+
+    /// The writer holds the ledger lock. Aliases and overlapping ranges keep
+    /// their bit until the last reference leaves. Wide ranges can subsume
+    /// other table entries, so removing one requires rebuilding this filter.
+    fn drain<'a>(
+        &self,
+        refs: &mut [u32],
+        removed: impl Iterator<Item = &'a PnGwEntryView>,
+        refill: impl FnOnce(&Self, &mut [u32]),
+    ) {
+        for w in removed {
+            if w.hi - w.lo > GW_WIDE_BYTES {
+                refs.fill(0);
+                self.rebuild(|f| refill(f, refs));
+                return;
+            }
+            for c in (w.lo >> 16)..=((w.hi - 1) >> 16) {
+                let b = (c as usize) & (GW_BM_BITS - 1);
+                refs[b] -= 1;
+                if refs[b] == 0 {
+                    let word = &self.bm[b >> 6];
+                    let old = word.load(Ordering::Relaxed);
+                    word.store(old & !(1u64 << (b & 63)), Ordering::Release);
+                }
             }
         }
     }
@@ -219,6 +250,8 @@ struct SpanCell {
 /// spans that touch it; a span over `max_cells` cells or more, or an empty one, is in `wide`, which every lookup marks. A
 /// position is removed before its entry moves or changes its range, and inserted again after.
 struct SpanIndex {
+    // Stored positions count from this rolling origin. A prefix drain leaves survivors in place in the index.
+    origin: u32,
     shift: u32,
     max_cells: u64,
     table: Vec<SpanCell>,
@@ -230,6 +263,7 @@ struct SpanIndex {
 impl SpanIndex {
     fn new(shift: u32, max_cells: u64) -> Self {
         Self {
+            origin: 0,
             shift,
             max_cells,
             table: Vec::new(),
@@ -265,6 +299,16 @@ impl SpanIndex {
     fn grow(&mut self) -> bool {
         let cap = if self.table.is_empty() {
             64
+        } else if self
+            .table
+            .iter()
+            .filter(|slot| !slot.pos.is_empty())
+            .count()
+            <= self.table.len() / 4
+        {
+            // Prefix drains leave empty cells behind to preserve probe chains. Rehash
+            // in the same space when churn, rather than active ranges, filled it.
+            self.table.len()
         } else {
             self.table.len().saturating_mul(2)
         };
@@ -328,6 +372,7 @@ impl SpanIndex {
     }
 
     fn insert(&mut self, i: u32, lo: u64, hi: u64) {
+        let i = i.wrapping_add(self.origin);
         let Some((c0, c1)) = self.cells(lo, hi) else {
             self.wide.push(i);
             return;
@@ -341,28 +386,52 @@ impl SpanIndex {
         }
     }
 
-    fn drop_pos(v: &mut Vec<u32>, x: u32) {
-        for k in (0..v.len()).rev() {
-            if v[k] == x {
-                v.swap_remove(k);
-                return;
+    /// Positions are appended in order. Coalescing removes a suffix in reverse
+    /// order before reinserting it. The first visit to a shared cell can therefore
+    /// drop the entire prefix, even when the rolling origin wraps.
+    fn remove_prefix(&mut self, prefix: u32, lo: u64, hi: u64) -> usize {
+        let origin = self.origin;
+        let trim = |v: &mut Vec<u32>| {
+            if v.first().is_some_and(|p| p.wrapping_sub(origin) < prefix) {
+                let n = v.partition_point(|p| p.wrapping_sub(origin) < prefix);
+                v.drain(..n);
+                1
+            } else {
+                0
+            }
+        };
+        let Some((c0, c1)) = self.cells(lo, hi) else {
+            return trim(&mut self.wide);
+        };
+        let mut changed = 0;
+        for c in c0..=c1 {
+            if let Some(idx) = self.find(c) {
+                changed += trim(&mut self.table[idx].pos);
             }
         }
+        changed
     }
 
     fn remove(&mut self, i: u32, lo: u64, hi: u64) {
+        let i = i.wrapping_add(self.origin);
+        let pop = |v: &mut Vec<u32>| {
+            if v.last() == Some(&i) {
+                v.pop();
+            }
+        };
         let Some((c0, c1)) = self.cells(lo, hi) else {
-            Self::drop_pos(&mut self.wide, i);
+            pop(&mut self.wide);
             return;
         };
         for c in c0..=c1 {
             if let Some(idx) = self.find(c) {
-                Self::drop_pos(&mut self.table[idx].pos, i);
+                pop(&mut self.table[idx].pos);
             }
         }
     }
 
     fn clear(&mut self) {
+        self.origin = 0;
         for s in &mut self.table {
             s.cell = SPAN_FREE;
             s.pos.clear();
@@ -384,7 +453,7 @@ impl SpanIndex {
             let c0 = a >> self.shift;
             let c1 = (b - 1) >> self.shift;
             for &pos in &self.wide {
-                let p = pos as usize;
+                let p = pos.wrapping_sub(self.origin) as usize;
                 if p < n {
                     bits[p >> 6] |= 1u64 << (p & 63);
                 }
@@ -397,7 +466,7 @@ impl SpanIndex {
                             continue;
                         }
                         for &pos in &s.pos {
-                            let p = pos as usize;
+                            let p = pos.wrapping_sub(self.origin) as usize;
                             if p < n {
                                 bits[p >> 6] |= 1u64 << (p & 63);
                             }
@@ -409,7 +478,7 @@ impl SpanIndex {
                         let Some(idx) = self.find(c) else { continue };
                         let s = &self.table[idx];
                         for &pos in &s.pos {
-                            let p = pos as usize;
+                            let p = pos.wrapping_sub(self.origin) as usize;
                             if p < n {
                                 bits[p >> 6] |= 1u64 << (p & 63);
                             }
@@ -529,6 +598,9 @@ struct GwInner {
     entries: Vec<GwEntry>,
     retired: Vec<GwEntry>,
     retired_max_fence: u64,
+    // Writer-only ownership of the two lock-free chunk bitmaps.
+    chunk_refs: Vec<u32>,
+    tbuf_refs: Vec<u32>,
     compact_done: u64,
     next_compact_len: usize,
     next_seq: u64,
@@ -545,6 +617,8 @@ impl GwInner {
             entries: Vec::new(),
             retired: Vec::new(),
             retired_max_fence: 0,
+            chunk_refs: vec![0; GW_BM_BITS],
+            tbuf_refs: vec![0; GW_BM_BITS],
             compact_done: 0,
             next_compact_len: GW_MID_DRAIN_LEN + 1,
             next_seq: 1,
@@ -591,8 +665,24 @@ impl GwInner {
         self.index_from(0);
     }
 
+    /// An older completion snapshot can still depend on retired writes. Put
+    /// them back in the indexed sequence so copies also see source dependencies
+    /// across the active/retired boundary. Monotonic queries skip this work.
+    fn restore_for_snapshot(&mut self, done: u64) {
+        if self.retired_max_fence <= done {
+            return;
+        }
+        self.entries.append(&mut self.retired);
+        self.entries.sort_unstable_by_key(|e| e.seq);
+        self.retired_max_fence = 0;
+        self.compact_done = 0;
+        self.gwix_all.clear();
+        self.gwix_tb.clear();
+        self.index_from(0);
+    }
+
     fn unindex_from(&mut self, from: usize) {
-        for j in from..self.entries.len() {
+        for j in (from..self.entries.len()).rev() {
             let e = &self.entries[j];
             self.gwix_all.remove(j as u32, e.lo, e.hi);
             if e.is_tbuf() {
@@ -811,7 +901,7 @@ impl PnTexGw {
                     inner.next_seq = inner.next_seq.saturating_add(1);
                     self.seq.store(inner.next_seq, Ordering::Release);
                     if value != 0 && w.value == 0 {
-                        self.gwtbf.add(dst, end);
+                        self.gwtbf.add(&mut inner.tbuf_refs, dst, end);
                         self.tb_count.fetch_add(1, Ordering::Release);
                     }
                     w.value |= value;
@@ -893,14 +983,15 @@ impl PnTexGw {
             queued: false,
         });
         let new_len = inner.entries.len();
-        self.gwf.add(dst, end);
+        self.gwf.add(&mut inner.chunk_refs, dst, end);
         inner.index_from(new_len - 1);
         if is_tb {
-            self.gwtbf.add(dst, end);
+            self.gwtbf.add(&mut inner.tbuf_refs, dst, end);
             self.tb_count.fetch_add(1, Ordering::Release);
         }
         self.seq.store(inner.next_seq, Ordering::Release);
-        self.len.store(new_len as i32, Ordering::Release);
+        self.len
+            .store((new_len + inner.retired.len()) as i32, Ordering::Release);
     }
 
     /// Append a fenced opaque write (used for raw global memory write log entries/pages).
@@ -952,10 +1043,11 @@ impl PnTexGw {
             queued: false,
         });
         let new_len = inner.entries.len();
-        self.gwf.add(dst, end);
+        self.gwf.add(&mut inner.chunk_refs, dst, end);
         inner.index_from(new_len - 1);
         self.seq.store(inner.next_seq, Ordering::Release);
-        self.len.store(new_len as i32, Ordering::Release);
+        self.len
+            .store((new_len + inner.retired.len()) as i32, Ordering::Release);
         true
     }
 
@@ -1147,22 +1239,14 @@ impl PnTexGw {
             return (true, 0);
         }
         let inner = unsafe { &mut *self.inner.get() };
+        inner.restore_for_snapshot(done);
         inner.maybe_compact_completed(done);
         let len = inner.entries.len();
         let Some(b) = addr.checked_add(n) else {
             return (false, len);
         };
-        if len == 0 && inner.retired_max_fence <= done {
+        if len == 0 {
             return (true, 0);
-        }
-        if inner.retired_max_fence > done
-            && inner
-                .retired
-                .iter()
-                .any(|w| (w.fence == 0 || w.fence > done) && w.lo < b && w.hi > addr)
-        {
-            // Non-monotonic `done`: a mid-submission retired entry is still live for this query.
-            return (false, len + inner.retired.len());
         }
         inner.gwix_all.query(addr, b, len, &mut inner.bits[0]);
         inner.cover.clear();
@@ -1249,51 +1333,12 @@ impl PnTexGw {
         let Some(b) = addr.checked_add(n) else {
             return (None, 0);
         };
+        inner.restore_for_snapshot(done);
         let len = inner.entries.len();
-        if len == 0 && inner.retired.is_empty() {
+        if len == 0 {
             return (None, cap);
         }
         let mut c: Option<Vec<u8>> = None;
-        for w in &inner.retired {
-            if (w.fence != 0 && w.fence <= done) || w.hi <= addr || w.lo >= b {
-                continue;
-            }
-            if w.kind == GwKind::Opaque {
-                let prev = w.seq.saturating_sub(1);
-                if prev < cap {
-                    cap = prev;
-                }
-                continue;
-            }
-            if c.is_none() {
-                let Ok(sz) = usize::try_from(n) else {
-                    cap = 0;
-                    return (None, cap);
-                };
-                let mut buf = Vec::new();
-                if buf.try_reserve_exact(sz).is_err() {
-                    cap = 0;
-                    return (None, cap);
-                }
-                buf.resize(sz, 0);
-                if !base_read(addr, n, &mut buf) {
-                    cap = 0;
-                    return (None, cap);
-                }
-                c = Some(buf);
-            }
-            let lo = w.lo.max(addr);
-            let hi = w.hi.min(b);
-            if let Some(buf) = c.as_deref_mut()
-                && (w.kind == GwKind::Copy
-                    || !GwInner::put_piece(w, buf, addr, lo, hi, &mut copy_read))
-            {
-                let prev = w.seq.saturating_sub(1);
-                if prev < cap {
-                    cap = prev;
-                }
-            }
-        }
         inner.gwix_all.query(addr, b, len, &mut inner.bits[0]);
         let mut cur = 0usize;
         while let Some(i) = bits_next(&inner.bits[0], len, cur) {
@@ -1415,24 +1460,43 @@ impl PnTexGw {
             inner.retired_max_fence = max_f;
         }
         if has_active {
-            let mut kept = Vec::with_capacity(inner.entries.len());
-            for e in inner.entries.drain(..) {
-                if e.fence != 0 && e.fence <= done {
+            let complete = |e: &GwEntry| e.fence != 0 && e.fence <= done;
+            let prefix = inner.entries.iter().take_while(|e| complete(e)).count();
+            if prefix > 0
+                && prefix < inner.entries.len() / 2
+                && !inner.entries[prefix..].iter().any(complete)
+            {
+                for e in inner.entries.drain(..prefix) {
+                    inner.gwix_all.remove_prefix(prefix as u32, e.lo, e.hi);
+                    if e.is_tbuf() {
+                        inner.gwix_tb.remove_prefix(prefix as u32, e.lo, e.hi);
+                        tb_dropped += 1;
+                    }
+                    drained.push(e.to_view());
+                }
+                for index in [&mut inner.gwix_all, &mut inner.gwix_tb] {
+                    index.origin = index.origin.wrapping_add(prefix as u32);
+                }
+            } else {
+                inner.entries.retain(|e| {
+                    if !complete(e) {
+                        return true;
+                    }
                     if e.is_tbuf() {
                         tb_dropped += 1;
                     }
                     drained.push(e.to_view());
-                } else {
-                    kept.push(e);
-                }
+                    false
+                });
+                inner.gwix_all.clear();
+                inner.gwix_tb.clear();
+                inner.index_from(0);
             }
-            inner.entries = kept;
-            inner.gwix_all.clear();
-            inner.gwix_tb.clear();
-            inner.index_from(0);
         }
-        if has_retired && has_active {
-            drained.sort_by_key(|v| v.seq);
+        // Each compaction appends a batch in completion order, which may differ
+        // from sequence order even when every drained entry was retired.
+        if has_retired && !drained.is_sorted_by_key(|v| v.seq) {
+            drained.sort_unstable_by_key(|v| v.seq);
         }
         if tb_dropped > 0 {
             self.tb_count.fetch_sub(tb_dropped, Ordering::Relaxed);
@@ -1443,20 +1507,26 @@ impl PnTexGw {
             .len()
             .saturating_add(GW_MID_DRAIN_LEN / 2)
             .max(GW_MID_DRAIN_LEN + 1);
-        self.gwf.rebuild(|f| {
-            for e in inner.retired.iter().chain(inner.entries.iter()) {
-                f.add(e.lo, e.hi);
-            }
-        });
-        self.gwtbf.rebuild(|f| {
+        self.gwf
+            .drain(&mut inner.chunk_refs, drained.iter(), |f, refs| {
+                for e in inner.retired.iter().chain(inner.entries.iter()) {
+                    f.add(refs, e.lo, e.hi);
+                }
+            });
+        let tbufs = drained
+            .iter()
+            .filter(|e| e.kind == GwKind::Opaque as u32 && e.value != 0);
+        self.gwtbf.drain(&mut inner.tbuf_refs, tbufs, |f, refs| {
             for e in inner.retired.iter().chain(inner.entries.iter()) {
                 if e.is_tbuf() {
-                    f.add(e.lo, e.hi);
+                    f.add(refs, e.lo, e.hi);
                 }
             }
         });
-        self.len
-            .store(inner.entries.len() as i32, Ordering::Release);
+        self.len.store(
+            (inner.entries.len() + inner.retired.len()) as i32,
+            Ordering::Release,
+        );
         drained
     }
 
@@ -1610,6 +1680,91 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_prefix_compacts_each_position_list_only_once() {
+        for (size, cells) in [(65536, 16), (1 << 24, 1)] {
+            let mut ix = SpanIndex::new(GWIX_SHIFT, GWIX_MAX_CELLS);
+            ix.origin = u32::MAX - 100;
+            for i in 0..4096 {
+                ix.insert(i, 0, size);
+            }
+            let changed: usize = (0..2047).map(|_| ix.remove_prefix(2047, 0, size)).sum();
+            assert_eq!(changed, cells);
+            ix.origin = ix.origin.wrapping_add(2047);
+            for list in ix.table.iter().map(|s| &s.pos).chain([&ix.wide]) {
+                if !list.is_empty() {
+                    assert_eq!(list.len(), 4096 - 2047);
+                    assert_eq!(list[0], ix.origin);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_drains_clear_both_filters_only_after_the_last_alias() {
+        let gw = PnTexGw::new();
+        let alias = (GW_BM_BITS as u64) << 16;
+        // SAFETY: no other thread uses the ledger.
+        unsafe {
+            for addr in [0x10000, 0x10000 + alias] {
+                gw.add_locked(GwKind::Opaque, addr, 65537, 0, 1, None);
+                gw.commit_locked(if addr < alias { 1 } else { 2 });
+            }
+            for i in 3..256 {
+                gw.add_locked(GwKind::Opaque, i << 16, 32, 0, 1, None);
+            }
+            for done in 1..=2 {
+                assert_eq!(gw.drain_done_locked(done).len(), 1);
+                for addr in [0x10000, 0x20000] {
+                    assert_eq!(gw.may_hit(addr, 1), done == 1);
+                    assert_eq!(gw.tbuf_may_hit(addr, 1), done == 1);
+                }
+                assert!(gw.tbuf_may_hit(0x30000, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn changing_addresses_do_not_grow_the_index_indefinitely() {
+        let mut ix = SpanIndex::new(GWIX_SHIFT, GWIX_MAX_CELLS);
+        for i in 0..4096u64 {
+            let lo = i << GWIX_SHIFT;
+            ix.insert(0, lo, lo + 1);
+            ix.remove(0, lo, lo + 1);
+            ix.origin = ix.origin.wrapping_add(1);
+        }
+        assert_eq!(ix.table.len(), 64);
+    }
+
+    #[test]
+    fn prefix_retirement_keeps_survivors_searchable_through_wrap_and_gaps() {
+        let gw = PnTexGw::new();
+        // SAFETY: no other thread uses the ledger.
+        unsafe {
+            let inner = &mut *gw.inner.get();
+            inner.gwix_all.origin = u32::MAX;
+            inner.gwix_tb.origin = u32::MAX;
+            for i in 1..=32 {
+                gw.add_locked(GwKind::Opaque, i * 0x20000, 32, 0, 1, None);
+                gw.commit_locked(i);
+            }
+            for done in 1..=3 {
+                assert_eq!(gw.drain_done_locked(done).len(), 1);
+                for i in 1..=32 {
+                    assert_eq!(gw.tbuf_pending_locked(i * 0x20000, 1), i > done);
+                    assert_eq!(gw.since_locked(i * 0x20000, 1, 0), i > done);
+                }
+            }
+            assert_eq!((*gw.inner.get()).gwix_all.origin, 2);
+            assert!(gw.add_opaque_fenced_locked(0x100, 32, 4, 0));
+            assert_eq!(gw.drain_done_locked(4).len(), 2);
+            assert_eq!((*gw.inner.get()).gwix_all.origin, 0);
+            assert!(gw.tbuf_pending_locked(32 * 0x20000, 1));
+            assert_eq!(gw.drain_done_locked(32).len(), 28);
+            assert!(!gw.has_any());
+        }
+    }
+
+    #[test]
     fn small_query_never_falls_back_to_full_scan() {
         let mut ix = SpanIndex::new(GWIX_SHIFT, GWIX_MAX_CELLS);
         let mut bits = Vec::new();
@@ -1633,6 +1788,59 @@ mod tests {
         // Small (<= 8 byte) lookup in an empty cell returns zero hits even when hot cell is dense.
         ix.query(0x3000_0000, 0x3000_0008, n, &mut bits);
         assert_eq!(bits_next(&bits, n, 0), None);
+    }
+
+    #[test]
+    fn retired_only_tail_remains_visible_to_fast_queries() {
+        let gw = PnTexGw::new();
+        // SAFETY: no other thread uses the ledger.
+        unsafe {
+            for i in 0..300 {
+                gw.add_locked(GwKind::Opaque, 0x100000 + (i << 16), 64, 0, 1, None);
+                gw.commit_locked(if i == 0 { 1 } else { 2 });
+            }
+            gw.overlay_locked(0x100000, 64, 2, None, |_, _, _| true);
+            assert_eq!(gw.len_locked(), 0);
+            assert_eq!(gw.drain_done_locked(1).len(), 1);
+            assert!(gw.has_any());
+            assert!(gw.may_hit(0x110000, 1));
+            assert!(gw.since_may_hit(0x110000, 1, 1));
+            assert!(gw.since_locked(0x110000, 1, 1));
+            assert!(gw.tbuf_may_hit(0x110000, 1));
+            assert!(gw.tbuf_pending_locked(0x110000, 1));
+            assert_eq!(gw.drain_done_locked(2).len(), 299);
+            assert!(!gw.has_any());
+            assert!(!gw.tbuf_has());
+        }
+    }
+
+    #[test]
+    fn out_of_order_compactions_preserve_sequence_in_drains_and_snapshots() {
+        for fences in [[2, 1], [3, 1]] {
+            for reconstruct in [false, true] {
+                let gw = PnTexGw::new();
+                // SAFETY: no other thread uses the ledger.
+                unsafe {
+                    for (i, fence) in fences.into_iter().enumerate() {
+                        gw.add_locked(GwKind::Fill, 0x100000, 4, 0, i as u32 + 1, None);
+                        gw.commit_locked(fence);
+                    }
+                    for i in 0..300 {
+                        gw.add_opaque_fenced_locked(0x200000 + (i << 12), 64, 4, 0);
+                    }
+                    for done in [1, 2] {
+                        gw.overlay_locked(0x100000, 4, done, None, |_, _, _| true);
+                    }
+                    if reconstruct {
+                        let (bytes, _) =
+                            gw.content_locked(0x100000, 4, 0, |_, _, _| true, |_, _, _| false);
+                        assert_eq!(bytes.unwrap(), 2u32.to_ne_bytes());
+                    }
+                    let views = gw.drain_done_locked(3);
+                    assert_eq!(views.iter().map(|v| v.seq).collect::<Vec<_>>(), [1, 2]);
+                }
+            }
+        }
     }
 
     #[test]
