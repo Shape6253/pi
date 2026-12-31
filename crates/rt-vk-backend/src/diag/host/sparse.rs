@@ -196,6 +196,8 @@ struct Residency {
     layout: PnTileLevels,
     slots: Vec<u32>,
     tail: Vec<u32>,
+    // Unbound slots stay with this image until submit or successful retirement.
+    released: Vec<u32>,
     bound: u64,
     last: u64,
 }
@@ -205,7 +207,6 @@ struct Pending {
     tiles: Vec<(u64, usize, Tile)>,
     tails: Vec<(u64, usize, Bind)>,
     buffers: Vec<(u64, usize, Bind)>,
-    release: Vec<u32>,
 }
 impl Pending {
     fn clear(&mut self) {
@@ -213,7 +214,6 @@ impl Pending {
         self.tiles.clear();
         self.tails.clear();
         self.buffers.clear();
-        self.release.clear();
     }
     fn remove(&mut self, image: u64) {
         self.tiles.retain(|x| x.0 != image);
@@ -299,11 +299,6 @@ impl State {
             },
         )
     }
-    fn give_released(&mut self) {
-        for id in self.pending.release.drain(..) {
-            give(&mut self.blocks, id, self.last)
-        }
-    }
 }
 fn give(blocks: &mut TileBlocks, id: u32, at: u64) {
     if id != 0 && !blocks.give(id, at) {
@@ -341,22 +336,86 @@ extern "C" fn vks_timeline() -> i32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn vks_buf_bind(buffer: u64, offset: u64, size: u64, memory: u64, at: u64) -> i32 {
-    let list = &mut state().pending.buffers;
-    if list.try_reserve(1).is_err() {
-        return 0;
-    }
-    list.push((
+    queue_window(
         buffer,
-        list.len(),
-        Bind {
-            offset,
+        &[rt_memory::vwin::PnVwBind {
+            off: offset,
             size,
-            memory,
-            at,
-            flags: 0,
-        },
-    ));
-    1
+            mem: memory,
+            moff: at,
+        }],
+    )
+    .into()
+}
+
+// Vulkan forbids binding a byte twice in one batch. Keep disjoint intervals
+// ordered by buffer and start. A replacement can leave a prefix and suffix
+// of an older mapping, including when the older submit failed.
+pub(crate) fn queue_window(buffer: u64, binds: &[rt_memory::vwin::PnVwBind]) -> bool {
+    let list = &mut state().pending.buffers;
+    if binds.iter().any(|b| {
+        b.size == 0 || b.off.checked_add(b.size).is_none() || b.moff.checked_add(b.size).is_none()
+    }) || list.try_reserve(binds.len().saturating_mul(2)).is_err()
+    {
+        return false;
+    }
+    for b in binds {
+        let end = b.off + b.size;
+        let mut i = list.partition_point(|(h, _, old)| {
+            *h < buffer || (*h == buffer && old.offset + old.size <= b.off)
+        });
+        while i < list.len() && list[i].0 == buffer && list[i].2.offset < end {
+            let old = list[i].2;
+            let old_end = old.offset + old.size;
+            if old.offset < b.off {
+                list[i].2.size = b.off - old.offset;
+                i += 1;
+            } else {
+                list.remove(i);
+            }
+            if old_end > end {
+                let at = if old.memory == 0 {
+                    0
+                } else {
+                    old.at + (end - old.offset)
+                };
+                list.insert(
+                    i,
+                    (
+                        buffer,
+                        0,
+                        Bind {
+                            offset: end,
+                            size: old_end - end,
+                            at,
+                            ..old
+                        },
+                    ),
+                );
+                break;
+            }
+        }
+        list.insert(
+            i,
+            (
+                buffer,
+                0,
+                Bind {
+                    offset: b.off,
+                    size: b.size,
+                    memory: b.mem,
+                    at: if b.mem == 0 { 0 } else { b.moff },
+                    flags: 0,
+                },
+            ),
+        );
+    }
+    true
+}
+
+/// A window's buffer is going: a refused batch may still hold its binds for a retry.
+pub(crate) fn forget_buffer(buffer: u64) {
+    state().pending.buffers.retain(|x| x.0 != buffer);
 }
 
 impl Residency {
@@ -382,10 +441,10 @@ impl Residency {
             self.bound += 1;
             id
         } else {
-            if p.release.try_reserve(1).is_err() {
+            if self.released.try_reserve(1).is_err() {
                 return true;
             }
-            p.release.push(old);
+            self.released.push(old);
             self.bound -= 1;
             0
         };
@@ -410,7 +469,7 @@ impl Residency {
         want
     }
     fn release(self, s: &mut State) {
-        for id in self.slots.into_iter().chain(self.tail) {
+        for id in self.slots.into_iter().chain(self.tail).chain(self.released) {
             give(&mut s.blocks, id, s.last)
         }
         s.trim();
@@ -553,6 +612,7 @@ extern "C" fn vks_new(
         layout,
         slots,
         tail: Vec::new(),
+        released: Vec::new(),
         bound: 0,
         last: 0,
     };
@@ -644,6 +704,10 @@ unsafe extern "C" fn vks_img_bytes(ptr: *const Image) -> u64 {
         .get(&img.handle)
         .map_or(0, |r| r.bound * TILE)
 }
+pub(crate) fn stopped() -> bool {
+    vka_hung() != 0
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn vks_free(ptr: *mut Image) {
     if ptr.is_null() {
@@ -656,9 +720,6 @@ unsafe extern "C" fn vks_free(ptr: *mut Image) {
         return;
     };
     s.pending.remove(img.handle);
-    if s.pending.tiles.is_empty() && s.pending.tails.is_empty() {
-        s.give_released()
-    }
     let sem = s.semaphore;
     drop(s);
     if r.last != 0 && vka_hung() == 0 {
@@ -671,12 +732,16 @@ unsafe extern "C" fn vks_free(ptr: *mut Image) {
             values: &r.last,
         };
         // SAFETY: the semaphore is device-wide and both references stay live.
-        if unsafe { vkWaitSemaphores(vka_replay_device().device, &info, vka_hang_ns()) } != 0 {
-            red!(
-                "sparse image: bind batch {} not done, returning slots anyway",
-                r.last
-            )
+        let rc = unsafe { vkWaitSemaphores(vka_replay_device().device, &info, vka_hang_ns()) };
+        if rc != 0 {
+            // SAFETY: outside the residency lock. Stop submissions and leave
+            // the image and its backing slots to device teardown.
+            unsafe { vka_gpu_stuck(rc, c"a sparse image retirement".as_ptr()) }
+            return;
         }
+    }
+    if vka_hung() != 0 {
+        return;
     }
     r.release(&mut state());
 }
@@ -709,7 +774,7 @@ impl State {
             .sort_unstable_by_key(|x| (key(x), std::cmp::Reverse(x.1)));
         p.tiles.dedup_by_key(|x| key(x));
         p.tails.sort_unstable_by_key(|x| (x.0, x.1));
-        p.buffers.sort_unstable_by_key(|x| (x.0, x.1));
+
         let (_tiles, images) = grouped(&p.tiles)?;
         let (_tails, tails) = grouped(&p.tails)?;
         let (_buffers, buffers) = grouped(&p.buffers)?;
@@ -771,10 +836,12 @@ impl State {
             .chain(tails.iter().map(|g| g.handle))
         {
             if let Some(r) = self.images.get_mut(&h) {
+                for id in r.released.drain(..) {
+                    give(&mut self.blocks, id, next);
+                }
                 r.last = next
             }
         }
-        self.give_released();
         self.pending.clear();
         self.trim();
         Some(0)

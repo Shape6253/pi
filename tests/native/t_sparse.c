@@ -26,6 +26,7 @@ uint64_t vks_bytes_nolock(void);
 enum { PAGE = 65536, MB = 1 << 20 };
 static uint64_t signal_value, waited;
 static int allocations, frees, reads;
+static int timeout;
 static int fail_submit, fail_bind, lost, batches;
 static VkSparseImageMemoryRequirements req = {.formatProperties = {VK_IMAGE_ASPECT_COLOR_BIT, {128, 128, 1}, 0},
                                               .imageMipTailFirstLod = 1,
@@ -36,7 +37,7 @@ PnVkbReplayDevice vka_replay_device(void) { return (PnVkbReplayDevice){0}; }
 const struct PnEngineConfig *vka_rt_cfg(void) { return NULL; }
 int vka_hung(void) { return lost; }
 void vka_gpu_stuck(int r, const char *why) {
-    assert(r == VK_ERROR_DEVICE_LOST);
+    assert(r == (timeout ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST));
     lost = 1;
 }
 uint64_t vka_hang_ns(void) { return 42; }
@@ -88,7 +89,16 @@ void vkFreeMemory(VkDevice d, VkDeviceMemory memory, const VkAllocationCallbacks
 VkResult vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *w, uint64_t ns) {
     assert(w->sType == VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO && ns == 42 && w->semaphoreCount == 1);
     waited = *w->pValues;
-    return VK_SUCCESS;
+    if (timeout) {
+        // Submit a second image while the first image waits for retirement.
+        uint32_t n = 0;
+        VkSemaphore sem;
+        uint64_t value;
+        VkPipelineStageFlags stage;
+        vks_queue_locked(&n, &sem, &value, &stage);
+        assert(n == 1 && value == 5);
+    }
+    return timeout ? VK_TIMEOUT : VK_SUCCESS;
 }
 VkResult vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
     const VkTimelineSemaphoreSubmitInfo *t = s->pNext;
@@ -115,7 +125,13 @@ VkResult vkQueueBindSparse(VkQueue q, uint32_t n, const VkBindSparseInfo *b, VkF
         assert(x->memory && b->imageOpaqueBindCount == 1 && b->pImageOpaqueBinds->bindCount == 4);
         const VkSparseMemoryBind *tail = b->pImageOpaqueBinds->pBinds;
         assert(tail[3].resourceOffset == 13 * PAGE && tail[3].size == 8);
-        assert(b->bufferBindCount == 1 && b->pBufferBinds->bindCount == 2);
+        assert(b->bufferBindCount == 1 && b->pBufferBinds->bindCount == 3);
+        const VkSparseMemoryBind *spans = b->pBufferBinds->pBinds;
+        assert(spans[0].resourceOffset == 0 && spans[0].size == PAGE && spans[0].memoryOffset == PAGE);
+        assert(spans[1].resourceOffset == PAGE && spans[1].size == PAGE && !spans[1].memory);
+        assert(spans[2].resourceOffset == 2 * PAGE && spans[2].size == PAGE && spans[2].memoryOffset == 3 * PAGE);
+    } else if (timeout) {
+        assert(x->memory && b->pImageBinds->image == (VkImage)7);
     } else {
         assert(!x->memory && !b->imageOpaqueBindCount && !b->bufferBindCount);
     }
@@ -151,6 +167,9 @@ static void flush(uint64_t expect) {
         assert(ws[1] == (VkSemaphore)1 && stages[1] == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 }
 int main(void) {
+#ifdef TEST_SPARSE_TIMEOUT
+    timeout = 1;
+#endif
     assert(vks_on() && vks_va_free() == 64 * MB);
     assert(vks_va_take(64 * MB) && !vks_va_take(1));
     vks_va_give(65 * MB);
@@ -163,15 +182,29 @@ int main(void) {
     assert(vks_tile(s, 0, 1, 1, 0, 1));
     assert(!vks_tile(s, 0, 1, 1, 0, 0));
     assert(vks_tile(s, 0, 1, 1, 0, 1));
-    assert(vks_buf_bind((VkBuffer)4, 0, PAGE, (VkDeviceMemory)5, 0));
-    assert(vks_buf_bind((VkBuffer)4, PAGE, PAGE, NULL, 0));
+    assert(vks_buf_bind((VkBuffer)4, 0, 3 * PAGE, (VkDeviceMemory)5, PAGE));
     fail_submit = 1;
     flush(0);
     fail_submit = 0;
     fail_bind = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     flush(0);
+    // Replace the middle page after a failed submission.
+    assert(vks_buf_bind((VkBuffer)4, PAGE, PAGE, NULL, 0));
     fail_bind = 0;
     flush(3);
+    if (timeout) {
+        assert(!vks_tile(s, 0, 1, 1, 0, 0));
+        vks_img *other = vks_new((VkImage)7, 3, 130, 80, 1, 2, 128, 128, 1);
+        assert(other && vks_tile(other, 0, 1, 1, 0, 1));
+        vks_free(s);
+        char stats[256];
+        vks_stats(stats, sizeof stats);
+        // Four tail pages, the cancelled unbind and the other image's page.
+        assert(strstr(stats, "tiles 0.4 MiB bound"));
+        assert(lost && waited == 3 && !frees);
+        flush(0);
+        return 0;
+    }
     assert(!vks_tile(s, 0, 1, 1, 0, 0));
     flush(5);
     assert(vks_tile(s, 0, 1, 1, 0, 1));
@@ -188,7 +221,7 @@ int main(void) {
     char out[256];
     vks_stats(out, sizeof out);
     puts(out);
-    assert(strstr(out, "2 bind batches, 8 binds"));
+    assert(strstr(out, "2 bind batches, 9 binds"));
     assert(vks_buf_bind((VkBuffer)4, 0, PAGE, NULL, 0));
     fail_bind = VK_ERROR_DEVICE_LOST;
     flush(5);

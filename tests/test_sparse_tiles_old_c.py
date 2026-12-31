@@ -22,9 +22,11 @@ class TestSparseQueue(unittest.TestCase):
     def test_sparse_queue(self) -> None:
         # Only the mock Vulkan calls in t_sparse are reached. Other replay
         # entry points in the static archive have no host in this test.
-        run_native("t_sparse.c", "-O2", "-Iengine/include", "-Ithird_party/vulkan-headers/include",
-                   c_host_lib("rt-vk-backend"), "-Wl,--gc-sections", "-Wl,--unresolved-symbols=ignore-all",
-                   "-no-pie", "-lpthread", "-ldl", "-lm")
+        lib = c_host_lib("rt-vk-backend")
+        for mode in ([], ["-DTEST_SPARSE_TIMEOUT"]):
+            run_native("t_sparse.c", *mode, "-O2", "-Iengine/include", "-Ithird_party/vulkan-headers/include",
+                       lib, "-Wl,--gc-sections", "-Wl,--unresolved-symbols=ignore-all",
+                       "-no-pie", "-lpthread", "-ldl", "-lm")
 
 
 if __name__ == "__main__":

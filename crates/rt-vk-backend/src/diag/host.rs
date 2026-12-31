@@ -27,7 +27,7 @@ mod rg_facts;
 mod scene;
 mod screenshot;
 mod selftest;
-mod sparse;
+pub(crate) mod sparse;
 mod tf;
 mod vk;
 
