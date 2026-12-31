@@ -690,3 +690,19 @@ fn refused_queue_does_not_publish_a_window_generation() {
     assert_eq!(t.binds.len(), 2);
     assert_eq!(t.wins[w].pieces[0].mem, 102);
 }
+
+#[test]
+fn new_memory_with_a_freed_handle_is_bound_again() {
+    let mut t = Windows::default();
+    let w = t.add(0, 2 * G, PN_MEM_VW_SPARSE, 9);
+    t.piece(piece(0, G, 1, 0));
+    t.piece(piece(G, G, 2, 0));
+    t.commit(w, (1, 1)).unwrap();
+    t.forget(&[101]);
+    assert!(t.stale(w, (2, 1)));
+    t.piece(piece(0, G, 1, 0));
+    t.piece(piece(G, G, 2, 0));
+    t.commit(w, (2, 1)).unwrap();
+    let last = t.binds.last().unwrap();
+    assert_eq!((t.binds.len(), last.off, last.mem), (2, 0, 101));
+}

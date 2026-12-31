@@ -510,6 +510,15 @@ impl Windows {
         self.staged_phys.push(phys);
     }
 
+    /// Memory that was freed: a sparse window's pieces of it count as changed, since new memory can have the same handle.
+    pub fn forget(&mut self, freed: &[u64]) {
+        for win in self.wins.iter_mut().filter(|win| !win.mirror) {
+            for p in win.pieces.iter_mut().filter(|p| freed.contains(&p.mem)) {
+                p.mem = 0;
+            }
+        }
+    }
+
     /// The staged pieces become window `w`'s, as of `generation`: for a sparse window the binds of what
     /// changed are planned (`binds`: unbinds of the pieces that went, then binds of the new
     /// ones), for a mirror the next `copies` / `plan_gather` call copies again. On a refusal the window

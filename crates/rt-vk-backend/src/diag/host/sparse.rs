@@ -418,6 +418,19 @@ pub(crate) fn forget_buffer(buffer: u64) {
     state().pending.buffers.retain(|x| x.0 != buffer);
 }
 
+/// Memory about to be freed: a refused batch may still hold binds to it for a retry. Their ranges are unbound instead.
+pub(crate) fn forget_memory(memory: u64) {
+    let mut s = state();
+    for (_, _, b) in s
+        .pending
+        .buffers
+        .iter_mut()
+        .filter(|x| x.2.memory == memory)
+    {
+        (b.memory, b.at) = (0, 0);
+    }
+}
+
 impl Residency {
     fn tile(
         &mut self,

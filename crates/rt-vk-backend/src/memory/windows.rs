@@ -31,6 +31,22 @@ static OPEN: AtomicU32 = AtomicU32::new(0);
 static DIRTY: AtomicU32 = AtomicU32::new(0);
 static GATHERED: AtomicU32 = AtomicU32::new(0);
 
+/// Memory freed since the last look at the table, which may be held by who frees it.
+static FREED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Memory of a segment is about to be freed: nothing queued binds it any more, and no window takes new memory with the same handle for it.
+pub(super) fn memory_gone(memory: u64) {
+    if OPEN.load(Acquire) == 0 {
+        return;
+    }
+    #[cfg(any(target_os = "android", feature = "c-host"))]
+    crate::diag::host::sparse::forget_memory(memory);
+    FREED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(memory);
+}
+
 struct Table(MutexGuard<'static, Option<Windows>>);
 
 fn table() -> Table {
@@ -168,6 +184,10 @@ impl Gpu {
             return Ok(());
         }
         let (lo, hi) = (t.wins[w].lo, t.wins[w].hi);
+        // Before the lookup: what is freed during it is for the next call.
+        t.forget(&std::mem::take(
+            &mut *FREED.lock().unwrap_or_else(PoisonError::into_inner),
+        ));
         self.pieces(t, lo, hi);
         if let Err(why) = t.commit_with(w, generation, |buf, binds| {
             #[cfg(any(target_os = "android", feature = "c-host"))]
@@ -360,6 +380,8 @@ impl Gpu {
                     let needs = self.requirements(buffer);
                     let aligned = needs.alignment != 0 && PN_MEM_VW_GRAN % needs.alignment == 0;
                     if aligned && self.guest_type(needs.types).is_some() {
+                        // Counted before its first lookup, for `memory_gone`.
+                        OPEN.fetch_add(1, Release);
                         return Some(t.add(lo, hi, PN_MEM_VW_SPARSE, buffer));
                     }
                     self.red_once(&ALIGNMENT, || {
