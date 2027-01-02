@@ -27,6 +27,7 @@
 
 use crate::pool_policy::PnRamTier;
 use crate::strategy::PnMemChoice;
+use std::collections::BTreeSet;
 
 /// The sparse binding granule the windows use (the pools are 2 MiB aligned).
 pub const PN_MEM_VW_GRAN: u64 = 65536;
@@ -429,6 +430,11 @@ impl Windows {
         Ok(())
     }
 
+    /// Number of windows that are sparse buffers, not mirrors.
+    pub fn sparse_count(&self) -> u32 {
+        self.wins.iter().filter(|w| !w.mirror).count() as u32
+    }
+
     /// Number of mirror windows currently marked dirty.
     pub fn dirty_count(&self) -> u32 {
         self.wins.iter().filter(|w| w.dirty).count() as u32
@@ -511,7 +517,7 @@ impl Windows {
     }
 
     /// Memory that was freed: a sparse window's pieces of it count as changed, since new memory can have the same handle.
-    pub fn forget(&mut self, freed: &[u64]) {
+    pub fn forget(&mut self, freed: &BTreeSet<u64>) {
         for win in self.wins.iter_mut().filter(|win| !win.mirror) {
             for p in win.pieces.iter_mut().filter(|p| freed.contains(&p.mem)) {
                 p.mem = 0;

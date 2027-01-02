@@ -271,19 +271,7 @@ impl State {
         let dev = vka_replay_device().device;
         let semaphore = self.semaphore;
         self.blocks.trim(
-            || {
-                if vka_hung() != 0 {
-                    return u64::MAX;
-                }
-                let mut completed = 0;
-                // SAFETY: the timeline lives for the lifetime of the device.
-                if semaphore != 0
-                    && unsafe { vkGetSemaphoreCounterValue(dev, semaphore, &mut completed) } != 0
-                {
-                    return 0;
-                }
-                completed
-            },
+            || completed(semaphore),
             |memory| {
                 // SAFETY: trim selects empty blocks past their last use.
                 unsafe { vkFreeMemory(dev, memory, null()) };
@@ -291,6 +279,21 @@ impl State {
             },
         )
     }
+}
+/// The last value the GPU reached on the timeline `semaphore`: 0 without one or if the query fails, `u64::MAX` after a hang.
+fn completed(semaphore: u64) -> u64 {
+    if vka_hung() != 0 {
+        return u64::MAX;
+    }
+    let mut value = 0;
+    // SAFETY: the timeline lives for the lifetime of the device.
+    if semaphore != 0
+        && unsafe { vkGetSemaphoreCounterValue(vka_replay_device().device, semaphore, &mut value) }
+            != 0
+    {
+        return 0;
+    }
+    value
 }
 fn give(blocks: &mut TileBlocks, id: u32, at: u64) {
     if id != 0 && !blocks.give(id, at) {
@@ -405,9 +408,11 @@ pub(crate) fn queue_window(buffer: u64, binds: &[rt_memory::vwin::PnVwBind]) -> 
     true
 }
 
-/// A window's buffer is going: a refused batch may still hold its binds for a retry.
-pub(crate) fn forget_buffer(buffer: u64) {
-    state().pending.buffers.retain(|x| x.0 != buffer);
+/// A window's buffer is going: a refused batch may still hold its binds for a retry. Whether all batches submitted so far are done.
+pub(crate) fn forget_buffer(buffer: u64) -> bool {
+    let mut s = state();
+    s.pending.buffers.retain(|x| x.0 != buffer);
+    completed(s.semaphore) >= s.last
 }
 
 /// Memory about to be freed: a refused batch may still hold binds to it for a retry. Their ranges are unbound instead.
