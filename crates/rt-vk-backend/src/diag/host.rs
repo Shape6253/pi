@@ -22,6 +22,7 @@ mod replay;
 mod replay_pipelines;
 mod replay_shaders;
 mod replay_worker;
+mod resscale;
 mod rg_facts;
 mod scene;
 mod screenshot;

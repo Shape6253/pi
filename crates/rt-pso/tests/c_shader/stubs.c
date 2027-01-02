@@ -175,8 +175,13 @@ static int pool_ready;
 void vka_tex_bindless_ready(void) { pool_ready = 1; }
 uint32_t vka_bindless_tex_slots(void) { return pool_ready ? pool_slots : 0; }
 unsigned vka_tex_pfb_flags(void) { return pool_flags; }
+#if defined(PIPELINES) && defined(NEW)
+extern uint32_t vka_rs_q;
+extern _Atomic uint32_t vka_rs_sh[3];
+#else
 uint32_t vka_rs_q = 4;   // 1x
 _Atomic uint32_t vka_rs_sh[3];
+#endif
 static const char *pack = "/nowhere";
 const char *dm_module_dir(void) { return pack; }
 static uint64_t tick = 1000, still = 1000;   // the clock at each look, or 0: it stands still but for what a harness adds

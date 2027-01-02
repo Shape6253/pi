@@ -54,7 +54,7 @@ def program(new: bool) -> str:
         'static int treg_dead(int id, const treg_ent *e);\n', *own,
         '' if new else between(tex, 'static void wb_cancel_locked(vka_img *im);', 'static void img_evict_locked('), *evict,
         *([between(tex, 'uint64_t vka_tex_mem(', '// PEANUTS(upstream-candidate): a removed mapping'), between(tex, 'void vka_tex_kind_log(', '// The image of a soft texture made again'),
-           between(tex, '// The texture cache\'s limit and what is evicted', '#include "vka_resscale.inc"'), between(tex, 'static void limit_heap(', '}'), '}\n'] if new else
+           between(tex, '// The texture cache\'s limit and what is evicted', '// ---------- Level children ----------'), between(tex, 'static void limit_heap(', '}'), '}\n'] if new else
           ['static uint64_t g_img_made_n, g_img_made_b, g_img_evict_n, g_img_evict_b;\n', between(tex, 'uint64_t vka_tex_mem(', '// The images\' bytes by where'),
            between(tex, 'void vka_tex_alias_stats(', '// PEANUTS(upstream-candidate): a removed mapping'), between(tex, 'static int g_psi_shrink;', 'static _Thread_local int t_no_wr_stamp;'),
            between(tex, 'static uint64_t g_gpu_ev_n', '// The image of a soft texture made again'), between(tex, 'static uint64_t g_img_lim,', '#include "vka_resscale.inc"')]),

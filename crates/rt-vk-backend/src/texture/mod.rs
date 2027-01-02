@@ -261,6 +261,37 @@ pub(crate) fn replay() -> Option<(&'static PnVkbTexHost, &'static PnVkbTexDevice
     tex().map(|t| (&t.host, &t.dev))
 }
 
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub(crate) fn rs_format_features(fmt: i32) -> u32 {
+    tex().map_or(0, |t| t.image_features(fmt))
+}
+
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub(crate) fn rs_max_image_2d() -> u32 {
+    tex().map_or(0, |t| t.dev.max_image_2d)
+}
+
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub(crate) fn rs_frame() -> u64 {
+    tex().map_or(0, |t| t.frame())
+}
+
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub(crate) fn rs_lock(on: bool) {
+    if let Some(t) = tex() {
+        // SAFETY: host callback acquired/released symmetrically.
+        unsafe { (t.host.write_back.lock)(c_int::from(on)) };
+    }
+}
+
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub(crate) fn rs_barrier(cb: *mut std::ffi::c_void) {
+    if let Some(t) = tex() {
+        // SAFETY: active command buffer passed by caller.
+        unsafe { (t.host.barrier)(cb, c"resscale.rs".as_ptr(), line!() as c_int) };
+    }
+}
+
 /// Create a presentation slot, or a frame generation slot when both acquire outputs are null.
 /// The replay owns all handles, including any existing pool passed in.
 ///

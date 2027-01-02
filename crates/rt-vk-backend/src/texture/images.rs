@@ -1559,6 +1559,14 @@ fn size_of_image(im: &PnTexImg) -> Size {
     }
 }
 
+#[cfg(any(target_os = "android", feature = "c-host"))]
+static RS_WANT_Q: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(any(target_os = "android", feature = "c-host"))]
+pub(crate) fn rs_set_want_q(q: u32) {
+    RS_WANT_Q.store(q, Relaxed);
+}
+
 /// Makes the image of a texture, from C's heap; null = there is none. `bytes` takes what it added to the cache.
 ///
 /// # Safety
@@ -1572,6 +1580,20 @@ pub unsafe extern "C" fn pn_vkb_tex_image_new(
     // SAFETY: as documented.
     let (a, bytes) = unsafe { (&*a, &mut *bytes) };
     *bytes = PnVkbNewImageBytes::default();
+    #[cfg(any(target_os = "android", feature = "c-host"))]
+    let mut scaled = *a;
+    #[cfg(any(target_os = "android", feature = "c-host"))]
+    let a = if a.scale == 0 {
+        let want = RS_WANT_Q.load(Relaxed);
+        if want != 0 {
+            scaled.scale = want;
+            &scaled
+        } else {
+            a
+        }
+    } else {
+        a
+    };
     let im = tex().map_or(null_mut(), |t| t.new_image(a, bytes));
     if !im.is_null() {
         super::lifetime::bump_image_epoch();

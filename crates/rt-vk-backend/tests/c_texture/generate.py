@@ -30,7 +30,8 @@ def program(new: bool) -> str:
     """The file to compile"""
     def read(path: str) -> str:
         if new:
-            return (ROOT / VKA / path).read_text(encoding='utf-8')
+            p = ROOT / 'archive/c-reference' / VKA / path if path == 'vka_resscale.inc' else ROOT / VKA / path
+            return p.read_text(encoding='utf-8')
         return subprocess.run(['git', 'show', f'{BASE}:{VKA}/{path}'], cwd=ROOT, capture_output=True, check=True).stdout.decode('utf-8')
     header = read('vka.h')
     # (today's writes wait for the frame's tail first, DM_NVN_TAIL_RELEASE: off here)
@@ -58,6 +59,10 @@ def program(new: bool) -> str:
             between(tex, 'static int img_swap_in(', '}'), '}\n', why, between(scale, 'static void rs_event(', 'int vka_tex_rs_can('),
         ]
     images = [between(tex, 'static PnMemIfCensus *g_ifam;', 'uint64_t nvn_sparse_gen(void);')]
+    if new:
+        # resscale.rs injects the scale under android/c-host; this harness drives img_create via C globals.
+        assert tex.count('.scale = 0,') == 1, 'expected single .scale = 0, in img_create'
+        tex = tex.replace('.scale = 0,', '.scale = g_rswant ? vka_rs_q : 0,', 1)
     if new:
         parts = [
             between(header, 'typedef PnFormatPlan vka_fmt;', "// An image's memory"),

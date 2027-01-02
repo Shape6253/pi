@@ -166,7 +166,6 @@ static void astc_log_summary_buf(const char *pfx, const char *sbuf) {
 }
 static PnTexWhole g_soft_hard; static uint64_t g_soft_made, g_soft_whole;   // (under g_tmu) soft textures ("Soft textures" below): live, the storage bytes left out, made, made whole
 static int g_zwant;   // (under g_tmu) img_create may make a zero-shared image: vka_tex_get's new image whose content is ST_ZERO ("Zero-shared images" below)
-static int g_rswant;   // PEANUTS: (under g_tmu) img_create makes the image at DM_RES_SCALE times the texture's size (vka_resscale.inc rs_set_locked)
 uint64_t vka_tex_mem_nolock(int *n) { if (n) *n = g_nlive; return g_tc.bytes + vka_imem_zbytes_nolock(); }   // (zero-shared allocations counted once each)
 uint64_t vka_tex_mem(int *n, uint64_t *gpu_written) {
     pthread_mutex_lock(&g_tmu);
@@ -237,8 +236,8 @@ static int rawview_on(void) { return TEX_CFG_BOOL(dev.ubwc_rawview, 1); }
 static int msaa_down(const nvn_texdesc *d) {
     return pn_tex_msaa_down(d->samples, TEX_CFG_I32(shader.msaa_down, 0), V.props.limits.framebufferColorSampleCounts & V.props.limits.framebufferDepthSampleCounts);
 }
-static vka_img *img_create(const tex_t *t, const vka_fmt *f, uint32_t base) {   // the image of texture t from level base. Caller holds g_tmu
-    const PnVkbNewImage a = {.t = t, .f = f, .base = base, .live = &g_tc.live, .families = g_ifam, .scale = g_rswant ? vka_rs_q : 0, .zeroed = g_zwant != 0, .may_astc = !g_astc_no_img, .msaa_down = msaa_down(&t->d) != 0,
+vka_img *img_create(const tex_t *t, const vka_fmt *f, uint32_t base) {   // the image of texture t from level base. Caller holds g_tmu
+    const PnVkbNewImage a = {.t = t, .f = f, .base = base, .live = &g_tc.live, .families = g_ifam, .scale = 0, .zeroed = g_zwant != 0, .may_astc = !g_astc_no_img, .msaa_down = msaa_down(&t->d) != 0,
                              .bcn_as_astc = bcn_astc_on() != 0, .no_aliasing = vka_hal_no_image_aliasing() != 0, .zeroed_big_color = vka_hal_defaults()->zshare_big_color,
                              .guest_type = V.guest_type, .cache_bytes = g_tc.bytes, .cache_images = g_nlive};
     PnVkbNewImageBytes n;
@@ -813,7 +812,7 @@ static VkCommandBuffer pool_follow(vka_img *im, VkCommandBuffer cb) {   // retur
     rewrite_pool_slots_now(im);
     return rec ? vka_rp_cb() : cb;
 }
-static void follow_unlock(vka_img *im, VkCommandBuffer cb, int made) {   // made: im has a new image, which its slots follow. The caller holds g_tmu, and no longer after it
+void follow_unlock(vka_img *im, VkCommandBuffer cb, int made) {   // made: im has a new image, which its slots follow. The caller holds g_tmu, and no longer after it
     if (made) im->holds++;
     pthread_mutex_unlock(&g_tmu);
     if (!made) return;
@@ -1045,7 +1044,8 @@ void vka_tex_cache_stats(char *b, size_t n) {
 }
 void vka_tex_join_mem(uint64_t *avail, uint64_t *reserve, int *pressed) { pn_vkb_tex_join_memory(avail, reserve, pressed); }
 
-#include "vka_resscale.inc"   // PEANUTS: resolution scale (DM_RES_SCALE)
+void vka_rs_init(void);
+int vka_rs_set_locked(vka_img *im, VkCommandBuffer cb, int up, int why, int self);
 
 // ---------- Level children ----------
 // On the Switch textures over the same pool memory are one storage. A texture whose storage is levels k.. of a live image's (nvn_tex_level_of: the same format and the same
@@ -1354,7 +1354,7 @@ static int upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *nb
 static int upload(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // (callers hold g_tmu)
     im->sb_ok = 0;   // PEANUTS: DM_VK_REUP_SAME: the image's content is this upload's now (same_note sets the hashes again after a tracked one)
     // PEANUTS: the storage's texels are the texture's size: a scaled image is made 1x first (vka_resscale.inc); when that cannot be done now, the upload is left out
-    if (im->rsc && rs_set_locked(im, cb, 0, RS_WHY_UPLOAD, 0) <= 0) {
+    if (im->rsc && vka_rs_set_locked(im, cb, 0, RS_WHY_UPLOAD, 0) <= 0) {
         vka_rs_st.skip++;
         VRED_ONCE("res scale: an upload into scaled texture serial %llu was left out (it could not be made 1x then)", (unsigned long long)im->serial);
         return pn_vkb_tex_upload_starved(im);
@@ -1940,7 +1940,7 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     if ((im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && listed) return 1;
     if (im->par || im->nkids) { VRED_ONCE("texture serial %llu: a level child or its parent bound as a shader image needs remaking with storage use, which they do not take (vka_tex.c level_child): the binding reads as unbound", (unsigned long long)im->serial); return 0; }
     // PEANUTS: a scaled render target bound as a shader image: the shader writes it in the texture's pixels, so it is made 1x first (vka_resscale.inc; its caller, id_view, holds it once). Not inside an open pass (vka_tex_id_storage_pending ends it for a scaled image), and when it cannot be done now the binding reads as unbound this once
-    if (im->rsc && (!cb || (cb == vka_rp_cb() && vka_rp_is_open()) || rs_set_locked(im, cb, 0, RS_WHY_STORAGE, 1) <= 0)) { vka_rs_st.skip++; return 0; }
+    if (im->rsc && (!cb || (cb == vka_rp_cb() && vka_rp_is_open()) || vka_rs_set_locked(im, cb, 0, RS_WHY_STORAGE, 1) <= 0)) { vka_rs_st.skip++; return 0; }
     if ((im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && (!need || img_lists(im, need))) return 2;
     // PEANUTS: - im->rb_holds: a texture readback's hold (vka_readback.inc) took the VkImage handle under the table lock and reads nothing of im unlocked, so it does not stand in the way: the swap below keeps the old VkImage alive while any hold stands (zold), which is all the readback's recorded copy needs. Before, a compute pass's first storage binding of an image a companion was reading was dropped for that pass PEANUTS: t_decl_remake: the declared-format remake (vka_tex_id_view_decl_remake) also takes an image the present holds (the window targets, held by their frame slot until it is reused): the swap keeps the old VkImage and its views while any hold stands (zold), which is what the present's recorded blit needs
     if (!cb || !storage_able(im, need) || im->holds - (int)im->rb_holds > 1 + t_decl_remake) return 0;
