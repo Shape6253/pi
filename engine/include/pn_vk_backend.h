@@ -4629,6 +4629,25 @@ typedef struct PnVkbSwapchain {
 } PnVkbSwapchain;
 
 /**
+ * Entry in `vka_present.c`'s `g_pres` ring matching `{ uint64_t n; double t; }`.
+ */
+typedef struct PnVkbPresEntry {
+    uint64_t n;
+    double t;
+} PnVkbPresEntry;
+
+/**
+ * Mirror of `VkPastPresentationTimingGOOGLE` (40 bytes, align 8).
+ */
+typedef struct PnVkbPastTiming {
+    uint32_t present_id;
+    uint64_t desired_present_time;
+    uint64_t actual_present_time;
+    uint64_t earliest_present_time;
+    uint64_t present_margin;
+} PnVkbPastTiming;
+
+/**
  * The warning's window and, once it fired, what it says. All zeros at first.
  */
 typedef struct PnVkbSkipWarn {
@@ -9740,6 +9759,48 @@ void pn_vkb_swapchain_suboptimal(struct PnVkbPresent *present,
 bool pn_vkb_swapchain_refresh(struct PnVkbPresent *present,
                               struct PnVkbSwapchain *swapchain,
                               bool frame_generation);
+
+/**
+ * Records one present timestamp into `ring` (`id == 0` and empty rings are ignored).
+ *
+ * # Safety
+ *
+ * When `len > 0`, `ring` must point to `len` writable `PnVkbPresEntry` elements.
+ */
+void pn_vkb_pres_note(struct PnVkbPresEntry *ring, size_t len, uint64_t id, double time_s);
+
+/**
+ * Processes a batch of `VkPastPresentationTimingGOOGLE` entries, returning any pause duration in ns.
+ *
+ * # Safety
+ *
+ * `clock` must be valid when non-null; `timings` must be readable for `n` items when `n > 0`;
+ * `pres_ring` must be writable for `pres_len` items when `pres_len > 0`.
+ */
+uint64_t pn_vkb_present_timing_poll(const struct PnVkbPastTiming *timings,
+                                    size_t n,
+                                    PnPresentClock *clock,
+                                    uint64_t refresh_ns,
+                                    bool trace,
+                                    uint64_t poll_ns,
+                                    struct PnVkbPresEntry *pres_ring,
+                                    size_t pres_len,
+                                    bool *reads_reset);
+
+/**
+ * Picks the Vulkan view format used to present a window texture, falling back to its image format.
+ *
+ * # Safety
+ *
+ * When non-null, `fl` must point to a valid `PnTexFormats`.
+ */
+int32_t pn_vkb_present_fmt(int32_t im_vk,
+                           bool has_src,
+                           bool has_wf,
+                           int32_t wf_vk,
+                           const PnTexFormats *fl,
+                           uint64_t serial,
+                           uint32_t nvn_fmt);
 
 /**
  * Fills a driver segment as the GPU's driver would ([`pn_pso_vka_drv_fill`]), the pixel stage's sample table with it.

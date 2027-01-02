@@ -21,6 +21,7 @@ mod scale;
 /// cbindgen:ignore
 pub(crate) mod shaders;
 mod swapchain;
+mod timing;
 /// cbindgen:ignore
 mod vk;
 
@@ -59,6 +60,10 @@ pub use swapchain::{
     PN_VKB_SWAPCHAIN_IMAGES, PnVkbSwapchain, pn_vkb_swapchain_destroy, pn_vkb_swapchain_make,
     pn_vkb_swapchain_note_source, pn_vkb_swapchain_refresh, pn_vkb_swapchain_suboptimal,
     pn_vkb_swapchain_surface,
+};
+pub use timing::{
+    PnVkbPastTiming, PnVkbPresEntry, pn_vkb_pres_note, pn_vkb_present_fmt,
+    pn_vkb_present_timing_poll,
 };
 
 use crate::framegen::vk::{Handle, ImageBarrier};

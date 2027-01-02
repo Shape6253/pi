@@ -193,26 +193,15 @@ static uint64_t g_pq_in, g_pq_read, g_pq_done, g_pq_fill;   // tickets: reserved
 // limiter and the vsync event read the period through g_panel_ns (vka_panel_tick below), and the statistics line reads the counters: atomics, no lock
 static _Atomic uint64_t g_panel_ns, g_panel_seed;
 static _Atomic uint32_t g_grid_timed, g_grid_late, g_grid_presents;
-static void pres_note(uint64_t n, double t) { if (!n) return; g_pres[n % PRING].n = n; g_pres[n % PRING].t = t; }
+static void pres_note(uint64_t n, double t) { pn_vkb_pres_note((PnVkbPresEntry *)g_pres, PRING, n, t); }
 static void timing_poll(void) {
     if (!V.display_timing || g_sc.mailbox || !g_sc.handle || !vk.vkGetPastPresentationTimingGOOGLE) return;
     VkPastPresentationTimingGOOGLE pt[16]; uint32_t n = 16;
     if (vk.vkGetPastPresentationTimingGOOGLE(V.dev, (VkSwapchainKHR)g_sc.handle, &n, pt) < 0) return;
-    for (uint32_t i = 0; i < n; i++) pres_note(pt[i].presentID, pt[i].actualPresentTime / 1e9);
-    if (PN_SCHED(pn_sched_latency_on(), 0)) for (uint32_t i = 0; i < n; i++) PN_SCHED(pn_sched_latency_shown(pt[i].presentID, pt[i].actualPresentTime, g_clock.panel.period), (void)0);
-    // PEANUTS: raw driver feedback, correlated by present ID with the request below and SurfaceFlinger frame history. Disabled outside diagnosis.
-    if (present_trace_on()) for (uint32_t i = 0; i < n; i++)
-        VLOG("present trace shown id=%u desired=%llu actual=%llu earliest=%llu margin=%llu poll=%llu",
-             pt[i].presentID, (unsigned long long)pt[i].desiredPresentTime, (unsigned long long)pt[i].actualPresentTime,
-             (unsigned long long)pt[i].earliestPresentTime, (unsigned long long)pt[i].presentMargin, (unsigned long long)now_ns());
-    // every actual present time (generated frames too) also feeds the estimate of the panel's refresh period and phase (pn_scheduler.h). When the estimate is
-    // dropped (readings off the grid: the panel changed its mode on its own) the driver's refresh period is read again, as after a window frame rate change
-    pn_sched_panel_seed(&g_clock.panel, g_sc.rate.refresh);
-    struct timespec pause = {0, 0};   // ends a display at half its rate (pn_sched_meter_shown)
-    for (uint32_t i = 0; i < n; i++) pause.tv_nsec += (long)pn_sched_meter_shown(&g_clock.lead, pt[i].desiredPresentTime, pt[i].actualPresentTime, pt[i].earliestPresentTime, pt[i].presentMargin);
-    if (pause.tv_nsec) VLOG("present: the display takes only every second image: the present thread pauses for %ld ms (pause %u in a row, DM_VK_FG_GRID)", pause.tv_nsec / 1000000, g_clock.lead.pauses);
-    if (pause.tv_nsec) nanosleep(&pause, NULL);
-    for (uint32_t i = 0; i < n; i++) if (pn_sched_panel_sample(&g_clock.panel, pt[i].actualPresentTime) && !g_sc.rate.reads) g_sc.rate.reads = 1;
+    bool reads_reset = false;
+    uint64_t pause_ns = pn_vkb_present_timing_poll((const PnVkbPastTiming *)pt, n, &g_clock, g_sc.rate.refresh, present_trace_on() != 0, now_ns(), (PnVkbPresEntry *)g_pres, PRING, &reads_reset);
+    if (reads_reset && !g_sc.rate.reads) g_sc.rate.reads = 1;
+    if (pause_ns) { struct timespec pause = {(time_t)(pause_ns / 1000000000ull), (long)(pause_ns % 1000000000ull)}; nanosleep(&pause, NULL); }
     atomic_store_explicit(&g_panel_ns, g_clock.panel.period, memory_order_relaxed); atomic_store_explicit(&g_panel_seed, g_clock.panel.seed, memory_order_relaxed);
 }
 
@@ -236,13 +225,9 @@ void vka_present_rates(int *fps, double *hz) { if (fps) *fps = g_sc.rate.fps; if
 static int g_fg_n;    // generated images shown before the current game frame (present thread)
 static VkFormat present_fmt(const pq_item *it, const vka_img *im) {
     if (!im) return VK_FORMAT_UNDEFINED;
-    VkFormat own = pn_tex_raw_unorm_twin(im->f.vk); vka_fmt wf;
-    if (it->src || !vka_fmt_of(it->t.d.format, &wf)) return own;
-    VkFormat w = pn_tex_raw_unorm_twin(wf.vk);
-    if (w == own || !(pn_tex_formats_has(&im->fl, im->f.vk, w) || pn_tex_formats_has(&im->fl, im->f.vk, wf.vk))) return own;
-    static int told; if (!told++) VLOG("present: window texture serial %llu (NVN format %#x, VkFormat %d) shares an image of VkFormat %d: presented through a view in its own format",
-                                      (unsigned long long)it->t.serial, it->t.d.format, wf.vk, im->f.vk);
-    return w;
+    vka_fmt wf = {0};
+    bool has_wf = !it->src && vka_fmt_of(it->t.d.format, &wf);
+    return (VkFormat)pn_vkb_present_fmt(im->f.vk, it->src != NULL, has_wf, wf.vk, &im->fl, it->t.serial, it->t.d.format);
 }
 // DM_VK_ACQ_CPU_WAIT (live, default 0): the fence slot k's acquire signals next to its semaphore, for the CPU wait before the copy goes to the queue (present_one).
 // None while the switch is off, and none while the slot's last acquire still has it pending: a fence is reset only once it has signalled (pn_sched_acq_fence_use)
