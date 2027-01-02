@@ -46,9 +46,6 @@ const COOL_AFTER: u32 = 60;
 const COOL_MAX: u32 = 600;
 /// A longer read has no known end.
 const LONGEST_READ: u64 = 16 << 20;
-/// Shadow slabs use anonymous guest RAM (which merges VMAs on `RW`), so limit fault-run expansion
-/// to 4 pages (16 KiB) each way to avoid marking clean neighbour chunks dirty.
-const SHADOW_FAULT_RUN_PAGES: usize = 4;
 /// Trim leading/trailing inactive chunk margins when at least 4 pages (16 KiB) are inactive.
 const TRIM_EDGE_PAGES: usize = 4;
 
@@ -290,23 +287,40 @@ fn pages(bytes: &Range<usize>) -> (usize, usize) {
     (bytes.start / PAGE, (bytes.end - 1) / PAGE)
 }
 
+/// Active page bitmask for chunk `c` of slab `s`.
+fn chunk_active_at(s: &Slab, c: usize) -> u64 {
+    let pages = (s.written.len() - c * CHUNK_PAGES).min(CHUNK_PAGES);
+    if s.all {
+        bits(0, pages - 1)
+    } else {
+        s.chunks[c].active
+    }
+}
+
 /// Edge-trimmed `(prot_at, prot_len, prot_mask)` for chunk `c`'s active pages.
 ///
-/// Trims leading or trailing inactive margins only when they are at least `TRIM_EDGE_PAGES` (16 KiB),
-/// and never introduces holes between two active pages.
-fn chunk_active_span(s_lo: usize, s_hi: usize, c: usize, active: u64) -> (usize, usize, u64) {
+/// Trims leading or trailing inactive margins only when requested and at least `TRIM_EDGE_PAGES`
+/// (16 KiB), never introducing holes between two active pages or between adjacent tracked chunks.
+fn chunk_active_span(
+    s_lo: usize,
+    s_hi: usize,
+    c: usize,
+    active: u64,
+    trim_left: bool,
+    trim_right: bool,
+) -> (usize, usize, u64) {
     let base = s_lo + c * CHUNK;
     let full_len = (s_hi - base).min(CHUNK);
     let n_pages = full_len.div_ceil(PAGE);
     debug_assert!(active != 0 && n_pages > 0);
     let first_p = active.trailing_zeros() as usize;
     let last_p = (CHUNK_PAGES - 1 - active.leading_zeros() as usize).min(n_pages - 1);
-    let p0 = if first_p >= TRIM_EDGE_PAGES {
+    let p0 = if trim_left && first_p >= TRIM_EDGE_PAGES {
         first_p
     } else {
         0
     };
-    let p1 = if n_pages - 1 - last_p >= TRIM_EDGE_PAGES {
+    let p1 = if trim_right && n_pages - 1 - last_p >= TRIM_EDGE_PAGES {
         last_p
     } else {
         n_pages - 1
@@ -314,6 +328,18 @@ fn chunk_active_span(s_lo: usize, s_hi: usize, c: usize, active: u64) -> (usize,
     let prot_at = base + p0 * PAGE;
     let prot_len = ((p1 + 1) * PAGE).min(full_len) - p0 * PAGE;
     (prot_at, prot_len, bits(p0, p1))
+}
+
+/// Exact `(prot_at, prot_len)` covered by a non-empty `prot_mask` in chunk `c`.
+fn prot_mask_span(s_lo: usize, s_hi: usize, c: usize, prot_mask: u64) -> (usize, usize) {
+    let base = s_lo + c * CHUNK;
+    let full_len = (s_hi - base).min(CHUNK);
+    debug_assert!(prot_mask != 0);
+    let p0 = prot_mask.trailing_zeros() as usize;
+    let p1 = CHUNK_PAGES - 1 - prot_mask.leading_zeros() as usize;
+    let prot_at = base + p0 * PAGE;
+    let prot_len = ((p1 + 1) * PAGE).min(full_len) - p0 * PAGE;
+    (prot_at, prot_len)
 }
 
 /// The slabs `[from, to)` lies in, each with its bytes of it.
@@ -722,17 +748,6 @@ impl Sync<'_> {
                 s.span_gen = self.index_gen;
             }
             s.span = span;
-            if !span.is_null() {
-                // SAFETY: `span` came from `pn_mem_dirty_span` just above.
-                unsafe {
-                    dirty::set_span_fault_run(
-                        span,
-                        without_provenance(s.lo),
-                        s.hi - s.lo,
-                        SHADOW_FAULT_RUN_PAGES,
-                    );
-                }
-            }
         }
         s.epoch = self.epoch;
         let clean_key = if s.span.is_null() {
@@ -758,12 +773,7 @@ impl Sync<'_> {
         self.stats.unclean_slabs += 1;
         if s.span.is_null() {
             for c in 0..s.chunks.len() {
-                let pages = (s.written.len() - c * CHUNK_PAGES).min(CHUNK_PAGES);
-                let active = if s.all {
-                    bits(0, pages - 1)
-                } else {
-                    s.chunks[c].active
-                };
+                let active = chunk_active_at(s, c);
                 if active == 0 {
                     continue;
                 }
@@ -780,18 +790,17 @@ impl Sync<'_> {
         self.protect_chunks.clear();
         let last_clean_epoch = s.last_clean_epoch;
         for c in 0..s.chunks.len() {
-            let pages = (s.written.len() - c * CHUNK_PAGES).min(CHUNK_PAGES);
-            let active = if s.all {
-                bits(0, pages - 1)
-            } else {
-                s.chunks[c].active
-            };
+            let active = chunk_active_at(s, c);
             if active == 0 {
                 continue;
             }
+            let prev_tracked = c > 0 && chunk_active_at(s, c - 1) != 0 && !s.chunks[c - 1].hot;
+            let next_tracked =
+                c + 1 < s.chunks.len() && chunk_active_at(s, c + 1) != 0 && !s.chunks[c + 1].hot;
             let at = s.lo + c * CHUNK;
             let len = (s.hi - at).min(CHUNK);
-            let (prot_at, prot_len, prot_mask) = chunk_active_span(s.lo, s.hi, c, active);
+            let (prot_at, prot_len, prot_mask) =
+                chunk_active_span(s.lo, s.hi, c, active, !prev_tracked, !next_tracked);
             let new = s.chunks[c].epoch != self.epoch;
             let chunk = &mut s.chunks[c];
             if chunk.epoch < last_clean_epoch && !chunk.hot {
@@ -957,10 +966,10 @@ impl Sync<'_> {
                         if chunk.streak >= HOT_AFTER {
                             chunk.promote_hot();
                             // Release the pages that were just re-protected for comparison so the hot chunk does not take an extra fault.
-                            let (prot_at, prot_len, _) = chunk_active_span(s.lo, s.hi, c, active);
+                            let (rel_at, rel_len) = prot_mask_span(s.lo, s.hi, c, prot_mask);
                             dirty::pn_mem_dirty_before_write(
-                                without_provenance_mut(prot_at),
-                                prot_len,
+                                without_provenance_mut(rel_at),
+                                rel_len,
                             );
                         } else {
                             chunk.stamp = next_stamp;
@@ -975,12 +984,7 @@ impl Sync<'_> {
 
         let mut clean = true;
         for c in 0..s.chunks.len() {
-            let pages = (s.written.len() - c * CHUNK_PAGES).min(CHUNK_PAGES);
-            let active = if s.all {
-                bits(0, pages - 1)
-            } else {
-                s.chunks[c].active
-            };
+            let active = chunk_active_at(s, c);
             if active == 0 {
                 continue;
             }

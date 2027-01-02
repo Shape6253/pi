@@ -1225,28 +1225,41 @@ fn chunk_active_span_trims_only_large_outer_edges_and_keeps_internal_holes() {
 
     // Margins >= 4 pages on both ends are trimmed.
     assert_eq!(
-        chunk_active_span(base, hi, 0, bits(5, 7)),
+        chunk_active_span(base, hi, 0, bits(5, 7), true, true),
         (base + 5 * PAGE, 3 * PAGE, bits(5, 7))
     );
     // Margins < 4 pages are kept untrimmed.
     assert_eq!(
-        chunk_active_span(base, hi, 0, bits(3, 60)),
+        chunk_active_span(base, hi, 0, bits(3, 60), true, true),
         (base, CHUNK, !0)
     );
     // Leading trimmed, trailing kept, internal holes never split.
     assert_eq!(
-        chunk_active_span(base, hi, 0, (1u64 << 6) | (1u64 << 61)),
+        chunk_active_span(base, hi, 0, (1u64 << 6) | (1u64 << 61), true, true),
         (base + 6 * PAGE, (64 - 6) * PAGE, bits(6, 63))
     );
     // Two distant active pages keep the full span between them.
     assert_eq!(
-        chunk_active_span(base, hi, 0, (1u64 << 10) | (1u64 << 50)),
+        chunk_active_span(base, hi, 0, (1u64 << 10) | (1u64 << 50), true, true),
         (base + 10 * PAGE, 41 * PAGE, bits(10, 50))
+    );
+    // Neighbor flags keep facing edges untrimmed so adjacent chunks stay contiguous.
+    assert_eq!(
+        chunk_active_span(base, hi, 0, bits(10, 20), true, false),
+        (base + 10 * PAGE, (64 - 10) * PAGE, bits(10, 63))
+    );
+    assert_eq!(
+        chunk_active_span(base, hi, 0, bits(10, 20), false, true),
+        (base, 21 * PAGE, bits(0, 20))
+    );
+    assert_eq!(
+        chunk_active_span(base, hi, 0, bits(10, 20), false, false),
+        (base, CHUNK, !0)
     );
     // Partial tail chunk clamps length to slab end.
     let partial_hi = base + 12 * PAGE + 128;
     assert_eq!(
-        chunk_active_span(base, partial_hi, 0, 1u64 << 12),
+        chunk_active_span(base, partial_hi, 0, 1u64 << 12, true, true),
         (base + 12 * PAGE, 128, 1u64 << 12)
     );
 }
@@ -1355,4 +1368,37 @@ fn merge_guest_coalesces_across_unchanged_mapped_pages_and_skips_unchanged_bytes
     assert_eq!(common[4 * PAGE], 0x34);
     // SAFETY: `guest_ptr` came from `memory()`.
     unsafe { libc::munmap(guest_ptr.cast(), LEN) };
+}
+
+#[test]
+fn adjacent_active_chunks_coalesce_into_one_protect_call_without_gap() {
+    let m = Memory::new_coherent_cached();
+    m.track();
+    // Chunk 0 reads only its low pages (large trailing margin); chunk 1 reads its high pages
+    // (large leading margin). Neighbor coalescing must keep facing edges protected so
+    // `protect_spans()` merges them into a single mprotect(RO) call with zero RW gap.
+    super::read(m.at(0), PAGE as u64);
+    super::read(m.at(CHUNK + 16 * PAGE), PAGE as u64);
+
+    let mp0 = dirty::mp_split_stats();
+    let s0 = stats();
+    assert_eq!(next().0, 2);
+    let mp1 = dirty::mp_split_stats();
+    let s1 = stats();
+
+    assert_eq!(s1.protect_batches - s0.protect_batches, 1);
+    assert_eq!(s1.protect_chunks - s0.protect_chunks, 2);
+    assert_eq!(
+        mp1.ro_calls - mp0.ro_calls,
+        1,
+        "adjacent active chunks must coalesce into a single mprotect(RO) call"
+    );
+    let p0 = super::pool().slabs[0].chunks[0].prot_mask;
+    let p1 = super::pool().slabs[0].chunks[1].prot_mask;
+    assert_eq!(p0, !0, "chunk 0 keeps trailing edge toward chunk 1");
+    assert_eq!(
+        p1 & bits(0, 16),
+        bits(0, 16),
+        "chunk 1 keeps leading edge toward chunk 0"
+    );
 }
