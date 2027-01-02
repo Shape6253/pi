@@ -4,6 +4,7 @@
 
 use super::pn_vkb_fg_auto_flow;
 use core::ffi::{CStr, c_char, c_int};
+use rt_framegen::backend::{pn_fg_backend_ask, pn_fg_backend_name};
 use std::sync::Mutex;
 
 const FORMAT_R8_UNORM: i32 = 9;
@@ -21,6 +22,233 @@ const VKA_FG_ASK_UNKNOWN: c_int = 3;
 const VKA_FG_LSFG: c_int = 0;
 
 static REASON: Mutex<String> = Mutex::new(String::new());
+static SETTINGS: FgSettings = FgSettings::new();
+
+/// Snapshot returned when initializing or updating requested frame generation settings.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PnVkbFgSettings {
+    pub on: c_int,
+    pub mult: c_int,
+    pub target: c_int,
+    pub flow: c_int,
+    pub force_no_null: c_int,
+    pub apply_force: bool,
+    pub apply_env: bool,
+}
+
+struct FgSettingsInner {
+    on: c_int,
+    mult: c_int,
+    target: c_int,
+    flow: c_int,
+    force_no_null: c_int,
+}
+
+impl FgSettingsInner {
+    const fn new() -> Self {
+        Self {
+            on: -1,
+            mult: 2,
+            target: 0,
+            flow: 0,
+            force_no_null: -1,
+        }
+    }
+
+    fn snapshot(&self, apply_force: bool, apply_env: bool) -> PnVkbFgSettings {
+        PnVkbFgSettings {
+            on: self.on,
+            mult: self.mult,
+            target: self.target,
+            flow: self.flow,
+            force_no_null: self.force_no_null,
+            apply_force,
+            apply_env,
+        }
+    }
+}
+
+struct FgSettings(Mutex<FgSettingsInner>);
+
+impl FgSettings {
+    const fn new() -> Self {
+        Self(Mutex::new(FgSettingsInner::new()))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FgSettingsInner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn init_with(
+        &self,
+        get_force: impl FnOnce() -> bool,
+        get_env: impl FnOnce() -> (c_int, c_int, c_int, c_int),
+        sync: impl FnOnce(&PnVkbFgSettings),
+    ) -> PnVkbFgSettings {
+        let (need_force, need_env) = {
+            let g = self.lock();
+            if g.force_no_null != -1 && g.on != -1 {
+                return g.snapshot(false, false);
+            }
+            (g.force_no_null == -1, g.on == -1)
+        };
+        // Resolve callbacks outside the mutex so they cannot re-enter `FgSettings`.
+        let fetched_force = need_force.then(get_force);
+        let fetched_env = need_env.then(get_env);
+        let mut g = self.lock();
+        let mut apply_force = false;
+        if let Some(val) = fetched_force.filter(|_| g.force_no_null == -1) {
+            g.force_no_null = c_int::from(val);
+            apply_force = true;
+        }
+        let mut apply_env = false;
+        if let Some((en, mult, target, flow)) = fetched_env.filter(|_| g.on == -1) {
+            g.on = c_int::from(en != 0);
+            g.mult = mult;
+            g.target = target;
+            g.flow = flow;
+            apply_env = true;
+        }
+        let snap = g.snapshot(apply_force, apply_env);
+        if apply_force || apply_env {
+            sync(&snap);
+        }
+        snap
+    }
+
+    fn set(
+        &self,
+        on: c_int,
+        multiplier: c_int,
+        target_rate: c_int,
+        flow_pct: c_int,
+        sync: impl FnOnce(&PnVkbFgSettings),
+    ) -> PnVkbFgSettings {
+        let mult = multiplier.clamp(2, 4);
+        let target = target_rate.max(0);
+        let flow = if flow_pct <= 0 {
+            0
+        } else {
+            flow_pct.clamp(25, 100)
+        };
+        let on_val = c_int::from(on != 0);
+        let mut g = self.lock();
+        g.mult = mult;
+        g.target = target;
+        g.flow = flow;
+        g.on = on_val;
+        let snap = g.snapshot(false, true);
+        sync(&snap);
+        snap
+    }
+}
+
+/// Initializes requested frame generation settings once from runtime env/config callbacks.
+/// When `sync` is non-null, it is invoked under the settings lock whenever state is initialized.
+///
+/// # Safety
+///
+/// When non-null, `out` must be writable and the callbacks must be safe to call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_fg_settings_init(
+    out: *mut PnVkbFgSettings,
+    get_force: Option<unsafe extern "C" fn() -> c_int>,
+    get_env: Option<unsafe extern "C" fn(*mut c_int, *mut c_int, *mut c_int, *mut c_int)>,
+    sync: Option<unsafe extern "C" fn(*const PnVkbFgSettings)>,
+) -> bool {
+    let snap = SETTINGS.init_with(
+        || get_force.is_some_and(|f| unsafe { f() != 0 }),
+        || {
+            let (mut en, mut mult, mut target, mut flow) = (0, 2, 0, 0);
+            if let Some(f) = get_env {
+                // SAFETY: caller provides valid callback filling the four stack locals.
+                unsafe { f(&mut en, &mut mult, &mut target, &mut flow) };
+            }
+            (en, mult, target, flow)
+        },
+        |s| {
+            if let Some(f) = sync {
+                // SAFETY: `s` lives through this synchronous callback.
+                unsafe { f(s) };
+            }
+        },
+    );
+    if !out.is_null() {
+        // SAFETY: caller guarantees `out` is writable.
+        unsafe { *out = snap };
+    }
+    snap.apply_force && snap.force_no_null > 0
+}
+
+/// Clamps and updates requested frame generation settings and logs the new configuration.
+/// When `sync` is non-null, it is invoked under the settings lock to update C mirrors atomically.
+///
+/// # Safety
+///
+/// When non-null, `out` must be writable and `sync` must be safe to call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_fg_settings_set(
+    on: c_int,
+    multiplier: c_int,
+    target_rate: c_int,
+    flow_pct: c_int,
+    out: *mut PnVkbFgSettings,
+    sync: Option<unsafe extern "C" fn(*const PnVkbFgSettings)>,
+) {
+    let snap = SETTINGS.set(on, multiplier, target_rate, flow_pct, |s| {
+        if let Some(f) = sync {
+            // SAFETY: `s` lives through this synchronous callback.
+            unsafe { f(s) };
+        }
+    });
+    rt_config::log::log(format_args!(
+        "[vk] frame generation: {}, x{}, target {} fps, flow {}%",
+        if snap.on != 0 { "on" } else { "off" },
+        snap.mult,
+        snap.target,
+        snap.flow,
+    ));
+    if !out.is_null() {
+        // SAFETY: caller guarantees `out` is writable.
+        unsafe { *out = snap };
+    }
+}
+
+/// Returns the running frame generation backend name, or `""` when none is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_vkb_fg_backend_name(backend: c_int) -> *const c_char {
+    if backend < 0 {
+        c"".as_ptr()
+    } else {
+        pn_fg_backend_name(backend)
+    }
+}
+
+/// Parses a live frame generation backend choice, returning `-1` and logging on unknown names.
+///
+/// # Safety
+///
+/// When non-null, `name` must be a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_fg_backend_ask_live(name: *const c_char) -> c_int {
+    // SAFETY: caller guarantees `name` is null or NUL-terminated.
+    let ask = unsafe { pn_fg_backend_ask(name) };
+    if ask == VKA_FG_ASK_UNKNOWN {
+        let label = if name.is_null() {
+            "(null)".to_string()
+        } else {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        rt_config::log::log(format_args!(
+            "[RED] vk: frame generation: generator {label} chosen in game is not lsfg4, lsfg, zerofg or auto: ignored"
+        ));
+        return -1;
+    }
+    ask
+}
 
 fn write_cstr(out: *mut c_char, n: usize, text: &str) {
     if out.is_null() || n == 0 {
@@ -773,6 +1001,116 @@ mod tests {
                 buf.len(),
             ));
             assert_eq!((was_thr, nthr), (1, 16));
+        }
+    }
+
+    #[test]
+    fn settings_init_before_warmup_preserves_set_and_clamps() {
+        let st = FgSettings::new();
+        let first = st.init_with(|| false, || (1, 3, 90, 60), |_| {});
+        assert!(first.apply_force);
+        assert!(first.apply_env);
+        assert_eq!(first.force_no_null, 0);
+        assert_eq!(first.on, 1);
+        let after_second = st.init_with(|| true, || (0, 4, 120, 100), |_| {});
+        assert!(!after_second.apply_force);
+        assert!(!after_second.apply_env);
+        assert_eq!(after_second.on, 1);
+        assert_eq!(after_second.mult, 3);
+        assert_eq!(after_second.target, 90);
+        assert_eq!(after_second.flow, 60);
+        assert_eq!(after_second.force_no_null, 0);
+
+        // Calling set() before init() must keep set()'s clamped values when init() runs later.
+        let pre_set = FgSettings::new();
+        let clamped = pre_set.set(1, 9, -5, 10, |_| {});
+        assert_eq!(
+            (clamped.on, clamped.mult, clamped.target, clamped.flow),
+            (1, 4, 0, 25)
+        );
+        let post_init = pre_set.init_with(|| true, || (0, 2, 60, 100), |_| {});
+        assert!(post_init.apply_force);
+        assert_eq!(post_init.force_no_null, 1);
+        assert!(!post_init.apply_env);
+        assert_eq!(
+            (
+                post_init.on,
+                post_init.mult,
+                post_init.target,
+                post_init.flow
+            ),
+            (1, 4, 0, 25)
+        );
+
+        let off = pre_set.set(0, 1, 120, 0, |_| {});
+        assert_eq!((off.on, off.mult, off.target, off.flow), (0, 2, 120, 0));
+    }
+
+    #[test]
+    fn settings_init_and_set_race_never_tears_or_reverts() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let st = Arc::new(FgSettings::new());
+        let mirror = Arc::new(Mutex::new((-1, 2, 0, 0)));
+        let sync_to = |m: &Mutex<(c_int, c_int, c_int, c_int)>, s: &PnVkbFgSettings| {
+            let mut g = m.lock().unwrap();
+            if s.apply_env {
+                *g = (s.on, s.mult, s.target, s.flow);
+            }
+        };
+
+        let st_i = Arc::clone(&st);
+        let m_i = Arc::clone(&mirror);
+        let t_init = thread::spawn(move || {
+            for _ in 0..200 {
+                st_i.init_with(
+                    || true,
+                    || {
+                        thread::yield_now();
+                        (0, 2, 0, 0)
+                    },
+                    |s| sync_to(&m_i, s),
+                );
+            }
+        });
+
+        let st_s = Arc::clone(&st);
+        let m_s = Arc::clone(&mirror);
+        let t_set = thread::spawn(move || {
+            for _ in 0..200 {
+                st_s.set(1, 4, 120, 75, |s| sync_to(&m_s, s));
+            }
+        });
+
+        t_init.join().unwrap();
+        t_set.join().unwrap();
+
+        let final_m = *mirror.lock().unwrap();
+        assert_eq!(final_m, (1, 4, 120, 75));
+        let after = st.init_with(|| false, || (0, 2, 0, 0), |s| sync_to(&mirror, s));
+        assert!(!after.apply_env);
+        assert_eq!(
+            (after.on, after.mult, after.target, after.flow),
+            (1, 4, 120, 75)
+        );
+        assert_eq!(*mirror.lock().unwrap(), (1, 4, 120, 75));
+    }
+
+    #[test]
+    fn backend_name_and_live_ask_validation() {
+        unsafe {
+            assert_eq!(CStr::from_ptr(pn_vkb_fg_backend_name(-1)), c"");
+            assert_eq!(CStr::from_ptr(pn_vkb_fg_backend_name(VKA_FG_LSFG)), c"lsfg");
+            assert_eq!(pn_vkb_fg_backend_ask_live(c"bogus".as_ptr()), -1);
+            assert_eq!(
+                pn_vkb_fg_backend_ask_live(core::ptr::null()),
+                VKA_FG_ASK_AUTO
+            );
+            assert_eq!(
+                pn_vkb_fg_backend_ask_live(c"auto".as_ptr()),
+                VKA_FG_ASK_AUTO
+            );
         }
     }
 }

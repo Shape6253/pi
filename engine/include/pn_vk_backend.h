@@ -3588,6 +3588,19 @@ typedef struct PnVkbFgDevice {
     uint32_t timestamp_bits;
 } PnVkbFgDevice;
 
+/**
+ * Snapshot returned when initializing or updating requested frame generation settings.
+ */
+typedef struct PnVkbFgSettings {
+    int on;
+    int mult;
+    int target;
+    int flow;
+    int force_no_null;
+    bool apply_force;
+    bool apply_env;
+} PnVkbFgSettings;
+
 typedef struct PnVkbGuestProc {
     void *address;
     const char *source;
@@ -8107,6 +8120,48 @@ void pn_vkb_fg_device(const struct PnVkbFgDevice *device);
  * the time between two game frames and does not slow the game down. `now_s`: seconds between two game frames.
  */
 uint32_t pn_vkb_fg_auto_flow(double now_s);
+
+/**
+ * Initializes requested frame generation settings once from runtime env/config callbacks.
+ * When `sync` is non-null, it is invoked under the settings lock whenever state is initialized.
+ *
+ * # Safety
+ *
+ * When non-null, `out` must be writable and the callbacks must be safe to call.
+ */
+bool pn_vkb_fg_settings_init(struct PnVkbFgSettings *out,
+                             int (*get_force)(void),
+                             void (*get_env)(int*, int*, int*, int*),
+                             void (*sync)(const struct PnVkbFgSettings*));
+
+/**
+ * Clamps and updates requested frame generation settings and logs the new configuration.
+ * When `sync` is non-null, it is invoked under the settings lock to update C mirrors atomically.
+ *
+ * # Safety
+ *
+ * When non-null, `out` must be writable and `sync` must be safe to call.
+ */
+void pn_vkb_fg_settings_set(int on,
+                            int multiplier,
+                            int target_rate,
+                            int flow_pct,
+                            struct PnVkbFgSettings *out,
+                            void (*sync)(const struct PnVkbFgSettings*));
+
+/**
+ * Returns the running frame generation backend name, or `""` when none is active.
+ */
+const char *pn_vkb_fg_backend_name(int backend);
+
+/**
+ * Parses a live frame generation backend choice, returning `-1` and logging on unknown names.
+ *
+ * # Safety
+ *
+ * When non-null, `name` must be a valid NUL-terminated C string.
+ */
+int pn_vkb_fg_backend_ask_live(const char *name);
 
 /**
  * Replaces the current frame generation status reason string (default `"off"` before first set).

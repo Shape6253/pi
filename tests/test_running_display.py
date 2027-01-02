@@ -314,12 +314,13 @@ public class DisplayTest {
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
     def test_requested_frame_generation_state_precedes_rendering(self):
         text = (ROOT / 'engine/gfx/vk_android/vka_framegen.c').read_text()
-        init = text[text.index('static void settings_init(void) {'):text.index('// let window display policy')]
+        init = text[text.index('static void settings_sync('):text.index('// let window display policy')]
         requested = text[text.index('int nxhost_framegen_enabled(void) {'):text.index('void nxhost_framegen_set(')]
         setter = text[text.index('void nxhost_framegen_set('):text.index('int nxhost_framegen_status(')]
         harness = r'''
 #include <assert.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 static _Atomic int g_on=-1,g_mult=2,g_target,g_flow,g_force_no_null_desc=-1;
@@ -327,6 +328,23 @@ static int initial;
 static int vka_rt_force_no_null_desc(void) { return 0; }
 static void vka_rt_lsfg_env(int *on, int *mult, int *target, int *flow) {
     *on = initial; *mult = 2; *target = *flow = 0;
+}
+typedef struct { int on, mult, target, flow, force_no_null; bool apply_force, apply_env; } PnVkbFgSettings;
+static _Atomic int stub_on = -1, stub_mult = 2, stub_target, stub_flow, stub_force = -1;
+static bool pn_vkb_fg_settings_init(PnVkbFgSettings *out, int (*gf)(void), void (*ge)(int*,int*,int*,int*), void (*sync)(const PnVkbFgSettings*)) {
+    PnVkbFgSettings s = {0};
+    if (atomic_load(&stub_force) == -1) { atomic_store(&stub_force, gf() ? 1 : 0); s.apply_force = true; }
+    if (atomic_load(&stub_on) == -1) { int en=0,m=2,t=0,f=0; ge(&en,&m,&t,&f); atomic_store(&stub_mult,m); atomic_store(&stub_target,t); atomic_store(&stub_flow,f); atomic_store(&stub_on,en?1:0); s.apply_env = true; }
+    s.on=atomic_load(&stub_on); s.mult=atomic_load(&stub_mult); s.target=atomic_load(&stub_target); s.flow=atomic_load(&stub_flow); s.force_no_null=atomic_load(&stub_force);
+    if (sync && (s.apply_force || s.apply_env)) sync(&s);
+    if (out) *out = s;
+    return s.apply_force && s.force_no_null > 0;
+}
+static void pn_vkb_fg_settings_set(int on, int mult, int target, int flow, PnVkbFgSettings *out, void (*sync)(const PnVkbFgSettings*)) {
+    PnVkbFgSettings s = {on ? 1 : 0, mult < 2 ? 2 : mult > 4 ? 4 : mult, target < 0 ? 0 : target, flow <= 0 ? 0 : flow < 25 ? 25 : flow > 100 ? 100 : flow, atomic_load(&stub_force), false, true};
+    atomic_store(&stub_mult,s.mult); atomic_store(&stub_target,s.target); atomic_store(&stub_flow,s.flow); atomic_store(&stub_on,s.on);
+    if (sync) sync(&s);
+    if (out) *out = s;
 }
 #define VLOG(...) ((void)0)
 '''+init+requested+setter+r'''

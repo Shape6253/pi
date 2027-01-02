@@ -23,34 +23,28 @@
 
 static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 0, g_state, g_force_no_null_desc = -1;   // g_state: 0 off, 1 generating, 2 on and not generating, 3 getting ready, -1 unavailable; g_flow: 0 = auto (HAL recommended)
 
+static void settings_sync(const PnVkbFgSettings *s) {
+    if (s->apply_force) atomic_store(&g_force_no_null_desc, s->force_no_null);
+    if (!s->apply_env) return;
+    atomic_store(&g_mult, s->mult);
+    atomic_store(&g_target, s->target);
+    atomic_store(&g_flow, s->flow);
+    atomic_store(&g_on, s->on);
+}
 static void settings_init(void) {
-    if (atomic_load(&g_force_no_null_desc) == -1) {
-        int fexp = -1;
-        int fval = vka_rt_force_no_null_desc() ? 1 : 0;
-        atomic_compare_exchange_strong(&g_force_no_null_desc, &fexp, fval);
+    bool force = pn_vkb_fg_settings_init(NULL, vka_rt_force_no_null_desc, vka_rt_lsfg_env, settings_sync);
 #ifdef NX_LSFG
-        if (atomic_load(&g_force_no_null_desc) > 0) lsfg_chain_set_force_dummy(1);
+    if (force) lsfg_chain_set_force_dummy(1);
+#else
+    (void)force;
 #endif
-    }
-    int exp = -1;
-    if (atomic_load(&g_on) != -1) return;
-    int en = 0, mult = 2, target = 0, flow = 0;
-    vka_rt_lsfg_env(&en, &mult, &target, &flow);
-    atomic_store(&g_mult, mult);
-    atomic_store(&g_target, target);
-    atomic_store(&g_flow, flow);
-    atomic_compare_exchange_strong(&g_on, &exp, en ? 1 : 0);
 }
 
 // let window display policy observe initialized requested FG state independently of rendering warm-up.
 int nxhost_framegen_enabled(void) { settings_init(); return atomic_load(&g_on) > 0; }
 
 void nxhost_framegen_set(int on, int multiplier, int target_rate, int flow_pct) {
-    atomic_store(&g_mult, multiplier < 2 ? 2 : multiplier > 4 ? 4 : multiplier);
-    atomic_store(&g_target, target_rate < 0 ? 0 : target_rate);
-    atomic_store(&g_flow, flow_pct <= 0 ? 0 : flow_pct < 25 ? 25 : flow_pct > 100 ? 100 : flow_pct);
-    atomic_store(&g_on, on ? 1 : 0);
-    VLOG("frame generation: %s, x%d, target %d fps, flow %d%%", on ? "on" : "off", atomic_load(&g_mult), atomic_load(&g_target), atomic_load(&g_flow));
+    pn_vkb_fg_settings_set(on, multiplier, target_rate, flow_pct, NULL, settings_sync);
 }
 
 int nxhost_framegen_status(char *buf, int n) {
@@ -78,11 +72,10 @@ static struct {
 // The generator: the one running ("lsfg4", "lsfg", "zerofg"; "" before one loaded or when none could), for the launcher's overlay. A choice made in game
 // (nxhost_framegen_backend_set: "lsfg4", "lsfg", "zerofg" or "auto") drops the running one at the next game frame and picks again, as DM_FG_BACKEND does at the start
 static _Atomic int g_backend = -1, g_live_ask = -1;
-const char *nxhost_framegen_backend(void) { int b = atomic_load(&g_backend); return b < 0 ? "" : pn_fg_backend_name(b); }
+const char *nxhost_framegen_backend(void) { return pn_vkb_fg_backend_name(atomic_load(&g_backend)); }
 void nxhost_framegen_backend_set(const char *name) {
-    int ask = pn_fg_backend_ask(name);
-    if (ask == VKA_FG_ASK_UNKNOWN) { VRED("frame generation: generator %s chosen in game is not lsfg4, lsfg, zerofg or auto: ignored", name ? name : "(null)"); return; }
-    atomic_store(&g_live_ask, ask);
+    int ask = pn_vkb_fg_backend_ask_live(name);
+    if (ask >= 0) atomic_store(&g_live_ask, ask);
 }
 
 static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
