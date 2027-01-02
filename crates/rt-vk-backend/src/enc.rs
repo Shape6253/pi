@@ -38,6 +38,7 @@ struct EncLane {
     tid: AtomicI32,
     ph: Line<AtomicU64>,
     pub_pos: AtomicU64,
+    tail_cache: AtomicU64,
     head: Line<AtomicU64>,
     tail: AtomicU64,
     pwant: AtomicU64,
@@ -60,6 +61,7 @@ impl EncLane {
             tid: AtomicI32::new(0),
             ph: Line(AtomicU64::new(0)),
             pub_pos: AtomicU64::new(0),
+            tail_cache: AtomicU64::new(0),
             head: Line(AtomicU64::new(0)),
             tail: AtomicU64::new(0),
             pwant: AtomicU64::new(0),
@@ -167,19 +169,25 @@ impl EncLane {
             debug_assert!(false, "invalid encoder record size {n}");
             return null_mut();
         }
-        let base = self.ring.load(Acquire);
+        let base = self.ring.load(Relaxed);
         if base.is_null() {
             return null_mut();
         }
         let n64 = n as u64;
         let ring = PN_VKB_ENC_RING as u64;
         let mut ph = self.ph.0.load(Relaxed);
+        let mut tc = self.tail_cache.load(Relaxed);
         let mut pos = ph % ring;
         // Wrap strictly modulo PN_VKB_ENC_RING so records never enter the zeroed trailing room.
         if pos + n64 > ring {
             let rest = ring - pos;
-            if ph + rest - self.tail.load(Acquire) > ring {
-                self.wait_tail(ph + rest - ring, log_stall);
+            if ph + rest - tc > ring {
+                tc = self.tail.load(Acquire);
+                if ph + rest - tc > ring {
+                    self.wait_tail(ph + rest - ring, log_stall);
+                    tc = self.tail.load(Acquire);
+                }
+                self.tail_cache.store(tc, Relaxed);
             }
             // SAFETY: `pos < ring` and `rest >= size_of::<PnVkbEncHdr>()`.
             unsafe {
@@ -193,8 +201,13 @@ impl EncLane {
             self.ph.0.store(ph, Relaxed);
             pos = 0;
         }
-        if ph + n64 - self.tail.load(Acquire) > ring {
-            self.wait_tail(ph + n64 - ring, log_stall);
+        if ph + n64 - tc > ring {
+            tc = self.tail.load(Acquire);
+            if ph + n64 - tc > ring {
+                self.wait_tail(ph + n64 - ring, log_stall);
+                tc = self.tail.load(Acquire);
+            }
+            self.tail_cache.store(tc, Relaxed);
         }
         // SAFETY: `pos + n <= ring` inside the allocated buffer.
         unsafe {
@@ -204,10 +217,13 @@ impl EncLane {
         }
     }
 
+    #[inline]
     fn rec_done(&self, n: usize) {
         let ph = self.ph.0.load(Relaxed) + n as u64;
         self.ph.0.store(ph, Relaxed);
-        N_CALLS.fetch_add(1, Relaxed);
+        N_CALLS
+            .0
+            .store(N_CALLS.0.load(Relaxed).wrapping_add(1), Relaxed);
         let batch = u64::from(BATCH.load(Relaxed));
         if ph - self.pub_pos.load(Relaxed) >= batch {
             self.pub_pos.store(ph, Relaxed);
@@ -280,7 +296,7 @@ static TURN: AtomicU32 = AtomicU32::new(0);
 static BATCH: AtomicU32 = AtomicU32::new(4096);
 static TAIL_EVERY: AtomicU32 = AtomicU32::new(16384);
 static SPIN_CNT: AtomicU64 = AtomicU64::new(0);
-static N_CALLS: AtomicU64 = AtomicU64::new(0);
+static N_CALLS: Line<AtomicU64> = Line(AtomicU64::new(0));
 static N_DIRECT: AtomicU64 = AtomicU64::new(0);
 static N_WAITS: AtomicU64 = AtomicU64::new(0);
 static WAIT_NS: AtomicU64 = AtomicU64::new(0);
@@ -298,8 +314,19 @@ fn lane_of(idx: u32) -> &'static EncLane {
     &LANES[(idx as usize) & 1]
 }
 
+#[inline]
 fn active_lane() -> &'static EncLane {
     &LANES[ACTIVE_LANE.load(Relaxed) & 1]
+}
+
+#[inline]
+pub(crate) fn rec_alloc_fast(id: u32, n: usize) -> *mut PnVkbEncHdr {
+    active_lane().rec_alloc(id, n, true)
+}
+
+#[inline]
+pub(crate) fn rec_done_fast(n: usize) {
+    active_lane().rec_done(n);
 }
 
 fn spin_over(c0: u64) -> bool {
@@ -470,7 +497,7 @@ pub extern "C" fn pn_vkb_enc_ring_alloc(lane: u32) -> c_int {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_enc_ring_ptr(lane: u32) -> *mut u8 {
-    lane_of(lane).ring.load(Acquire)
+    lane_of(lane).ring.load(Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -563,12 +590,12 @@ pub extern "C" fn pn_vkb_enc_turn_done(turn: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_enc_rec_alloc(id: u32, n: usize) -> *mut c_void {
-    active_lane().rec_alloc(id, n, true).cast()
+    rec_alloc_fast(id, n).cast()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_enc_rec_done(n: usize) {
-    active_lane().rec_done(n);
+    rec_done_fast(n);
 }
 
 #[unsafe(no_mangle)]
@@ -619,7 +646,7 @@ pub unsafe extern "C" fn pn_vkb_enc_stats_take(out: *mut PnVkbEncStats) {
         return;
     }
     let stats = PnVkbEncStats {
-        calls: N_CALLS.swap(0, Relaxed),
+        calls: N_CALLS.0.swap(0, Relaxed),
         direct: N_DIRECT.swap(0, Relaxed),
         waits: N_WAITS.swap(0, Relaxed),
         wait_ns: WAIT_NS.swap(0, Relaxed),
@@ -776,6 +803,27 @@ mod tests {
         assert!(lane.alloc_ring());
         assert!(!lane.rec_alloc(1, 8, false).is_null());
         let base = lane.ring.load(Acquire);
+        let layout = Layout::from_size_align(PN_VKB_ENC_RING + PN_VKB_ENC_RING_ROOM, 64).unwrap();
+        // SAFETY: exclusive ownership.
+        unsafe { dealloc(base, layout) };
+    }
+
+    #[test]
+    fn tail_cache_stays_conservative_and_advances_after_consumer() {
+        let lane = EncLane::new();
+        assert!(lane.alloc_ring());
+        let chunk = PN_VKB_ENC_RING / 2;
+        assert!(!lane.rec_alloc(1, chunk, false).is_null());
+        lane.rec_done(chunk);
+        assert!(!lane.rec_alloc(2, chunk, false).is_null());
+        lane.rec_done(chunk);
+        // Cached tail starts at 0 and must refresh from consumer `tail` once full.
+        assert_eq!(lane.tail_cache.load(Relaxed), 0);
+        lane.tail.store(chunk as u64, Release);
+        assert!(!lane.rec_alloc(3, chunk, false).is_null());
+        assert_eq!(lane.tail_cache.load(Relaxed), chunk as u64);
+        lane.rec_done(chunk);
+        let base = lane.ring.load(Relaxed);
         let layout = Layout::from_size_align(PN_VKB_ENC_RING + PN_VKB_ENC_RING_ROOM, 64).unwrap();
         // SAFETY: exclusive ownership.
         unsafe { dealloc(base, layout) };

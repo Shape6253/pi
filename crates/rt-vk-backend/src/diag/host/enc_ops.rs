@@ -8,22 +8,20 @@ use super::say;
 use crate::diag::pn_vkb_gp_active;
 use crate::enc::{
     PnVkbEncHdr, pn_vkb_enc_config, pn_vkb_enc_lane_set_active, pn_vkb_enc_lane_tid,
-    pn_vkb_enc_lane_up, pn_vkb_enc_note_direct, pn_vkb_enc_rec_alloc, pn_vkb_enc_rec_done,
-    pn_vkb_enc_stats_take, pn_vkb_enc_sync_lanes, pn_vkb_enc_turn_done, pn_vkb_enc_turn_wait,
-    pn_vkb_enc_waits,
+    pn_vkb_enc_lane_up, pn_vkb_enc_note_direct, pn_vkb_enc_stats_take, pn_vkb_enc_sync_lanes,
+    pn_vkb_enc_turn_done, pn_vkb_enc_turn_wait, pn_vkb_enc_waits, rec_alloc_fast, rec_done_fast,
 };
 use crate::enc_binds::{PnVkbEncBinds, pn_vkb_enc_pipeline, pn_vkb_enc_sets, pn_vkb_enc_write};
 use crate::enc_worker::{
-    pn_vkb_enc_call_rec, pn_vkb_enc_ecb_get, pn_vkb_enc_ecb_set, pn_vkb_enc_on,
-    pn_vkb_enc_pace_fmt, pn_vkb_enc_part_rec, pn_vkb_enc_reset_ahead_rec, pn_vkb_enc_stop_worker,
-    pn_vkb_enc_worker_up,
+    ecb_get, pn_vkb_enc_call_rec, pn_vkb_enc_ecb_set, pn_vkb_enc_on, pn_vkb_enc_pace_fmt,
+    pn_vkb_enc_part_rec, pn_vkb_enc_reset_ahead_rec, pn_vkb_enc_stop_worker, pn_vkb_enc_worker_up,
 };
 use crate::exec::writes::{pn_vkb_writes_copy, pn_vkb_writes_size};
+use core::cell::RefCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr::{copy_nonoverlapping, null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
 use rt_gpu_hal::PnBackendDefaults;
-use std::sync::Mutex;
 
 unsafe extern "C" {
     fn vka_fn_slot(name: *const c_char) -> *mut *mut c_void;
@@ -148,14 +146,30 @@ impl RealTable {
     }
 
     fn get(&self, id: u32) -> *mut c_void {
-        self.fns[id as usize].load(Acquire)
+        self.fns[id as usize].load(Relaxed)
     }
 }
 
 static REAL: RealTable = RealTable::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static FILTER_BINDS: AtomicBool = AtomicBool::new(false);
-static BINDS: Mutex<PnVkbEncBinds> = Mutex::new(PnVkbEncBinds::new());
+static BINDS_GEN: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static BINDS: RefCell<(u64, PnVkbEncBinds)> = const { RefCell::new((0, PnVkbEncBinds::new())) };
+}
+
+#[inline]
+fn with_binds<R>(f: impl FnOnce(&mut PnVkbEncBinds) -> R) -> R {
+    let cur_gen = BINDS_GEN.load(Relaxed);
+    BINDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != cur_gen {
+            guard.0 = cur_gen;
+            guard.1 = PnVkbEncBinds::new();
+        }
+        f(&mut guard.1)
+    })
+}
 
 fn checked_a8(n: usize) -> Option<usize> {
     n.checked_add(7).map(|v| v & !7)
@@ -175,12 +189,14 @@ fn checked_add_extra(parts: &[usize]) -> Option<usize> {
     Some(sum)
 }
 
+#[inline]
 fn is_mine(cb: *mut c_void) -> bool {
-    !cb.is_null() && cb == pn_vkb_enc_ecb_get()
+    !cb.is_null() && cb == ecb_get()
 }
 
+#[inline]
 fn clear_binds() {
-    *BINDS.lock().unwrap_or_else(|e| e.into_inner()) = PnVkbEncBinds::new();
+    BINDS_GEN.fetch_add(1, Relaxed);
 }
 
 unsafe fn copy_chunk(at: &mut *mut u8, src: *const c_void, n: usize) -> *mut c_void {
@@ -523,17 +539,18 @@ struct RCall {
     turn: u32,
 }
 
+#[inline]
 fn begin_rec<T>(id: u32, extra: usize) -> Option<(*mut T, *mut u8, usize)> {
     let head = checked_a8(core::mem::size_of::<T>())?;
     let total = head.checked_add(extra)?;
     if total > crate::enc::PN_VKB_ENC_RING || u32::try_from(total).is_err() {
         return None;
     }
-    let ptr = pn_vkb_enc_rec_alloc(id, total);
+    let ptr = rec_alloc_fast(id, total);
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: `rec_alloc` guarantees `total` writable bytes starting with `head`.
+    // SAFETY: `rec_alloc_fast` guarantees `total` writable bytes starting with `head`.
     let at = unsafe { ptr.cast::<u8>().add(head) };
     Some((ptr.cast::<T>(), at, total))
 }
@@ -577,8 +594,8 @@ unsafe extern "C" fn e_pipeline_barrier(
         *const c_void,
     );
     // SAFETY: function table stores matching Vulkan driver pointer.
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPipelineBarrier)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPipelineBarrier)) };
         unsafe { real(cb, s, d, f, nm, m, nb, b, ni, i) };
         return;
     }
@@ -590,6 +607,7 @@ unsafe extern "C" fn e_pipeline_barrier(
     } {
         pn_vkb_enc_note_direct();
         vka_enc_sync();
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPipelineBarrier)) };
         unsafe { real(cb, s, d, f, nm, m, nb, b, ni, i) };
         return;
     }
@@ -630,7 +648,7 @@ unsafe extern "C" fn e_pipeline_barrier(
             i: pi,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_copy_buffer(
@@ -641,8 +659,8 @@ unsafe extern "C" fn e_copy_buffer(
     rg: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyBuffer)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyBuffer)) };
         unsafe { real(cb, s, d, n, rg) };
         return;
     }
@@ -666,7 +684,7 @@ unsafe extern "C" fn e_copy_buffer(
             r: pr,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_update_buffer(
@@ -677,14 +695,15 @@ unsafe extern "C" fn e_update_buffer(
     p: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdUpdateBuffer)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdUpdateBuffer)) };
         unsafe { real(cb, d, o, n, p) };
         return;
     }
     if n > 65536 {
         pn_vkb_enc_note_direct();
         vka_enc_sync();
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdUpdateBuffer)) };
         unsafe { real(cb, d, o, n, p) };
         return;
     }
@@ -709,13 +728,13 @@ unsafe extern "C" fn e_update_buffer(
             p: pp,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_fill_buffer(cb: *mut c_void, d: *mut c_void, o: u64, n: u64, v: u32) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdFillBuffer)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdFillBuffer)) };
         unsafe { real(cb, d, o, n, v) };
         return;
     }
@@ -735,7 +754,7 @@ unsafe extern "C" fn e_fill_buffer(cb: *mut c_void, d: *mut c_void, o: u64, n: u
             v,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_copy_buf_to_img(
@@ -747,8 +766,8 @@ unsafe extern "C" fn e_copy_buf_to_img(
     rg: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyBufferToImage)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyBufferToImage)) };
         unsafe { real(cb, b, im, l, n, rg) };
         return;
     }
@@ -773,7 +792,7 @@ unsafe extern "C" fn e_copy_buf_to_img(
             r: pr,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_copy_img_to_buf(
@@ -785,8 +804,8 @@ unsafe extern "C" fn e_copy_img_to_buf(
     rg: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyImageToBuffer)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyImageToBuffer)) };
         unsafe { real(cb, im, l, b, n, rg) };
         return;
     }
@@ -811,7 +830,7 @@ unsafe extern "C" fn e_copy_img_to_buf(
             r: pr,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -850,7 +869,7 @@ unsafe fn enc_i2i(
             f,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_copy_image(
@@ -864,8 +883,8 @@ unsafe extern "C" fn e_copy_image(
 ) {
     type F =
         unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyImage)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdCopyImage)) };
         unsafe { real(cb, s, sl, d, dl, n, rg) };
         return;
     }
@@ -892,8 +911,8 @@ unsafe extern "C" fn e_blit_image(
         *const c_void,
         u32,
     );
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBlitImage)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBlitImage)) };
         unsafe { real(cb, s, sl, d, dl, n, rg, f) };
         return;
     }
@@ -911,8 +930,8 @@ unsafe extern "C" fn e_resolve_image(
 ) {
     type F =
         unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdResolveImage)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdResolveImage)) };
         unsafe { real(cb, s, sl, d, dl, n, rg) };
         return;
     }
@@ -941,8 +960,8 @@ unsafe extern "C" fn e_clear_color(
     rg: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_void, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdClearColorImage)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdClearColorImage)) };
         unsafe { real(cb, im, l, v, n, rg) };
         return;
     }
@@ -969,7 +988,7 @@ unsafe extern "C" fn e_clear_color(
             r: pr,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_clear_ds(
@@ -981,8 +1000,8 @@ unsafe extern "C" fn e_clear_ds(
     rg: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_void, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdClearDepthStencilImage)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdClearDepthStencilImage)) };
         unsafe { real(cb, im, l, v, n, rg) };
         return;
     }
@@ -1009,7 +1028,7 @@ unsafe extern "C" fn e_clear_ds(
             r: pr,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_clear_attachments(
@@ -1020,8 +1039,8 @@ unsafe extern "C" fn e_clear_attachments(
     rc: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, u32, *const c_void, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdClearAttachments)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdClearAttachments)) };
         unsafe { real(cb, na, a, nr, rc) };
         return;
     }
@@ -1052,13 +1071,13 @@ unsafe extern "C" fn e_clear_attachments(
             r: pr,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_begin_rendering(cb: *mut c_void, ri_ptr: *const VkRenderingInfoRaw) {
     type F = unsafe extern "C" fn(*mut c_void, *const VkRenderingInfoRaw);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBeginRendering)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBeginRendering)) };
         unsafe { real(cb, ri_ptr) };
         return;
     }
@@ -1079,6 +1098,7 @@ unsafe extern "C" fn e_begin_rendering(cb: *mut c_void, ri_ptr: *const VkRenderi
         if pn {
             pn_vkb_enc_note_direct();
             vka_enc_sync();
+            let real: F = core::mem::transmute(REAL.get(E_vkCmdBeginRendering));
             real(cb, ri_ptr);
             return;
         }
@@ -1118,14 +1138,14 @@ unsafe extern "C" fn e_begin_rendering(cb: *mut c_void, ri_ptr: *const VkRenderi
             cb,
             ri,
         });
-        pn_vkb_enc_rec_done(total);
+        rec_done_fast(total);
     }
 }
 
 unsafe extern "C" fn e_begin_render_pass(cb: *mut c_void, rb_ptr: *const VkRpBeginRaw, sc: u32) {
     type F = unsafe extern "C" fn(*mut c_void, *const VkRpBeginRaw, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBeginRenderPass)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBeginRenderPass)) };
         unsafe { real(cb, rb_ptr, sc) };
         return;
     }
@@ -1138,6 +1158,7 @@ unsafe extern "C" fn e_begin_render_pass(cb: *mut c_void, rb_ptr: *const VkRpBeg
             if stype != VK_STYPE_RP_ATT_BEGIN || !next.is_null() {
                 pn_vkb_enc_note_direct();
                 vka_enc_sync();
+                let real: F = core::mem::transmute(REAL.get(E_vkCmdBeginRenderPass));
                 real(cb, rb_ptr, sc);
                 return;
             }
@@ -1182,14 +1203,14 @@ unsafe extern "C" fn e_begin_render_pass(cb: *mut c_void, rb_ptr: *const VkRpBeg
             ab,
             sc,
         });
-        pn_vkb_enc_rec_done(total);
+        rec_done_fast(total);
     }
 }
 
 unsafe extern "C" fn e_end_render_pass(cb: *mut c_void) {
     type F = unsafe extern "C" fn(*mut c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdEndRenderPass)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdEndRenderPass)) };
         unsafe { real(cb) };
         return;
     }
@@ -1207,13 +1228,13 @@ unsafe extern "C" fn e_end_render_pass(cb: *mut c_void) {
             f: [0.0; 4],
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_end_rendering(cb: *mut c_void) {
     type F = unsafe extern "C" fn(*mut c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdEndRendering)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdEndRendering)) };
         unsafe { real(cb) };
         return;
     }
@@ -1231,21 +1252,18 @@ unsafe extern "C" fn e_end_rendering(cb: *mut c_void) {
             f: [0.0; 4],
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_bind_pipeline(cb: *mut c_void, bp: u32, p: *mut c_void) {
     type F = unsafe extern "C" fn(*mut c_void, u32, *mut c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindPipeline)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindPipeline)) };
         unsafe { real(cb, bp, p) };
         return;
     }
-    if FILTER_BINDS.load(Relaxed) {
-        let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        if pn_vkb_enc_pipeline(&mut binds, bp, p as u64) {
-            return;
-        }
+    if FILTER_BINDS.load(Relaxed) && with_binds(|binds| pn_vkb_enc_pipeline(binds, bp, p as u64)) {
+        return;
     }
     let Some((r, _, total)) = begin_rec::<RPipe>(E_vkCmdBindPipeline, 0) else {
         return;
@@ -1261,7 +1279,7 @@ unsafe extern "C" fn e_bind_pipeline(cb: *mut c_void, bp: u32, p: *mut c_void) {
             p,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_bind_sets(
@@ -1284,16 +1302,15 @@ unsafe extern "C" fn e_bind_sets(
         u32,
         *const u32,
     );
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindDescriptorSets)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindDescriptorSets)) };
         unsafe { real(cb, bp, l, first, n, s, nd, d) };
         return;
     }
-    if FILTER_BINDS.load(Relaxed) {
-        let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        if unsafe { pn_vkb_enc_sets(&mut binds, bp, l as u64, first, n, s, nd) } {
-            return;
-        }
+    if FILTER_BINDS.load(Relaxed)
+        && with_binds(|binds| unsafe { pn_vkb_enc_sets(binds, bp, l as u64, first, n, s, nd) })
+    {
+        return;
     }
     let Some((ss, ps)) = checked_scaled(n, 8) else {
         return;
@@ -1329,7 +1346,7 @@ unsafe extern "C" fn e_bind_sets(
             d: pd,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_bind_vb2(
@@ -1350,8 +1367,8 @@ unsafe extern "C" fn e_bind_vb2(
         *const u64,
         *const u64,
     );
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindVertexBuffers2)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindVertexBuffers2)) };
         unsafe { real(cb, first, n, b, o, sz, st) };
         return;
     }
@@ -1391,13 +1408,13 @@ unsafe extern "C" fn e_bind_vb2(
             st: pst,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_bind_ib(cb: *mut c_void, b: *mut c_void, o: u64, t: u32) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindIndexBuffer)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindIndexBuffer)) };
         unsafe { real(cb, b, o, t) };
         return;
     }
@@ -1416,13 +1433,13 @@ unsafe extern "C" fn e_bind_ib(cb: *mut c_void, b: *mut c_void, o: u64, t: u32) 
             t,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_bind_ib2(cb: *mut c_void, b: *mut c_void, o: u64, size: u64, t: u32) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindIndexBuffer2KHR)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBindIndexBuffer2KHR)) };
         unsafe { real(cb, b, o, size, t) };
         return;
     }
@@ -1442,13 +1459,13 @@ unsafe extern "C" fn e_bind_ib2(cb: *mut c_void, b: *mut c_void, o: u64, size: u
             t,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_draw(cb: *mut c_void, a: u32, b: u32, c: u32, d: u32) {
     type F = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDraw)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDraw)) };
         unsafe { real(cb, a, b, c, d) };
         return;
     }
@@ -1470,13 +1487,13 @@ unsafe extern "C" fn e_draw(cb: *mut c_void, a: u32, b: u32, c: u32, d: u32) {
             f: 0,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_draw_indexed(cb: *mut c_void, a: u32, b: u32, c: u32, e: i32, f: u32) {
     type F = unsafe extern "C" fn(*mut c_void, u32, u32, u32, i32, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDrawIndexed)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDrawIndexed)) };
         unsafe { real(cb, a, b, c, e, f) };
         return;
     }
@@ -1498,15 +1515,15 @@ unsafe extern "C" fn e_draw_indexed(cb: *mut c_void, a: u32, b: u32, c: u32, e: 
             f,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 macro_rules! def_ind {
     ($fn_name:ident, $id:ident) => {
         unsafe extern "C" fn $fn_name(cb: *mut c_void, b: *mut c_void, o: u64, n: u32, st: u32) {
             type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u32, u32);
-            let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
             if !is_mine(cb) {
+                let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
                 unsafe { real(cb, b, o, n, st) };
                 return;
             }
@@ -1526,7 +1543,7 @@ macro_rules! def_ind {
                     st,
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
         }
     };
 }
@@ -1547,8 +1564,8 @@ macro_rules! def_indc {
         ) {
             type F =
                 unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u32, u32);
-            let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
             if !is_mine(cb) {
+                let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
                 unsafe { real(cb, b, o, c, co, n, st) };
                 return;
             }
@@ -1570,7 +1587,7 @@ macro_rules! def_indc {
                     st,
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
         }
     };
 }
@@ -1584,8 +1601,8 @@ macro_rules! def_xyz {
     ($fn_name:ident, $id:ident) => {
         unsafe extern "C" fn $fn_name(cb: *mut c_void, x: u32, y: u32, z: u32) {
             type F = unsafe extern "C" fn(*mut c_void, u32, u32, u32);
-            let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
             if !is_mine(cb) {
+                let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
                 unsafe { real(cb, x, y, z) };
                 return;
             }
@@ -1607,7 +1624,7 @@ macro_rules! def_xyz {
                     f: 0,
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
         }
     };
 }
@@ -1624,8 +1641,8 @@ unsafe extern "C" fn e_dispatch_base(
     z: u32,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDispatchBase)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDispatchBase)) };
         unsafe { real(cb, bx, by, bz, x, y, z) };
         return;
     }
@@ -1647,13 +1664,13 @@ unsafe extern "C" fn e_dispatch_base(
             f: y,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_dispatch_indirect(cb: *mut c_void, b: *mut c_void, o: u64) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u64);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDispatchIndirect)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdDispatchIndirect)) };
         unsafe { real(cb, b, o) };
         return;
     }
@@ -1673,15 +1690,15 @@ unsafe extern "C" fn e_dispatch_indirect(cb: *mut c_void, b: *mut c_void, o: u64
             st: 0,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 macro_rules! def_vps {
     ($fn_name:ident, $id:ident, $stride:expr) => {
         unsafe extern "C" fn $fn_name(cb: *mut c_void, first: u32, n: u32, v: *const c_void) {
             type F = unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void);
-            let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
             if !is_mine(cb) {
+                let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
                 unsafe { real(cb, first, n, v) };
                 return;
             }
@@ -1704,7 +1721,7 @@ macro_rules! def_vps {
                     p: pv,
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
         }
     };
 }
@@ -1715,8 +1732,8 @@ macro_rules! def_one {
     ($fn_name:ident, $id:ident) => {
         unsafe extern "C" fn $fn_name(cb: *mut c_void, v: u32) {
             type F = unsafe extern "C" fn(*mut c_void, u32);
-            let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
             if !is_mine(cb) {
+                let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
                 unsafe { real(cb, v) };
                 return;
             }
@@ -1734,7 +1751,7 @@ macro_rules! def_one {
                     f: [0.0; 4],
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
         }
     };
 }
@@ -1753,8 +1770,8 @@ def_one!(e_set_fb_loop, E_vkCmdSetAttachmentFeedbackLoopEnableEXT);
 
 unsafe extern "C" fn e_set_stencil_op(cb: *mut c_void, fc: u32, a: u32, b: u32, c: u32, d: u32) {
     type F = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetStencilOp)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetStencilOp)) };
         unsafe { real(cb, fc, a, b, c, d) };
         return;
     }
@@ -1772,15 +1789,15 @@ unsafe extern "C" fn e_set_stencil_op(cb: *mut c_void, fc: u32, a: u32, b: u32, 
             f: [0.0; 4],
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 macro_rules! def_two {
     ($fn_name:ident, $id:ident) => {
         unsafe extern "C" fn $fn_name(cb: *mut c_void, fc: u32, v: u32) {
             type F = unsafe extern "C" fn(*mut c_void, u32, u32);
-            let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
             if !is_mine(cb) {
+                let real: F = unsafe { core::mem::transmute(REAL.get($id)) };
                 unsafe { real(cb, fc, v) };
                 return;
             }
@@ -1798,7 +1815,7 @@ macro_rules! def_two {
                     f: [0.0; 4],
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
         }
     };
 }
@@ -1808,8 +1825,8 @@ def_two!(e_set_stencil_ref, E_vkCmdSetStencilReference);
 
 unsafe extern "C" fn e_set_depth_bias(cb: *mut c_void, a: f32, b: f32, c: f32) {
     type F = unsafe extern "C" fn(*mut c_void, f32, f32, f32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetDepthBias)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetDepthBias)) };
         unsafe { real(cb, a, b, c) };
         return;
     }
@@ -1827,13 +1844,13 @@ unsafe extern "C" fn e_set_depth_bias(cb: *mut c_void, a: f32, b: f32, c: f32) {
             f: [a, b, c, 0.0],
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_set_blend_constants(cb: *mut c_void, c: *const [f32; 4]) {
     type F = unsafe extern "C" fn(*mut c_void, *const [f32; 4]);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetBlendConstants)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetBlendConstants)) };
         unsafe { real(cb, c) };
         return;
     }
@@ -1851,13 +1868,13 @@ unsafe extern "C" fn e_set_blend_constants(cb: *mut c_void, c: *const [f32; 4]) 
             f: *c,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_set_line_width(cb: *mut c_void, w: f32) {
     type F = unsafe extern "C" fn(*mut c_void, f32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetLineWidth)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetLineWidth)) };
         unsafe { real(cb, w) };
         return;
     }
@@ -1875,7 +1892,7 @@ unsafe extern "C" fn e_set_line_width(cb: *mut c_void, w: f32) {
             f: [w, 0.0, 0.0, 0.0],
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_push_desc(
@@ -1887,19 +1904,19 @@ unsafe extern "C" fn e_push_desc(
     w: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, u32, *mut c_void, u32, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPushDescriptorSetKHR)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPushDescriptorSetKHR)) };
         unsafe { real(cb, bp, l, set, n, w) };
         return;
     }
     if FILTER_BINDS.load(Relaxed) {
-        let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        pn_vkb_enc_write(&mut binds, bp, l as u64, set);
+        with_binds(|binds| pn_vkb_enc_write(binds, bp, l as u64, set));
     }
     let extra = unsafe { pn_vkb_writes_size(w, n) };
     if extra == usize::MAX {
         pn_vkb_enc_note_direct();
         vka_enc_sync();
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPushDescriptorSetKHR)) };
         unsafe { real(cb, bp, l, set, n, w) };
         return;
     }
@@ -1921,7 +1938,7 @@ unsafe extern "C" fn e_push_desc(
             w: at.cast(),
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_set_vertex_input(
@@ -1932,14 +1949,15 @@ unsafe extern "C" fn e_set_vertex_input(
     a: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, u32, *const c_void, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetVertexInputEXT)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetVertexInputEXT)) };
         unsafe { real(cb, nb, b, na, a) };
         return;
     }
     if unsafe { array_has_pnext(b, nb, SZ_VIN_BIND) || array_has_pnext(a, na, SZ_VIN_ATTR) } {
         pn_vkb_enc_note_direct();
         vka_enc_sync();
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdSetVertexInputEXT)) };
         unsafe { real(cb, nb, b, na, a) };
         return;
     }
@@ -1970,7 +1988,7 @@ unsafe extern "C" fn e_set_vertex_input(
             a: pa,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_push_constants(
@@ -1982,15 +2000,16 @@ unsafe extern "C" fn e_push_constants(
     p: *const c_void,
 ) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, *const c_void);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPushConstants)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdPushConstants)) };
         unsafe { real(cb, l, st, o, n, p) };
         return;
     }
     if FILTER_BINDS.load(Relaxed) {
-        let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        pn_vkb_enc_write(&mut binds, 0, 0, 1);
-        pn_vkb_enc_write(&mut binds, 1, 0, 1);
+        with_binds(|binds| {
+            pn_vkb_enc_write(binds, 0, 0, 1);
+            pn_vkb_enc_write(binds, 1, 0, 1);
+        });
     }
     let sz = n as usize;
     let Some(extra) = checked_a8(sz) else {
@@ -2014,13 +2033,13 @@ unsafe extern "C" fn e_push_constants(
             p: pp,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_begin_query(cb: *mut c_void, qp: *mut c_void, q: u32, f: u32) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBeginQuery)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdBeginQuery)) };
         unsafe { real(cb, qp, q, f) };
         return;
     }
@@ -2039,13 +2058,13 @@ unsafe extern "C" fn e_begin_query(cb: *mut c_void, qp: *mut c_void, q: u32, f: 
             f,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn e_end_query(cb: *mut c_void, qp: *mut c_void, q: u32) {
     type F = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
-    let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdEndQuery)) };
     if !is_mine(cb) {
+        let real: F = unsafe { core::mem::transmute(REAL.get(E_vkCmdEndQuery)) };
         unsafe { real(cb, qp, q) };
         return;
     }
@@ -2064,7 +2083,7 @@ unsafe extern "C" fn e_end_query(cb: *mut c_void, qp: *mut c_void, q: u32) {
             f: 0,
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 unsafe extern "C" fn enc_setup(lane: u32) {
@@ -2392,7 +2411,7 @@ unsafe extern "C" fn enc_run(h: *const PnVkbEncHdr) {
             E_UPDATE_BIND_SET => {
                 let r = &*h.cast::<RUpdBind>();
                 if r.n != 0 {
-                    let upd = REAL.update_sets.load(Acquire);
+                    let upd = REAL.update_sets.load(Relaxed);
                     if !upd.is_null() {
                         let f: unsafe extern "C" fn(
                             *mut c_void,
@@ -2466,7 +2485,7 @@ unsafe extern "C" fn enc_run(h: *const PnVkbEncHdr) {
             }
             E_RESET => {
                 let r = &*h.cast::<RVal>();
-                let rst = REAL.reset_cb.load(Acquire);
+                let rst = REAL.reset_cb.load(Relaxed);
                 if !rst.is_null() {
                     let f: unsafe extern "C" fn(*mut c_void, u32) -> i32 =
                         core::mem::transmute(rst);
@@ -3011,7 +3030,7 @@ pub unsafe extern "C" fn vka_enc_update_bind_set(
         }
         unsafe {
             if n != 0 {
-                let upd = REAL.update_sets.load(Acquire);
+                let upd = REAL.update_sets.load(Relaxed);
                 if !upd.is_null() {
                     let f: unsafe extern "C" fn(
                         *mut c_void,
@@ -3053,8 +3072,7 @@ pub unsafe extern "C" fn vka_enc_update_bind_set(
         return;
     };
     if FILTER_BINDS.load(Relaxed) {
-        let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        pn_vkb_enc_write(&mut binds, bp, l as u64, 0);
+        with_binds(|binds| pn_vkb_enc_write(binds, bp, l as u64, 0));
     }
     unsafe {
         pn_vkb_writes_copy(at.cast(), w, n);
@@ -3071,7 +3089,7 @@ pub unsafe extern "C" fn vka_enc_update_bind_set(
             w: at.cast(),
         });
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
 }
 
 /// # Safety
@@ -3101,6 +3119,7 @@ mod tests {
     use super::*;
     use crate::enc::pn_vkb_enc_lane_set_up;
     use core::ffi::CStr;
+    use std::sync::Mutex;
 
     #[test]
     fn enc_names_count_and_checked_a8() {
@@ -3289,7 +3308,7 @@ mod tests {
 
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = ResetGuard {
-            prev_cb: pn_vkb_enc_ecb_get(),
+            prev_cb: ecb_get(),
             prev_filter: FILTER_BINDS.load(Relaxed),
         };
         BARRIER_CALLS.store(0, Relaxed);
@@ -3461,5 +3480,15 @@ mod tests {
         assert_eq!(SUBMIT_CALLS.load(Relaxed), 1);
         assert_eq!(BEGIN_CALLS.load(Relaxed), 1);
         assert_eq!(RESET_CALLS.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn lock_free_binds_reset_on_clear_generation() {
+        // Compute pipeline elision should trigger on repeat, then stop after clear_binds().
+        clear_binds();
+        assert!(!with_binds(|b| pn_vkb_enc_pipeline(b, 1, 0x42)));
+        assert!(with_binds(|b| pn_vkb_enc_pipeline(b, 1, 0x42)));
+        clear_binds();
+        assert!(!with_binds(|b| pn_vkb_enc_pipeline(b, 1, 0x42)));
     }
 }

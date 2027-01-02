@@ -10,8 +10,8 @@ use crate::enc::{
     pn_vkb_enc_consumer_poll, pn_vkb_enc_flush_pub, pn_vkb_enc_lane_set_active,
     pn_vkb_enc_lane_set_running, pn_vkb_enc_lane_set_tid, pn_vkb_enc_lane_set_up,
     pn_vkb_enc_lane_toggle_active, pn_vkb_enc_lane_up, pn_vkb_enc_mono_ns, pn_vkb_enc_next_part,
-    pn_vkb_enc_note_busy, pn_vkb_enc_rec_alloc, pn_vkb_enc_rec_done, pn_vkb_enc_ring_alloc,
-    pn_vkb_enc_ring_ptr, pn_vkb_enc_sync_lanes, pn_vkb_enc_two,
+    pn_vkb_enc_note_busy, pn_vkb_enc_ring_alloc, pn_vkb_enc_ring_ptr, pn_vkb_enc_sync_lanes,
+    pn_vkb_enc_two, rec_alloc_fast, rec_done_fast,
 };
 use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
@@ -189,10 +189,15 @@ pub extern "C" fn pn_vkb_enc_worker_up(
     }
 }
 
+#[inline]
+pub(crate) fn ecb_get() -> *mut c_void {
+    ECB.load(Relaxed)
+}
+
 /// Returns the active command buffer being deferred, or null if encoding is off.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_enc_ecb_get() -> *mut c_void {
-    ECB.load(Relaxed)
+    ecb_get()
 }
 
 /// Sets the active command buffer being deferred (null disables deferral).
@@ -243,11 +248,11 @@ pub unsafe extern "C" fn pn_vkb_enc_call_rec(
     let Some(total) = head_size.checked_add(arg_size) else {
         return 0;
     };
-    let ptr = pn_vkb_enc_rec_alloc(E_CALL, total);
+    let ptr = rec_alloc_fast(E_CALL, total);
     if ptr.is_null() {
         return 0;
     }
-    // SAFETY: `rec_alloc` returned `total` writable bytes starting with `CallRec`.
+    // SAFETY: `rec_alloc_fast` returned `total` writable bytes starting with `CallRec`.
     unsafe {
         let rec = ptr.cast::<CallRec>();
         rec.write(CallRec {
@@ -263,7 +268,7 @@ pub unsafe extern "C" fn pn_vkb_enc_call_rec(
             core::ptr::copy_nonoverlapping(arg.cast::<u8>(), ptr.cast::<u8>().add(head_size), n);
         }
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
     1
 }
 
@@ -297,12 +302,12 @@ pub unsafe extern "C" fn pn_vkb_enc_part_rec(
     let Some(total) = head_size.checked_add(arg_size) else {
         return 0;
     };
-    let ptr = pn_vkb_enc_rec_alloc(E_SUBMIT, total);
+    let ptr = rec_alloc_fast(E_SUBMIT, total);
     if ptr.is_null() {
         return 0;
     }
     let turn = pn_vkb_enc_next_part();
-    // SAFETY: `rec_alloc` returned `total` writable bytes starting with `CallRec`.
+    // SAFETY: `rec_alloc_fast` returned `total` writable bytes starting with `CallRec`.
     unsafe {
         let rec = ptr.cast::<CallRec>();
         rec.write(CallRec {
@@ -318,7 +323,7 @@ pub unsafe extern "C" fn pn_vkb_enc_part_rec(
             core::ptr::copy_nonoverlapping(a.cast::<u8>(), ptr.cast::<u8>().add(head_size), n);
         }
     }
-    pn_vkb_enc_rec_done(total);
+    rec_done_fast(total);
     if pn_vkb_enc_two() != 0 {
         pn_vkb_enc_flush_pub();
         pn_vkb_enc_lane_toggle_active();
@@ -350,9 +355,9 @@ pub unsafe extern "C" fn pn_vkb_enc_reset_ahead_rec(
     let mut i = 0i32;
     while i <= n && !cb.is_null() {
         pn_vkb_enc_lane_set_active((i & 1) as u32);
-        let ptr = pn_vkb_enc_rec_alloc(E_RESET, total);
+        let ptr = rec_alloc_fast(E_RESET, total);
         if !ptr.is_null() {
-            // SAFETY: `rec_alloc` returned `total` writable bytes starting with `ValRec`.
+            // SAFETY: `rec_alloc_fast` returned `total` writable bytes starting with `ValRec`.
             unsafe {
                 ptr.cast::<ValRec>().write(ValRec {
                     h: PnVkbEncHdr {
@@ -364,7 +369,7 @@ pub unsafe extern "C" fn pn_vkb_enc_reset_ahead_rec(
                     f: [0.0; 4],
                 });
             }
-            pn_vkb_enc_rec_done(total);
+            rec_done_fast(total);
             pn_vkb_enc_flush_pub();
         }
         cb = if i < n && !more.is_null() {
