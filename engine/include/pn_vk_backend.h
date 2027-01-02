@@ -4499,6 +4499,40 @@ typedef struct PnVkbVkAppInfo {
 } PnVkbVkAppInfo;
 
 /**
+ * Host trampoline pointers registered once by `vka_guest.c` when its loader opens.
+ */
+typedef struct PnVkbGuestWrapped {
+    void *create_instance;
+    void *enumerate_instance_ext;
+    void *create_vi_surface;
+    void *create_graphics_pipelines;
+    void *queue_present;
+    void *create_swapchain;
+    void *destroy_swapchain;
+    void *destroy_surface;
+    void *acquire_next_image;
+    void *surface_support;
+    void *surface_caps;
+    void *surface_formats;
+    void *surface_present_modes;
+    void *get_swapchain_images;
+    void *get_device_queue;
+    void *create_shader_module;
+    void *create_compute_pipelines;
+    void *device_wait_idle;
+    void *wait_for_fences;
+    void *enumerate_physical_devices;
+    void *create_pipeline_cache;
+    void *create_device;
+    void *queue_submit;
+    void *queue_wait_idle;
+    void *(*gipa)(void*, const char*);
+    void *(*real_gdpa)(void*, const char*);
+    void (*open_loader)(void);
+    void *(*loader_sym)(const char*);
+} PnVkbGuestWrapped;
+
+/**
  * C-ABI layout matching `VkMemoryType`.
  */
 typedef struct PnVkbMemType {
@@ -9396,6 +9430,42 @@ void pn_vkb_guest_load_noalloc(void *loader, void *(*resolve)(void*, const char*
  * `name` must be null or a valid NUL-terminated C string.
  */
 void *pn_vkb_guest_noalloc(const char *name);
+
+/**
+ * Registers the host's wrapped entry points and loader callbacks.
+ *
+ * # Safety
+ *
+ * When non-null, `table` must point to a valid `PnVkbGuestWrapped`.
+ */
+void pn_vkb_guest_proc_init(const struct PnVkbGuestWrapped *table);
+
+/**
+ * Resolves a guest Vulkan entry via `vkGetInstanceProcAddr` (logging once per lookup kind).
+ *
+ * # Safety
+ *
+ * When non-null, `name` must be a valid NUL-terminated C string.
+ */
+void *pn_vkb_guest_get_instance_proc_addr(void *instance, const char *name);
+
+/**
+ * Resolves a guest Vulkan entry via `vkGetDeviceProcAddr` (logging once per lookup kind).
+ *
+ * # Safety
+ *
+ * When non-null, `name` must be a valid NUL-terminated C string.
+ */
+void *pn_vkb_guest_get_device_proc_addr(void *device, const char *name);
+
+/**
+ * Resolves a direct ARM64 Vulkan import for the guest loader.
+ *
+ * # Safety
+ *
+ * When non-null, `name` must be a valid NUL-terminated C string.
+ */
+void *pn_vkb_guest_import_resolve(const char *name, bool enabled);
 
 /**
  * Computes the next bounded wait slice (at most 16 ms) remaining before `start + timeout`.

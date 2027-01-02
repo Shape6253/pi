@@ -11,3 +11,7 @@ function	tr_vkResetCommandPool			moved	crates/rt-vk-backend/src/guest_commands.r
 function	load_noalloc			moved	crates/rt-vk-backend/src/guest_commands.rs::pn_vkb_guest_load_commands	crates/rt-vk-backend/src/guest_commands.rs::guest_command_lifetime
 function	is_direct			moved	crates/rt-vk-backend/src/guest_imports.rs::pn_vkb_guest_direct	crates/rt-vk-backend/src/guest_imports.rs::direct_imports
 function	float_order			moved	crates/rt-vk-backend/src/present/guest_wsi.rs::pn_vkb_guest_frame_time	crates/rt-vk-backend/src/present/guest_wsi.rs::frame_time_window_histogram_and_summary
+function	wrapped			moved	crates/rt-vk-backend/src/present/guest_proc.rs::wrapped_ptr	crates/rt-vk-backend/src/present/guest_proc.rs::wrapped_entries_and_self_proc_addr_precedence
+function	proc_lookup			moved	crates/rt-vk-backend/src/present/guest_proc.rs::proc_lookup_with	crates/rt-vk-backend/src/present/guest_proc.rs::proc_lookup_handles_instance_device_khr_retry_and_missing_gdpa
+function	guest_vkGetInstanceProcAddr			moved	crates/rt-vk-backend/src/present/guest_proc.rs::pn_vkb_guest_get_instance_proc_addr	crates/rt-vk-backend/src/present/guest_proc.rs::null_disabled_non_vk_and_import_resolution
+function	guest_vkGetDeviceProcAddr			moved	crates/rt-vk-backend/src/present/guest_proc.rs::pn_vkb_guest_get_device_proc_addr	crates/rt-vk-backend/src/present/guest_proc.rs::null_disabled_non_vk_and_import_resolution

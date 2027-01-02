@@ -62,7 +62,7 @@ pub struct PnVkbGuestProc {
     pub source: *const c_char,
 }
 
-fn lookup(
+pub(crate) fn lookup(
     name: &CStr,
     wrapped: impl Fn(&CStr) -> *mut c_void,
     driver: impl Fn(&CStr) -> *mut c_void,

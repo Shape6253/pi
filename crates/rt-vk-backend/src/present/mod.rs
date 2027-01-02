@@ -11,6 +11,7 @@ mod fg_state;
 mod guest_crop;
 mod guest_ext;
 mod guest_noalloc;
+mod guest_proc;
 mod guest_wsi;
 mod options;
 mod overlay;
@@ -38,6 +39,10 @@ pub use guest_ext::{
     pn_vkb_guest_extensions, pn_vkb_guest_title,
 };
 pub use guest_noalloc::{pn_vkb_guest_load_noalloc, pn_vkb_guest_noalloc};
+pub use guest_proc::{
+    PnVkbGuestWrapped, pn_vkb_guest_get_device_proc_addr, pn_vkb_guest_get_instance_proc_addr,
+    pn_vkb_guest_import_resolve, pn_vkb_guest_proc_init,
+};
 pub use guest_wsi::{
     PnVkbMemType, pn_vkb_guest_copy_images, pn_vkb_guest_frame_time, pn_vkb_guest_instance_log,
     pn_vkb_guest_pick_mem_type, pn_vkb_guest_swapchain_caps_adjust,

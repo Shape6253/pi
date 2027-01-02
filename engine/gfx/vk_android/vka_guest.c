@@ -693,57 +693,23 @@ int vka_guest_enabled(void) {
     return 0;
 }
 
-// The host's own entry for a wrapped name (WSI, VI surface, instance, the FPCR / big-stack calls, the ProcAddr pair); NULL for a plain one
-static void *guest_vkGetInstanceProcAddr(VkInstance instance, const char *name);
-static void *guest_vkGetDeviceProcAddr(VkDevice device, const char *name);
-static void *wrapped(const char *name) {
-    if (!strcmp(name, "vkCreateInstance")) return (void *)create_bs;
-    if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) return enumerate;
-    if (!strcmp(name, "vkCreateViSurfaceNN")) return (void *)surface_bs;
-    if (!strcmp(name, "vkCreateGraphicsPipelines")) return (void *)fp_vkCreateGraphicsPipelines_bs;
-    if (!strcmp(name, "vkGetInstanceProcAddr")) return guest_vkGetInstanceProcAddr;
-    if (!strcmp(name, "vkGetDeviceProcAddr")) return guest_vkGetDeviceProcAddr;
-    void *command = pn_vkb_guest_command(name);
-    if (command) return command;
-    void *noalloc = pn_vkb_guest_noalloc(name);
-    if (noalloc) return noalloc;
-#define WRAPPED(f) if (!strcmp(name, #f)) return (void *)guest_##f##_bs;
-    GUEST_WSI(WRAPPED)
-#undef WRAPPED
-#define WRAPPED_FP(f, ret, params, args) if (!strcmp(name, #f)) return (void *)fp_##f##_bs;
-    GUEST_FP(WRAPPED_FP)
-    WRAPPED_FP(vkCreateDevice, , , )
-    WRAPPED_FP(vkQueueSubmit, , , )
-    WRAPPED_FP(vkQueueWaitIdle, , , )
-#undef WRAPPED_FP
-    return NULL;
-}
-
-// Hades: the game looks functions up itself (26 vkGetInstanceProcAddr calls in Hades' first minute). Wrapped names get the host's
-// entry; any other goes to the driver's own lookup, with a KHR name retried as its core 1.1 name. Each name is logged once per lookup kind.
-static void *proc_lookup(const char *kind, const char *name, void *handle, void *(*real)(void *, const char *)) {
-    if (!name) return NULL;
-    PnVkbGuestProc p = pn_vkb_guest_proc(name, handle, wrapped, real);
-    if (strlen(name) < 160) VLOG("guest %s %s -> %s%s", kind, name, p.address ? p.source : "NULL", p.address ? "" : " (the game gets no function)");
-    return p.address;
-}
 static void *real_instance_lookup(void *instance, const char *name) { return (void *)gipa(instance, name); }
 static void *real_device_lookup(void *device, const char *name) { return real_gdpa ? (void *)real_gdpa(device, name) : NULL; }
-static void *guest_vkGetInstanceProcAddr(VkInstance instance, const char *name) {
-    return proc_lookup("vkGetInstanceProcAddr", name, instance, real_instance_lookup);
+static void open_loader_once(void) { pthread_once(&once, open_loader); }
+static void *loader_sym(const char *name) { return dlsym(loader, name); }
+static void register_guest_procs(void) {
+    PnVkbGuestWrapped t = {
+        (void *)create_bs, enumerate, (void *)surface_bs, (void *)fp_vkCreateGraphicsPipelines_bs,
+        (void *)guest_vkQueuePresentKHR_bs, (void *)guest_vkCreateSwapchainKHR_bs, (void *)guest_vkDestroySwapchainKHR_bs, (void *)guest_vkDestroySurfaceKHR_bs, (void *)guest_vkAcquireNextImageKHR_bs,
+        (void *)guest_vkGetPhysicalDeviceSurfaceSupportKHR_bs, (void *)guest_vkGetPhysicalDeviceSurfaceCapabilitiesKHR_bs, (void *)guest_vkGetPhysicalDeviceSurfaceFormatsKHR_bs, (void *)guest_vkGetPhysicalDeviceSurfacePresentModesKHR_bs,
+        (void *)guest_vkGetSwapchainImagesKHR_bs, (void *)guest_vkGetDeviceQueue_bs,
+        (void *)fp_vkCreateShaderModule_bs, (void *)fp_vkCreateComputePipelines_bs, (void *)fp_vkDeviceWaitIdle_bs, (void *)fp_vkWaitForFences_bs, (void *)fp_vkEnumeratePhysicalDevices_bs, (void *)fp_vkCreatePipelineCache_bs,
+        (void *)fp_vkCreateDevice_bs, (void *)fp_vkQueueSubmit_bs, (void *)fp_vkQueueWaitIdle_bs,
+        real_instance_lookup, real_device_lookup, open_loader_once, loader_sym,
+    };
+    pn_vkb_guest_proc_init(&t);
 }
-static void *guest_vkGetDeviceProcAddr(VkDevice device, const char *name) {
-    return proc_lookup("vkGetDeviceProcAddr", name, device, real_device_lookup);
-}
-
 void *vka_guest_import(const char *name) {
-    if (name[0] != 'v' || name[1] != 'k') return NULL;
-    if (!vka_guest_enabled()) return NULL;
-    pthread_once(&once, open_loader);
-    void *fn = wrapped(name);
-    if (fn) return fn;
-    if (!pn_vkb_guest_direct(name)) { VLOG("guest Vulkan import %s: not on the list (named stub)", name); return NULL; }
-    fn = dlsym(loader, name);
-    if (!fn) VRED("guest Vulkan: the selected Android loader does not export %s (named stub)", name);
-    return fn;
+    register_guest_procs();
+    return pn_vkb_guest_import_resolve(name, vka_guest_enabled() != 0);
 }
