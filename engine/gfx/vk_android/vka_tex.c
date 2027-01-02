@@ -1790,7 +1790,22 @@ static VkComponentSwizzle swz1(int n) { return n >= 0 && n <= 5 ? (VkComponentSw
 // spread into white blotches and black speckles over the whole level)
 static int in_fb(const vka_img *im);
 static vka_img *g_fb_im[9]; static uint32_t g_fb_lv[9]; static int g_nfb;
-void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) { g_nfb = n > 9 ? 9 : n; for (int i = 0; i < g_nfb; i++) { g_fb_im[i] = ims[i]; g_fb_lv[i] = levels[i]; } }
+static uint64_t g_fb_bloom;
+static int g_ism_memo_on = 1, g_ism_sh_on = 0, g_ism_lt = -1;
+static inline uint64_t fb_bit(const vka_img *im) { return 1ull << (((uint64_t)(uintptr_t)im * 11400714819323198485ull) >> 58); }
+void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n) {
+    uint64_t b = 0;
+    g_nfb = n > 9 ? 9 : n;
+    for (int i = 0; i < g_nfb; i++) {
+        g_fb_im[i] = ims[i];
+        g_fb_lv[i] = levels[i];
+        b |= fb_bit(ims[i]);
+    }
+    g_fb_bloom = b;
+    g_ism_memo_on = TEX_LIVE_BOOL(tex_memo, 1);
+    g_ism_lt = pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime);
+    g_ism_sh_on = TEX_LIVE_BOOL(mem_shadow, 0) || g_ism_lt;
+}
 // PEANUTS(upstream-candidate) begin: a mip-chain pass whose sampler pins one level samples that level alone (nxnative's fb_pinned_level, nvn_mtl.m; "Upsample pass reading
 // the level above the one it renders" in peanuts-docs/reference/rendering.md). The cut above assumes the pass downsamples. An upsample pass renders level n and reads level n + 1,
 // chosen by its sampler's LOD clamp (n + 1..n + 1); in the view of the levels below n Vulkan clamps that read to level n - 1, a sharper level, and the chain adds it back up:
@@ -2139,7 +2154,11 @@ VkImageView vka_tex_id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageView v = id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED, NULL, NULL, NULL); return checked_view(v);   // PEANUTS
 }
-static int in_fb(const vka_img *im) { for (int i = 0; i < g_nfb; i++) if (g_fb_im[i] == im) return 1; return 0; }   // (a view of a pass's own target is cut to its other levels: view_of)
+static int in_fb(const vka_img *im) {   // (a view of a pass's own target is cut to its other levels: view_of)
+    if (!(g_fb_bloom & fb_bit(im))) return 0;
+    for (int i = 0; i < g_nfb; i++) if (g_fb_im[i] == im) return 1;
+    return 0;
+}
 // Returns 1 (colour), 2 (depth/stencil), or 0 if texture ID id is not an attachment of the open pass.
 int vka_tex_id_in_pass(int id) {
     if (!g_nfb || id <= 0) return 0;
@@ -2703,12 +2722,13 @@ typedef struct { int tid, sid; uint8_t dim; uint32_t tver, sver, gen; vka_img *i
 static ismemo g_ism[4096];
 int vka_tex_img_samp_rec(int tid, int sid, VkCommandBuffer cb, uint8_t dim, uint64_t frame, uint64_t fence, VkImageView *out_v, VkSampler *out_s, vka_img **out_im) {
     if (tid <= 0 || tid >= (1 << 20) || sid < 0 || sid >= 4096 * 8) return 0;   // PEANUTS(upstream-candidate): 32,768 sampler IDs, every pool's span (rt-texture pool.rs table_sizes)
-    int use_memo = g_tver && g_sver && TEX_LIVE_BOOL(tex_memo, 1);
-    ismemo *m = &g_ism[(((unsigned)tid * 131u) ^ ((unsigned)sid * 17u) ^ (unsigned)dim) & 4095];
+    int use_memo = g_tver && g_sver && g_ism_memo_on;
+    ismemo *m = &g_ism[(((unsigned)tid * 2654435761u) ^ ((unsigned)sid * 40503u) ^ (unsigned)dim) & 4095u];
     if (use_memo && m->tid == tid && m->sid == sid && m->dim == dim
         && m->gen == atomic_load_explicit(&g_tc.views, memory_order_acquire) && m->tver == atomic_load_explicit(&g_tver[tid], memory_order_acquire)
         && m->sver == (sid ? atomic_load_explicit(&g_sver[sid], memory_order_acquire) : 0) && map_stamp_valid(m->stamp) && !in_fb(m->im)) {
-        MEM_SH(if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, fence) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime)) { m->tid = 0; return 0; });   // PEANUTS(upstream-candidate)
+        if (__builtin_expect(g_ism_sh_on, 0))
+            PN_MEM_SH_IF(1, if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, fence) && g_ism_lt) { m->tid = 0; return 0; });   // PEANUTS(upstream-candidate)
         if (m->im->last_frame != frame) m->im->last_frame = frame;
         if (m->im->last_fence != fence) m->im->last_fence = fence;
         *out_v = m->v; *out_s = m->s;
@@ -2872,31 +2892,9 @@ static void reup_note(vka_img *im, size_t lo, size_t hi) {
     if (hsh == im->dg_hash) im->dg_same++;
     im->dg_hash = hsh;
 }
-static int reup_cmp(const void *a, const void *b) { uint64_t x = (*(vka_img *const *)a)->dg_bytes, y = (*(vka_img *const *)b)->dg_bytes; return x < y ? 1 : x > y ? -1 : 0; }
 static void reup_print(void) {
-    int ms = TEX_LIVE_I32(reup_log_ms, 0); if (ms <= 0) return;
-    static uint64_t t0; uint64_t now = now_ns(); if (!t0) { t0 = now; return; }
-    if (now - t0 < (uint64_t)ms * 1000000ull) return;
-    double s = (now - t0) / 1e9; t0 = now;
-    enum { TOP = 16 }; vka_img *top[TOP]; int nt = 0, nimg = 0; uint64_t tn = 0, tb = 0, ts = 0;
-    for (int i = 0; i < g_nlive; i++) {
-        vka_img *im = g_live[i]; if (!im->dg_n) continue;
-        nimg++; tn += im->dg_n; tb += im->dg_bytes; ts += im->dg_same;
-        if (nt < TOP) { top[nt++] = im; continue; }
-        int m = 0; for (int k = 1; k < TOP; k++) if (top[k]->dg_bytes < top[m]->dg_bytes) m = k;
-        if (im->dg_bytes > top[m]->dg_bytes) top[m] = im;
-    }
-    qsort(top, (size_t)nt, sizeof *top, reup_cmp);
-    static uint64_t sk0, sp0, sb0; uint64_t sk = g_same_skips - sk0, sp = g_same_parts - sp0, sbb = g_same_bytes - sb0; sk0 = g_same_skips; sp0 = g_same_parts; sb0 = g_same_bytes;
-    VLOG("re-uploads (%.1f s, DM_VK_REUP_LOG): %d textures, %.0f a second, %.1f MB a second of written ranges, %.0f %% with the same bytes as the time before; DM_VK_REUP_SAME: %.0f a second skipped, %.0f narrowed, %.1f MB a second not uploaded",
-         s, nimg, tn / s, tb / s / 1e6, tn ? 100.0 * ts / tn : 0.0, sk / s, sp / s, sbb / s / 1e6);
-    for (int k = 0; k < nt; k++) {
-        vka_img *im = top[k];
-        VLOG("  re-upload serial %llu %ux%u x%u levels %u format %#x flags %#x target %d%s: storage %#llx+%#llx, %.1f a second, %.2f MB a second, same bytes %.0f %%",
-             (unsigned long long)im->serial, im->w, im->h, im->layers, im->levels, im->d.format, im->d.flags, im->d.target, im->is_video ? " video" : "",
-             (unsigned long long)(uintptr_t)im->mem, (unsigned long long)im->L.size, im->dg_n / s, im->dg_bytes / s / 1e6, 100.0 * im->dg_same / im->dg_n);
-    }
-    for (int i = 0; i < g_nlive; i++) { g_live[i]->dg_n = g_live[i]->dg_same = 0; g_live[i]->dg_bytes = 0; }
+    int ms = TEX_LIVE_I32(reup_log_ms, 0);
+    if (ms > 0) pn_vkb_reup_log_print(g_live, (size_t)g_nlive, ms, now_ns(), g_same_skips, g_same_parts, g_same_bytes);
 }
 static bool hot_ok(const vka_img *im) {
     return im && im->mem && im->track && !im->gpu_owned && !im->is_video && !im->astc_transcode && !im->vpool && !im->vbind && !im->vtrack && im->L.size && !vka_nan_on()

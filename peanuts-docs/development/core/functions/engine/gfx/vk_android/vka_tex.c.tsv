@@ -173,3 +173,5 @@ function	tex_uncompress			gone			replaced by crates/rt-vk-backend/src/texture/al
 function	upload_fill		059b59db6c	gone			replaced by upload_all, which handles both tracked and fill uploads and reports recording failure
 function	upload_tracked		059b59db6c	gone			replaced by upload_all, which handles both tracked and fill uploads and reports recording failure
 function	img_edge_ranges			moved	crates/rt-vk-backend/src/texture/upload/tracked.rs::pn_vkb_tex_edges	crates/rt-vk-backend/src/texture/upload/tracked.rs::shared_edges_detect_changed_bytes
+function	reup_cmp			moved	crates/rt-vk-backend/src/texture/reup_log.rs::select_top_reups	crates/rt-vk-backend/src/texture/reup_log.rs::selects_top_16_sorted_and_formats_summary
+branch	if (!pn_mem_sh_use((uint64_t)(uintptr_t)m->v, fence) && pn_mem_switch_on(TEX_LIVE_I32(mem_lifetime, -1), vka_hal_get()->mem_lifetime))	vka_tex_img_samp_rec		gone			replaced by hoisted g_ism_sh_on and g_ism_lt refreshed in vka_tex_feedback

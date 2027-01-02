@@ -11039,6 +11039,21 @@ void pn_vkb_reg_peek(int id,
                      size_t size);
 
 /**
+ * Logs the periodic `DM_VK_REUP_LOG` summary under the caller's texture lock and resets per-image counters.
+ *
+ * # Safety
+ *
+ * When `nlive > 0`, `live` must point to `nlive` valid pointers to live `PnTexImg` instances.
+ */
+void pn_vkb_reup_log_print(vka_img *const *live,
+                           size_t nlive,
+                           int32_t ms,
+                           uint64_t now_ns,
+                           uint64_t same_skips,
+                           uint64_t same_parts,
+                           uint64_t same_bytes);
+
+/**
  * The game registered sampler `id` (with its pool's base) with these parameters. Any thread.
  *
  * # Safety
