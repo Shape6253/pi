@@ -7,33 +7,34 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ENC = REPO / 'engine/gfx/vk_android/vka_enc.c'
+ENC_RS = REPO / 'crates/rt-vk-backend/src/enc.rs'
 
 
 class EncoderRing(unittest.TestCase):
     def setUp(self):
         self.src = ENC.read_text(encoding='utf-8')
+        self.rs = ENC_RS.read_text(encoding='utf-8')
 
-    def body(self, head):
-        i = self.src.index(head)
-        return self.src[i:self.src.index('\n}\n', i)]
+    def body(self, text, head):
+        i = text.index(head)
+        return text[i:text.index('\n    }\n', i)]
 
     def test_room_size(self):
-        m = re.search(r'enum \{ RING_ROOM = (\d+) \};', self.src)
-        self.assertIsNotNone(m, 'RING_ROOM is defined')
+        m = re.search(r'pub const PN_VKB_ENC_RING_ROOM: usize = (\d+);', self.rs)
+        self.assertIsNotNone(m, 'PN_VKB_ENC_RING_ROOM is defined')
         self.assertGreaterEqual(int(m.group(1)), 64, 'room for a driver read of several 16-byte pieces past the last array')
 
     def test_allocation_has_the_room_zeroed(self):
-        up = self.body('static int up(enc_lane *l) {')
-        self.assertIn('malloc(RING + RING_ROOM)', up)
-        self.assertNotIn('malloc(RING)', up)
-        self.assertIn('memset(l->ring + RING, 0, RING_ROOM)', up)
+        alloc = self.body(self.rs, 'fn alloc_ring(&self) -> bool {')
+        self.assertIn('PN_VKB_ENC_RING + PN_VKB_ENC_RING_ROOM', alloc)
+        self.assertIn('alloc_zeroed(layout)', alloc)
 
     def test_records_stay_inside_the_ring(self):
-        # rec_alloc wraps at RING, not at RING + RING_ROOM: the room is never handed to a record
-        alloc = self.body('static void *rec_alloc(uint32_t id, size_t n) {')
-        self.assertIn('if (pos + n > RING) {', alloc)
+        # rec_alloc wraps at PN_VKB_ENC_RING, not at RING + RING_ROOM: the room is never handed to a record
+        alloc = self.body(self.rs, 'fn rec_alloc(&self, id: u32, n: usize, log_stall: bool) -> *mut PnVkbEncHdr {')
+        self.assertIn('if pos + n64 > ring {', alloc)
         self.assertNotIn('RING_ROOM', alloc)
-        self.assertIn('l->ring + t % RING', self.src, 'the encoder thread reads records modulo RING')
+        self.assertIn('ring + t % PN_VKB_ENC_RING', self.src, 'the encoder thread reads records modulo PN_VKB_ENC_RING')
 
 
 if __name__ == '__main__':

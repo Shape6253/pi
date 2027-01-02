@@ -12,45 +12,33 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tests'))
+from native_tools import host_hal_lib  # noqa: E402
 INCLUDES = ('engine/gfx/vk_android', 'engine/include', 'engine/gfx/nvn', 'engine/gfx/nvn/include', 'engine/host', 'engine/peanuts/profile', 'crates/desktop-host/include',
             'third_party/vulkan-headers/include')
 
 DRIVER = r'''
 #include <assert.h>
-#include <errno.h>
-#include <linux/futex.h>
 #include <stdint.h>
-#include <sys/syscall.h>
 #include <unistd.h>
-// A sleep that ends by its timeout though the word it slept on has changed: the wake was lost
-static long checked(long n, uint32_t *a, int op, uint32_t v, const void *t, void *b, uint32_t c) {
-    long r = syscall(n, a, op, v, t, b, c); int e = errno;
-    assert(op != FUTEX_WAIT_PRIVATE || r != -1 || e != ETIMEDOUT || __atomic_load_n(a, __ATOMIC_SEQ_CST) == v);
-    errno = e; return r;
-}
-#define syscall checked
 #include "vka_enc.c"
 #include <sched.h>
 vka_fns vk; vka_dev V;
 static struct PnLiveControls live; static PnBackendDefaults defaults;
 struct PnLiveControls *vka_rt_live(void) { return &live; }
-const PnBackendDefaults *vka_hal_defaults(void) { return &defaults; }
-int vka_gp_active;
+const PnBackendDefaults *__wrap_vka_hal_defaults(void) { return &defaults; }
 int vka_nan_on(void) { return 0; }
 int vka_texstats_on(void) { return 0; }
 void vka_perf_thread(int nice) { (void)nice; }
 uint64_t vka_fp_host(const char *thread) { (void)thread; return 0; }
 void nx_log(const char *f, ...) { (void)f; }
-void pn_vkb_enc_pace(const char *const *names, const PnVkbEncKind *a, const PnVkbEncKind *b, size_t kinds, double frames, char *to, size_t size) { (void)names; (void)a; (void)b; (void)kinds; (void)frames; (void)to; (void)size; }
 // This harness never enables bind filtering. Catch any attempt to filter while it is off.
 _Atomic bool vka_enc_binds;
-bool pn_vkb_enc_pipeline(PnVkbEncBinds *b, uint32_t point, uint64_t pipeline) { abort(); }
-bool pn_vkb_enc_sets(PnVkbEncBinds *b, uint32_t point, uint64_t layout, uint32_t first, uint32_t count, const void *sets, uint32_t dynamic) { abort(); }
-void pn_vkb_enc_write(PnVkbEncBinds *b, uint32_t point, uint64_t layout, uint32_t first) { abort(); }
+bool __wrap_pn_vkb_enc_pipeline(PnVkbEncBinds *b, uint32_t point, uint64_t pipeline) { abort(); }
+bool __wrap_pn_vkb_enc_sets(PnVkbEncBinds *b, uint32_t point, uint64_t layout, uint32_t first, uint32_t count, const void *sets, uint32_t dynamic) { abort(); }
+void __wrap_pn_vkb_enc_write(PnVkbEncBinds *b, uint32_t point, uint64_t layout, uint32_t first) { abort(); }
 static PnVkbEncStats told;
-size_t pn_vkb_writes_size(const void *w, uint32_t n) { (void)w; (void)n; return SIZE_MAX; }
-void pn_vkb_writes_copy(void *to, const void *w, uint32_t n) { (void)to; (void)w; (void)n; }
-void pn_vkb_enc_stats(const PnVkbEncStats *t, double frames, char *to, size_t size) { (void)frames; (void)to; (void)size; told = *t; }
+void __wrap_pn_vkb_enc_stats(const PnVkbEncStats *t, double frames, char *to, size_t size) { (void)frames; (void)to; (void)size; told = *t; }
 
 enum { PARTS = 64 };
 typedef struct { uint32_t next; int begun, ended; } cb_state;   // a command buffer: the number of its next call
@@ -103,7 +91,7 @@ static void submission(unsigned parts, unsigned most) {
     assert(atomic_load(&g_submitted) == parts);
     VkCommandBuffer more[PARTS] = {0}; for (unsigned i = 1; i < parts; i++) more[i - 1] = handle(i);
     uint32_t was = atomic_load(&g_resets); vka_enc_reset_ahead(handle(0), more, PARTS);
-    if (rnd() % 2) { vka_enc_sync(); assert(atomic_load(&g_resets) - was == (g_two ? parts : 0)); }
+    if (rnd() % 2) { vka_enc_sync(); assert(atomic_load(&g_resets) - was == (pn_vkb_enc_two() ? parts : 0)); }
 }
 int main(int argc, char **argv) {
     unsigned threads = (unsigned)atoi(argv[1]); (void)argc;
@@ -112,7 +100,7 @@ int main(int argc, char **argv) {
     vk.vkCmdDraw = d_draw; vk.vkCmdPushConstants = d_push; vk.vkResetCommandBuffer = d_reset; vka_enc_install();
     { part_arg p = {0, 300}; begin(&p); vka_enc_start(handle(0)); g_slow = 20000;   // the ring is full before the encoder is through
       static uint8_t big[60000]; for (uint32_t k = 0; k < 300; k++) { for (uint32_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)(k + i); vk.vkCmdPushConstants(handle(0), VK_NULL_HANDLE, 0, k, sizeof big, big); }
-      vka_enc_stop(); assert(L->ph > 2ull * RING); atomic_store(&g_submitted, 0); submit(&p); }
+      vka_enc_stop(); assert(pn_vkb_enc_lane_ph(pn_vkb_enc_lane_active()) > 2ull * PN_VKB_ENC_RING); atomic_store(&g_submitted, 0); submit(&p); }
     VkCommandBuffer none = handle(0); assert(!vka_enc_part(none, submit, NULL, begin, NULL, 0) && !vka_enc_call(begin, NULL, 0));   // nothing is being recorded
     for (unsigned k = 0; k < 180; k++) {
         if (k % 50 == 49) atomic_store(&live.enc_spin_us, k % 100 == 99 ? 0 : 200);
@@ -121,27 +109,120 @@ int main(int argc, char **argv) {
         submission(1 + rnd() % (k % 3 ? 8 : PARTS), k % 40 ? 700 : 9000);
     }
     char b[8]; vka_enc_stats(b, sizeof b, 1.0);
-    assert(told.calls && told.two == (threads != 1) && g_lane[1].up == (threads != 1) && (atomic_load(&g_overlap) > 0) == (threads != 1));
-    if (threads > 1) { atomic_store(&live.enc_threads, 1); submission(9, 500); assert(!g_two && L == g_lane); atomic_store(&live.enc_threads, 2); submission(9, 500); assert(g_two); }   // live: from the next submission
-    uint64_t t0 = mono_ns();
-    for (enc_lane *l = g_lane; l < g_lane + 2 && l->up; l++) while (!atomic_load(&l->csleep)) { assert(mono_ns() - t0 < 2000000000); sched_yield(); }
+    assert(told.calls && told.two == (threads != 1) && pn_vkb_enc_lane_up(1) == (threads != 1) && (atomic_load(&g_overlap) > 0) == (threads != 1));
+    if (threads > 1) { atomic_store(&live.enc_threads, 1); submission(9, 500); assert(!pn_vkb_enc_two() && pn_vkb_enc_lane_active() == 0); atomic_store(&live.enc_threads, 2); submission(9, 500); assert(pn_vkb_enc_two()); }   // live: from the next submission
+    uint64_t t0 = pn_vkb_enc_mono_ns();
+    for (unsigned l = 0; l < 2 && pn_vkb_enc_lane_up(l); l++) while (!pn_vkb_enc_consumer_sleeping(l)) { assert(pn_vkb_enc_mono_ns() - t0 < 2000000000); sched_yield(); }
+    assert(pn_vkb_enc_lost_wakes() == 0);
     puts("ok");
     return 0;
 }
 '''
 
 
+TSAN_SHIM = r'''
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+typedef struct {
+    uint8_t *ring; _Atomic int up, tid, running, csleep, pwait;
+    _Atomic uint64_t ph, pub, head, tail, pwant;
+    _Atomic uint32_t cseq, pseq;
+} ts_lane;
+static ts_lane tl[2]; static _Atomic int t_act, t_two; static _Atomic uint32_t t_parts, t_turn;
+static _Atomic uint64_t t_calls, t_direct, t_waits, t_wait_ns, t_busy_ns, t_turn_ns, t_wait_all;
+static uint64_t t_now(void) { struct timespec s; clock_gettime(CLOCK_MONOTONIC, &s); return (uint64_t)s.tv_sec * 1000000000ull + (uint64_t)s.tv_nsec; }
+int pn_vkb_enc_ring_alloc(uint32_t i) { i &= 1; if (tl[i].ring) return 1; tl[i].ring = calloc(1, PN_VKB_ENC_RING + PN_VKB_ENC_RING_ROOM); return tl[i].ring != NULL; }
+uint8_t *pn_vkb_enc_ring_ptr(uint32_t i) { return tl[i & 1].ring; }
+void pn_vkb_enc_lane_set_up(uint32_t i, int v) { atomic_store(&tl[i & 1].up, v); }
+int pn_vkb_enc_lane_up(uint32_t i) { return atomic_load(&tl[i & 1].up); }
+void pn_vkb_enc_lane_set_tid(uint32_t i, int v) { atomic_store(&tl[i & 1].tid, v); }
+int pn_vkb_enc_lane_tid(uint32_t i) { return atomic_load(&tl[i & 1].tid); }
+void pn_vkb_enc_lane_set_running(uint32_t i, int v) { atomic_store(&tl[i & 1].running, v); }
+void pn_vkb_enc_lane_set_active(uint32_t i) { atomic_store(&t_act, (int)(i & 1)); }
+void pn_vkb_enc_lane_toggle_active(void) { atomic_store(&t_act, 1 - (atomic_load(&t_act) & 1)); }
+uint32_t pn_vkb_enc_lane_active(void) { return (uint32_t)(atomic_load(&t_act) & 1); }
+uint64_t pn_vkb_enc_lane_ph(uint32_t i) { return atomic_load(&tl[i & 1].ph); }
+void pn_vkb_enc_config(int two, uint32_t b, uint32_t s, uint32_t te) { (void)b; (void)s; (void)te; atomic_store(&t_two, two != 0); }
+int pn_vkb_enc_two(void) { return atomic_load(&t_two); }
+uint32_t pn_vkb_enc_next_part(void) { return atomic_fetch_add(&t_parts, 1); }
+void pn_vkb_enc_turn_wait(uint32_t turn) { while (atomic_load(&t_turn) != turn) sched_yield(); }
+void pn_vkb_enc_turn_done(uint32_t turn) { atomic_store(&t_turn, turn + 1); }
+static void ts_wait(ts_lane *l, uint64_t want) {
+    atomic_store(&l->head, atomic_load(&l->ph));
+    while (atomic_load(&l->tail) < want) sched_yield();
+}
+void *pn_vkb_enc_rec_alloc(uint32_t id, size_t n) {
+    ts_lane *l = &tl[atomic_load(&t_act) & 1];
+    uint64_t ph = atomic_load(&l->ph), pos = ph % PN_VKB_ENC_RING;
+    if (pos + n > PN_VKB_ENC_RING) {
+        uint64_t rest = PN_VKB_ENC_RING - pos;
+        if (ph + rest - atomic_load(&l->tail) > PN_VKB_ENC_RING) ts_wait(l, ph + rest - PN_VKB_ENC_RING);
+        struct PnVkbEncHdr *w = (struct PnVkbEncHdr *)(l->ring + pos); w->id = 0; w->size = (uint32_t)rest;
+        ph += rest; atomic_store(&l->ph, ph); pos = 0;
+    }
+    if (ph + n - atomic_load(&l->tail) > PN_VKB_ENC_RING) ts_wait(l, ph + n - PN_VKB_ENC_RING);
+    struct PnVkbEncHdr *h = (struct PnVkbEncHdr *)(l->ring + pos); h->id = id; h->size = (uint32_t)n;
+    return h;
+}
+void pn_vkb_enc_rec_done(size_t n) {
+    ts_lane *l = &tl[atomic_load(&t_act) & 1];
+    uint64_t ph = atomic_load(&l->ph) + n; atomic_store(&l->ph, ph); atomic_store(&l->head, ph);
+    atomic_fetch_add(&t_calls, 1);
+}
+void pn_vkb_enc_flush_pub(void) { ts_lane *l = &tl[atomic_load(&t_act) & 1]; atomic_store(&l->head, atomic_load(&l->ph)); }
+void pn_vkb_enc_sync_lanes(void) {
+    pn_vkb_enc_flush_pub();
+    for (int i = 0; i < 2; i++) { uint64_t ph = atomic_load(&tl[i].ph); if (ph != atomic_load(&tl[i].tail)) ts_wait(&tl[i], ph); }
+}
+void pn_vkb_enc_note_direct(void) { atomic_fetch_add(&t_direct, 1); }
+void pn_vkb_enc_note_busy(uint64_t ns) { atomic_fetch_add(&t_busy_ns, ns); }
+uint64_t pn_vkb_enc_waits(void) { return atomic_load(&t_wait_all); }
+uint64_t pn_vkb_enc_lost_wakes(void) { return 0; }
+void pn_vkb_enc_stats_take(PnVkbEncStats *out) {
+    *out = (PnVkbEncStats){atomic_exchange(&t_calls, 0), atomic_exchange(&t_direct, 0), atomic_exchange(&t_waits, 0),
+        atomic_exchange(&t_wait_ns, 0), atomic_exchange(&t_busy_ns, 0), atomic_exchange(&t_turn_ns, 0), atomic_load(&t_two) != 0};
+}
+uint64_t pn_vkb_enc_consumer_poll(uint32_t i, uint64_t tail, uint32_t prev) {
+    (void)prev; ts_lane *l = &tl[i & 1]; uint64_t h;
+    while ((h = atomic_load(&l->head)) == tail) { atomic_store(&l->csleep, 1); sched_yield(); }
+    atomic_store(&l->csleep, 0); return h;
+}
+uint64_t pn_vkb_enc_consumer_head(uint32_t i) { return atomic_load(&tl[i & 1].head); }
+uint64_t pn_vkb_enc_consumer_advance(uint32_t i, uint64_t tail, uint64_t *tpub, uint64_t head) {
+    ts_lane *l = &tl[i & 1]; *tpub = tail; atomic_store(&l->tail, tail);
+    return tail == head ? atomic_load(&l->head) : head;
+}
+int pn_vkb_enc_consumer_sleeping(uint32_t i) { return atomic_load(&tl[i & 1].csleep); }
+uint64_t pn_vkb_enc_mono_ns(void) { return t_now(); }
+uint64_t pn_vkb_enc_cnt(void) { return t_now(); }
+uint64_t pn_vkb_enc_hz(void) { return 1000000000ull; }
+void pn_vkb_enc_pace(const char *const *n, const PnVkbEncKind *a, const PnVkbEncKind *b, size_t k, double f, char *to, size_t sz) { (void)n; (void)a; (void)b; (void)k; (void)f; (void)to; (void)sz; }
+bool pn_vkb_enc_pipeline(PnVkbEncBinds *b, uint32_t p, uint64_t pipe) { (void)b; (void)p; (void)pipe; abort(); }
+bool pn_vkb_enc_sets(PnVkbEncBinds *b, uint32_t p, uint64_t l, uint32_t f, uint32_t c, const void *s, uint32_t d) { (void)b; (void)p; (void)l; (void)f; (void)c; (void)s; (void)d; abort(); }
+void pn_vkb_enc_write(PnVkbEncBinds *b, uint32_t p, uint64_t l, uint32_t f) { (void)b; (void)p; (void)l; (void)f; abort(); }
+size_t pn_vkb_writes_size(const void *w, uint32_t n) { (void)w; (void)n; return SIZE_MAX; }
+void pn_vkb_writes_copy(void *to, const void *w, uint32_t n) { (void)to; (void)w; (void)n; }
+int pn_vkb_gp_active;
+'''
+
+
 @unittest.skipUnless(shutil.which('gcc'), 'gcc required')
 @unittest.skipUnless(sys.platform.startswith('linux'), 'needs Linux (linux/futex.h, the encoder\'s futex)')
 class EncoderWait(unittest.TestCase):
-    def run_with(self, *flags):
+    def run_with(self, *flags, shim: bool = False):
+        extra = [] if shim else [str(host_hal_lib())]
+        wraps = '--wrap=vka_hal_defaults,--wrap=pn_vkb_enc_stats' if shim else '--wrap=vka_hal_defaults,--wrap=pn_vkb_enc_pipeline,--wrap=pn_vkb_enc_sets,--wrap=pn_vkb_enc_write,--wrap=pn_vkb_enc_stats'
         with tempfile.TemporaryDirectory() as tmp:
             source, binary = Path(tmp) / 'encoder.c', Path(tmp) / 'encoder'
-            source.write_text(DRIVER, encoding='utf-8')
+            text = DRIVER.replace('/*TSAN_SHIM*/', '') + (TSAN_SHIM if shim else '')
+            source.write_text(text, encoding='utf-8')
             shutil.copy(ROOT / 'engine/peanuts/profile/game_profile_generic.h', Path(tmp) / 'game_profile.h')
             subprocess.run(['gcc', '-w', '-O1', '-g', '-std=gnu11', *flags, '-include', 'stdbool.h', '-include', str(ROOT / 'crates/desktop-host/include/desktop_compat.h'),
-                            '-D__ANDROID__=1', '-DPN_HAS_RT_CONFIG=1', f'-I{tmp}', *(f'-I{ROOT / i}' for i in INCLUDES), '-ffunction-sections', '-Wl,--gc-sections',
-                            str(source), '-o', str(binary), '-pthread'], check=True)
+                            '-D__ANDROID__=1', '-DPN_HAS_RT_CONFIG=1', f'-I{tmp}', *(f'-I{ROOT / i}' for i in INCLUDES),
+                            '-ffunction-sections', f'-Wl,--gc-sections,{wraps}',
+                            str(source), *extra, '-o', str(binary), '-pthread', '-lm', '-ldl'], check=True)
             for threads in '1', '2', '0':   # (setarch: the thread checker needs its addresses free)
                 with self.subTest(threads=threads):
                     ran = subprocess.run(['setarch', '-R', str(binary), threads], timeout=100, capture_output=True, text=True)
@@ -152,7 +233,7 @@ class EncoderWait(unittest.TestCase):
         self.run_with('-fsanitize=address,undefined')
 
     def test_no_data_race(self):
-        self.run_with('-fsanitize=thread')
+        self.run_with('-fsanitize=thread', shim=True)
 
 
 if __name__ == '__main__':

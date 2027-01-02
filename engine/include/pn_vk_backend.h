@@ -534,6 +534,19 @@ extern int g_vattr_clear;
 #define PN_VKB_RC_COUNTED 3
 
 /**
+ * Usable byte capacity of each encoder lane ring.
+ */
+#define PN_VKB_ENC_RING (8 << 20)
+
+/**
+ * Zeroed room past the ring's end that no record uses.
+ *
+ * Qualcomm's driver reads past the end of a call's arrays (`vkCmdBindVertexBuffers2`), so a
+ * record ending at `PN_VKB_ENC_RING` previously read the allocator guard page and faulted.
+ */
+#define PN_VKB_ENC_RING_ROOM 4096
+
+/**
  * A copy brought an image of another scale to the target's by converting it, for the statistics (`DM_RES_SCALE`).
  */
 #define PN_VKB_COPY_RESCALED 8
@@ -5663,6 +5676,14 @@ typedef struct PnVkbShaderFacts {
     int (*compat)(const char*);
 } PnVkbShaderFacts;
 
+/**
+ * Record header at the start of every entry in the encoder ring.
+ */
+typedef struct PnVkbEncHdr {
+    uint32_t id;
+    uint32_t size;
+} PnVkbEncHdr;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -6868,6 +6889,87 @@ bool pn_vkb_rc_done(uint64_t sub,
  * `out` is valid.
  */
 bool pn_vkb_rc_find(uint64_t addr, struct PnVkbRcEntry *out);
+
+int pn_vkb_enc_ring_alloc(uint32_t lane);
+
+uint8_t *pn_vkb_enc_ring_ptr(uint32_t lane);
+
+void pn_vkb_enc_lane_set_up(uint32_t lane, int up);
+
+int pn_vkb_enc_lane_up(uint32_t lane);
+
+void pn_vkb_enc_lane_set_tid(uint32_t lane, int tid);
+
+int pn_vkb_enc_lane_tid(uint32_t lane);
+
+void pn_vkb_enc_lane_set_running(uint32_t lane, int id);
+
+void pn_vkb_enc_lane_set_active(uint32_t lane);
+
+void pn_vkb_enc_lane_toggle_active(void);
+
+uint32_t pn_vkb_enc_lane_active(void);
+
+uint64_t pn_vkb_enc_lane_ph(uint32_t lane);
+
+void pn_vkb_enc_config(int two, uint32_t batch, uint32_t spin_us, uint32_t tail_every);
+
+int pn_vkb_enc_two(void);
+
+uint32_t pn_vkb_enc_next_part(void);
+
+void pn_vkb_enc_turn_wait(uint32_t turn);
+
+void pn_vkb_enc_turn_done(uint32_t turn);
+
+void *pn_vkb_enc_rec_alloc(uint32_t id, size_t n);
+
+void pn_vkb_enc_rec_done(size_t n);
+
+void pn_vkb_enc_flush_pub(void);
+
+void pn_vkb_enc_sync_lanes(void);
+
+void pn_vkb_enc_note_direct(void);
+
+void pn_vkb_enc_note_busy(uint64_t ns);
+
+uint64_t pn_vkb_enc_waits(void);
+
+/**
+ * Count of futex timeouts where the waited word had already changed (must stay 0).
+ */
+uint64_t pn_vkb_enc_lost_wakes(void);
+
+/**
+ * Fills `*out` with the encoder statistics since the last call and resets the per-interval sums.
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for one `PnVkbEncStats`.
+ */
+void pn_vkb_enc_stats_take(struct PnVkbEncStats *out);
+
+uint64_t pn_vkb_enc_consumer_poll(uint32_t lane, uint64_t tail, uint32_t prev_id);
+
+uint64_t pn_vkb_enc_consumer_head(uint32_t lane);
+
+/**
+ * Advances the consumer tail for `lane`, waking the producer when needed.
+ *
+ * # Safety
+ *
+ * `tpub` must be a valid writable pointer to the consumer's last-published tail position.
+ */
+uint64_t pn_vkb_enc_consumer_advance(uint32_t lane, uint64_t tail, uint64_t *tpub, uint64_t head);
+
+int pn_vkb_enc_consumer_sleeping(uint32_t lane);
+
+uint64_t pn_vkb_enc_mono_ns(void);
+
+uint64_t pn_vkb_enc_cnt(void);
+
+uint64_t pn_vkb_enc_hz(void);
 
 /**
  * Only compute pipelines can be elided. Preserve graphics rebind workarounds.

@@ -7,3 +7,13 @@ function	enc_writes_ok		1857cd7c3e	moved	crates/rt-vk-backend/src/exec/writes.rs
 function	info_of		1857cd7c3e	moved	crates/rt-vk-backend/src/exec/writes.rs::names	crates/rt-vk-backend/src/exec/writes.rs::a_copy_stands_alone	
 function	is_img		1857cd7c3e	moved	crates/rt-vk-backend/src/exec/writes.rs::names	crates/rt-vk-backend/src/exec/writes.rs::a_copy_stands_alone	
 function	is_texel		1857cd7c3e	moved	crates/rt-vk-backend/src/exec/writes.rs::names	crates/rt-vk-backend/src/exec/writes.rs::a_copy_stands_alone	
+function	enc_cnt			moved	crates/rt-vk-backend/src/enc.rs::enc_cnt	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved encoder counter clock into rt-vk-backend::enc
+function	enc_hz			moved	crates/rt-vk-backend/src/enc.rs::enc_hz	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved encoder counter frequency into rt-vk-backend::enc
+function	fwait			moved	crates/rt-vk-backend/src/enc.rs::fwait_errno	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved private futex wait into rt-vk-backend::enc
+function	fwake			moved	crates/rt-vk-backend/src/enc.rs::fwake	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved private futex wake into rt-vk-backend::enc
+function	mono_ns			moved	crates/rt-vk-backend/src/enc.rs::mono_ns	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved monotonic clock helper into rt-vk-backend::enc
+function	publish			moved	crates/rt-vk-backend/src/enc.rs::publish	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved ring head publish and wake protocol into rt-vk-backend::enc
+function	spin_over			moved	crates/rt-vk-backend/src/enc.rs::spin_over	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved spin window check into rt-vk-backend::enc
+function	wait_change			moved	crates/rt-vk-backend/src/enc.rs::wait_change	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved WFE/spin wait helper into rt-vk-backend::enc
+function	wait_tail			moved	crates/rt-vk-backend/src/enc.rs::wait_tail	crates/rt-vk-backend/src/enc.rs::spsc_lane_handles_wrap_and_full_ring_without_lost_wake	moved producer tail wait protocol into rt-vk-backend::enc
+branch	if (!ENC_LIVE_BOOL(enc_enabled, 1) || vka_gp_active || vka_nan_on() || vka_texstats_on() || !up(g_lane))	vka_enc_start		gone			replaced by same condition using lane index !up(0) in vka_enc_start

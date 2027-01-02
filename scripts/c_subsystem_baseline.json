@@ -72,10 +72,8 @@
       "platform_exception": "x86_64 desktop replay (testlab level 2): cntvct() and tick_us() without the ARM64 counter"
     },
     "engine/gfx/vk_android/vka_enc.c": {
-      "ceiling": 577,
-      "exception": "upstream/dev intake ba5eb6f58a",
-      "platform_lines": 9,
-      "platform_exception": "x86_64 desktop replay (testlab level 2): wait_change() without WFE, enc_cnt() and the counter frequency without the ARM64 counter"
+      "ceiling": 466,
+      "exception": "upstream/dev intake ba5eb6f58a"
     },
     "engine/gfx/vk_android/vka_exec.c": 1098,
     "engine/gfx/vk_android/vka_fd_alias.h": 46,
