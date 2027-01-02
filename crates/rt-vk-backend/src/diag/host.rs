@@ -7,6 +7,7 @@ mod capture;
 mod conformance;
 mod ctl;
 mod dlss;
+mod enc_ops;
 mod frame_replay;
 mod fsr3;
 mod hal_state;

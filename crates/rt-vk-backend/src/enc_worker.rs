@@ -24,8 +24,11 @@ const E_SUBMIT: u32 = 2;
 const E_RESET: u32 = 3;
 const MAX_KINDS: usize = 128;
 
-const fn align8(n: usize) -> usize {
-    (n + 7) & !7
+const fn checked_align8(n: usize) -> Option<usize> {
+    match n.checked_add(7) {
+        Some(v) => Some(v & !7),
+        None => None,
+    }
 }
 
 /// C-ABI `r_call` record header (`engine/gfx/vk_android/vka_enc.c`).
@@ -231,8 +234,15 @@ pub unsafe extern "C" fn pn_vkb_enc_call_rec(
     if cb.is_null() {
         return 0;
     }
-    let head_size = align8(core::mem::size_of::<CallRec>());
-    let total = head_size.saturating_add(align8(n));
+    let Some(head_size) = checked_align8(core::mem::size_of::<CallRec>()) else {
+        return 0;
+    };
+    let Some(arg_size) = checked_align8(n) else {
+        return 0;
+    };
+    let Some(total) = head_size.checked_add(arg_size) else {
+        return 0;
+    };
     let ptr = pn_vkb_enc_rec_alloc(E_CALL, total);
     if ptr.is_null() {
         return 0;
@@ -278,8 +288,15 @@ pub unsafe extern "C" fn pn_vkb_enc_part_rec(
     if cb.is_null() {
         return 0;
     }
-    let head_size = align8(core::mem::size_of::<CallRec>());
-    let total = head_size.saturating_add(align8(n));
+    let Some(head_size) = checked_align8(core::mem::size_of::<CallRec>()) else {
+        return 0;
+    };
+    let Some(arg_size) = checked_align8(n) else {
+        return 0;
+    };
+    let Some(total) = head_size.checked_add(arg_size) else {
+        return 0;
+    };
     let ptr = pn_vkb_enc_rec_alloc(E_SUBMIT, total);
     if ptr.is_null() {
         return 0;
@@ -307,10 +324,10 @@ pub unsafe extern "C" fn pn_vkb_enc_part_rec(
         pn_vkb_enc_lane_toggle_active();
     }
     // SAFETY: forwarded under the same contract.
-    unsafe { pn_vkb_enc_call_rec(begin, b, n) };
+    let ok = unsafe { pn_vkb_enc_call_rec(begin, b, n) };
     ECB.store(next, Release);
     pn_vkb_enc_flush_pub();
-    1
+    ok
 }
 
 /// Queues `E_RESET` commands on alternating encoder lanes for a completed submission.
@@ -327,7 +344,9 @@ pub unsafe extern "C" fn pn_vkb_enc_reset_ahead_rec(
     if pn_vkb_enc_two() == 0 {
         return;
     }
-    let total = align8(core::mem::size_of::<ValRec>());
+    let Some(total) = checked_align8(core::mem::size_of::<ValRec>()) else {
+        return;
+    };
     let mut i = 0i32;
     while i <= n && !cb.is_null() {
         pn_vkb_enc_lane_set_active((i & 1) as u32);
@@ -392,10 +411,11 @@ mod tests {
 
     #[test]
     fn align8_and_record_headers_match_c_abi() {
-        assert_eq!(align8(0), 0);
-        assert_eq!(align8(1), 8);
-        assert_eq!(align8(8), 8);
-        assert_eq!(align8(9), 16);
+        assert_eq!(checked_align8(0), Some(0));
+        assert_eq!(checked_align8(1), Some(8));
+        assert_eq!(checked_align8(8), Some(8));
+        assert_eq!(checked_align8(9), Some(16));
+        assert_eq!(checked_align8(usize::MAX), None);
         assert_eq!(core::mem::size_of::<CallRec>(), 32);
         assert_eq!(core::mem::size_of::<ValRec>(), 56);
     }

@@ -1,4 +1,4 @@
-"""Runs the command encoder (engine/gfx/vk_android/vka_enc.c, whole) on Linux with a driver that only writes down what it is called with.
+"""Runs the archived command encoder reference (archive/c-reference/engine/gfx/vk_android/vka_enc.c, whole) on Linux with a driver that only writes down what it is called with.
 
 The replay thread's side is driven as vka_exec.c does: submissions of parts of random length. Checked with one and with two encoder threads: every call arrives once,
 in order and with its arguments; two threads are never in the same command pool; the parts are submitted in order; no
@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests'))
 from native_tools import host_hal_lib  # noqa: E402
-INCLUDES = ('engine/gfx/vk_android', 'engine/include', 'engine/gfx/nvn', 'engine/gfx/nvn/include', 'engine/host', 'engine/peanuts/profile', 'crates/desktop-host/include',
+INCLUDES = ('archive/c-reference/engine/gfx/vk_android', 'engine/gfx/vk_android', 'engine/include', 'engine/gfx/nvn', 'engine/gfx/nvn/include', 'engine/host', 'engine/peanuts/profile', 'crates/desktop-host/include',
             'third_party/vulkan-headers/include')
 
 DRIVER = r'''

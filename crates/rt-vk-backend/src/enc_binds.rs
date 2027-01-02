@@ -37,6 +37,20 @@ pub struct PnVkbEncBinds {
     pools: [PnVkbEncPool; 2],
 }
 
+impl PnVkbEncBinds {
+    pub const fn new() -> Self {
+        Self {
+            compute: 0,
+            pools: [PnVkbEncPool {
+                layout: 0,
+                pool: 0,
+                feedback: 0,
+                count: 0,
+            }; 2],
+        }
+    }
+}
+
 /// Only compute pipelines can be elided. Preserve graphics rebind workarounds.
 #[unsafe(no_mangle)]
 pub extern "C" fn pn_vkb_enc_pipeline(b: &mut PnVkbEncBinds, point: u32, pipeline: u64) -> bool {
