@@ -216,6 +216,17 @@ struct Shadow {
     first_protect_calls: u64,
     reprotect_calls: u64,
     protect_batches: u64,
+    protect_chunks: u64,
+    protect_skipped_hot: u64,
+    protect_fault_run_clean: u64,
+    guest_write_calls: u64,
+    guest_write_merge_calls: u64,
+    mp_ro_calls: u64,
+    mp_ro_pages: u64,
+    mp_ro_ns: u64,
+    mp_rw_calls: u64,
+    mp_rw_pages: u64,
+    mp_rw_ns: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +250,17 @@ struct ShadowWindow {
     first_protect_calls: u64,
     reprotect_calls: u64,
     protect_batches: u64,
+    protect_chunks: u64,
+    protect_skipped_hot: u64,
+    protect_fault_run_clean: u64,
+    guest_write_calls: u64,
+    guest_write_merge_calls: u64,
+    mp_ro_calls: u64,
+    mp_ro_pages: u64,
+    mp_ro_ns: u64,
+    mp_rw_calls: u64,
+    mp_rw_pages: u64,
+    mp_rw_ns: u64,
 }
 
 fn format_shadow_line(w: ShadowWindow) -> String {
@@ -255,7 +277,7 @@ fn format_shadow_line(w: ShadowWindow) -> String {
         0.0
     };
     format!(
-        "shadow pool ({:.1} s): slabs={} syncs={} fast_skips={} ({each:.1} slabs a sync) pages_copied={} hot_chunks={} untracked={} unclean={} first_protect={} reprotect={} batches={}; a frame: copied {:.2} MB, sync {:.2} ms (span {:.2} check {:.2} protect {:.2} cmp {:.2} copy {:.2} flush {:.2})",
+        "shadow pool ({:.1} s): slabs={} syncs={} fast_skips={} ({each:.1} slabs a sync) pages_copied={} hot_chunks={} untracked={} unclean={} first_protect={} reprotect={} batches={} chunks={} skip_hot={} fr_clean={} gwrite={} gmerge={}; mp ro={}/{}p rw={}/{}p; a frame: copied {:.2} MB, sync {:.2} ms (span {:.2} check {:.2} protect {:.2} cmp {:.2} copy {:.2} flush {:.2}; mp ro {:.2} rw {:.2})",
         w.seconds,
         w.slabs,
         w.synced,
@@ -267,6 +289,15 @@ fn format_shadow_line(w: ShadowWindow) -> String {
         w.first_protect_calls,
         w.reprotect_calls,
         w.protect_batches,
+        w.protect_chunks,
+        w.protect_skipped_hot,
+        w.protect_fault_run_clean,
+        w.guest_write_calls,
+        w.guest_write_merge_calls,
+        w.mp_ro_calls,
+        w.mp_ro_pages,
+        w.mp_rw_calls,
+        w.mp_rw_pages,
         a_frame(w.copied.wrapping_shl(12) as f64),
         a_frame(w.ns as f64),
         a_frame(w.span_ns as f64),
@@ -275,6 +306,8 @@ fn format_shadow_line(w: ShadowWindow) -> String {
         a_frame(w.cmp_ns as f64),
         a_frame(w.copy_ns as f64),
         a_frame(w.flush_ns as f64),
+        a_frame(w.mp_ro_ns as f64),
+        a_frame(w.mp_rw_ns as f64),
     )
 }
 
@@ -374,6 +407,7 @@ impl Window {
             );
         }
         let detail = crate::memory::shadow::stats();
+        let mp = rt_memory::dirty::mp_split_stats();
         let now = Shadow {
             seen: true,
             syncs,
@@ -390,6 +424,17 @@ impl Window {
             first_protect_calls: detail.first_protect_calls,
             reprotect_calls: detail.reprotect_calls,
             protect_batches: detail.protect_batches,
+            protect_chunks: detail.protect_chunks,
+            protect_skipped_hot: detail.protect_skipped_hot,
+            protect_fault_run_clean: detail.protect_fault_run_clean,
+            guest_write_calls: detail.guest_write_calls,
+            guest_write_merge_calls: detail.guest_write_merge_calls,
+            mp_ro_calls: mp.ro_calls,
+            mp_ro_pages: mp.ro_pages,
+            mp_ro_ns: mp.ro_ns,
+            mp_rw_calls: mp.rw_calls,
+            mp_rw_pages: mp.rw_pages,
+            mp_rw_ns: mp.rw_ns,
         };
         if !self.shadow.seen {
             // the first window counts from here, not from the start of the process
@@ -422,6 +467,23 @@ impl Window {
                     .wrapping_sub(before.first_protect_calls),
                 reprotect_calls: now.reprotect_calls.wrapping_sub(before.reprotect_calls),
                 protect_batches: now.protect_batches.wrapping_sub(before.protect_batches),
+                protect_chunks: now.protect_chunks.wrapping_sub(before.protect_chunks),
+                protect_skipped_hot: now
+                    .protect_skipped_hot
+                    .wrapping_sub(before.protect_skipped_hot),
+                protect_fault_run_clean: now
+                    .protect_fault_run_clean
+                    .wrapping_sub(before.protect_fault_run_clean),
+                guest_write_calls: now.guest_write_calls.wrapping_sub(before.guest_write_calls),
+                guest_write_merge_calls: now
+                    .guest_write_merge_calls
+                    .wrapping_sub(before.guest_write_merge_calls),
+                mp_ro_calls: now.mp_ro_calls.wrapping_sub(before.mp_ro_calls),
+                mp_ro_pages: now.mp_ro_pages.wrapping_sub(before.mp_ro_pages),
+                mp_ro_ns: now.mp_ro_ns.wrapping_sub(before.mp_ro_ns),
+                mp_rw_calls: now.mp_rw_calls.wrapping_sub(before.mp_rw_calls),
+                mp_rw_pages: now.mp_rw_pages.wrapping_sub(before.mp_rw_pages),
+                mp_rw_ns: now.mp_rw_ns.wrapping_sub(before.mp_rw_ns),
             });
             say!("{line}");
         }
@@ -567,10 +629,21 @@ mod tests {
             first_protect_calls: 300,
             reprotect_calls: 1700,
             protect_batches: 900,
+            protect_chunks: 2000,
+            protect_skipped_hot: 4,
+            protect_fault_run_clean: 120,
+            guest_write_calls: 50,
+            guest_write_merge_calls: 10,
+            mp_ro_calls: 1000,
+            mp_ro_pages: 12000,
+            mp_ro_ns: 1_100_000_000,
+            mp_rw_calls: 700,
+            mp_rw_pages: 8000,
+            mp_rw_ns: 400_000_000,
         });
         assert_eq!(
             line,
-            "shadow pool (5.0 s): slabs=4050 syncs=1000 fast_skips=900 (0.9 slabs a sync) pages_copied=256 hot_chunks=2 untracked=0 unclean=4200 first_protect=300 reprotect=1700 batches=900; a frame: copied 0.01 MB, sync 22.00 ms (span 1.00 check 2.00 protect 15.00 cmp 1.50 copy 2.50 flush 0.50)"
+            "shadow pool (5.0 s): slabs=4050 syncs=1000 fast_skips=900 (0.9 slabs a sync) pages_copied=256 hot_chunks=2 untracked=0 unclean=4200 first_protect=300 reprotect=1700 batches=900 chunks=2000 skip_hot=4 fr_clean=120 gwrite=50 gmerge=10; mp ro=1000/12000p rw=700/8000p; a frame: copied 0.01 MB, sync 22.00 ms (span 1.00 check 2.00 protect 15.00 cmp 1.50 copy 2.50 flush 0.50; mp ro 11.00 rw 4.00)"
         );
     }
 }

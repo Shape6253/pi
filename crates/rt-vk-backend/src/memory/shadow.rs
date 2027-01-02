@@ -43,6 +43,7 @@ const CHUNK_PAGES: usize = 64;
 const CHUNK: usize = CHUNK_PAGES * PAGE;
 const HOT_AFTER: u32 = 4;
 const COOL_AFTER: u32 = 60;
+const COOL_MAX: u32 = 600;
 /// A longer read has no known end.
 const LONGEST_READ: u64 = 16 << 20;
 
@@ -100,6 +101,11 @@ pub struct Stats {
     pub first_protect_calls: u64,
     pub reprotect_calls: u64,
     pub protect_batches: u64,
+    pub protect_chunks: u64,
+    pub protect_skipped_hot: u64,
+    pub protect_fault_run_clean: u64,
+    pub guest_write_calls: u64,
+    pub guest_write_merge_calls: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -110,7 +116,7 @@ enum ProtectKind {
     Dirty(u64),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Chunk {
     /// Pages the GPU reads, and those whose copy has been made.
     active: u64,
@@ -120,6 +126,10 @@ struct Chunk {
     hot: bool,
     /// Submissions in a row: that found it written, or, of a hot one, since it became so.
     streak: u32,
+    /// Submissions a hot chunk stays unprotected before being tried again (`COOL_AFTER` ..= `COOL_MAX`).
+    cool_limit: u32,
+    /// Set on cooldown until the chunk is either re-promoted hot (doubles `cool_limit`) or seen clean (resets).
+    cooled_pending: bool,
     /// The last submission it was looked at for.
     epoch: u64,
     /// The newest of its pages' `written`.
@@ -128,6 +138,41 @@ struct Chunk {
     ///
     /// shortcut: kept until the slab goes, though no shader may write there any more; costs its size and one more copy a sync.
     common: Vec<u8>,
+}
+
+impl Default for Chunk {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            synced: 0,
+            stamp: None,
+            hot: false,
+            streak: 0,
+            cool_limit: COOL_AFTER,
+            cooled_pending: false,
+            epoch: 0,
+            written: 0,
+            common: Vec::new(),
+        }
+    }
+}
+
+impl Chunk {
+    fn promote_hot(&mut self) {
+        self.hot = true;
+        self.streak = 0;
+        self.stamp = None;
+        if self.cooled_pending {
+            self.cool_limit = (self.cool_limit.saturating_mul(2)).min(COOL_MAX);
+            self.cooled_pending = false;
+        }
+    }
+
+    fn reset_cool(&mut self) {
+        self.streak = 0;
+        self.cooled_pending = false;
+        self.cool_limit = COOL_AFTER;
+    }
 }
 
 struct Slab {
@@ -154,6 +199,8 @@ struct Slab {
     clean: Option<u64>,
     /// The latest epoch in which `s.clean` fast-skipped the entire slab, so dirty chunks reset `streak` on the next visit.
     last_clean_epoch: u64,
+    /// True when at least one chunk in this slab has `cooled_pending` set, so fast-skip can reset it once.
+    has_cooled_pending: bool,
 }
 
 // SAFETY: `mapped` lives as long as the slab; `span` is only handed back to the tracker.
@@ -211,6 +258,11 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
         first_protect_calls: 0,
         reprotect_calls: 0,
         protect_batches: 0,
+        protect_chunks: 0,
+        protect_skipped_hot: 0,
+        protect_fault_run_clean: 0,
+        guest_write_calls: 0,
+        guest_write_merge_calls: 0,
     },
 });
 
@@ -283,13 +335,14 @@ impl PnVkbShadowHost {
         }
     }
 
-    /// A slab's bytes into the guest's mapped pages.
-    fn write_guest(&self, at: usize, from: *const u8, len: usize) {
+    /// A slab's bytes into the guest's mapped pages. Returns the number of `guest_write` calls issued.
+    fn write_guest(&self, at: usize, from: *const u8, len: usize) -> u64 {
         // SAFETY: as `read_guest`.
         unsafe {
             (self.guest_write)(without_provenance_mut(at), len);
             if (self.guest_unmapped)(at, len) == 0 {
-                return copy_nonoverlapping(from, with_exposed_provenance_mut(at), len);
+                copy_nonoverlapping(from, with_exposed_provenance_mut(at), len);
+                return 1;
             }
             let mut done = 0;
             while done < len {
@@ -301,27 +354,30 @@ impl PnVkbShadowHost {
                 }
                 done += part;
             }
+            1
         }
     }
 
     /// The words of a slab that are no longer as in `common` into the guest's mapped pages, and into `common`. `at`: the guest's
-    /// address of both, on a word, as is their length.
+    /// address of both, on a word, as is their length. Returns the number of `guest_write` calls issued.
     ///
     /// Reads each page of `from` at most once (a later GPU write may be in flight), buffers changed mapped pages into `buf`,
     /// breaks `guest_write` runs on unchanged or unmapped pages, and merges words from the buffered snapshot.
-    fn merge_guest(&self, at: usize, from: *const u8, common: &mut [u8], buf: &mut Vec<u8>) {
+    fn merge_guest(&self, at: usize, from: *const u8, common: &mut [u8], buf: &mut Vec<u8>) -> u64 {
         if buf.len() < common.len() {
             buf.resize(common.len(), 0);
         }
+        let mut calls = 0u64;
         let mut done = 0;
         let mut run_start = 0usize;
         let mut run_off = 0usize;
         let mut run_len = 0usize;
-        let flush_run =
+        let mut flush_run =
             |run_start: usize, run_off: usize, run_len: usize, buf: &[u8], common: &mut [u8]| {
                 if run_len == 0 {
                     return;
                 }
+                calls += 1;
                 // SAFETY: every page in `[run_start, run_start + run_len)` passed `guest_unmapped == 0`.
                 unsafe { (self.guest_write)(without_provenance_mut(run_start), run_len) };
                 let mut off = 0;
@@ -367,6 +423,7 @@ impl PnVkbShadowHost {
             done += len;
         }
         flush_run(run_start, run_off, run_len, buf, common);
+        calls
     }
 
     /// Whether mapped guest memory at `[at, at + expected.len())` equals `expected`. Returns `false` if any page in the range
@@ -573,6 +630,35 @@ struct Sync<'a> {
 }
 
 impl Sync<'_> {
+    /// Filters `candidates` by comparing guest pages against `common` or coherent+cached `mapped`.
+    fn filter_equal_pages(&self, s: &Slab, c: usize, mut candidates: u64) -> u64 {
+        let base = c * CHUNK_PAGES;
+        let mut check = candidates;
+        while check != 0 {
+            let p = check.trailing_zeros() as usize;
+            check &= check - 1;
+            if s.written[base + p] > self.done {
+                continue;
+            }
+            let start = (base + p) * PAGE;
+            let plen = PAGE.min(s.hi - s.lo - start);
+            let equal = if !s.chunks[c].common.is_empty() {
+                let expected = &s.chunks[c].common[start % CHUNK..][..plen];
+                self.host.guest_equals_page(s.lo + start, expected)
+            } else if s.coherent && s.cached {
+                // SAFETY: `start..start + plen` lies inside the mapped, coherent, host-cached slab.
+                let expected = unsafe { std::slice::from_raw_parts(s.mapped.add(start), plen) };
+                self.host.guest_equals_page(s.lo + start, expected)
+            } else {
+                false
+            };
+            if equal {
+                candidates &= !(1 << p);
+            }
+        }
+        candidates
+    }
+
     fn slab(&mut self, s: &mut Slab) {
         if s.span_gen != self.index_gen {
             let t0 = Instant::now();
@@ -594,6 +680,14 @@ impl Sync<'_> {
         let is_clean = clean_key.is_some() && s.clean == clean_key;
         if is_clean {
             s.last_clean_epoch = self.epoch;
+            if s.has_cooled_pending {
+                for chunk in &mut s.chunks {
+                    if chunk.cooled_pending {
+                        chunk.reset_cool();
+                    }
+                }
+                s.has_cooled_pending = false;
+            }
             self.stats.skipped += 1;
             return;
         }
@@ -636,14 +730,18 @@ impl Sync<'_> {
             let new = s.chunks[c].epoch != self.epoch;
             let chunk = &mut s.chunks[c];
             if chunk.epoch < last_clean_epoch && !chunk.hot {
-                chunk.streak = 0;
+                chunk.reset_cool();
             }
             if chunk.hot {
                 if new {
                     chunk.streak += 1;
-                    if chunk.streak >= COOL_AFTER {
-                        (chunk.hot, chunk.streak) = (false, 0);
+                    if chunk.streak >= chunk.cool_limit {
+                        chunk.hot = false;
+                        chunk.streak = 0;
+                        chunk.cooled_pending = true;
+                        s.has_cooled_pending = true;
                         self.stats.reprotect_calls += 1;
+                        self.stats.protect_chunks += 1;
                         self.protect_ranges.push((at, len));
                         self.protect_chunks
                             .push((c, ProtectKind::CoolDown, new, active, 0));
@@ -658,6 +756,7 @@ impl Sync<'_> {
             let Some(stamp) = chunk.stamp else {
                 chunk.streak = 0;
                 self.stats.first_protect_calls += 1;
+                self.stats.protect_chunks += 1;
                 self.protect_ranges.push((at, len));
                 self.protect_chunks
                     .push((c, ProtectKind::First, new, active, 0));
@@ -670,13 +769,30 @@ impl Sync<'_> {
                 unsafe { dirty::pn_mem_dirty_since_span(s.span, from, len, stamp) } != 0;
             if !any_dirty {
                 if new {
-                    chunk.streak = 0;
+                    chunk.reset_cool();
                 }
                 self.protect_chunks
                     .push((c, ProtectKind::CopyOnly, new, active, missing));
                 continue;
             }
+            // Skip double-mprotect (RO then RW) when the next dirty submission promotes to hot.
+            // If bytes still match, fall through to normal protect + re-verify (TOCTOU-safe).
+            if chunk.streak.saturating_add(u32::from(new)) >= HOT_AFTER
+                && (!chunk.common.is_empty() || (s.coherent && s.cached))
+            {
+                // SAFETY: `s.span` is valid at the current index generation.
+                let dirty = unsafe { dirty::mask_since_span(s.span, from, len, stamp) };
+                let pre = self.filter_equal_pages(s, c, active & dirty & !missing);
+                if pre != 0 {
+                    s.chunks[c].promote_hot();
+                    self.stats.protect_skipped_hot += 1;
+                    self.protect_chunks
+                        .push((c, ProtectKind::CopyOnly, new, active, active));
+                    continue;
+                }
+            }
             self.stats.reprotect_calls += 1;
+            self.stats.protect_chunks += 1;
             self.protect_ranges.push((at, len));
             self.protect_chunks
                 .push((c, ProtectKind::Dirty(stamp), new, active, missing));
@@ -720,46 +836,22 @@ impl Sync<'_> {
                     // Read dirty mask BEFORE storing `next_stamp`.
                     // SAFETY: `s.span` is valid at the current index generation.
                     let dirty = unsafe { dirty::mask_since_span(s.span, from, len, old_stamp) };
-                    let base = c * CHUNK_PAGES;
                     let mut candidates = active & dirty & !missing;
                     if next_stamp.is_some() {
-                        let mut check = candidates;
-                        while check != 0 {
-                            let p = check.trailing_zeros() as usize;
-                            check &= check - 1;
-                            if s.written[base + p] > self.done {
-                                continue;
-                            }
-                            let start = (base + p) * PAGE;
-                            let plen = PAGE.min(s.hi - s.lo - start);
-                            let equal = if !s.chunks[c].common.is_empty() {
-                                let expected = &s.chunks[c].common[start % CHUNK..][..plen];
-                                self.host.guest_equals_page(s.lo + start, expected)
-                            } else if s.coherent && s.cached {
-                                // SAFETY: `start..start + plen` lies inside the mapped, coherent, host-cached slab.
-                                let expected = unsafe {
-                                    std::slice::from_raw_parts(s.mapped.add(start), plen)
-                                };
-                                self.host.guest_equals_page(s.lo + start, expected)
-                            } else {
-                                false
-                            };
-                            if equal {
-                                candidates &= !(1 << p);
-                            }
-                        }
+                        candidates = self.filter_equal_pages(s, c, candidates);
                     }
                     let chunk = &mut s.chunks[c];
                     if candidates == 0 {
                         chunk.stamp = next_stamp;
+                        self.stats.protect_fault_run_clean += 1;
                         if new {
-                            chunk.streak = 0;
+                            chunk.reset_cool();
                         }
                         self.copy(s, c, missing);
                     } else {
                         chunk.streak += u32::from(new);
                         if chunk.streak >= HOT_AFTER {
-                            (chunk.hot, chunk.streak, chunk.stamp) = (true, 0, None);
+                            chunk.promote_hot();
                             // Release the pages that were just re-protected for comparison so the hot chunk does not take an extra fault.
                             dirty::pn_mem_dirty_before_write(from.cast_mut(), len);
                         } else {
@@ -963,16 +1055,19 @@ impl Pool {
                     // SAFETY: inside the slab, as whole words of it are.
                     let slab = |at: usize| unsafe { s.mapped.add(at) };
                     if common.is_empty() {
-                        host.write_guest(s.lo + at, slab(at), end - at);
+                        self.stats.guest_write_calls +=
+                            host.write_guest(s.lo + at, slab(at), end - at);
                     } else {
                         let words = at & !3..end.next_multiple_of(4);
                         let common = &mut common[words.start - c * CHUNK..words.end - c * CHUNK];
-                        host.merge_guest(
+                        let n = host.merge_guest(
                             s.lo + words.start,
                             slab(words.start),
                             common,
                             &mut self.merge_buf,
                         );
+                        self.stats.guest_write_calls += n;
+                        self.stats.guest_write_merge_calls += n;
                     }
                     at = end;
                 }
@@ -1113,6 +1208,7 @@ pub fn alloc(lo: usize, hi: usize, cached: bool) -> Option<Segment> {
         epoch: 0,
         clean: None,
         last_clean_epoch: 0,
+        has_cooled_pending: false,
     };
     host.read_guest(slab.mapped, lo, len);
     let flushed = if coherent {
@@ -1304,6 +1400,7 @@ pub fn reset() {
     for s in &mut pool().slabs {
         s.clean = None;
         s.last_clean_epoch = 0;
+        s.has_cooled_pending = false;
         s.written.fill(0);
         for chunk in &mut s.chunks {
             (chunk.synced, chunk.stamp, chunk.written) = (0, None, 0);

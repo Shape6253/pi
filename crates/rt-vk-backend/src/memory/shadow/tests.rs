@@ -1057,3 +1057,159 @@ fn merge_guest_batches_contiguous_changed_mapped_runs_from_single_read() {
     // SAFETY: `guest_ptr` came from `memory()`.
     unsafe { libc::munmap(guest_ptr.cast(), LEN) };
 }
+
+#[test]
+fn hot_promotion_skips_double_mprotect_when_bytes_differ() {
+    let m = Memory::new_coherent_cached();
+    m.track();
+    let p = page();
+    super::read(m.at(0), 2 * p as u64);
+    assert_eq!(next().0, 2 * pages_of(), "initial sync");
+
+    for value in 1..HOT_AFTER {
+        m.write(0, value as u8);
+        assert_eq!(next().0, pages_of());
+    }
+    assert_eq!(stats().hot_chunks, 0);
+
+    let before = stats();
+    let mp_before = dirty::mp_split_stats();
+    m.write(0, 0xaa);
+    let copied = next().0;
+    let after = stats();
+    let mp_after = dirty::mp_split_stats();
+
+    assert_eq!(
+        copied,
+        2 * pages_of(),
+        "promoted hot chunk copies active pages"
+    );
+    assert_eq!(after.hot_chunks, 1);
+    assert_eq!(after.protect_skipped_hot - before.protect_skipped_hot, 1);
+    assert_eq!(after.protect_batches, before.protect_batches);
+    assert_eq!(after.reprotect_calls, before.reprotect_calls);
+    assert_eq!(after.protect_chunks, before.protect_chunks);
+    assert_eq!(mp_after.ro_calls, mp_before.ro_calls);
+    assert_eq!(m.slab(0), 0xaa);
+}
+
+#[test]
+fn hot_precheck_falls_through_when_dirty_bytes_match() {
+    let m = Memory::new_coherent_cached();
+    m.track();
+    let p = page();
+    super::read(m.at(0), 2 * p as u64);
+    assert_eq!(next().0, 2 * pages_of(), "initial sync");
+
+    for value in 1..HOT_AFTER {
+        m.write(0, value as u8);
+        assert_eq!(next().0, pages_of());
+    }
+    assert_eq!(stats().hot_chunks, 0);
+
+    // Mark page 0 dirty via before_write without modifying any bytes.
+    dirty::pn_mem_dirty_before_write(m.guest.cast(), p);
+
+    let before = stats();
+    let mp_before = dirty::mp_split_stats();
+    let copied = next().0;
+    let after = stats();
+    let mp_after = dirty::mp_split_stats();
+
+    assert_eq!(copied, 0);
+    assert_eq!(
+        after.hot_chunks, 0,
+        "matching bytes must not falsely promote"
+    );
+    assert_eq!(after.protect_skipped_hot, before.protect_skipped_hot);
+    assert_eq!(after.protect_chunks - before.protect_chunks, 1);
+    assert_eq!(after.protect_batches - before.protect_batches, 1);
+    assert_eq!(
+        after.protect_fault_run_clean - before.protect_fault_run_clean,
+        1
+    );
+    assert!(mp_after.ro_calls > mp_before.ro_calls);
+}
+
+#[test]
+fn cool_limit_doubles_up_to_cap_and_resets_on_clean() {
+    let m = Memory::new_coherent_cached();
+    m.track();
+    let p = page();
+    super::read(m.at(0), p as u64);
+    assert_eq!(next().0, pages_of(), "initial sync");
+
+    // First hot promotion uses default COOL_AFTER (60).
+    for value in 1..=HOT_AFTER {
+        m.write(0, value as u8);
+        let _ = next();
+    }
+    assert_eq!(stats().hot_chunks, 1);
+    assert_eq!(super::pool().slabs[0].chunks[0].cool_limit, COOL_AFTER);
+
+    for expected in [120u32, 240, 480, 600, 600] {
+        let limit = super::pool().slabs[0].chunks[0].cool_limit;
+        for _ in 0..limit {
+            let _ = next();
+        }
+        assert_eq!(stats().hot_chunks, 0, "cooled after {limit} submissions");
+        assert!(super::pool().slabs[0].chunks[0].cooled_pending);
+
+        // Immediately dirty for HOT_AFTER submissions to trigger backoff doubling.
+        for value in 1..=HOT_AFTER {
+            m.write(0, (value + 0x20) as u8);
+            let _ = next();
+        }
+        assert_eq!(stats().hot_chunks, 1);
+        assert_eq!(super::pool().slabs[0].chunks[0].cool_limit, expected);
+        assert!(!super::pool().slabs[0].chunks[0].cooled_pending);
+    }
+
+    // Cool down once more, then leave clean for one submission to reset cool_limit.
+    for _ in 0..COOL_MAX {
+        let _ = next();
+    }
+    assert_eq!(stats().hot_chunks, 0);
+    assert!(super::pool().slabs[0].chunks[0].cooled_pending);
+    let _ = next();
+    assert_eq!(super::pool().slabs[0].chunks[0].cool_limit, COOL_AFTER);
+    assert!(!super::pool().slabs[0].chunks[0].cooled_pending);
+}
+
+#[test]
+fn split_mp_and_guest_write_counters_increment() {
+    let m = Memory::new_coherent_cached();
+    m.track();
+    let p = page();
+    let mp0 = dirty::mp_split_stats();
+    let s0 = stats();
+
+    super::read(m.at(0), 2 * p as u64);
+    let _ = next();
+    let mp1 = dirty::mp_split_stats();
+    assert!(mp1.ro_calls > mp0.ro_calls);
+    assert!(mp1.ro_pages > mp0.ro_pages);
+
+    // Plain GPU writeback increments guest_write_calls (not guest_write_merge_calls) and rw_calls.
+    super::begin();
+    super::write(m.at(0), 16);
+    assert!(super::commit(1));
+    m.gpu_writes(0, 0x31, 16);
+    super::done(1);
+    let s1 = stats();
+    let mp2 = dirty::mp_split_stats();
+    assert_eq!(s1.guest_write_calls - s0.guest_write_calls, 1);
+    assert_eq!(s1.guest_write_merge_calls - s0.guest_write_merge_calls, 0);
+    assert!(mp2.rw_calls > mp1.rw_calls);
+    assert!(mp2.rw_pages > mp1.rw_pages);
+
+    // Store writeback uses merge_guest and increments both counters.
+    super::begin();
+    super::store(m.at(p), 16);
+    assert!(super::commit(2));
+    m.gpu_writes(p, 0x42, 16);
+    super::done(2);
+    let s2 = stats();
+    assert_eq!(s2.guest_write_calls - s1.guest_write_calls, 1);
+    assert_eq!(s2.guest_write_merge_calls - s1.guest_write_merge_calls, 1);
+}

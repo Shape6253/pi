@@ -123,6 +123,12 @@ pub(super) struct Calls {
     pub calls: AtomicU64,
     pub pages: AtomicU64,
     pub ns: AtomicU64,
+    pub ro_calls: AtomicU64,
+    pub ro_pages: AtomicU64,
+    pub ro_ns: AtomicU64,
+    pub rw_calls: AtomicU64,
+    pub rw_pages: AtomicU64,
+    pub rw_ns: AtomicU64,
     pub failed: AtomicU64,
     pub errno: AtomicI32,
     pub at: AtomicUsize,
@@ -134,6 +140,12 @@ pub(super) static CALLS: Calls = Calls {
     calls: AtomicU64::new(0),
     pages: AtomicU64::new(0),
     ns: AtomicU64::new(0),
+    ro_calls: AtomicU64::new(0),
+    ro_pages: AtomicU64::new(0),
+    ro_ns: AtomicU64::new(0),
+    rw_calls: AtomicU64::new(0),
+    rw_pages: AtomicU64::new(0),
+    rw_ns: AtomicU64::new(0),
     failed: AtomicU64::new(0),
     errno: AtomicI32::new(0),
     at: AtomicUsize::new(0),
@@ -243,10 +255,20 @@ pub(super) fn change(at: usize, len: usize, protection: c_int) -> c_int {
         CALLS.protection.store(protection, SeqCst);
         CALLS.failed.fetch_add(1, SeqCst);
     }
-    CALLS.ns.fetch_add(now().wrapping_sub(start), Relaxed);
+    let elapsed = now().wrapping_sub(start);
+    let pages = (len >> PAGE_SHIFT.load(Relaxed)) as u64;
+    CALLS.ns.fetch_add(elapsed, Relaxed);
     CALLS.calls.fetch_add(1, Relaxed);
-    let pages = len >> PAGE_SHIFT.load(Relaxed);
-    CALLS.pages.fetch_add(pages as u64, Relaxed);
+    CALLS.pages.fetch_add(pages, Relaxed);
+    if protection & libc::PROT_WRITE != 0 {
+        CALLS.rw_ns.fetch_add(elapsed, Relaxed);
+        CALLS.rw_calls.fetch_add(1, Relaxed);
+        CALLS.rw_pages.fetch_add(pages, Relaxed);
+    } else {
+        CALLS.ro_ns.fetch_add(elapsed, Relaxed);
+        CALLS.ro_calls.fetch_add(1, Relaxed);
+        CALLS.ro_pages.fetch_add(pages, Relaxed);
+    }
     error
 }
 

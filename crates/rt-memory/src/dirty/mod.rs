@@ -1028,6 +1028,28 @@ pub unsafe extern "C" fn pn_mem_dirty_mp_stats(calls: *mut u64, pages: *mut u64,
     }
 }
 
+/// Split of `mprotect` counters between read-only (`PROT_READ`) and writable (`PROT_READ | PROT_WRITE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MpSplitStats {
+    pub ro_calls: u64,
+    pub ro_pages: u64,
+    pub ro_ns: u64,
+    pub rw_calls: u64,
+    pub rw_pages: u64,
+    pub rw_ns: u64,
+}
+
+pub fn mp_split_stats() -> MpSplitStats {
+    MpSplitStats {
+        ro_calls: CALLS.ro_calls.load(Relaxed),
+        ro_pages: CALLS.ro_pages.load(Relaxed),
+        ro_ns: CALLS.ro_ns.load(Relaxed),
+        rw_calls: CALLS.rw_calls.load(Relaxed),
+        rw_pages: CALLS.rw_pages.load(Relaxed),
+        rw_ns: CALLS.rw_ns.load(Relaxed),
+    }
+}
+
 /// How many of them failed, and the last one's `errno`.
 ///
 /// # Safety
