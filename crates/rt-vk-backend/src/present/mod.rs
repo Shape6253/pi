@@ -36,6 +36,9 @@ pub use guest_ext::{
     PnVkbVkAppInfo, PnVkbVkExtension, pn_vkb_guest_app_info, pn_vkb_guest_extension,
     pn_vkb_guest_extensions, pn_vkb_guest_title,
 };
+pub use guest_wsi::{
+    PnVkbMemType, pn_vkb_guest_copy_images, pn_vkb_guest_frame_time, pn_vkb_guest_pick_mem_type,
+};
 pub use options::{
     PnVkbPresentOptions, pn_vkb_present_fsr_wanted, pn_vkb_present_options,
     pn_vkb_present_overlay_visible, pn_vkb_present_pretransform,

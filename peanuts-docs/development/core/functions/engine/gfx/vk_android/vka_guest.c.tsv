@@ -10,3 +10,4 @@ function	tr_vkFreeCommandBuffers			moved	crates/rt-vk-backend/src/guest_commands
 function	tr_vkResetCommandPool			moved	crates/rt-vk-backend/src/guest_commands.rs::reset_pool	crates/rt-vk-backend/src/guest_commands.rs::guest_command_lifetime
 function	load_noalloc			moved	crates/rt-vk-backend/src/guest_commands.rs::pn_vkb_guest_load_commands	crates/rt-vk-backend/src/guest_commands.rs::guest_command_lifetime
 function	is_direct			moved	crates/rt-vk-backend/src/guest_imports.rs::pn_vkb_guest_direct	crates/rt-vk-backend/src/guest_imports.rs::direct_imports
+function	float_order			moved	crates/rt-vk-backend/src/present/guest_wsi.rs::pn_vkb_guest_frame_time	crates/rt-vk-backend/src/present/guest_wsi.rs::frame_time_window_histogram_and_summary

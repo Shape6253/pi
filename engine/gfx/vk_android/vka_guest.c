@@ -399,10 +399,7 @@ static VkResult guest_vkCreateSwapchainKHR(VkDevice d, const VkSwapchainCreateIn
         r = px_vkCreateImage(d, &ii, NULL, &s->proxy[i]);
         if (r != VK_SUCCESS) break;
         VkMemoryRequirements mr; px_vkGetImageMemoryRequirements(d, s->proxy[i], &mr);
-        uint32_t type = UINT32_MAX;
-        for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; t++)
-            if ((mr.memoryTypeBits >> t & 1) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = t;
-        for (uint32_t t = 0; t < 32 && type == UINT32_MAX; t++) if (mr.memoryTypeBits >> t & 1) type = t;
+        uint32_t type = pn_vkb_guest_pick_mem_type(mr.memoryTypeBits, (const PnVkbMemType *)mp.memoryTypes, mp.memoryTypeCount);
         VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = type};
         r = px_vkAllocateMemory(d, &ai, NULL, &s->mem[i]);
         if (r == VK_SUCCESS) r = px_vkBindImageMemory(d, s->proxy[i], s->mem[i], 0);
@@ -428,10 +425,7 @@ static VkResult guest_vkGetSwapchainImagesKHR(VkDevice d, VkSwapchainKHR h, uint
     pthread_mutex_lock(&present_mu);
     GSwap *s = swap_of(h);
     VkResult r = VK_ERROR_SURFACE_LOST_KHR;
-    if (s) {
-        if (!out) { *n = s->n; r = VK_SUCCESS; }
-        else { uint32_t k = *n < s->n ? *n : s->n; memcpy(out, s->proxy, k * sizeof *out); *n = k; r = k < s->n ? VK_INCOMPLETE : VK_SUCCESS; }
-    }
+    if (s) r = pn_vkb_guest_copy_images(out, s->proxy, s->n, n);
     pthread_mutex_unlock(&present_mu);
     static int told; if (told++ < 6) VLOG("guest vkGetSwapchainImagesKHR %p: %d (%u)", (void *)(uintptr_t)h, r, *n);
     return r;
@@ -539,24 +533,9 @@ __attribute__((weak)) void peanuts_tick(void);
 void dm_fps_lock_tick(void);
 // Hades: frame times between the guest's presents, as the NVN path's summary: every 30 s one line with the window's p50 / p95 / max and the same
 // over the whole run (0.25 ms bins up to 250 ms, longer frames in the last bin and in the max). Called under the present statistics lock
-static int float_order(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 static void guest_frame_times(uint64_t t) {
-    enum { WIN = 4096, BINS = 1000 };
-    static uint64_t last, win_t0; static float win[WIN]; static unsigned nwin; static uint32_t hist[BINS + 1]; static uint64_t total; static float run_max;
-    if (last && t > last) {
-        float ms = (float)((t - last) / 1e6);
-        if (nwin < WIN) win[nwin++] = ms;
-        unsigned b = (unsigned)(ms * 4); hist[b < BINS ? b : BINS]++; total++; if (ms > run_max) run_max = ms;
-    }
-    last = t;
-    if (!win_t0) win_t0 = t;
-    if (t - win_t0 < 30000000000ull || !nwin) return;
-    qsort(win, nwin, sizeof *win, float_order);
-    uint64_t at50 = total / 2, at95 = total * 95 / 100, c = 0; float r50 = 0, r95 = 0; int got50 = 0;
-    for (unsigned b = 0; b <= BINS; b++) { c += hist[b]; if (!got50 && c > at50) { r50 = (b + 0.5f) / 4; got50 = 1; } if (c > at95) { r95 = (b + 0.5f) / 4; break; } }
-    VLOG("guest frame times: last %.0f s p50 %.2f / p95 %.2f / max %.2f ms (%u frames); run p50 %.2f / p95 %.2f / max %.2f ms (%llu frames)", (t - win_t0) / 1e9,
-         win[nwin / 2], win[nwin * 95 / 100], win[nwin - 1], nwin, r50, r95, run_max, (unsigned long long)total);
-    win_t0 = t; nwin = 0;
+    char msg[256];
+    if (pn_vkb_guest_frame_time(t, msg, sizeof msg)) VLOG("%s", msg);
 }
 
 static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags ss, VkPipelineStageFlags ds) {

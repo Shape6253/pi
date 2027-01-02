@@ -4498,6 +4498,14 @@ typedef struct PnVkbVkAppInfo {
     uint32_t api_version;
 } PnVkbVkAppInfo;
 
+/**
+ * C-ABI layout matching `VkMemoryType`.
+ */
+typedef struct PnVkbMemType {
+    uint32_t property_flags;
+    uint32_t heap_index;
+} PnVkbMemType;
+
 typedef struct PnVkbGuestWindow {
     uint64_t epoch;
     uint32_t users;
@@ -9370,6 +9378,39 @@ void pn_vkb_guest_extensions(struct PnVkbVkExtension *extensions, uint32_t count
 const struct PnVkbVkAppInfo *pn_vkb_guest_app_info(const struct PnVkbVkAppInfo *info,
                                                    uint32_t loader,
                                                    struct PnVkbVkAppInfo *raised);
+
+/**
+ * Selects a memory type matching `type_bits`, preferring `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`.
+ * Returns `u32::MAX` when no bit in `type_bits` is set.
+ *
+ * # Safety
+ *
+ * `types` must be null (when `count == 0`) or readable for `count` items.
+ */
+uint32_t pn_vkb_guest_pick_mem_type(uint32_t type_bits,
+                                    const struct PnVkbMemType *types,
+                                    uint32_t count);
+
+/**
+ * Implements the `vkGetSwapchainImagesKHR` count query and image handle copy.
+ * Each image handle is 8 bytes (`sizeof(VkImage)` on 64-bit Vulkan).
+ *
+ * # Safety
+ *
+ * `count` must be writable; `src` must be readable for `have` 8-byte handles;
+ * `dst` must be null or writable for `*count` 8-byte handles.
+ */
+int32_t pn_vkb_guest_copy_images(void *dst, const void *src, uint32_t have, uint32_t *count);
+
+/**
+ * Records a guest present timestamp (ns). When a 30-second window completes, formats the
+ * summary line into `out` (NUL-terminated) and returns `true`.
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for `cap` bytes.
+ */
+bool pn_vkb_guest_frame_time(uint64_t t, char *out, size_t cap);
 
 /**
  * Reject new calls before waiting for the old window's users.
