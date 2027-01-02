@@ -160,8 +160,9 @@ static VkResult create(const VkInstanceCreateInfo *in, const VkAllocationCallbac
     if (names != local) free(names);
     uint32_t gapi = in->pApplicationInfo ? in->pApplicationInfo->apiVersion : 0;
     uint32_t eapi = ci.pApplicationInfo ? ci.pApplicationInfo->apiVersion : 0;
-    VLOG("guest vkCreateInstance: %d (guest api %u.%u, instance api %u.%u)", r,
-         VK_API_VERSION_MAJOR(gapi), VK_API_VERSION_MINOR(gapi), VK_API_VERSION_MAJOR(eapi), VK_API_VERSION_MINOR(eapi));
+    char msg[128];
+    pn_vkb_guest_instance_log(r, gapi, eapi, msg, sizeof msg);
+    VLOG("%s", msg);
     return r;
 }
 
@@ -226,9 +227,7 @@ static VkResult surface(VkInstance instance, const VkViSurfaceCreateInfoNN *in, 
 // A query can wait on another swapchain. Pin its fence against reset and destruction while unlocked.
 static pthread_cond_t copies_idle = PTHREAD_COND_INITIALIZER;
 static uint64_t wait_slice(uint64_t start, uint64_t timeout) {
-    uint64_t spent = now_ns() - start;
-    if (spent >= timeout) return 0;
-    return timeout - spent < WAIT_SLICE ? timeout - spent : WAIT_SLICE;
+    return pn_vkb_guest_wait_slice(start, timeout, now_ns());
 }
 static VkResult copy_ready(GSwap *s, uint32_t i, uint64_t ns) {
     if (!s->busy[i]) return VK_SUCCESS;
@@ -298,11 +297,8 @@ static VkResult swap_window(GSwap *s, uint64_t start, uint64_t timeout) {
     if (last_physical) {   // Android lists IDENTITY / rotations and OPAQUE / INHERIT; a Switch game may ask for a transform or alpha the Android surface lacks
         VkSurfaceCapabilitiesKHR caps;
         if (real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(last_physical, ci.surface, &caps) == VK_SUCCESS) {
-            if (!(caps.supportedTransforms & ci.preTransform)) ci.preTransform = caps.currentTransform;
-            if (!(caps.supportedCompositeAlpha & ci.compositeAlpha))
-                ci.compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-            // The surface's minimum is above the guest's ask (Android 15 and later: 4): asking for fewer is outside the spec and gives no fewer images
-            if (caps.minImageCount > s->asked) { least = caps.minImageCount; if (ci.minImageCount < least) ci.minImageCount = least; }
+            pn_vkb_guest_swapchain_caps_adjust(caps.currentTransform, caps.supportedTransforms, caps.supportedCompositeAlpha,
+                caps.minImageCount, s->asked, &ci.preTransform, &ci.compositeAlpha, &ci.minImageCount, &least);
             if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) VRED("guest swapchain: the Android surface lists no transfer destination use (0x%x)", caps.supportedUsageFlags);
             static int told; if (told++ < 4) VLOG("guest surface caps: current %ux%u transform 0x%x (supported 0x%x), alpha 0x%x, images %u..%u", caps.currentExtent.width, caps.currentExtent.height,
                  caps.currentTransform, caps.supportedTransforms, caps.supportedCompositeAlpha, caps.minImageCount, caps.maxImageCount);
@@ -314,8 +310,8 @@ static VkResult swap_window(GSwap *s, uint64_t start, uint64_t timeout) {
     for (int tries = 0; r == VK_SUCCESS && tries < 4; tries++) {
         n = 0; real_vkGetSwapchainImagesKHR(s->dev, s->real, &n, NULL);
         VLOG("guest swapchain: %u images for minImageCount %u (game asked %u)", n, ci.minImageCount, s->asked);
-        if (n <= s->asked || ci.minImageCount <= least) break;
-        uint32_t want = ci.minImageCount > n - s->asked ? ci.minImageCount - (n - s->asked) : 1;
+        uint32_t want = pn_vkb_guest_swapchain_retry_min(ci.minImageCount, n, s->asked, least);
+        if (!want) break;
         real_vkDestroySwapchainKHR(s->dev, s->real, NULL); s->real = VK_NULL_HANDLE;
         ci.minImageCount = want;
         FP_IN; r = real_vkCreateSwapchainKHR(s->dev, &ci, NULL, &s->real); FP_OUT;

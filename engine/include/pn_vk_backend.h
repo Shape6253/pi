@@ -9398,6 +9398,50 @@ void pn_vkb_guest_load_noalloc(void *loader, void *(*resolve)(void*, const char*
 void *pn_vkb_guest_noalloc(const char *name);
 
 /**
+ * Computes the next bounded wait slice (at most 16 ms) remaining before `start + timeout`.
+ */
+uint64_t pn_vkb_guest_wait_slice(uint64_t start, uint64_t timeout, uint64_t now);
+
+/**
+ * Adjusts swapchain transform, composite alpha, and minimum image count against Android surface caps.
+ *
+ * # Safety
+ *
+ * `pre_transform`, `comp_alpha`, `min_image_count`, and `least` must be valid for reads and writes.
+ */
+void pn_vkb_guest_swapchain_caps_adjust(uint32_t cur_transform,
+                                        uint32_t sup_transforms,
+                                        uint32_t sup_alpha,
+                                        uint32_t min_count,
+                                        uint32_t asked,
+                                        uint32_t *pre_transform,
+                                        uint32_t *comp_alpha,
+                                        uint32_t *min_image_count,
+                                        uint32_t *least);
+
+/**
+ * Computes a reduced `minImageCount` when Android returned more swapchain images than the guest asked for.
+ * Returns `0` when retrying should stop (`got_n <= asked` or `cur_min <= least`).
+ */
+uint32_t pn_vkb_guest_swapchain_retry_min(uint32_t cur_min,
+                                          uint32_t got_n,
+                                          uint32_t asked,
+                                          uint32_t least);
+
+/**
+ * Formats the `guest vkCreateInstance` API version diagnostic line into `out` (NUL-terminated).
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for `cap` bytes.
+ */
+void pn_vkb_guest_instance_log(int32_t result,
+                               uint32_t guest_api,
+                               uint32_t inst_api,
+                               char *out,
+                               size_t cap);
+
+/**
  * Selects a memory type matching `type_bits`, preferring `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`.
  * Returns `u32::MAX` when no bit in `type_bits` is set.
  *

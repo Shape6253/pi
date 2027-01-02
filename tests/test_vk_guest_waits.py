@@ -176,6 +176,9 @@ typedef int PnVkbGuestCrop;
 static int crop_applied, last_crop;
 #define pn_vkb_guest_crop(...) 0
 #define pn_vkb_guest_crop_set(...) 0
+#define pn_vkb_guest_wait_slice(st, to, now) (((now) - (st)) >= (to) ? 0 : ((to) - ((now) - (st)) < 16000000 ? (to) - ((now) - (st)) : 16000000))
+#define pn_vkb_guest_swapchain_caps_adjust(...) ((void)0)
+#define pn_vkb_guest_swapchain_retry_min(cm, gn, ak, ls) (((gn) <= (ak) || (cm) <= (ls)) ? 0 : ((cm) > (gn) - (ak) ? (cm) - ((gn) - (ak)) : 1))
 #define real_vkQueuePresentKHR(...) present_result
 #define vka_fps_note(...)
 #define guest_frame_times(...)

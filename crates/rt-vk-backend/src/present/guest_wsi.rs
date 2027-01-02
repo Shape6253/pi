@@ -13,6 +13,112 @@ const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1;
 const GUEST_FT_WIN: usize = 4096;
 const GUEST_FT_BINS: usize = 1000;
 const GUEST_FT_REPORT_NS: u64 = 30_000_000_000;
+const GUEST_WAIT_SLICE_NS: u64 = 16_000_000;
+const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 1;
+const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 8;
+
+/// Computes the next bounded wait slice (at most 16 ms) remaining before `start + timeout`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_vkb_guest_wait_slice(start: u64, timeout: u64, now: u64) -> u64 {
+    let spent = now.saturating_sub(start);
+    if spent >= timeout {
+        return 0;
+    }
+    (timeout - spent).min(GUEST_WAIT_SLICE_NS)
+}
+
+/// Adjusts swapchain transform, composite alpha, and minimum image count against Android surface caps.
+///
+/// # Safety
+///
+/// `pre_transform`, `comp_alpha`, `min_image_count`, and `least` must be valid for reads and writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_guest_swapchain_caps_adjust(
+    cur_transform: u32,
+    sup_transforms: u32,
+    sup_alpha: u32,
+    min_count: u32,
+    asked: u32,
+    pre_transform: *mut u32,
+    comp_alpha: *mut u32,
+    min_image_count: *mut u32,
+    least: *mut u32,
+) {
+    if pre_transform.is_null()
+        || comp_alpha.is_null()
+        || min_image_count.is_null()
+        || least.is_null()
+    {
+        return;
+    }
+    // SAFETY: per contract.
+    unsafe {
+        if (sup_transforms & *pre_transform) == 0 {
+            *pre_transform = cur_transform;
+        }
+        if (sup_alpha & *comp_alpha) == 0 {
+            *comp_alpha = if (sup_alpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0 {
+                VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+            } else {
+                VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+            };
+        }
+        if min_count > asked {
+            *least = min_count;
+            if *min_image_count < min_count {
+                *min_image_count = min_count;
+            }
+        }
+    }
+}
+
+/// Computes a reduced `minImageCount` when Android returned more swapchain images than the guest asked for.
+/// Returns `0` when retrying should stop (`got_n <= asked` or `cur_min <= least`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pn_vkb_guest_swapchain_retry_min(
+    cur_min: u32,
+    got_n: u32,
+    asked: u32,
+    least: u32,
+) -> u32 {
+    if got_n <= asked || cur_min <= least {
+        return 0;
+    }
+    let extra = got_n - asked;
+    if cur_min > extra { cur_min - extra } else { 1 }
+}
+
+/// Formats the `guest vkCreateInstance` API version diagnostic line into `out` (NUL-terminated).
+///
+/// # Safety
+///
+/// `out` must be null or writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pn_vkb_guest_instance_log(
+    result: i32,
+    guest_api: u32,
+    inst_api: u32,
+    out: *mut c_char,
+    cap: usize,
+) {
+    if out.is_null() || cap == 0 {
+        return;
+    }
+    let line = format!(
+        "guest vkCreateInstance: {result} (guest api {}.{}, instance api {}.{})",
+        (guest_api >> 22) & 0x7f,
+        (guest_api >> 12) & 0x3ff,
+        (inst_api >> 22) & 0x7f,
+        (inst_api >> 12) & 0x3ff,
+    );
+    let bytes = line.as_bytes();
+    let keep = bytes.len().min(cap - 1);
+    // SAFETY: per contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), out, keep);
+        out.add(keep).write(0);
+    }
+}
 
 /// C-ABI layout matching `VkMemoryType`.
 #[repr(C)]
@@ -311,4 +417,74 @@ fn frame_time_window_histogram_and_summary() {
         "unexpected line: {line}"
     );
     assert!(st.win.is_empty());
+}
+
+#[test]
+fn wait_slice_bounds_and_saturates() {
+    assert_eq!(pn_vkb_guest_wait_slice(100, 0, 100), 0);
+    assert_eq!(pn_vkb_guest_wait_slice(100, 50, 150), 0);
+    assert_eq!(pn_vkb_guest_wait_slice(100, 50, 120), 30);
+    assert_eq!(pn_vkb_guest_wait_slice(100, u64::MAX, 100), 16_000_000);
+    // Clock moving backwards saturates spent to 0 safely.
+    assert_eq!(pn_vkb_guest_wait_slice(200, 50, 100), 50);
+}
+
+#[test]
+fn swapchain_caps_adjust_and_retry_min() {
+    let (mut pre, mut alpha, mut min_img, mut least) = (0x4, 0x2, 2, 1);
+    unsafe {
+        pn_vkb_guest_swapchain_caps_adjust(
+            0x1,
+            0x3,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            4,
+            3,
+            &mut pre,
+            &mut alpha,
+            &mut min_img,
+            &mut least,
+        );
+    }
+    assert_eq!(
+        (pre, alpha, min_img, least),
+        (0x1, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, 4, 4)
+    );
+
+    let (mut pre2, mut alpha2, mut min_img2, mut least2) = (0x2, 0x4, 3, 1);
+    unsafe {
+        pn_vkb_guest_swapchain_caps_adjust(
+            0x1,
+            0x3,
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            2,
+            3,
+            &mut pre2,
+            &mut alpha2,
+            &mut min_img2,
+            &mut least2,
+        );
+    }
+    assert_eq!(
+        (pre2, alpha2, min_img2, least2),
+        (0x2, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, 3, 1)
+    );
+
+    assert_eq!(pn_vkb_guest_swapchain_retry_min(3, 3, 3, 1), 0);
+    assert_eq!(pn_vkb_guest_swapchain_retry_min(1, 4, 3, 1), 0);
+    assert_eq!(pn_vkb_guest_swapchain_retry_min(3, 4, 3, 1), 2);
+    assert_eq!(pn_vkb_guest_swapchain_retry_min(2, 6, 3, 1), 1);
+}
+
+#[test]
+fn instance_log_formats_api_versions() {
+    let mut buf = [0i8; 128];
+    let api_10 = 1u32 << 22;
+    let api_11 = (1u32 << 22) | (1u32 << 12);
+    unsafe {
+        pn_vkb_guest_instance_log(0, api_10, api_11, buf.as_mut_ptr(), buf.len());
+        assert_eq!(
+            core::ffi::CStr::from_ptr(buf.as_ptr()),
+            c"guest vkCreateInstance: 0 (guest api 1.0, instance api 1.1)"
+        );
+    }
 }

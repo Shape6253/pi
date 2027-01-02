@@ -39,7 +39,9 @@ pub use guest_ext::{
 };
 pub use guest_noalloc::{pn_vkb_guest_load_noalloc, pn_vkb_guest_noalloc};
 pub use guest_wsi::{
-    PnVkbMemType, pn_vkb_guest_copy_images, pn_vkb_guest_frame_time, pn_vkb_guest_pick_mem_type,
+    PnVkbMemType, pn_vkb_guest_copy_images, pn_vkb_guest_frame_time, pn_vkb_guest_instance_log,
+    pn_vkb_guest_pick_mem_type, pn_vkb_guest_swapchain_caps_adjust,
+    pn_vkb_guest_swapchain_retry_min, pn_vkb_guest_wait_slice,
 };
 pub use options::{
     PnVkbPresentOptions, pn_vkb_present_fsr_wanted, pn_vkb_present_options,
