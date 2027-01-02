@@ -38,6 +38,8 @@ final class SidePanel extends FrameLayout {
     private final ScrollView scroll;
     private final Rows rows;
     private dev.peanuts.ingame.Row rateRow, ownRow, autoRow, fgRow;   // Performance's rows with live lines (refresh)
+    private dev.peanuts.controls.KitControlsRenderer.InGameHandle kitHandle;   // Kit tuning rows (null when the game has none)
+    private final dev.peanuts.controls.KitControlsRenderer.LiveState kitLive = new dev.peanuts.controls.KitControlsRenderer.LiveState();
     private int[] rates;       // the limit's notches, the lowest first (Prefs.PACE_CAPS' or the fps_target list's values)
     private boolean[] canRate;   // which of them this game takes now
     private boolean rateSet;   // the limit's row shows its value (its first time)
@@ -133,6 +135,7 @@ final class SidePanel extends FrameLayout {
     void close() {
         if (!open) return;
         open = false;
+        kitLive.clear();
         heldDir = stickHeld = PadPanel.NONE;
         removeCallbacks(repeat);
         InGamePanel.slideOut(this, sheet, () -> { if (!open) setVisibility(GONE); });   // out to the right, accelerating, the scrim fading
@@ -152,6 +155,7 @@ final class SidePanel extends FrameLayout {
         int[] cb = padButtons(e);
         int confirm = cb[0], back = cb[1];   // this controller's own
         if (ModsPanel.padKey(k, findFocus(), confirm)) return true;   // Y (details) and X (All off) on the Mods tab
+        if (k == KeyEvent.KEYCODE_BUTTON_X && tab == TAB_PERF && kitHandle != null && kitHandle.resetFocused(findFocus())) return true;   // X resets focused kit control to recommended
         boolean lost = findFocus() == null || isInTouchMode();
         if (k == back) InGamePanel.panelBack(this);   // back to the game menu when that opened the quick menu, else to the game
         else if (k == KeyEvent.KEYCODE_BUTTON_L1 || k == KeyEvent.KEYCODE_BUTTON_R1) { if (lost) ensureFocus(); showTab(PadPanel.tab(tab, k == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1, TAB_NAMES.length)); }
@@ -419,6 +423,7 @@ final class SidePanel extends FrameLayout {
         rateRow = ownRow = autoRow = null;
         rateSet = false;
         fgRow = null;
+        kitHandle = null;
         if (ModsPanel.build(this, act, box, tab)) return;   // the Mods tab (dev.peanuts.mods.ModsTab); keeps which tab shows
         if (tab == TAB_DISPLAY) display();
         else if (tab == TAB_CONTROLS) controls();
@@ -435,6 +440,7 @@ final class SidePanel extends FrameLayout {
         quality(k);
         frameGen(k);
         gameOptions(k);
+        kitHandle = dev.peanuts.controls.KitControlsRenderer.mountInGame(act, k, game(), kitLive, this::restyle, dev.peanuts.ingame.Session::fps);
     }
 
     /** The limit as a slider over every rate, the ones this game or screen does not take in grey, and "Let the game decide", which puts the point on the game's own rate */
@@ -920,6 +926,7 @@ final class SidePanel extends FrameLayout {
             int sp = st.indexOf(' ');
             fgRow.sub(Lsfg.on(act, game()) ? dev.peanuts.smooth.DevView.frameGen(act, st, "Now: " + (sp > 0 ? st.substring(sp + 1) : st)) : null);   // Developer view off: the state in player words
         }
+        if (kitHandle != null) kitHandle.refresh(dev.peanuts.ingame.Session.fps());
         removeCallbacks(tick);   // a change calls refresh too: one loop, not one more per change
         postDelayed(tick, 500);
     }

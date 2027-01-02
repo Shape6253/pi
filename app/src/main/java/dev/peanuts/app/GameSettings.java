@@ -347,7 +347,41 @@ public final class GameSettings {
 
         options.rows.addView(dev.peanuts.mods.CheatsPage.entry(a, id, g.name, g.gameDir, g.packDir, again));   // Mods & Cheats, above Companion: its page has the cheats and the Mods section (install, on/off, delete; a code mod's build with mods)
         options.rows.addView(dev.peanuts.settings.CompanionSection.view(a, id, g.name, dev.peanuts.settings.CompanionSection.root(g.packDir)));   // the Companion section (install/update/remove, second screen)
+        Section tuning = null;
+        if ((perf || GamePagePort.harvesting()) && dev.peanuts.controls.KitControlsRenderer.hasControls(id)) {
+            Section tSec = new Section(a, "tuning", "🎛️", dev.peanuts.controls.KitControlsRenderer.SECTION_TITLE);
+            boolean mounted = dev.peanuts.controls.KitControlsRenderer.mountGameSettings(a, id, new dev.peanuts.controls.KitControlsRenderer.SettingsHost() {
+                @Override public void addToggle(String emoji, String title, boolean checked, String valueLine, String tag, boolean tagWarn, String note, String status, boolean locked, dev.peanuts.controls.KitControlsRenderer.ToggleListener listener) {
+                    Ui.Setting s = new Ui.Setting(a, emoji, title, null).toggle(a, checked, (b, on) -> { if (!locked) listener.onToggle(on); });
+                    s.value(valueLine).tag(a, tag, tagWarn).note(note).status(status);
+                    if (locked) { s.toggle.setEnabled(false); s.view.setAlpha(0.6f); }
+                    tSec.add(s);
+                }
+                @Override public void addRow(String emoji, String title, String valueLine, String tag, boolean tagWarn, String note, String status, boolean locked, Runnable onTap) {
+                    Ui.Setting s = new Ui.Setting(a, emoji, title, locked ? null : v -> onTap.run()).value(valueLine).tag(a, tag, tagWarn).note(note).status(status);
+                    if (!locked) s.chevron(a);
+                    else s.view.setAlpha(0.6f);
+                    tSec.add(s);
+                }
+                @Override public void addBadge(String text) { tSec.info = "Trust: " + text + ". Applies per game."; }
+                @Override public void addResetAction(String label, Runnable onTap) {
+                    LinearLayout.LayoutParams lp = Ui.wrap();
+                    lp.setMargins(Ui.dp(a, 10), Ui.dp(a, 6), Ui.dp(a, 10), Ui.dp(a, 6));
+                    tSec.rows.addView(Ui.button(a, label, Ui.Kind.SOFT, v -> onTap.run()), lp);
+                }
+                @Override public AlertDialog showDialog(String title, View content, Runnable onCancel) {
+                    dev.peanuts.ui.Sheet sh = Ui.sheet(a, title, content).setNegativeButton("Close", null);
+                    if (onCancel != null) sh.setOnCancelListener(x -> onCancel.run());
+                    return sh.show();
+                }
+            }, again);
+            if (mounted) tuning = tSec;
+        }
         Section[] all = GamePagePort.harvesting() ? new Section[] {picture, speed, options, controls, advanced} : perf ? new Section[] {picture, speed, advanced} : new Section[] {options, controls};   // Performance: what changes speed and picture; Game: the game's own options, language and controls   // the page in areas takes every section's rows from one build
+        if (tuning != null) {
+            all = GamePagePort.harvesting() ? new Section[] {picture, speed, tuning, options, controls, advanced}
+                    : perf ? new Section[] {picture, speed, tuning, advanced} : all;
+        }
         View reset = recLine != null ? null : Ui.button(a, "Reset to defaults", Ui.Kind.SOFT, v -> new dev.peanuts.ui.Sheet(a).setTitle("Reset to defaults \u00b7 " + g.name)
                 .setMessage("The game will follow global settings. Extra environment lines are kept.")
                 .setPositiveButton("Reset", (x, w) -> { Prefs.resetGame(a, id); again.run(); }).setNegativeButton("Cancel", null).show());
