@@ -1026,6 +1026,29 @@ typedef struct PnHalDevExts {
     int32_t ahb;
 } PnHalDevExts;
 
+/**
+ * Shared GL texture <-> AHardwareBuffer mapping entry (`vka_gl.c` `share_t`).
+ */
+typedef struct PnHalGlShare {
+    uint32_t game;
+    uint32_t ours;
+    void *ahb;
+    void *img;
+    uint32_t w;
+    uint32_t h;
+} PnHalGlShare;
+
+/**
+ * Recorded `glFramebufferTexture2D` attachment (`vka_gl.c` `fbatt_t`).
+ */
+typedef struct PnHalGlFbAtt {
+    void *ctx;
+    uint32_t fbo;
+    uint32_t att;
+    uint32_t tex;
+    int32_t level;
+} PnHalGlFbAtt;
+
 typedef struct PnLsfgDefaults {
     uint32_t recommended_flow_pct;
     uint32_t recommended_mult;
@@ -1734,6 +1757,160 @@ bool pn_hal_list_complete(int32_t count_result,
  * `props` must be null or point to `n` readable `VkExtensionProperties`.
  */
 struct PnHalDevExts pn_hal_dev_exts(const void *props, uint32_t n);
+
+/**
+ * C-ABI wrapper around [`has_word`].
+ *
+ * # Safety
+ *
+ * `list` and `word` must be null or valid NUL-terminated C strings.
+ */
+int pn_hal_gl_has_word(const char *list, const char *word);
+
+/**
+ * Current `eglTerminate` generation counter.
+ */
+uint32_t pn_hal_gl_egl_gen(void);
+
+/**
+ * Increments the `eglTerminate` generation counter and returns the previous value.
+ */
+uint32_t pn_hal_gl_egl_gen_bump(void);
+
+/**
+ * Records a failing compressed texture format once (up to 16 formats); returns `1` if fresh.
+ */
+int pn_hal_gl_compressed_err_fresh(uint32_t fmt);
+
+/**
+ * Returns `1` if any GL texture is currently shared with NVN.
+ */
+int pn_hal_gl_any_share(void);
+
+/**
+ * Maps a game GL texture name to the shared texture name (or returns `game` when unshared).
+ */
+uint32_t pn_hal_gl_ours_of(uint32_t game);
+
+/**
+ * Finds a shared texture record by game texture name; writes `*out` and returns `1` if found.
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for one `PnHalGlShare`.
+ */
+int pn_hal_gl_share_find(uint32_t game, struct PnHalGlShare *out);
+
+/**
+ * Returns `1` if the shared texture table still has a free slot.
+ */
+int pn_hal_gl_share_can_add(void);
+
+/**
+ * Inserts a shared texture entry; returns `1` on success or `0` if full/null.
+ *
+ * # Safety
+ *
+ * `entry` must be null or readable for one `PnHalGlShare`.
+ */
+int pn_hal_gl_share_add(const struct PnHalGlShare *entry);
+
+/**
+ * Removes the shared entry and any FBO attachments for `game`, writing the entry to `*out`.
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for one `PnHalGlShare`.
+ */
+int pn_hal_gl_share_take(uint32_t game, struct PnHalGlShare *out);
+
+/**
+ * Binds an NVN texture serial to the AHardwareBuffer backing `game`.
+ *
+ * Returns `1` when bound, `0` if `game` is not shared, or `-1` if the bind table is full.
+ * `acquire` is invoked while the table lock is held so the buffer cannot be freed concurrently.
+ */
+int pn_hal_gl_bind_add(uint64_t serial, uint32_t game, void (*acquire)(void*));
+
+/**
+ * Looks up the AHardwareBuffer bound to `serial`, calling `acquire` under the table lock.
+ */
+void *pn_hal_gl_bind_get(uint64_t serial, void (*acquire)(void*));
+
+/**
+ * Releases all bind entries for `serial`, calling `release` outside the table lock.
+ */
+void pn_hal_gl_bind_release(uint64_t serial, void (*release)(void*));
+
+/**
+ * Records or clears a `glFramebufferTexture2D` attachment and returns `ours_of(tex)`.
+ */
+uint32_t pn_hal_gl_fba_set(void *ctx, uint32_t fbo, uint32_t att, uint32_t tex, int32_t level);
+
+/**
+ * Drops all recorded FBO attachments belonging to `ctx`.
+ */
+void pn_hal_gl_fba_forget_ctx(void *ctx);
+
+/**
+ * Drops all recorded FBO attachments belonging to `(ctx, fbs[0..n])`.
+ *
+ * # Safety
+ *
+ * `fbs` must be null or readable for `n` elements when `n > 0`.
+ */
+void pn_hal_gl_fba_forget_fbs(void *ctx, const uint32_t *fbs, int n);
+
+/**
+ * Copies up to `cap` recorded FBO attachments referencing `tex` into `out`; returns count copied.
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for `cap` elements when `cap > 0`.
+ */
+int pn_hal_gl_fba_collect_tex(uint32_t tex, struct PnHalGlFbAtt *out, int cap);
+
+/**
+ * Allocates a stable NVN-to-GL sync handle slot; returns `0` when all 64 slots are in use.
+ */
+uint64_t pn_hal_gl_nsync_alloc(uint64_t fence, uint32_t fenced);
+
+/**
+ * Checks whether `p` is a handle from the NVN-to-GL sync pool; writes `out_fence` / `out_used`.
+ *
+ * # Safety
+ *
+ * `out_fence` and `out_used` must be null or writable.
+ */
+int pn_hal_gl_nsync_lookup(const void *p, uint64_t *out_fence, int *out_used);
+
+/**
+ * Frees `p` if it belongs to the NVN-to-GL sync pool; returns `1` if handled, else `0`.
+ */
+int pn_hal_gl_nsync_free(const void *p);
+
+/**
+ * Looks up a previously registered forwarded GL name (`0..512`, `-1` missing, `-2` too long).
+ *
+ * # Safety
+ *
+ * `name` must be null or a valid NUL-terminated C string.
+ */
+int pn_hal_gl_fwd_find(const char *name);
+
+/**
+ * Registers a forwarded GL name and returns its stub index (`0..512`), or `-1` if full/invalid.
+ *
+ * # Safety
+ *
+ * `name` must be null or a valid NUL-terminated C string.
+ */
+int pn_hal_gl_fwd_add(const char *name);
+
+/**
+ * Number of forwarded GL names currently registered.
+ */
+int pn_hal_gl_fwd_count(void);
 
 /**
  * Map `EGL_OPENGL_API` to `EGL_OPENGL_ES_API`; pass every other API value through.

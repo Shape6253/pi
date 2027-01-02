@@ -19,6 +19,7 @@ pub mod compat;
 pub mod defaults;
 mod device_alloc;
 pub mod device_facts;
+pub mod gl_state;
 pub mod glattr;
 pub mod guard;
 pub mod heat;
@@ -80,6 +81,15 @@ pub use device_facts::{
     PN_DEVICE_FEAT_AHB_ALIAS, PN_DEVICE_FEAT_DYNAMIC_RENDERING, PN_DEVICE_FEAT_FD_ALIAS,
     PN_DEVICE_FEAT_MESH_SHADER, PN_DEVICE_FEAT_NATIVE_BCN, PN_DEVICE_FEAT_PLACED_MAPS,
     PN_HAL_NO_QUEUE,
+};
+pub use gl_state::{
+    pn_hal_gl_any_share, pn_hal_gl_bind_add, pn_hal_gl_bind_get, pn_hal_gl_bind_release,
+    pn_hal_gl_compressed_err_fresh, pn_hal_gl_egl_gen, pn_hal_gl_egl_gen_bump,
+    pn_hal_gl_fba_collect_tex, pn_hal_gl_fba_forget_ctx, pn_hal_gl_fba_forget_fbs,
+    pn_hal_gl_fba_set, pn_hal_gl_fwd_add, pn_hal_gl_fwd_count, pn_hal_gl_fwd_find,
+    pn_hal_gl_has_word, pn_hal_gl_nsync_alloc, pn_hal_gl_nsync_free, pn_hal_gl_nsync_lookup,
+    pn_hal_gl_ours_of, pn_hal_gl_share_add, pn_hal_gl_share_can_add, pn_hal_gl_share_find,
+    pn_hal_gl_share_take, vka_gl_any_bind, PnHalGlFbAtt, PnHalGlShare,
 };
 pub use glattr::{
     name_in as glattr_name_in, pn_hal_glattr_api, pn_hal_glattr_config_attrs,

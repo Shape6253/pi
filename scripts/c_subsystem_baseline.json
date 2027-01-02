@@ -87,7 +87,7 @@
     "engine/gfx/vk_android/vka_fpenv.h": 52,
     "engine/gfx/vk_android/vka_framegen.c": 524,
     "engine/gfx/vk_android/vka_gkey.h": 20,
-    "engine/gfx/vk_android/vka_gl.c": 608,
+    "engine/gfx/vk_android/vka_gl.c": 568,
     "engine/gfx/vk_android/vka_guest.c": {
       "ceiling": 790,
       "platform_lines": 8,

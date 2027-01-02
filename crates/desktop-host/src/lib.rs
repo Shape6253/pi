@@ -704,11 +704,7 @@ mod platform {
     // The replay's GL layer, vka_gl.c, needs EGL and is left out of this build. Since the NVN
     // split (#3472) the NVN files call it with no weak defaults, so these answer as a build
     // without a GL layer: no shareable GL texture, no GL fence.
-    // vka_gl.c also owns this flag (read by vka_dev.c's tail check); no GL texture is ever
-    // bound here, so it stays clear.
-    #[unsafe(no_mangle)]
-    pub static vka_gl_any_bind: core::sync::atomic::AtomicI32 =
-        core::sync::atomic::AtomicI32::new(0);
+    // vka_gl_any_bind is provided by crates/rt-gpu-hal/src/gl_state.rs and stays 0 here.
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn nvn_gl_tex_desc(_name: u32, _d: *mut c_void) -> c_int {

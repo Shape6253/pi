@@ -111,6 +111,8 @@ exclude = [
     "vka_hal_gw_rows",
     "vka_hal_backend_name",
     "vka_hal_mem_name",
+    # Declared with `extern _Atomic int` in engine/gfx/vk_android/vka_dev.c
+    "vka_gl_any_bind",
 ]
 
 [enum]

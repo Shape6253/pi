@@ -1,0 +1,3 @@
+kind	name	function	commit	fate	where	test	why
+function	ns_of			moved	crates/rt-gpu-hal/src/gl_state.rs::nsync_slot	crates/rt-gpu-hal/src/gl_state.rs::nsync_pool_and_fwd_name_registry	moved NVN-to-GL sync pool lookup into rt-gpu-hal::gl_state
+function	ours_of			moved	crates/rt-gpu-hal/src/gl_state.rs::pn_hal_gl_ours_of	crates/rt-gpu-hal/src/gl_state.rs::shares_binds_and_fbatts_lifecycle	moved GL shared texture name lookup into rt-gpu-hal::gl_state
