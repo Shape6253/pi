@@ -672,29 +672,8 @@ done:
 // Hades: the guest's VkAllocationCallbacks never reach the driver. Hades passes its own allocator; Turnip then placed a command
 // buffer over a live command pool's memory (vkResetCommandPool read a COMMAND_BUFFER object, SIGSEGV in libvulkan_freedreno.so, 2026-11-30).
 // Every driver object is allocated by the driver itself. Create-shaped: (dispatchable, info, allocator, out); destroy-shaped: (dispatchable, handle, allocator).
-#define NA_CREATE(X) X(vkAllocateMemory) X(vkCreateBuffer) X(vkCreateBufferView) X(vkCreateImage) X(vkCreateImageView) X(vkCreateSampler) \
-    X(vkCreateFence) X(vkCreateSemaphore) X(vkCreateEvent) X(vkCreateQueryPool) X(vkCreateRenderPass) X(vkCreateFramebuffer) \
-    X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) \
-    X(vkCreateDescriptorUpdateTemplate) X(vkCreateSamplerYcbcrConversion) X(vkCreateRenderPass2)
-#define NA_DESTROY(X) X(vkFreeMemory) X(vkDestroyBuffer) X(vkDestroyBufferView) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroySampler) \
-    X(vkDestroyFence) X(vkDestroySemaphore) X(vkDestroyEvent) X(vkDestroyQueryPool) X(vkDestroyRenderPass) X(vkDestroyFramebuffer) \
-    X(vkDestroyPipelineLayout) X(vkDestroyDescriptorSetLayout) X(vkDestroyDescriptorPool) \
-    X(vkDestroyDescriptorUpdateTemplate) X(vkDestroySamplerYcbcrConversion) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkDestroyPipelineCache)
-#define NA_DESTROY_SELF(X) X(vkDestroyDevice) X(vkDestroyInstance)
-typedef VkResult (*na_create_fn)(void *, const void *, const void *, void *);
-typedef void (*na_destroy_fn)(void *, uint64_t, const void *);
-typedef void (*na_self_fn)(void *, const void *);
-#define NA_C(f) static na_create_fn na_real_##f; static VkResult na_##f(void *d, const void *ci, const void *a, void *o) { (void)a; return na_real_##f(d, ci, NULL, o); }
-#define NA_D(f) static na_destroy_fn na_real_##f; static void na_##f(void *d, uint64_t h, const void *a) { (void)a; na_real_##f(d, h, NULL); }
-#define NA_S(f) static na_self_fn na_real_##f; static void na_##f(void *d, const void *a) { (void)a; na_real_##f(d, NULL); }
-NA_CREATE(NA_C) NA_DESTROY(NA_D) NA_DESTROY_SELF(NA_S)
-#undef NA_C
-#undef NA_D
-#undef NA_S
 static void load_proxy(void) {
-#define NA_L(f) na_real_##f = (__typeof__(na_real_##f))dlsym(loader, #f);
-    NA_CREATE(NA_L) NA_DESTROY(NA_L) NA_DESTROY_SELF(NA_L)
-#undef NA_L
+    pn_vkb_guest_load_noalloc(loader, dlsym);
 #define PX_LOAD(f) px_##f = (PFN_##f)dlsym(loader, #f); if (!px_##f) die("[RED] guest Vulkan: selected loader lacks " #f);
     PROXY_FNS(PX_LOAD)
 #undef PX_LOAD
@@ -730,9 +709,8 @@ static void *wrapped(const char *name) {
     if (!strcmp(name, "vkGetDeviceProcAddr")) return guest_vkGetDeviceProcAddr;
     void *command = pn_vkb_guest_command(name);
     if (command) return command;
-#define NA_W(f) if (!strcmp(name, #f)) return na_real_##f ? (void *)na_##f : NULL;
-    NA_CREATE(NA_W) NA_DESTROY(NA_W) NA_DESTROY_SELF(NA_W)
-#undef NA_W
+    void *noalloc = pn_vkb_guest_noalloc(name);
+    if (noalloc) return noalloc;
 #define WRAPPED(f) if (!strcmp(name, #f)) return (void *)guest_##f##_bs;
     GUEST_WSI(WRAPPED)
 #undef WRAPPED

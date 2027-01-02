@@ -9380,6 +9380,24 @@ const struct PnVkbVkAppInfo *pn_vkb_guest_app_info(const struct PnVkbVkAppInfo *
                                                    struct PnVkbVkAppInfo *raised);
 
 /**
+ * Loads all optional no-allocator target functions from `loader` via `resolve` (like `dlsym`).
+ *
+ * # Safety
+ *
+ * Loaded function pointers must remain valid for the process lifetime and match their Vulkan ABI.
+ */
+void pn_vkb_guest_load_noalloc(void *loader, void *(*resolve)(void*, const char*));
+
+/**
+ * Returns the host wrapper for a no-allocator Vulkan function name if it was loaded, else null.
+ *
+ * # Safety
+ *
+ * `name` must be null or a valid NUL-terminated C string.
+ */
+void *pn_vkb_guest_noalloc(const char *name);
+
+/**
  * Selects a memory type matching `type_bits`, preferring `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`.
  * Returns `u32::MAX` when no bit in `type_bits` is set.
  *
