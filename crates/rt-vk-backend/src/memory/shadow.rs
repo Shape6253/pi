@@ -46,6 +46,11 @@ const COOL_AFTER: u32 = 60;
 const COOL_MAX: u32 = 600;
 /// A longer read has no known end.
 const LONGEST_READ: u64 = 16 << 20;
+/// Shadow slabs use anonymous guest RAM (which merges VMAs on `RW`), so limit fault-run expansion
+/// to 4 pages (16 KiB) each way to avoid marking clean neighbour chunks dirty.
+const SHADOW_FAULT_RUN_PAGES: usize = 4;
+/// Trim leading/trailing inactive chunk margins when at least 4 pages (16 KiB) are inactive.
+const TRIM_EDGE_PAGES: usize = 4;
 
 /// The device, and what the pool asks the host for. No callback may be null.
 #[repr(C)]
@@ -114,6 +119,7 @@ enum ProtectKind {
     First,
     CoolDown,
     Dirty(u64),
+    Widen(u64),
 }
 
 #[derive(Clone)]
@@ -123,6 +129,8 @@ struct Chunk {
     synced: u64,
     /// The tracker's clock when the chunk was last protected; none: it is not.
     stamp: Option<u64>,
+    /// Bitmask of pages covered by the last protected (edge-trimmed) span for this chunk.
+    prot_mask: u64,
     hot: bool,
     /// Submissions in a row: that found it written, or, of a hot one, since it became so.
     streak: u32,
@@ -146,6 +154,7 @@ impl Default for Chunk {
             active: 0,
             synced: 0,
             stamp: None,
+            prot_mask: 0,
             hot: false,
             streak: 0,
             cool_limit: COOL_AFTER,
@@ -162,6 +171,7 @@ impl Chunk {
         self.hot = true;
         self.streak = 0;
         self.stamp = None;
+        self.prot_mask = 0;
         if self.cooled_pending {
             self.cool_limit = (self.cool_limit.saturating_mul(2)).min(COOL_MAX);
             self.cooled_pending = false;
@@ -221,7 +231,7 @@ struct Pool {
     flushes: Vec<MappedRange>,
     protect_ranges: Vec<(usize, usize)>,
     protect_ok: Vec<bool>,
-    protect_chunks: Vec<(usize, ProtectKind, bool, u64, u64)>,
+    protect_chunks: Vec<(usize, ProtectKind, bool, u64, u64, u64)>,
     merge_buf: Vec<u8>,
     stats: Stats,
 }
@@ -278,6 +288,32 @@ fn bits(first: usize, last: usize) -> u64 {
 /// The pages a range of a slab's bytes, not empty, lies in.
 fn pages(bytes: &Range<usize>) -> (usize, usize) {
     (bytes.start / PAGE, (bytes.end - 1) / PAGE)
+}
+
+/// Edge-trimmed `(prot_at, prot_len, prot_mask)` for chunk `c`'s active pages.
+///
+/// Trims leading or trailing inactive margins only when they are at least `TRIM_EDGE_PAGES` (16 KiB),
+/// and never introduces holes between two active pages.
+fn chunk_active_span(s_lo: usize, s_hi: usize, c: usize, active: u64) -> (usize, usize, u64) {
+    let base = s_lo + c * CHUNK;
+    let full_len = (s_hi - base).min(CHUNK);
+    let n_pages = full_len.div_ceil(PAGE);
+    debug_assert!(active != 0 && n_pages > 0);
+    let first_p = active.trailing_zeros() as usize;
+    let last_p = (CHUNK_PAGES - 1 - active.leading_zeros() as usize).min(n_pages - 1);
+    let p0 = if first_p >= TRIM_EDGE_PAGES {
+        first_p
+    } else {
+        0
+    };
+    let p1 = if n_pages - 1 - last_p >= TRIM_EDGE_PAGES {
+        last_p
+    } else {
+        n_pages - 1
+    };
+    let prot_at = base + p0 * PAGE;
+    let prot_len = ((p1 + 1) * PAGE).min(full_len) - p0 * PAGE;
+    (prot_at, prot_len, bits(p0, p1))
 }
 
 /// The slabs `[from, to)` lies in, each with its bytes of it.
@@ -361,8 +397,9 @@ impl PnVkbShadowHost {
     /// The words of a slab that are no longer as in `common` into the guest's mapped pages, and into `common`. `at`: the guest's
     /// address of both, on a word, as is their length. Returns the number of `guest_write` calls issued.
     ///
-    /// Reads each page of `from` at most once (a later GPU write may be in flight), buffers changed mapped pages into `buf`,
-    /// breaks `guest_write` runs on unchanged or unmapped pages, and merges words from the buffered snapshot.
+    /// Reads each page of `from` at most once (a later GPU write may be in flight), coalesces `guest_write` across unchanged
+    /// mapped pages between the first and last changed page of each contiguous mapped stretch (breaking only on unmapped pages),
+    /// and skips unchanged pages when merging words.
     fn merge_guest(&self, at: usize, from: *const u8, common: &mut [u8], buf: &mut Vec<u8>) -> u64 {
         if buf.len() < common.len() {
             buf.resize(common.len(), 0);
@@ -372,32 +409,35 @@ impl PnVkbShadowHost {
         let mut run_start = 0usize;
         let mut run_off = 0usize;
         let mut run_len = 0usize;
+        let mut last_changed_end = 0usize;
         let mut flush_run =
-            |run_start: usize, run_off: usize, run_len: usize, buf: &[u8], common: &mut [u8]| {
-                if run_len == 0 {
+            |run_start: usize, run_off: usize, flush_len: usize, buf: &[u8], common: &mut [u8]| {
+                if flush_len == 0 {
                     return;
                 }
                 calls += 1;
-                // SAFETY: every page in `[run_start, run_start + run_len)` passed `guest_unmapped == 0`.
-                unsafe { (self.guest_write)(without_provenance_mut(run_start), run_len) };
+                // SAFETY: every page in `[run_start, run_start + flush_len)` passed `guest_unmapped == 0`.
+                unsafe { (self.guest_write)(without_provenance_mut(run_start), flush_len) };
                 let mut off = 0;
-                while off < run_len {
-                    let plen = (PAGE - (run_start + off) % PAGE).min(run_len - off);
+                while off < flush_len {
+                    let plen = (PAGE - (run_start + off) % PAGE).min(flush_len - off);
                     let page = run_start + off;
                     let buf_slice = &buf[run_off + off..run_off + off + plen];
                     let known = &mut common[run_off + off..run_off + off + plen];
-                    for (i, (new, old)) in buf_slice
-                        .chunks_exact(4)
-                        .zip(known.chunks_exact(4))
-                        .enumerate()
-                    {
-                        if new != old {
-                            let word = |of: &[u8]| [of[0], of[1], of[2], of[3]];
-                            // SAFETY: a word of the page.
-                            unsafe { merge_word(page + 4 * i, word(new), word(old)) };
+                    if buf_slice != known {
+                        for (i, (new, old)) in buf_slice
+                            .chunks_exact(4)
+                            .zip(known.chunks_exact(4))
+                            .enumerate()
+                        {
+                            if new != old {
+                                let word = |of: &[u8]| [of[0], of[1], of[2], of[3]];
+                                // SAFETY: a word of the page.
+                                unsafe { merge_word(page + 4 * i, word(new), word(old)) };
+                            }
                         }
+                        known.copy_from_slice(buf_slice);
                     }
-                    known.copy_from_slice(buf_slice);
                     off += plen;
                 }
             };
@@ -408,21 +448,34 @@ impl PnVkbShadowHost {
             unsafe { copy_nonoverlapping(from.add(done), buf.as_mut_ptr().add(done), len) };
             let (page, known) = (at + done, &common[done..done + len]);
             let changed = buf[done..done + len] != *known;
-            // SAFETY: the guest's page.
-            let mapped = changed && unsafe { (self.guest_unmapped)(page, len) } == 0;
-            if mapped {
-                if run_len == 0 {
-                    run_start = page;
-                    run_off = done;
+            if last_changed_end == 0 {
+                if changed {
+                    // SAFETY: the guest's page.
+                    let mapped = unsafe { (self.guest_unmapped)(page, len) } == 0;
+                    if mapped {
+                        run_start = page;
+                        run_off = done;
+                        run_len = len;
+                        last_changed_end = len;
+                    }
                 }
-                run_len += len;
             } else {
-                flush_run(run_start, run_off, run_len, buf, common);
-                run_len = 0;
+                // SAFETY: the guest's page.
+                let mapped = unsafe { (self.guest_unmapped)(page, len) } == 0;
+                if mapped {
+                    run_len += len;
+                    if changed {
+                        last_changed_end = run_len;
+                    }
+                } else {
+                    flush_run(run_start, run_off, last_changed_end, buf, common);
+                    run_len = 0;
+                    last_changed_end = 0;
+                }
             }
             done += len;
         }
-        flush_run(run_start, run_off, run_len, buf, common);
+        flush_run(run_start, run_off, last_changed_end, buf, common);
         calls
     }
 
@@ -626,7 +679,7 @@ struct Sync<'a> {
     flushes: &'a mut Vec<MappedRange>,
     protect_ranges: &'a mut Vec<(usize, usize)>,
     protect_ok: &'a mut Vec<bool>,
-    protect_chunks: &'a mut Vec<(usize, ProtectKind, bool, u64, u64)>,
+    protect_chunks: &'a mut Vec<(usize, ProtectKind, bool, u64, u64, u64)>,
 }
 
 impl Sync<'_> {
@@ -669,6 +722,17 @@ impl Sync<'_> {
                 s.span_gen = self.index_gen;
             }
             s.span = span;
+            if !span.is_null() {
+                // SAFETY: `span` came from `pn_mem_dirty_span` just above.
+                unsafe {
+                    dirty::set_span_fault_run(
+                        span,
+                        without_provenance(s.lo),
+                        s.hi - s.lo,
+                        SHADOW_FAULT_RUN_PAGES,
+                    );
+                }
+            }
         }
         s.epoch = self.epoch;
         let clean_key = if s.span.is_null() {
@@ -727,6 +791,7 @@ impl Sync<'_> {
             }
             let at = s.lo + c * CHUNK;
             let len = (s.hi - at).min(CHUNK);
+            let (prot_at, prot_len, prot_mask) = chunk_active_span(s.lo, s.hi, c, active);
             let new = s.chunks[c].epoch != self.epoch;
             let chunk = &mut s.chunks[c];
             if chunk.epoch < last_clean_epoch && !chunk.hot {
@@ -742,37 +807,65 @@ impl Sync<'_> {
                         s.has_cooled_pending = true;
                         self.stats.reprotect_calls += 1;
                         self.stats.protect_chunks += 1;
-                        self.protect_ranges.push((at, len));
-                        self.protect_chunks
-                            .push((c, ProtectKind::CoolDown, new, active, 0));
+                        self.protect_ranges.push((prot_at, prot_len));
+                        self.protect_chunks.push((
+                            c,
+                            ProtectKind::CoolDown,
+                            new,
+                            active,
+                            0,
+                            prot_mask,
+                        ));
                         continue;
                     }
                 }
                 let mask = if new { active } else { active & !chunk.synced };
                 self.protect_chunks
-                    .push((c, ProtectKind::CopyOnly, new, active, mask));
+                    .push((c, ProtectKind::CopyOnly, new, active, mask, prot_mask));
                 continue;
             }
             let Some(stamp) = chunk.stamp else {
                 chunk.streak = 0;
                 self.stats.first_protect_calls += 1;
                 self.stats.protect_chunks += 1;
-                self.protect_ranges.push((at, len));
+                self.protect_ranges.push((prot_at, prot_len));
                 self.protect_chunks
-                    .push((c, ProtectKind::First, new, active, 0));
+                    .push((c, ProtectKind::First, new, active, 0, prot_mask));
                 continue;
             };
+            if active & !chunk.prot_mask != 0 {
+                let missing = (active & !chunk.synced) | (active & !chunk.prot_mask);
+                self.stats.reprotect_calls += 1;
+                self.stats.protect_chunks += 1;
+                self.protect_ranges.push((prot_at, prot_len));
+                self.protect_chunks.push((
+                    c,
+                    ProtectKind::Widen(stamp),
+                    new,
+                    active,
+                    missing,
+                    prot_mask,
+                ));
+                continue;
+            }
             let missing = active & !chunk.synced;
             let from = without_provenance(at);
             // SAFETY: `s.span` was resolved at the current index generation.
-            let any_dirty =
-                unsafe { dirty::pn_mem_dirty_since_span(s.span, from, len, stamp) } != 0;
+            let any_dirty = unsafe {
+                dirty::pn_mem_dirty_since_span(s.span, without_provenance(prot_at), prot_len, stamp)
+            } != 0;
             if !any_dirty {
                 if new {
                     chunk.reset_cool();
                 }
-                self.protect_chunks
-                    .push((c, ProtectKind::CopyOnly, new, active, missing));
+                self.protect_chunks.push((
+                    c,
+                    ProtectKind::CopyOnly,
+                    new,
+                    active,
+                    missing,
+                    prot_mask,
+                ));
                 continue;
             }
             // Skip double-mprotect (RO then RW) when the next dirty submission promotes to hot.
@@ -787,15 +880,21 @@ impl Sync<'_> {
                     s.chunks[c].promote_hot();
                     self.stats.protect_skipped_hot += 1;
                     self.protect_chunks
-                        .push((c, ProtectKind::CopyOnly, new, active, active));
+                        .push((c, ProtectKind::CopyOnly, new, active, active, 0));
                     continue;
                 }
             }
             self.stats.reprotect_calls += 1;
             self.stats.protect_chunks += 1;
-            self.protect_ranges.push((at, len));
-            self.protect_chunks
-                .push((c, ProtectKind::Dirty(stamp), new, active, missing));
+            self.protect_ranges.push((prot_at, prot_len));
+            self.protect_chunks.push((
+                c,
+                ProtectKind::Dirty(stamp),
+                new,
+                active,
+                missing,
+                prot_mask,
+            ));
         }
 
         // Single batched `protect_spans()` call for this unclean slab (merges only contiguous ranges).
@@ -815,7 +914,7 @@ impl Sync<'_> {
         // Pass 2: walk active chunks in ascending order so `self.flushes` stays in chunk order.
         let mut r_idx = 0usize;
         for idx in 0..self.protect_chunks.len() {
-            let (c, kind, new, active, missing) = self.protect_chunks[idx];
+            let (c, kind, new, active, missing, prot_mask) = self.protect_chunks[idx];
             if matches!(kind, ProtectKind::CopyOnly) {
                 self.copy(s, c, missing);
                 s.chunks[c].epoch = self.epoch;
@@ -827,9 +926,11 @@ impl Sync<'_> {
                 ProtectKind::CopyOnly => unreachable!(),
                 ProtectKind::First | ProtectKind::CoolDown => {
                     s.chunks[c].stamp = next_stamp;
+                    s.chunks[c].prot_mask = if next_stamp.is_some() { prot_mask } else { 0 };
                     self.copy(s, c, active);
                 }
-                ProtectKind::Dirty(old_stamp) => {
+                ProtectKind::Dirty(old_stamp) | ProtectKind::Widen(old_stamp) => {
+                    let is_widen = matches!(kind, ProtectKind::Widen(_));
                     let at = s.lo + c * CHUNK;
                     let len = (s.hi - at).min(CHUNK);
                     let from = without_provenance(at);
@@ -843,7 +944,10 @@ impl Sync<'_> {
                     let chunk = &mut s.chunks[c];
                     if candidates == 0 {
                         chunk.stamp = next_stamp;
-                        self.stats.protect_fault_run_clean += 1;
+                        chunk.prot_mask = if next_stamp.is_some() { prot_mask } else { 0 };
+                        if !is_widen {
+                            self.stats.protect_fault_run_clean += 1;
+                        }
                         if new {
                             chunk.reset_cool();
                         }
@@ -853,9 +957,14 @@ impl Sync<'_> {
                         if chunk.streak >= HOT_AFTER {
                             chunk.promote_hot();
                             // Release the pages that were just re-protected for comparison so the hot chunk does not take an extra fault.
-                            dirty::pn_mem_dirty_before_write(from.cast_mut(), len);
+                            let (prot_at, prot_len, _) = chunk_active_span(s.lo, s.hi, c, active);
+                            dirty::pn_mem_dirty_before_write(
+                                without_provenance_mut(prot_at),
+                                prot_len,
+                            );
                         } else {
                             chunk.stamp = next_stamp;
+                            chunk.prot_mask = if next_stamp.is_some() { prot_mask } else { 0 };
                         }
                         self.copy(s, c, candidates | missing);
                     }
@@ -876,7 +985,9 @@ impl Sync<'_> {
                 continue;
             }
             let chunk = &s.chunks[c];
-            clean &= chunk.stamp.is_some() && active & !chunk.synced == 0;
+            clean &= chunk.stamp.is_some()
+                && active & !chunk.prot_mask == 0
+                && active & !chunk.synced == 0;
         }
         s.clean = if clean { clean_key } else { None };
     }
@@ -1403,7 +1514,7 @@ pub fn reset() {
         s.has_cooled_pending = false;
         s.written.fill(0);
         for chunk in &mut s.chunks {
-            (chunk.synced, chunk.stamp, chunk.written) = (0, None, 0);
+            (chunk.synced, chunk.stamp, chunk.prot_mask, chunk.written) = (0, None, 0, 0);
             chunk.common = Vec::new();
         }
     }

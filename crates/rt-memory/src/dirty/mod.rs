@@ -290,6 +290,7 @@ fn add(pool: usize, size: usize) {
     range.size.store(size, Relaxed);
     range.latest.store(0, SeqCst);
     range.failed.store(false, SeqCst);
+    range.fault_run_cap.store(0, Relaxed);
     range.born.store(CLOCK.fetch_add(1, SeqCst) + 1, Relaxed);
     CLOCK.fetch_add(1, SeqCst); // stamps from now on are past it
     range.live.store(true, Release);
@@ -584,6 +585,29 @@ pub unsafe fn protect_spans(
     }
     report::stuck();
     (tracked_any && all_tracked).then_some(stamp)
+}
+
+/// Caps `fault_run` expansion (pages each way) for the single live range covering `[at, at + len)`.
+///
+/// Passing `usize::MAX` restores the global `FAULT_RUN` limit for this range.
+///
+/// # Safety
+/// `span` must be null or from [`pn_mem_dirty_span`].
+pub unsafe fn set_span_fault_run(span: *const c_void, at: *const c_void, len: usize, pages: usize) {
+    if len == 0 {
+        return;
+    }
+    let _held = LOCK.lock();
+    // SAFETY: the caller's contract, validated under `LOCK`.
+    let Some(range) = (unsafe { kept(span, at.addr(), len) }) else {
+        return;
+    };
+    let cap = if pages == usize::MAX {
+        0
+    } else {
+        pages.saturating_add(1)
+    };
+    range.fault_run_cap.store(cap, Relaxed);
 }
 
 /// Returns the per-range latest write generation for `[at, at + len)` through a kept `span`.

@@ -1013,3 +1013,60 @@ fn protect_spans_coalesces_contiguous_skips_gaps_and_isolates_failure() {
         "non-adjacent failure must clear only the failing range"
     );
 }
+
+#[test]
+fn set_span_fault_run_caps_expansion_and_slot_reuse_resets_to_global() {
+    let _alone = failures();
+    let saved = FAULT_RUN.swap(16, Relaxed);
+    let check = || {
+        // 32 pages so a global FAULT_RUN=16 expands further than cap=4 from the midpoint.
+        let shadow = Memory::pool(32);
+        let other = Memory::pool(32);
+        let shadow_span = pn_mem_dirty_span(shadow.page(0), 32 * page());
+        assert!(!shadow_span.is_null());
+        // SAFETY: `shadow_span` came from `pn_mem_dirty_span`.
+        unsafe { set_span_fault_run(shadow_span, shadow.page(0), 32 * page(), 4) };
+
+        shadow.protect(0, 32);
+        other.protect(0, 32);
+        shadow.write(16);
+        other.write(16);
+
+        let shadow_released = shadow.states().into_iter().filter(|&s| s == NONE).count();
+        let other_released = other.states().into_iter().filter(|&s| s == NONE).count();
+        assert_eq!(
+            shadow_released, 9,
+            "capped range releases fault page + 4 each way"
+        );
+        assert_eq!(
+            other_released, 32,
+            "uncapped range still uses global FAULT_RUN"
+        );
+
+        // Verify slot reuse resets `fault_run_cap` to 0 (global FAULT_RUN).
+        let shadow_slot = shadow.range().slot.load(Relaxed);
+        drop(shadow);
+        let reused = Memory::pool(32);
+        if reused.range().slot.load(Relaxed) == shadow_slot {
+            assert_eq!(reused.range().fault_run_cap.load(Relaxed), 0);
+            reused.protect(0, 32);
+            reused.write(16);
+            let reused_released = reused.states().into_iter().filter(|&s| s == NONE).count();
+            assert_eq!(reused_released, 32);
+        }
+        // Restoring with usize::MAX also clears the cap.
+        let other_span = pn_mem_dirty_span(other.page(0), 32 * page());
+        // SAFETY: `other_span` came from `pn_mem_dirty_span`.
+        unsafe {
+            set_span_fault_run(other_span, other.page(0), 32 * page(), 2);
+            assert_eq!(other.range().fault_run_cap.load(Relaxed), 3);
+            set_span_fault_run(other_span, other.page(0), 32 * page(), usize::MAX);
+            assert_eq!(other.range().fault_run_cap.load(Relaxed), 0);
+        }
+    };
+    let res = std::panic::catch_unwind(check);
+    FAULT_RUN.store(saved, Relaxed);
+    if let Err(payload) = res {
+        std::panic::resume_unwind(payload);
+    }
+}

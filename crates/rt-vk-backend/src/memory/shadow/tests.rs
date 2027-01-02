@@ -333,7 +333,11 @@ fn a_tracked_slab_costs_nothing_until_it_is_written() {
     assert_eq!(next(), (pages_of(), 0), "only the written page");
     assert_eq!(m.slab(page()), 0x44);
     m.write(5, 0x55);
-    assert_eq!(next(), (0, 0), "a page the GPU does not read");
+    assert_eq!(
+        next(),
+        (0, 1),
+        "a page the GPU does not read (trimmed inactive edge does not fault, slab stays fast-skipped)"
+    );
     super::read(m.at(5 * page()), 1);
     assert_eq!(sync(), (1, 0), "until it does");
     assert_eq!(m.slab(5 * page()), 0x55);
@@ -1212,4 +1216,143 @@ fn split_mp_and_guest_write_counters_increment() {
     let s2 = stats();
     assert_eq!(s2.guest_write_calls - s1.guest_write_calls, 1);
     assert_eq!(s2.guest_write_merge_calls - s1.guest_write_merge_calls, 1);
+}
+
+#[test]
+fn chunk_active_span_trims_only_large_outer_edges_and_keeps_internal_holes() {
+    let base = 0x10_0000usize;
+    let hi = base + CHUNK;
+
+    // Margins >= 4 pages on both ends are trimmed.
+    assert_eq!(
+        chunk_active_span(base, hi, 0, bits(5, 7)),
+        (base + 5 * PAGE, 3 * PAGE, bits(5, 7))
+    );
+    // Margins < 4 pages are kept untrimmed.
+    assert_eq!(
+        chunk_active_span(base, hi, 0, bits(3, 60)),
+        (base, CHUNK, !0)
+    );
+    // Leading trimmed, trailing kept, internal holes never split.
+    assert_eq!(
+        chunk_active_span(base, hi, 0, (1u64 << 6) | (1u64 << 61)),
+        (base + 6 * PAGE, (64 - 6) * PAGE, bits(6, 63))
+    );
+    // Two distant active pages keep the full span between them.
+    assert_eq!(
+        chunk_active_span(base, hi, 0, (1u64 << 10) | (1u64 << 50)),
+        (base + 10 * PAGE, 41 * PAGE, bits(10, 50))
+    );
+    // Partial tail chunk clamps length to slab end.
+    let partial_hi = base + 12 * PAGE + 128;
+    assert_eq!(
+        chunk_active_span(base, partial_hi, 0, 1u64 << 12),
+        (base + 12 * PAGE, 128, 1u64 << 12)
+    );
+}
+
+#[test]
+fn newly_activated_page_outside_trimmed_prot_mask_reprotects_and_copies() {
+    let m = Memory::new_coherent_cached();
+    m.track();
+    // Use 4 KiB pages; on 16 KiB host pages, page() >= 4 * PAGE, so use offsets >= 8 * PAGE.
+    let active_off = 16 * PAGE;
+    super::read(m.at(active_off), PAGE as u64);
+    assert_eq!(next().0, 1);
+
+    let prot_mask = super::pool().slabs[0].chunks[0].prot_mask;
+    assert_eq!(prot_mask, 1u64 << 16, "leading/trailing margins trimmed");
+
+    // Write page 0 while inactive (outside trimmed prot_mask). No fault occurs; bytes wait in guest RAM.
+    // SAFETY: guest memory is mapped and writable.
+    unsafe { m.guest.write_volatile(0x5a) };
+    let faults = || {
+        let (mut f, mut p) = (0, 0);
+        // SAFETY: writable outputs.
+        unsafe { dirty::pn_mem_dirty_stats(&mut f, &mut p) };
+        f
+    };
+    let f0 = faults();
+    assert_eq!(next().0, 0);
+    assert_eq!(faults(), f0, "inactive trimmed edge must not fault");
+
+    // Now activate page 0: must re-protect widened span and copy CPU's 0x5a immediately.
+    super::read(m.at(0), PAGE as u64);
+    assert!(next().0 >= 1);
+    assert_eq!(m.slab(0), 0x5a);
+    let widened_mask = super::pool().slabs[0].chunks[0].prot_mask;
+    assert_eq!(widened_mask, bits(0, 16), "no hole between 0 and 16");
+
+    // Subsequent CPU write to page 0 must fault and sync cleanly.
+    // SAFETY: guest memory is mapped; fault handler makes page writable.
+    unsafe { m.guest.write_volatile(0x6b) };
+    assert!(next().0 >= 1);
+    assert_eq!(m.slab(0), 0x6b);
+}
+
+#[test]
+fn merge_guest_coalesces_across_unchanged_mapped_pages_and_skips_unchanged_bytes() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CALLS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        static UNMAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    unsafe extern "C" fn rec_write(at: *mut c_void, len: usize) {
+        CALLS.with(|c| c.borrow_mut().push((at.addr(), len)));
+    }
+    unsafe extern "C" fn is_unmapped(at: usize, _len: usize) -> u64 {
+        u64::from(UNMAPPED.with(|u| u.get()) == at)
+    }
+
+    // 6 pages: [changed, unchanged, changed, unmapped, changed, unchanged]
+    start();
+    let total = 6 * PAGE;
+    let guest_ptr = memory();
+    // SAFETY: `guest_ptr` is LEN (> total) bytes of mapped anonymous memory.
+    let guest = unsafe { std::slice::from_raw_parts_mut(guest_ptr, total) };
+    guest.fill(0x11);
+    // Simulate a concurrent CPU write on unchanged mapped page 1.
+    guest[PAGE + 10] = 0xee;
+    let mut slab = vec![0x11u8; total];
+    let mut common = vec![0x11u8; total];
+    for p in [0, 2, 4] {
+        slab[p * PAGE] = (0x30 + p) as u8;
+    }
+    let guest_base = guest_ptr.expose_provenance();
+    CALLS.with(|c| c.borrow_mut().clear());
+    UNMAPPED.with(|u| u.set(guest_base + 3 * PAGE));
+
+    let mut host = super::pool().host.expect("started host");
+    host.guest_write = rec_write;
+    host.guest_unmapped = is_unmapped;
+    let mut buf = Vec::new();
+    let n = host.merge_guest(guest_base, slab.as_ptr(), &mut common, &mut buf);
+
+    // Pages 0..=2 coalesce into 1 call across unchanged mapped page 1; unmapped page 3 breaks;
+    // page 4 is its own call; trailing unchanged page 5 is trimmed.
+    assert_eq!(n, 2);
+    CALLS.with(|c| {
+        assert_eq!(
+            *c.borrow(),
+            vec![(guest_base, 3 * PAGE), (guest_base + 4 * PAGE, PAGE)]
+        );
+    });
+    assert_eq!(guest[0], 0x30);
+    assert_eq!(
+        guest[PAGE + 10],
+        0xee,
+        "unchanged mapped page bytes must never be overwritten"
+    );
+    assert_eq!(guest[2 * PAGE], 0x32);
+    assert_eq!(guest[3 * PAGE], 0x11);
+    assert_eq!(guest[4 * PAGE], 0x34);
+    assert_eq!(guest[5 * PAGE], 0x11);
+    assert_eq!(common[0], 0x30);
+    assert_eq!(common[PAGE + 10], 0x11);
+    assert_eq!(common[2 * PAGE], 0x32);
+    assert_eq!(common[4 * PAGE], 0x34);
+    // SAFETY: `guest_ptr` came from `memory()`.
+    unsafe { libc::munmap(guest_ptr.cast(), LEN) };
 }

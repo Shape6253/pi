@@ -84,6 +84,8 @@ pub(super) struct Range {
     pub born: AtomicU64,
     /// As [`Pages::latest`], for the whole range.
     pub latest: AtomicU64,
+    /// Per-range cap on `fault_run` expansion each way (`0`: global `FAULT_RUN`; `n > 0`: cap at `n - 1` pages).
+    pub fault_run_cap: AtomicUsize,
 }
 
 /// The ranges, in blocks that are never moved or freed. A pool past the end is not tracked: its textures count as written.
@@ -544,7 +546,14 @@ pub(super) fn on_write_fault(at: usize, pc: u64, lr: u64) -> bool {
         let protected = range.state(page) == PROTECTED;
         if protected {
             let (first, last) = range.blocks(at, at.wrapping_add(1));
-            let (first, last) = range.run_around(first, last, FAULT_RUN.load(Relaxed));
+            let global = FAULT_RUN.load(Relaxed);
+            let cap = range.fault_run_cap.load(Relaxed);
+            let most = if cap == 0 {
+                global
+            } else {
+                global.min(cap.saturating_sub(1))
+            };
+            let (first, last) = range.run_around(first, last, most);
             range.release(first, last, Some(&FAULTED));
             if pc != 0 && SITES_ON.load(Relaxed) {
                 note_site(pc, lr, last.wrapping_sub(first).wrapping_add(1));
