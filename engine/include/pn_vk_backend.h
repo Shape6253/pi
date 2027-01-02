@@ -8048,6 +8048,82 @@ void pn_vkb_fg_device(const struct PnVkbFgDevice *device);
 uint32_t pn_vkb_fg_auto_flow(double now_s);
 
 /**
+ * Replaces the current frame generation status reason string (default `"off"` before first set).
+ *
+ * # Safety
+ *
+ * `text` must be null or a valid NUL-terminated C string.
+ */
+void pn_vkb_fg_reason_set(const char *text);
+
+/**
+ * Copies the current frame generation status reason string into `out` (NUL-terminated).
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for `n` bytes when `n > 0`.
+ */
+void pn_vkb_fg_reason_get(char *out, int n);
+
+/**
+ * Clamps a game frame period against the host FPS limit (`fps_limit > 0`).
+ */
+double pn_vkb_fg_clamp_period(double period, int fps_limit);
+
+/**
+ * Computes the desired output frame period from the game's frame period, multiplier, and target rate.
+ */
+double pn_vkb_fg_want_period(double period,
+                             int mult,
+                             int target);
+
+/**
+ * Applies the 2-second hysteresis for switching to a longer output frame period.
+ * Shorter periods apply immediately; longer ones hold until sustained for 2.0 s.
+ *
+ * # Safety
+ *
+ * `out_period` and `out_longer_since` must be valid for reads and writes.
+ */
+double pn_vkb_fg_out_period_step(double *out_period,
+                                 double *out_longer_since,
+                                 double want,
+                                 double now_s);
+
+/**
+ * Resolves the effective optical flow percentage clamped to `25..=100`.
+ */
+int pn_vkb_fg_eff_flow(int raw_flow, int hal_flow, bool is_lsfg4, double smoothed_interval);
+
+/**
+ * Bytes per pixel for a frame generation debug dump image format.
+ */
+uint32_t pn_vkb_fg_dump_bpp(int32_t fmt);
+
+/**
+ * Computes the next 256-byte aligned offset for a frame generation debug dump image.
+ * Returns `false` on arithmetic overflow.
+ *
+ * # Safety
+ *
+ * `out_end` must be valid for writes.
+ */
+bool pn_vkb_fg_dump_align_offset(uint64_t off,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 int32_t fmt,
+                                 uint64_t *out_end);
+
+/**
+ * Formats the frame generation status reason for state `1` (generating) or `2` (waiting/capped).
+ *
+ * # Safety
+ *
+ * `out` must be null or writable for `n` bytes.
+ */
+void pn_vkb_fg_format_status(int state, bool capped, uint64_t refresh_ns, char *out, size_t n);
+
+/**
  * Starts to load LSFG 3.1 from the DLL [`super::pn_vkb_fg_device`] named. 0: there is none, `why` says so.
  *
  * # Safety

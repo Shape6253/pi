@@ -5,6 +5,7 @@
 //! ([`chain`]). `vka_framegen.c` keeps the copy of the game frame, the submission, the pacing and the present.
 
 mod chain;
+mod host_state;
 mod kernels;
 mod load;
 mod lsfg31;
@@ -12,6 +13,7 @@ mod lsfg31;
 mod tests;
 mod times;
 mod zerofg;
+pub use host_state::*;
 pub use zerofg::*;
 /// cbindgen:ignore
 pub(crate) mod vk;

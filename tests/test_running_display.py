@@ -366,7 +366,7 @@ static struct {
 } F;
 static _Atomic int g_backend, g_state;
 static char g_reason[200];
-static void reason(const char *fmt, const char *a) { snprintf(g_reason, sizeof g_reason, fmt, a); }
+static void pn_vkb_fg_reason_set(const char *s) { snprintf(g_reason, sizeof g_reason, "%s", s ? s : ""); }
 static void vka_fps_fg(int state, int mult) { assert(state == -1 && mult == 1); told++; }
 void pn_fg_pacer_init(PnFgPacer *p) { memset(p, 0, sizeof *p); }
 static uint64_t now_ns(void) { return 0; }

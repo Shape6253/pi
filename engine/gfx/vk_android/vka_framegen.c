@@ -22,9 +22,6 @@
 #endif
 
 static _Atomic int g_on = -1, g_mult = 2, g_target, g_flow = 0, g_state, g_force_no_null_desc = -1;   // g_state: 0 off, 1 generating, 2 on and not generating, 3 getting ready, -1 unavailable; g_flow: 0 = auto (HAL recommended)
-static char g_reason[256] = "off";
-static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
-static void reason(const char *fmt, const char *a) { pthread_mutex_lock(&g_rmu); snprintf(g_reason, sizeof g_reason, fmt, a); pthread_mutex_unlock(&g_rmu); }
 
 static void settings_init(void) {
     if (atomic_load(&g_force_no_null_desc) == -1) {
@@ -59,7 +56,7 @@ void nxhost_framegen_set(int on, int multiplier, int target_rate, int flow_pct) 
 int nxhost_framegen_status(char *buf, int n) {
     settings_init();
     int st = atomic_load(&g_state);
-    if (buf && n > 0) { pthread_mutex_lock(&g_rmu); snprintf(buf, (size_t)n, "%s", g_reason); pthread_mutex_unlock(&g_rmu); }
+    pn_vkb_fg_reason_get(buf, n);
     return st;
 }
 
@@ -92,9 +89,11 @@ static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &
 static void unavailable(const char *why, const char *a) {
     F.state = -1;
     atomic_store(&g_backend, -1);
-    reason(why, a);
+    char b[256];
+    snprintf(b, sizeof b, why, a);
+    pn_vkb_fg_reason_set(b);
     atomic_store(&g_state, -1);
-    VRED("frame generation unavailable: %s", g_reason);
+    VRED("frame generation unavailable: %s", b);
 }
 
 extern const vka_fg_backend vka_fg_lsfg4;
@@ -290,7 +289,13 @@ static void fg_dump(unsigned k, uint64_t count, size_t ng) {
     lsfg_dbg_img im[16]; int n = F.be->debug_images ? F.be->debug_images(im, 12) : 0;   // (none: the generated frames only)
     for (size_t g = 0; g < ng && n < 16; g++) { static const char *gn[3] = {"gen0", "gen1", "gen2"}; im[n++] = (lsfg_dbg_img){F.out[g]->img, F.ext, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, gn[g]}; }
     VkDeviceSize off[16], tot = 0;
-    for (int i = 0; i < n; i++) { int bpp = im[i].fmt == VK_FORMAT_R8_UNORM ? 1 : im[i].fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; off[i] = tot; tot += ((VkDeviceSize)im[i].ext.width * im[i].ext.height * bpp + 255) & ~(VkDeviceSize)255; }
+    for (int i = 0; i < n; i++) {
+        off[i] = tot;
+        if (!pn_vkb_fg_dump_align_offset(tot, im[i].ext.width, im[i].ext.height, im[i].fmt, &tot)) {
+            VLOG("frame generation: dump buffer size overflow");
+            return;
+        }
+    }
     if (!vka_wait_private(F.fr[k].fence, "frame generation before dump")) return;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL; VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fe = VK_NULL_HANDLE;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = tot, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -345,15 +350,12 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     *wait_ns = 0;
 #ifndef NX_LSFG
     (void)serial; (void)crop; (void)period; (void)fence; (void)format; (void)acq_s; (void)game_wait_s; (void)gen;
-    if (atomic_load(&g_on) > 0) { atomic_store(&g_state, -1); reason("%s", "not in this build (built without NX_LSFG)"); vka_fps_fg(-1, 1); }
+    if (atomic_load(&g_on) > 0) { atomic_store(&g_state, -1); pn_vkb_fg_reason_set("not in this build (built without NX_LSFG)"); vka_fps_fg(-1, 1); }
     return 0;
 #else
     if (vka_hung()) return 0;
     int raw_flow = atomic_load(&g_flow);
-    int flow = raw_flow > 0 ? raw_flow : (int)vka_hal_live_lsfg_flow_pct();
-    if (raw_flow <= 0 && F.be == &vka_fg_lsfg4) flow = (int)pn_vkb_fg_auto_flow(F.pacer.smoothed_interval);   // by the time it takes
-    if (flow < 25) flow = 25;
-    if (flow > 100) flow = 100;
+    int flow = pn_vkb_fg_eff_flow(raw_flow, raw_flow > 0 ? 0 : (int)vka_hal_live_lsfg_flow_pct(), F.be == &vka_fg_lsfg4, F.pacer.smoothed_interval);
     int on = atomic_load(&g_on) > 0, mult = atomic_load(&g_mult), target = atomic_load(&g_target);
     int live = atomic_load(&g_live_ask);
     if (retry_teardown && !teardown()) return 0;
@@ -366,7 +368,7 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
         if (F.built && teardown()) { VLOG("frame generation off"); }
         // Off forgets a failure (LSFG without its DLL, say): the overlay and the panel say off, and the next on tries the choice again
         if (F.state < 0) { F.state = pn_fg_backend_state_when_off(F.state); F.be = NULL; atomic_store(&g_backend, -1); }
-        atomic_store(&g_state, 0); reason("%s", "off");
+        atomic_store(&g_state, 0); pn_vkb_fg_reason_set("off");
         vka_fps_fg(0, 1);
         return 0;
     }
@@ -375,11 +377,11 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     int ready = F.be->ready ? F.be->ready(why, (int)sizeof why) : 1;
     if (ready < 0 && BACKENDS[VKA_FG_ZEROFG] && pn_fg_backend_gives_way(F.ask)) { VLOG("frame generation: ZeroFG instead (auto: %s)", why); atomic_store(&g_live_ask, VKA_FG_ASK_ZEROFG); return 0; }
     if (ready < 0) { unavailable("%s", why); vka_fps_fg(-1, 1); return 0; }
-    if (!ready) { reason("%s", why); atomic_store(&g_state, 3); vka_fps_fg(2, 1); return 0; }
+    if (!ready) { pn_vkb_fg_reason_set(why); atomic_store(&g_state, 3); vka_fps_fg(2, 1); return 0; }
     if (vka_hal_live_lsfg_paused()) {
         F.pacer.warm_streak = 0; F.pacer.prev_ng = 0;
         if (atomic_exchange(&g_state, 2) != 2) {
-            reason("%s", "paused (thermal or memory pressure)");
+            pn_vkb_fg_reason_set("paused (thermal or memory pressure)");
             VLOG("frame generation: paused by adaptive controller (thermal or memory pressure)");
         }
         vka_fps_fg(2, 1);
@@ -389,14 +391,11 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     // refreshes of a 60 Hz panel a frame, room for one generated frame, and its output rate is 60, not 120. Donkey Kong Bananza's presents ride the host's tick
     // (DM_PRESENT_INTERVAL=display, 8.3 ms at 120 Hz) whatever its limit
     int nxhost_fps_limit_get(void) __attribute__((weak)), nxhost_fps_decoupled(void) __attribute__((weak));
-    { int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0; if (lim > 0 && period < 1.0 / lim) period = 1.0 / lim; }
+    period = pn_vkb_fg_clamp_period(period, &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0);
     // The window's frame rate: a shorter output period at once, a longer one only after it held for 2 s. DKB switches its own present interval between 1 and 2 (60 and
     // 30 fps) many times a minute, and each switch would change the panel's mode (120 <-> 60 Hz); the generated frames are paced by hold, not by the panel's rate
-    double want = target > 0 ? 1.0 / target : period / (mult < 2 ? 2 : mult > 4 ? 4 : mult), tnow = mono_s();
-    if (F.out_period <= 0 || want < F.out_period - 1e-4) { F.out_period = want; F.longer_since = 0; }
-    else if (want > F.out_period + 1e-4) { if (!F.longer_since) F.longer_since = tnow; else if (tnow - F.longer_since >= 2.0) { F.out_period = want; F.longer_since = 0; } }
-    else F.longer_since = 0;
-    *out_period = F.out_period;
+    double want = pn_vkb_fg_want_period(period, mult, target);
+    *out_period = pn_vkb_fg_out_period_step(&F.out_period, &F.longer_since, want, mono_s());
     vka_img *im = vka_tex_acquire(serial);
     if (!im) return 0;
     int cx = 0, cy = 0, cw = (int)im->w, ch = (int)im->h;
@@ -512,8 +511,8 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     int st2 = ng ? 1 : 2;
     static int was_capped;
     if (atomic_exchange(&g_state, st2) != st2 || (st2 == 2 && capped != was_capped)) {
-        snprintf(why, sizeof why, "on, the display runs at %.0f Hz: no refresh left for a generated frame", rns ? 1e9 / (double)rns : 0.0);
-        reason("%s", st2 == 1 ? "generating" : capped ? why : "on, waiting for a steady frame rate");
+        pn_vkb_fg_format_status(st2, capped != 0, rns, why, sizeof why);
+        pn_vkb_fg_reason_set(why);
         static int ncap; if (st2 == 2 && capped && ncap++ < 4) VLOG("frame generation: not generating, %s (game frame period %.1f ms, measured %.1f ms)", why + 4, period * 1e3, F.pacer.smoothed_interval * 1e3);
         static int logged; if (st2 == 1 && !logged) { logged = 1; VLOG("frame generation: first %zu generated frame(s), game frame interval %.1f ms", ng, interval * 1e3); }
     }

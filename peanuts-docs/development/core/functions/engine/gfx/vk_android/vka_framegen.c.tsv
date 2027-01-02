@@ -8,3 +8,4 @@ function	device_has			moved	crates/rt-vk-backend/src/framegen/lsfg31.rs::readine
 function	device_miss			moved	crates/rt-vk-backend/src/framegen/lsfg31.rs::pn_vkb_lsfg31_check	tests/test_zerofg.py::ZeroFG.test_backend
 function	lsfg_device			moved	crates/rt-vk-backend/src/framegen/mod.rs::pn_vkb_fg_device	tests/test_zerofg.py::ZeroFG.test_backend
 branch	if (fence && !vka_hung() && FG_LIVE_I32(present_prewait, -1) != 0 && fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE))	vka_fg_frame	3185f1443f	gone			replaced by FG_LIVE_INT(present_prewait, -1) in the same timeline wait condition
+function	reason			moved	crates/rt-vk-backend/src/framegen/host_state.rs::pn_vkb_fg_reason_set	crates/rt-vk-backend/src/framegen/host_state.rs::reason_defaults_and_truncates_safely	moved status reason string and mutex into rt-vk-backend::framegen::host_state
