@@ -203,9 +203,9 @@ static int load(void) {
         const vka_fg_backend *b = BACKENDS[order[i]];
         why[i][0] = 0;
         if (!b->load(why[i], (int)sizeof why[i])) continue;
-        if (ask != VKA_FG_ASK_AUTO && ask != VKA_FG_ASK_UNKNOWN) VLOG("frame generation: %s (DM_FG_BACKEND=%s)", b->name, e);
-        else if (!i) VLOG("frame generation: %s (auto: %s)", b->name, order[i] == VKA_FG_LSFG ? "Lossless.dll loaded" : "LSFG is not in this build");
-        else VLOG("frame generation: %s (auto: %s not available: %s)", b->name, BACKENDS[order[0]]->name, why[0]);
+        char msg[320];
+        pn_vkb_fg_load_log(ask, i, order[i], e, b->name, BACKENDS[order[0]]->name, why[0], msg, sizeof msg);
+        VLOG("%s", msg);
         F.be = b; F.state = 1; atomic_store(&g_backend, order[i]);
         return 1;
     }
@@ -329,7 +329,7 @@ static void fg_dump(unsigned k, uint64_t count, size_t ng) {
         int w = (int)im[i].ext.width, h = (int)im[i].ext.height; uint8_t *rgb = malloc((size_t)w * h * 3); if (!rgb) break;
         const uint8_t *s = (const uint8_t *)map + off[i]; float mx[3] = {0, 0, 0};
         pn_vkb_fg_dump_rgb(s, (size_t)w * h, im[i].fmt, rgb, mx);
-        char path[1200]; snprintf(path, sizeof path, "%s/lsfg-%llu-%s.png", vka_ctl_dir(), (unsigned long long)count, im[i].name);
+        char path[1200]; pn_vkb_fg_dump_path(vka_ctl_dir(), count, im[i].name, path, sizeof path);
         int ok = vka_png_rgb(path, rgb, w, h); free(rgb);
         if (o < (int)sizeof line) o += snprintf(line + o, sizeof line - (size_t)o, " %s %dx%d%s", im[i].name, w, h, ok ? "" : " (not written)");
         if (im[i].fmt == VK_FORMAT_R16G16B16A16_SFLOAT && o < (int)sizeof line) o += snprintf(line + o, sizeof line - (size_t)o, " [max %.3g %.3g %.3g]", mx[0], mx[1], mx[2]);
@@ -402,13 +402,13 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
     if (im->rsc && crop && crop[2] > 0 && crop[3] > 0 && !vka_rs_rect(im, &cx, &cy, &cw, &ch)) { cx = cy = 0; cw = (int)im->w; ch = (int)im->h; }   // DM_RES_SCALE: the crop in a scaled window texture's pixels (the chain is then made at that size, as the present reads it)
     VkFormatProperties fp = {0}; vk.vkGetPhysicalDeviceFormatProperties(V.pd, im->f.vk, &fp);
-    if (!im->inited || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || im->f.kind || im->samples != 1 || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || cw <= 0 || ch <= 0) {
+    if (!pn_vkb_fg_image_usable(im->inited, im->aspect, im->f.kind, im->samples, fp.optimalTilingFeatures, cw, ch)) {
         VRED_ONCE("frame generation: window texture serial %llu (format %#x) cannot be copied into the chain: not generating", (unsigned long long)im->serial, im->d.format);
         vka_tex_drop(im); F.pacer.warm_streak = 0; atomic_store(&g_state, 2); vka_fps_fg(2, 1); return 0;
     }
     // A window texture over an image of another format: copied bit for bit (both 32-bit formats, one sample) into the RGBA8 input (lsfg_chain.c LSFG_FORMAT), so the chain reads it in its own format.
     VkFormat wv = own_fmt(im, format);
-    if (wv && (wv != VK_FORMAT_R8G8B8A8_UNORM || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) || !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
+    if (wv && !pn_vkb_fg_own_fmt_usable(wv, fp.optimalTilingFeatures, im->usage)) {
         VRED_ONCE("frame generation: window texture serial %llu (NVN format %#x, VkFormat %d) shares an image of VkFormat %d (owner serial %llu) and cannot be copied into the chain in its own format: not generating",
                   (unsigned long long)serial, format, wv, im->f.vk, (unsigned long long)im->serial);
         vka_tex_drop(im); F.pacer.warm_streak = 0; atomic_store(&g_state, 2); vka_fps_fg(2, 1); return 0;
@@ -433,12 +433,10 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
     int warm = po.warm, capped = po.capped;
     size_t ng = po.ng;
     { static int was_thr, nthr;
-      if (po.throttled && (!was_thr || nthr < 4) && nthr < 16) {
-          nthr++;
-          VLOG("frame generation: display backpressure detected (acq %.1f ms, game wait %.1f ms, smoothed %.1f ms -> %.1f ms, period %.1f ms)",
-               acq_s * 1e3, game_wait_s * 1e3, F.pacer.smoothed_interval * 1e3, po.interval_s * 1e3, period * 1e3);
-      }
-      was_thr = po.throttled; }
+      char tbuf[256];
+      if (pn_vkb_fg_throttle_log(&was_thr, &nthr, po.throttled, acq_s, game_wait_s,
+              F.pacer.smoothed_interval, po.interval_s, period, tbuf, sizeof tbuf))
+          VLOG("%s", tbuf); }
 
     unsigned k = F.fi++ % (unsigned)F.be->slots;
     if (!F.fr[k].cb && !pn_vkb_slot_create(&F.pool, &F.fr[k].cb, &F.fr[k].fence, NULL, NULL,
@@ -497,13 +495,12 @@ int vka_fg_frame(uint64_t serial, const int *crop, double period, uint64_t fence
         VRED("frame generation submission %d", r);
         // No work will signal the reset fence, fill this input or give the backend's images their first layout: all of it is made again at the next game frame
         teardown();
-        if (++F.refused >= 3) { F.refused = 0; unavailable("%s", "the driver refused the work of generated frames three times in a row"); vka_fps_fg(-1, 1); }
+        if (pn_vkb_fg_submit_failed(&F.refused)) { unavailable("%s", "the driver refused the work of generated frames three times in a row"); vka_fps_fg(-1, 1); }
         return 0;
     }
     F.refused = 0;
-    { static int last, left; int d = FG_LIVE_INT(lsfg_dump, 0);   // (see fg_dump)
-      if (d != last) { last = d; left = d > 0 ? d : 0; }
-      if (left > 0 && ng) { left--; fg_dump(k, count, ng); } }
+    { static int last, left;
+      if (pn_vkb_fg_dump_take(&last, &left, FG_LIVE_INT(lsfg_dump, 0), ng)) fg_dump(k, count, ng); }
     for (size_t g = 0; g < ng; g++) gen[g] = F.out[g];
     F.pacer.prev_ng = ng;
     double interval = po.interval_s;

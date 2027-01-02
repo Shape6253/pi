@@ -8124,6 +8124,88 @@ bool pn_vkb_fg_dump_align_offset(uint64_t off,
 void pn_vkb_fg_format_status(int state, bool capped, uint64_t refresh_ns, char *out, size_t n);
 
 /**
+ * Validates whether a window texture image can be blitted into the frame generation input chain.
+ */
+bool pn_vkb_fg_image_usable(int inited,
+                            uint32_t aspect,
+                            int kind,
+                            uint32_t samples,
+                            uint32_t optimal_features,
+                            int cw,
+                            int ch);
+
+/**
+ * Validates whether an aliased window texture format view can be copied into the RGBA8 input.
+ */
+bool pn_vkb_fg_own_fmt_usable(int32_t view_vk, uint32_t optimal_features, uint32_t usage);
+
+/**
+ * Increments the consecutive refused-submit counter; returns `true` and resets on the 3rd refusal.
+ *
+ * # Safety
+ *
+ * `refused` must be valid for reads and writes.
+ */
+bool pn_vkb_fg_submit_failed(int *refused);
+
+/**
+ * Updates the live `DM_LSFG_DUMP` countdown and returns `true` if the current generated frame should be dumped.
+ *
+ * # Safety
+ *
+ * `last` and `left` must be valid for reads and writes.
+ */
+bool pn_vkb_fg_dump_take(int *last,
+                         int *left,
+                         int d,
+                         size_t ng);
+
+/**
+ * Formats the backend-selection log message when a frame generation backend loads.
+ *
+ * # Safety
+ *
+ * String pointers must be null or NUL-terminated; `out` must be writable for `cap` bytes.
+ */
+void pn_vkb_fg_load_log(int ask,
+                        int order_idx,
+                        int chosen_id,
+                        const char *ask_name,
+                        const char *name,
+                        const char *first_name,
+                        const char *first_why,
+                        char *out,
+                        size_t cap);
+
+/**
+ * Updates the display-backpressure log gate and formats the diagnostic line when it should be logged.
+ * Logs on the first 4 throttled frames, then only on rising edges up to 16 total logs.
+ *
+ * # Safety
+ *
+ * `was_thr` and `nthr` must be valid for reads and writes; `out` must be null or writable for `cap` bytes.
+ */
+bool pn_vkb_fg_throttle_log(int *was_thr,
+                            int *nthr,
+                            int throttled,
+                            double acq_s,
+                            double game_wait_s,
+                            double smoothed_s,
+                            double interval_s,
+                            double period_s,
+                            char *out,
+                            size_t cap);
+
+/**
+ * Formats the dump PNG path (`<dir>/lsfg-<count>-<name>.png`).
+ *
+ * # Safety
+ *
+ * `dir` and `name` must be null or NUL-terminated; `out` must be null or writable for `cap` bytes.
+ */
+void pn_vkb_fg_dump_path(const char *dir, uint64_t count, const char *name, char *out, size_t cap);
+
+/**
  * Starts to load LSFG 3.1 from the DLL [`super::pn_vkb_fg_device`] named. 0: there is none, `why` says so.
  *
  * # Safety

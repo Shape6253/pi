@@ -79,7 +79,7 @@
       "exception": "statvfs free-bytes helper"
     },
     "engine/gfx/vk_android/vka_fpenv.h": 52,
-    "engine/gfx/vk_android/vka_framegen.c": 523,
+    "engine/gfx/vk_android/vka_framegen.c": 520,
     "engine/gfx/vk_android/vka_gkey.h": 20,
     "engine/gfx/vk_android/vka_gl.c": 568,
     "engine/gfx/vk_android/vka_guest.c": {
