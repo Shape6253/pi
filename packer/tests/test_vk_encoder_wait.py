@@ -204,6 +204,64 @@ bool pn_vkb_enc_sets(PnVkbEncBinds *b, uint32_t p, uint64_t l, uint32_t f, uint3
 void pn_vkb_enc_write(PnVkbEncBinds *b, uint32_t p, uint64_t l, uint32_t f) { (void)b; (void)p; (void)l; (void)f; abort(); }
 size_t pn_vkb_writes_size(const void *w, uint32_t n) { (void)w; (void)n; return SIZE_MAX; }
 void pn_vkb_writes_copy(void *to, const void *w, uint32_t n) { (void)to; (void)w; (void)n; }
+static _Atomic(void *) t_ecb;
+static _Atomic(void (*)(const struct PnVkbEncHdr *)) t_run;
+static _Atomic(void (*)(uint32_t)) t_setup;
+static void *t_worker(void *arg) {
+    uint32_t lane = (uint32_t)(uintptr_t)arg;
+    void (*s)(uint32_t) = atomic_load(&t_setup);
+    void (*rf)(const struct PnVkbEncHdr *) = atomic_load(&t_run);
+    if (s) s(lane);
+    pn_vkb_enc_lane_set_tid(lane, 1);
+    uint8_t *ring = pn_vkb_enc_ring_ptr(lane);
+    uint64_t tail = 0, tpub = 0;
+    for (;;) {
+        uint64_t head = pn_vkb_enc_consumer_poll(lane, tail, 0);
+        while (tail != head) {
+            const struct PnVkbEncHdr *h = (const struct PnVkbEncHdr *)(ring + tail % PN_VKB_ENC_RING);
+            if (h->id != 0) rf(h);
+            tail += h->size;
+            head = pn_vkb_enc_consumer_advance(lane, tail, &tpub, head);
+        }
+    }
+    return NULL;
+}
+int pn_vkb_enc_worker_up(uint32_t lane, uint32_t nk, void (*setup)(uint32_t), void (*run)(const struct PnVkbEncHdr *)) {
+    (void)nk; int had = pn_vkb_enc_lane_up(lane); if (had) return had > 0;
+    atomic_store(&t_setup, setup); atomic_store(&t_run, run);
+    if (!pn_vkb_enc_ring_alloc(lane)) return 0;
+    pthread_t th; if (pthread_create(&th, NULL, t_worker, (void *)(uintptr_t)lane)) return 0;
+    pthread_detach(th); pn_vkb_enc_lane_set_up(lane, 1); return 1;
+}
+void *pn_vkb_enc_ecb_get(void) { return atomic_load(&t_ecb); }
+void pn_vkb_enc_ecb_set(void *cb) { atomic_store(&t_ecb, cb); }
+int pn_vkb_enc_on(void) { return atomic_load(&t_ecb) != NULL; }
+void pn_vkb_enc_stop_worker(void) { if (!atomic_load(&t_ecb)) return; pn_vkb_enc_sync_lanes(); atomic_store(&t_ecb, NULL); }
+int pn_vkb_enc_call_rec(void (*fn)(const void *), const void *arg, size_t n) {
+    void *cb = atomic_load(&t_ecb); if (!cb) return 0;
+    size_t hs = (sizeof(r_call) + 7) & ~(size_t)7, tot = hs + ((n + 7) & ~(size_t)7);
+    uint8_t *p = pn_vkb_enc_rec_alloc(1, tot); if (!p) return 0;
+    r_call *r = (r_call *)p; r->cb = cb; r->fn = fn; r->turn = 0; if (n && arg) memcpy(p + hs, arg, n);
+    pn_vkb_enc_rec_done(tot); return 1;
+}
+int pn_vkb_enc_part_rec(void *next, void (*sub)(const void *), const void *a, void (*beg)(const void *), const void *b, size_t n) {
+    void *cb = atomic_load(&t_ecb); if (!cb) return 0;
+    size_t hs = (sizeof(r_call) + 7) & ~(size_t)7, tot = hs + ((n + 7) & ~(size_t)7);
+    uint8_t *p = pn_vkb_enc_rec_alloc(2, tot); if (!p) return 0;
+    r_call *r = (r_call *)p; r->cb = cb; r->fn = sub; r->turn = pn_vkb_enc_next_part(); if (n && a) memcpy(p + hs, a, n);
+    pn_vkb_enc_rec_done(tot);
+    if (pn_vkb_enc_two()) { pn_vkb_enc_flush_pub(); pn_vkb_enc_lane_toggle_active(); }
+    pn_vkb_enc_call_rec(beg, b, n); atomic_store(&t_ecb, next); pn_vkb_enc_flush_pub(); return 1;
+}
+void pn_vkb_enc_reset_ahead_rec(void *cb, void *const *more, int n) {
+    if (!pn_vkb_enc_two()) return;
+    size_t tot = (sizeof(r_val) + 7) & ~(size_t)7;
+    for (int i = 0; i <= n && cb; cb = i < n ? (void *)more[i] : NULL, i++) {
+        pn_vkb_enc_lane_set_active((uint32_t)(i & 1));
+        r_val *r = pn_vkb_enc_rec_alloc(3, tot); if (r) { r->cb = cb; pn_vkb_enc_rec_done(tot); pn_vkb_enc_flush_pub(); }
+    }
+}
+void pn_vkb_enc_pace_fmt(const char *const *names, size_t kinds, double frames, char *to, size_t sz) { (void)names; (void)kinds; (void)frames; (void)to; (void)sz; }
 int pn_vkb_gp_active;
 '''
 
@@ -216,7 +274,7 @@ class EncoderWait(unittest.TestCase):
         wraps = '--wrap=vka_hal_defaults,--wrap=pn_vkb_enc_stats' if shim else '--wrap=vka_hal_defaults,--wrap=pn_vkb_enc_pipeline,--wrap=pn_vkb_enc_sets,--wrap=pn_vkb_enc_write,--wrap=pn_vkb_enc_stats'
         with tempfile.TemporaryDirectory() as tmp:
             source, binary = Path(tmp) / 'encoder.c', Path(tmp) / 'encoder'
-            text = DRIVER.replace('/*TSAN_SHIM*/', '') + (TSAN_SHIM if shim else '')
+            text = DRIVER + (TSAN_SHIM if shim else '')
             source.write_text(text, encoding='utf-8')
             shutil.copy(ROOT / 'engine/peanuts/profile/game_profile_generic.h', Path(tmp) / 'game_profile.h')
             subprocess.run(['gcc', '-w', '-O1', '-g', '-std=gnu11', *flags, '-include', 'stdbool.h', '-include', str(ROOT / 'crates/desktop-host/include/desktop_compat.h'),

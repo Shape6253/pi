@@ -26,6 +26,7 @@ pub mod dynamic;
 pub mod effects;
 pub mod enc;
 pub mod enc_binds;
+pub mod enc_worker;
 pub mod exec;
 pub mod facts;
 pub mod framegen;

@@ -2627,6 +2627,14 @@ typedef struct PnVkbEncBinds {
 } PnVkbEncBinds;
 
 /**
+ * Record header at the start of every entry in the encoder ring.
+ */
+typedef struct PnVkbEncHdr {
+    uint32_t id;
+    uint32_t size;
+} PnVkbEncHdr;
+
+/**
  * Draw limits for one submission. Only the current part's limit changes on a split.
  * The live in-pass override is still read before each draw, even when the default is zero.
  */
@@ -5676,14 +5684,6 @@ typedef struct PnVkbShaderFacts {
     int (*compat)(const char*);
 } PnVkbShaderFacts;
 
-/**
- * Record header at the start of every entry in the encoder ring.
- */
-typedef struct PnVkbEncHdr {
-    uint32_t id;
-    uint32_t size;
-} PnVkbEncHdr;
-
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -6994,6 +6994,86 @@ bool pn_vkb_enc_sets(struct PnVkbEncBinds *b,
                      uint32_t count,
                      const void *sets,
                      uint32_t dynamic);
+
+/**
+ * Ensures the encoder worker thread for `lane` (0 or 1) is allocated and running.
+ *
+ * Returns `1` if the worker is up, else `0`.
+ */
+int pn_vkb_enc_worker_up(uint32_t lane,
+                         uint32_t num_kinds,
+                         void (*setup)(uint32_t),
+                         void (*run)(const struct PnVkbEncHdr*));
+
+/**
+ * Returns the active command buffer being deferred, or null if encoding is off.
+ */
+void *pn_vkb_enc_ecb_get(void);
+
+/**
+ * Sets the active command buffer being deferred (null disables deferral).
+ */
+void pn_vkb_enc_ecb_set(void *cb);
+
+/**
+ * Returns `1` if `cb` matches the active deferred command buffer, else `0`.
+ */
+int pn_vkb_enc_on(void);
+
+/**
+ * Stops deferring calls after draining both encoder lanes.
+ */
+void pn_vkb_enc_stop_worker(void);
+
+/**
+ * Enqueues a replay callback `fn_ptr(arg_copy)` in order on the active encoder lane.
+ *
+ * Returns `1` if queued, or `0` if the encoder is off or the record did not fit.
+ *
+ * # Safety
+ *
+ * `arg` must be null (when `n == 0`) or readable for `n` bytes.
+ */
+int pn_vkb_enc_call_rec(void (*fn_ptr)(const void*), const void *arg, size_t n);
+
+/**
+ * Ends the current command-buffer part with `submit(a)`, optionally toggles lanes, and queues
+ * `begin(b)` on `next`.
+ *
+ * Returns `1` if queued, or `0` when the encoder is off.
+ *
+ * # Safety
+ *
+ * `a` and `b` must be null (when `n == 0`) or readable for `n` bytes.
+ */
+int pn_vkb_enc_part_rec(void *next,
+                        void (*submit)(const void*),
+                        const void *a,
+                        void (*begin)(const void*),
+                        const void *b,
+                        size_t n);
+
+/**
+ * Queues `E_RESET` commands on alternating encoder lanes for a completed submission.
+ *
+ * # Safety
+ *
+ * `more` must be null or readable for `n` command buffer pointers when `n > 0`.
+ */
+void pn_vkb_enc_reset_ahead_rec(void *cb, void *const *more, int n);
+
+/**
+ * Formats the per-frame encoder pace summary using the worker's timing tables.
+ *
+ * # Safety
+ *
+ * `names` must be readable for `kinds` C string pointers; `to` must be writable for `size` bytes.
+ */
+void pn_vkb_enc_pace_fmt(const char *const *names,
+                         size_t kinds,
+                         double frames,
+                         char *to,
+                         size_t size);
 
 /**
  * Whether mid-submission chunk splitting is suppressed for the remainder of this submission.

@@ -6,13 +6,13 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-ENC = REPO / 'engine/gfx/vk_android/vka_enc.c'
+ENC_WORKER_RS = REPO / 'crates/rt-vk-backend/src/enc_worker.rs'
 ENC_RS = REPO / 'crates/rt-vk-backend/src/enc.rs'
 
 
 class EncoderRing(unittest.TestCase):
     def setUp(self):
-        self.src = ENC.read_text(encoding='utf-8')
+        self.worker_rs = ENC_WORKER_RS.read_text(encoding='utf-8')
         self.rs = ENC_RS.read_text(encoding='utf-8')
 
     def body(self, text, head):
@@ -34,7 +34,7 @@ class EncoderRing(unittest.TestCase):
         alloc = self.body(self.rs, 'fn rec_alloc(&self, id: u32, n: usize, log_stall: bool) -> *mut PnVkbEncHdr {')
         self.assertIn('if pos + n64 > ring {', alloc)
         self.assertNotIn('RING_ROOM', alloc)
-        self.assertIn('ring + t % PN_VKB_ENC_RING', self.src, 'the encoder thread reads records modulo PN_VKB_ENC_RING')
+        self.assertIn('tail % ring_len', self.worker_rs, 'the encoder thread reads records modulo PN_VKB_ENC_RING')
 
 
 if __name__ == '__main__':
